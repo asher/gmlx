@@ -738,10 +738,9 @@ cannot change it.
 | Condition | Response | Switch |
 |-----------|----------|--------|
 | The prompt plus `max_tokens` exceeds the context window | 400 with both token counts and the window | [`max_kv_size`](config.md#loadmax_kv_size) |
-| The prompt does not fit in memory | 400 with the estimated need and the budget | `GMLX_PREFLIGHT_MEM=0` |
 | More requests wait than the queue cap | 503 `server_overloaded`, with `Retry-After` of 2 to 60 seconds | `GMLX_QUEUE_DEPTH_CAP` |
 | A model cannot load beside the pinned or busy models | 503 `model_load_deferred`, with `Retry-After` | `GMLX_OVERCOMMIT=1` |
-| Memory runs out while a request streams | The [governor](glossary.md#governor) ends the largest request: `server_overloaded_shed`, `finish_reason` `shed` | `GMLX_GOVERNOR=0` |
+| Memory runs short while requests run | The [governor](glossary.md#governor) reclaims caches, shrinks chunks, pauses newer requests, or ends a lone request that cannot fit at the smallest chunk | `GMLX_GOVERNOR=0` |
 | A body over 64 MiB, or an audio form over 1024 MiB, to a route other than the image API, `POST /v1/videos` and the step routes | 413 before the body is read | None |
 | A body to the [image API](image-api.md), or a JSON body to [`POST /v1/videos`](video-api.md), whose read and parse exceed free memory | 413 before parsing, reading image form files, or decoding images (reports body/pixel size and free memory) | `GMLX_OVERCOMMIT=1` |
 | A JSON body to the [image API](image-api.md) or [`POST /v1/videos`](video-api.md) that fits in free memory alone, but not beside other active uploads | 503 with `Retry-After` before parsing, reporting in-flight upload memory | `GMLX_OVERCOMMIT=1` |
@@ -767,12 +766,12 @@ Media routes estimate peak request memory from free memory before parsing:
   tensor plus header, check requested work against free memory, and stream
   long video frames in chunks that fit.
 
-Both 400s for a prompt that does not fit start with `prompt is too long`,
-so agent clients such as pi compact the conversation and retry.
-[`POST /v1/estimate`](capacity.md#estimate-one-request) runs the same check
-before you send. The switch variables are in
-[server environment variables](env-vars.md#server), and `GMLX_GOVERNOR` is
-in [runtime environment variables](env-vars.md#runtime).
+The 400 when a prompt exceeds the context window starts with
+`prompt is too long`, so agent clients such as pi compact the conversation
+and retry. [`POST /v1/estimate`](capacity.md#estimate-one-request)
+estimates a request's memory need before you send. The switch variables
+are in [server environment variables](env-vars.md#server), and
+`GMLX_GOVERNOR` is in [runtime environment variables](env-vars.md#runtime).
 
 ## Hugging Face policy
 

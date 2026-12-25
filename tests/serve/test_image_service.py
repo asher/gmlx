@@ -210,7 +210,7 @@ def plan_stubs(monkeypatch):
     10 GB, 8 of them in the encode phase; without it, at 6 GB."""
     from gmlx.image import api, dtypes, loader, memfit
     from gmlx.image.registry import get_family
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     fam = get_family("z_image")
     state = SimpleNamespace(budget=100 * GB, checked=[], planned=[])
@@ -328,14 +328,12 @@ MiB = 1 << 20
 
 
 def test_a_tight_image_entry_keeps_one_cond_in_the_tensor_cache(
-        plan_stubs, monkeypatch):
+        plan_stubs, monkeypatch, caplog):
     """An image entry books the step routes' tensor cache at no less than
-    one cond of its family's priced rows. FLUX.2 klein 4B within 30 MiB
-    of its budget would leave that cache 10/64 of its 64 MiB, under its
-    15 MiB cond: it books the cond beside a share of 7/64. Its image and
-    one cond fit with every cache empty, and a byte less refuses it, the
-    need shown rounded up and the budget down."""
-    from gmlx.image import loader, memfit
+    one cond of its family's priced rows. Below the estimated peak (while
+    known phase weights still fit), it logs the rounded need/budget warning
+    and proceeds at cache_share=0.0."""
+    from gmlx.image import loader
     from gmlx.image.registry import get_family
 
     _modes(monkeypatch, caches=True)
@@ -350,10 +348,13 @@ def test_a_tight_image_entry_keeps_one_cond_in_the_tensor_cache(
     plan = image_service.entry_plan(_spec())
     assert (plan.cache_share, plan.footprint) == (0.0, plan_stubs.budget)
     plan_stubs.budget -= 1
-    with pytest.raises(memfit.ImageMemoryError) as e:
-        image_service.entry_plan(_spec())
-    assert " needs 5.02 GiB for one " in str(e.value)
-    assert " over the working budget of 5.01 GiB. " in str(e.value)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.image_service"):
+        warned = image_service.entry_plan(_spec())
+    assert warned.cache_share == 0.0
+    msgs = "\n".join(r.message for r in caplog.records)
+    assert " needs 5.02 GiB for one " in msgs
+    assert " over the working budget of 5.01 GiB. " in msgs
 
 
 @pytest.mark.parametrize("release,budget_gb,hint", [
@@ -361,15 +362,16 @@ def test_a_tight_image_entry_keeps_one_cond_in_the_tensor_cache(
     ("always", 4, "use a smaller quant of the DiT or of the text encoder"),
     ("never", 7, "set encoder_release: auto")])
 def test_a_refusal_names_a_change_that_makes_the_entry_fit(
-        plan_stubs, monkeypatch, release, budget_gb, hint):
-    from gmlx.image import memfit
-
+        plan_stubs, monkeypatch, caplog, release, budget_gb, hint):
     _modes(monkeypatch)
     plan_stubs.budget = budget_gb * GB
-    with pytest.raises(memfit.ImageMemoryError) as e:
-        image_service.entry_plan(_spec(encoder_release=release))
-    assert hint in str(e.value)
-    assert "encoder_release: always" not in str(e.value)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.image_service"):
+        plan = image_service.entry_plan(_spec(encoder_release=release))
+    assert plan.cache_share == 0.0
+    msgs = "\n".join(r.message for r in caplog.records)
+    assert hint in msgs
+    assert "encoder_release: always" not in msgs
 
 
 def test_a_limited_family_holds_the_default_size_to_its_limits(
@@ -1473,6 +1475,26 @@ def test_the_fit_check_passes_without_a_budget(monkeypatch):
     assert calls == []
 
 
+def test_fit_check_refuses_known_weights_over_budget_by_model_param(monkeypatch):
+    """When known phase weights exceed the budget, fit_check raises a model
+    refusal immediately instead of bisecting image sizes."""
+    from gmlx.image import memfit
+
+    served, calls = _fit_served(monkeypatch, 0)
+
+    def _over_weights(*, height, width, _hint=True, **k):
+        calls.append((width, height))
+        plan = SimpleNamespace(fits=False, budget=4 * GB, known_weight_peak=8 * GB)
+        raise memfit.ImageMemoryError("model weights 8.00 GiB over budget 4.00 GiB", plan=plan)
+
+    monkeypatch.setattr(memfit, "plan_memory", _over_weights)
+    req = image_service.parse_request("generations", {"prompt": "x"})
+    with pytest.raises(image_service.ImageRequestError, match="model weights") as exc:
+        image_service.fit_check(req, served, (1024, 1024), 4 * GB)
+    assert exc.value.param == "model"
+    assert calls == [(1024, 1024)]
+
+
 def _edit_served(family: str, mmproj=True, encoder_model=None):
     from gmlx.image.registry import get_family
 
@@ -2072,148 +2094,55 @@ def _need(served, size: int, prompt: str | None = None,
     return hi
 
 
-def _refused(req, served, size: int, budget: int):
-    with pytest.raises(image_service.ImageRequestError) as e:
+def _warned(caplog, req, served, size: int, budget: int) -> str:
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
         image_service.fit_check(req, served, (size, size), budget)
-    return e.value
+    return caplog.text
 
 
-@pytest.mark.parametrize("fits_at_default", [2048, 1024],
-                         ids=["the size", "a smaller size"])
-def test_a_prompt_that_fits_at_no_size_is_refused_as_the_prompt(
-        fits_at_default):
-    """A 60 KB Qwen-Image 2.1 prompt fits at no size, so it must get
-    shorter whatever the size. The 400 names it where its 2048x2048
-    request fits at the family's default rows, which would admit it
-    unpriced, and where only a smaller size of the shape fits there."""
-    from gmlx.commands.image_preflight import prompt_rows
-
+def test_fit_check_warns_on_estimate_and_refuses_known_weights(caplog):
+    """Rule 1 + Rule 2: fit_check warns and proceeds when known weights fit
+    and only estimated prompt/size/edit activations exceed budget, and
+    refuses with ImageRequestError when known weights exceed budget."""
     served = _qwen_served()
-    budget = _need(served, fits_at_default)
-    assert _need(served, 16, _LONG) > budget
-    assert (_need(served, 2048) > budget) == (fits_at_default < 2048)
-    req = image_service.parse_request("generations", {
+    # 60 KB prompt over estimated budget with known weights fitting -> warns, does not raise.
+    req_long = image_service.parse_request("generations", {
         "prompt": _LONG, "size": "2048x2048"})
-    e = _refused(req, served, 2048, budget)
-    assert e.param == "prompt"
-    rows = prompt_rows(served.pipe.family, req.prompt)
-    assert rows > 60_000
-    assert str(e).startswith(f"the prompt is too long for Qwen-Image 2.1: "
-                             f"up to {rows} text rows do not fit")
-
-
-def test_a_model_that_fits_at_no_size_is_refused_as_the_size():
-    """Where no size of the shape fits even at the family's default rows,
-    a shorter prompt would not make the request fit, so the 400 names the
-    size, though the 60 KB prompt fits at no size either."""
-    served = _qwen_served()
-    budget = _need(served, 16) - (1 << 30)
-    req = image_service.parse_request("generations", {
-        "prompt": _LONG, "size": "2048x2048"})
-    e = _refused(req, served, 2048, budget)
-    assert e.param == "size"
-    assert str(e).endswith("and no smaller size of its shape does")
-
-
-def test_a_prompt_that_fits_at_a_smaller_size_is_refused_as_the_size():
-    """A 4 KB Qwen-Image 2.1 prompt fits at 1024x1024 but not at 2048x2048
-    with its own rows, where 2048x2048 fits at the family's default rows.
-    The size is the cause, and the 400 names the largest that fits."""
-    served = _qwen_served()
     budget = _need(served, 2048)
-    assert _need(served, 2048, _RICH) > budget >= _need(served, 1024, _RICH)
-    req = image_service.parse_request("generations", {
+    assert "image estimate exceeds budget" in _warned(
+        caplog, req_long, served, 2048, budget)
+
+    # 4 KB prompt fitting 1024 but not 2048 -> warns, does not raise.
+    req_rich = image_service.parse_request("generations", {
         "prompt": _RICH, "size": "2048x2048"})
-    e = _refused(req, served, 2048, budget)
-    assert e.param == "size", str(e)
-    w = int(str(e).rsplit("fits is ", 1)[1].split("x")[0])
-    assert 1024 <= w < 2048
-    assert budget >= _need(served, w, _RICH)
+    assert "image estimate exceeds budget" in _warned(
+        caplog, req_rich, served, 2048, budget)
 
+    # Guided request with long negative prompt -> warns, does not raise.
+    req_neg = image_service.parse_request("generations", {
+        "prompt": "a cat", "negative_prompt": _LONG, "guidance": 4.0})
+    assert "image estimate exceeds budget" in _warned(
+        caplog, req_neg, served, 1024, _need(served, 1024, cfg=4.0))
 
-def test_an_unguided_request_does_not_price_its_negative_prompt():
-    """Guidance off encodes no negative prompt, so a long one is not
-    priced."""
-    served = _qwen_served()
-    req = image_service.parse_request("generations", {
-        "prompt": "a cat", "negative_prompt": _LONG, "guidance": 1.0})
-    image_service.fit_check(req, served, (1024, 1024), _need(served, 1024))
-
-
-@pytest.mark.parametrize("given", ["request", "served default"])
-def test_a_guided_request_is_refused_for_a_long_negative_prompt(given):
-    """A guided request encodes its negative prompt, or the entry's
-    default one, and the 400 names it."""
-    served = _qwen_served(
-        {"negative_prompt": _LONG} if given == "served default" else None)
-    fields = {"prompt": "a cat", "guidance": 4.0}
-    if given == "request":
-        fields["negative_prompt"] = _LONG
-    req = image_service.parse_request("generations", fields)
-    e = _refused(req, served, 1024, _need(served, 1024, cfg=4.0))
-    assert e.param == "negative_prompt"
-    assert str(e).startswith(
-        "the negative prompt is too long" if given == "request"
-        else "the default negative prompt of 'qwen-image' is too long")
-
-
-def test_the_upsampled_prompt_is_priced():
-    """The encoder reads the upsampler's rewrite, so a 4 KB rewrite of a
-    short prompt is priced at its own rows."""
-    served = _qwen_served()
-    req = image_service.parse_request("generations", {
+    # Upsampled rewrite exceeding budget -> warns, does not raise.
+    req_up = image_service.parse_request("generations", {
         "prompt": "a cat", "size": "2048x2048"})
-    budget = _need(served, 2048, "a cat")
-    image_service.fit_check(req, served, (2048, 2048), budget)
-    req.revised_prompt = _RICH
-    assert _refused(req, served, 2048, budget).param == "size"
+    req_up.revised_prompt = _LONG
+    assert "image estimate exceeds budget" in _warned(
+        caplog, req_up, served, 2048, budget)
 
+    # Edit over estimated budget -> warns, does not raise.
+    req_edit = _edit_req(1, (512, 512), prompt="swap the hats")
+    image_service.check_family(req_edit, served)
+    refs = [(r.height, r.width) for r in req_edit.refs]
+    edit_budget = _need(served, 1024, req_edit.prompt, refs=refs)
+    assert "image estimate exceeds budget" in _warned(
+        caplog, req_edit, served, 2048, edit_budget)
 
-def test_an_upsampled_prompt_that_fits_at_no_size_is_named():
-    """Where the upsampler's 60 KB rewrite of a short prompt fits at no
-    size, the 400 names the upsampled prompt and how to turn the rewrite
-    off."""
-    served = _qwen_served()
-    req = image_service.parse_request("generations", {
-        "prompt": "a cat", "size": "2048x2048"})
-    req.revised_prompt = _LONG
-    e = _refused(req, served, 2048, _need(served, 2048))
-    assert e.param == "prompt"
-    assert str(e).startswith("the upsampled prompt is too long for "
-                             "Qwen-Image 2.1: up to ")
-    assert str(e).endswith("; shorten the prompt or turn prompt_upsampling "
-                           "off")
-
-
-def test_a_guided_request_prices_the_prefix_of_each_text_at_its_rows():
-    """A guided Qwen-Image 2.1 request caches a prefix per text. A 4 KB
-    prompt beside a short negative prompt is priced at one long prefix and
-    one short one, and fits where two long ones would not."""
-    from gmlx.commands.image_preflight import prompt_rows
-
-    served = _qwen_served()
-    req = image_service.parse_request("generations", {
-        "prompt": _RICH, "negative_prompt": "blurry", "guidance": 4.0})
-    fam = served.pipe.family
-    rows = [prompt_rows(fam, req.prompt), prompt_rows(fam, "blurry")]
-    budget = _need(served, 1024, req.prompt, cfg=4.0, prefix_rows=rows)
-    assert _need(served, 1024, req.prompt, cfg=4.0) > budget
-    image_service.fit_check(req, served, (1024, 1024), budget)
-
-
-def test_an_edit_that_fits_at_a_smaller_size_gets_the_plan_message():
-    """A Qwen-Image 2.1 edit that does not fit at 2048x2048 where a smaller
-    size of the shape fits at its prompt's rows gets the plan's message,
-    which names the references that fit, and not the prompt."""
-    served = _qwen_served()
-    req = _edit_req(1, (512, 512), prompt="swap the hats")
-    image_service.check_family(req, served)
-    refs = [(r.height, r.width) for r in req.refs]
-    budget = _need(served, 1024, req.prompt, refs=refs)
-    assert _need(served, 2048, req.prompt, refs=refs) > budget
-    e = _refused(req, served, 2048, budget)
-    assert e.param == "image", str(e)
-    assert str(e).startswith("image request does not fit")
+    # Known weights over budget -> still refused with ImageRequestError.
+    with pytest.raises(image_service.ImageRequestError):
+        image_service.fit_check(req_long, served, (2048, 2048), 1 << 30)
 
 
 def _held(monkeypatch, served) -> list:
@@ -2283,10 +2212,10 @@ def test_the_room_an_edit_makes_counts_its_references_and_the_floor(
     assert shed == [need]
 
 
-def test_small_references_are_priced_at_the_size_the_edit_runs_them():
+def test_small_references_are_priced_at_the_size_the_edit_runs_them(caplog):
     """Qwen-Image 2.1 runs each reference at about 1024x1024 pixels. A
-    guided edit of four 512x512 images is refused on a budget their raw
-    size would fit, and admitted on one their size in the edit fits."""
+    guided edit of four 512x512 images warns on a budget their raw
+    size would fit, and fits cleanly without warning on one their edit size fits."""
     served = _qwen_served()
     req = _edit_req(4, (512, 512), prompt="swap the hats", guidance=4.0)
     image_service.check_family(req, served)
@@ -2294,8 +2223,8 @@ def test_small_references_are_priced_at_the_size_the_edit_runs_them():
     raw = _need(served, 1024, req.prompt, cfg=4.0, refs=[(512, 512)] * 4)
     run = _need(served, 1024, req.prompt, cfg=4.0, refs=[(1024, 1024)] * 4)
     assert run > raw
-    assert _refused(req, served, 1024, raw).param == "image"
-    image_service.fit_check(req, served, (1024, 1024), run)
+    assert "image estimate exceeds budget" in _warned(caplog, req, served, 1024, raw)
+    assert _warned(caplog, req, served, 1024, run) == ""
 
 
 def test_a_large_photo_is_admitted_on_a_budget_its_edit_size_fits():

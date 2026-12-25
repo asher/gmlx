@@ -826,8 +826,8 @@ def _encode_part(job: Job, store: VideoJobs, hold, text: str, keyframes,
     try:
         from gmlx.memory.policy import check_stage
 
-        _check_encode(hold, served, text, sizes)
-        check_stage(_video_stage_bytes(served, "encode"), "video.encode")
+        if not _check_encode(hold, served, text, sizes):
+            check_stage(_video_stage_bytes(served, "encode"), "video.encode")
         feats, spans = vs.encode(served, text, keyframes)
     finally:
         _settle(hold, ENCODE)
@@ -878,14 +878,30 @@ def encode_anchors(job: Job, hold, served, todo) -> dict:
                           is_open=False)
         windows[i] = None
         if fit is not None and fit[0] > fit[1]:
+            from gmlx.memory.ceiling import overcommit
+            from gmlx.memory.policy import check_stage
+
             need, free, k = fit
             if n == 1 or not k:
-                raise StepError(
-                    400, f"the encode of {t.label}, a guide clip of {n} "
+                msg = (
+                    f"the encode of {t.label}, a guide clip of {n} "
                     f"frames of {w}x{h}, does not fit in memory beside the "
                     "models now loaded: no window fits; the clip needs "
-                    f"{_mib(need, True)}, and {_mib(max(free, 0))} is free")
-            windows[i] = 17 * k
+                    f"{_mib(need, True)}, and {_mib(max(free, 0))} is free"
+                )
+                vae_bytes = int(
+                    getattr(getattr(served, "plan", None), "vae_bytes", 0) or 0
+                )
+                if not overcommit() and vae_bytes > free:
+                    raise StepError(400, msg)
+                _log.warning(
+                    "[memory] video anchor window estimate exceeds budget; "
+                    "proceeding: %s", msg,
+                )
+                check_stage(float(need), "video.encode_window")
+                windows[i] = 17 if n > 1 else None
+            else:
+                windows[i] = 17 * k
     video, audio = {}, {}
     if any(t.placed.video_frames for t in todo):
         vae = load_vae(os.path.expanduser(served.spec.vae), family="h3",

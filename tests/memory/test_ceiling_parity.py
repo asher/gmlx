@@ -13,24 +13,24 @@ GB = 10**9
 
 
 @pytest.mark.parametrize(
-    "label, ram_gb, ws_gb, wired_mb, outside_gb, capped, server_res_gb, expect_margin, expect_term",
+    "label, ram_gb, ws_gb, wired_mb, outside_gb, capped, server_res_gb, expect_term",
     [
         # 16 GB Mac default: no RAM reserve by default -> macos_gpu_limit
-        ("mac-16-default", 16, 16 * 2 / 3, 0, 0.0, False, 0.0, 0.0, "macos_gpu_limit"),
+        ("mac-16-default", 16, 16 * 2 / 3, 0, 0.0, False, 0.0, "macos_gpu_limit"),
         # 64 GB Mac default -> macos_gpu_limit
-        ("mac-64-default", 64, 48.0, 0, 0.0, False, 0.0, 0.0, "macos_gpu_limit"),
+        ("mac-64-default", 64, 48.0, 0, 0.0, False, 0.0, "macos_gpu_limit"),
         # 128 GB Mac default -> macos_gpu_limit
-        ("mac-128-default", 128, 96.0, 0, 0.0, False, 0.0, 0.0, "macos_gpu_limit"),
-        # 128 GB MacBook raised tight (114688 MB -> <32 GB outside): 5% margin
-        ("macbook-128-raised", 128, 112.0, 114688, 0.0, False, 0.0, 0.05, "working_set"),
+        ("mac-128-default", 128, 96.0, 0, 0.0, False, 0.0, "macos_gpu_limit"),
+        # 128 GB MacBook raised tight (114688 MB): no 5% margin -> macos_gpu_limit
+        ("macbook-128-raised", 128, 112.0, 114688, 0.0, False, 0.0, "macos_gpu_limit"),
         # 128 GB MacBook raised + wired cap + 15 GB outside + 20 GB reserve -> ram_reserve binds
-        ("macbook-128-capped-outside", 128, 112.0, 114688, 15.0, True, 20.0, 0.05, "ram_reserve"),
-        # 512 GB Studio raised loose (450 GiB -> >32 GB outside): 0% margin
-        ("studio-512-raised-loose", 512, 450.0, 450 * 1024, 0.0, False, 0.0, 0.0, "macos_gpu_limit"),
-        # 512 GB Studio raised tight (490 GiB -> <32 GB outside): 5% margin
-        ("studio-512-raised-tight", 512, 490.0, 490 * 1024, 0.0, False, 0.0, 0.05, "working_set"),
+        ("macbook-128-capped-outside", 128, 112.0, 114688, 15.0, True, 20.0, "ram_reserve"),
+        # 512 GB Studio raised loose (450 GiB) -> macos_gpu_limit
+        ("studio-512-raised-loose", 512, 450.0, 450 * 1024, 0.0, False, 0.0, "macos_gpu_limit"),
+        # 512 GB Studio raised tight (490 GiB): no 5% margin -> macos_gpu_limit
+        ("studio-512-raised-tight", 512, 490.0, 490 * 1024, 0.0, False, 0.0, "macos_gpu_limit"),
         # 512 GB Studio with explicit server.reserve_gb=60 -> ram_reserve binds
-        ("studio-512-server-reserve", 512, 490.0, 490 * 1024, 0.0, False, 60.0, 0.05, "ram_reserve"),
+        ("studio-512-server-reserve", 512, 490.0, 490 * 1024, 0.0, False, 60.0, "ram_reserve"),
     ],
 )
 def test_ceiling_box_table_parity(
@@ -42,11 +42,8 @@ def test_ceiling_box_table_parity(
     outside_gb,
     capped,
     server_res_gb,
-    expect_margin,
     expect_term,
 ):
-    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
-    monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     ram = float(ram_gb * GiB)
     ws = float(ws_gb * GiB)
     monkeypatch.setattr(kernel, "ram_bytes", lambda: ram)
@@ -54,15 +51,13 @@ def test_ceiling_box_table_parity(
     monkeypatch.setattr(ceiling, "working_set_bytes", lambda: ws)
     monkeypatch.setattr(ceiling, "_CAP", capped)
     monkeypatch.setattr(ceiling, "_OUTSIDE_WIRED", float(outside_gb * GB) if capped else None)
-    monkeypatch.setattr(ceiling, "_OUTSIDE_LIVE", None)
     ceiling.set_server_reserve_gb(server_res_gb)
 
-    assert ceiling.margin(ws, ram, wired_mb) == pytest.approx(expect_margin)
     reserve = float(server_res_gb) * GB
     assert ceiling.reserve_bytes(ram) == pytest.approx(reserve)
 
     outside = float(outside_gb * GB) if capped else 0.0
-    expected_cap = min(ws * (1.0 - expect_margin), ram - reserve - outside)
+    expected_cap = min(ws, ram - reserve - outside)
     assert ceiling.wired_cap_bytes() == pytest.approx(expected_cap), label
 
     info = ceiling.ceiling_in_force()

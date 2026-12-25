@@ -284,9 +284,11 @@ images:
 Through ComfyUI a step also holds the server's caches, so
 [Make a video](comfyui.md#make-a-video) says what runs there.
 
-A longer prompt takes more, and a clip that does not fit stops before it
-loads a model, as [`this clip does not fit in
-memory`](troubleshooting.md#this-clip-does-not-fit-in-memory) describes.
+A longer prompt takes more. When known phase weights exceed the budget, the
+clip stops before loading models. When only estimated activations exceed the
+budget, gmlx logs a warning and proceeds under runtime stage checks, as
+[`this clip does not fit in memory`](troubleshooting.md#this-clip-does-not-fit-in-memory)
+describes.
 
 [`gmlx video bench`](media-cli.md#video-bench) measures the time and memory of
 a few clip shapes on your Mac.

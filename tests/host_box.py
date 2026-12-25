@@ -127,7 +127,7 @@ def install() -> None:
     """Report the current machine from the lowest reads: MLX's
     ``device_info``, ``os.sysconf("SC_PHYS_PAGES")``,
     ``gmlx.serve.capacity.wired_limit_mb``,
-    ``gmlx.serve.kernel_vm.snapshot``, its live sysctl reads
+    ``gmlx.memory.kernel.snapshot``, its live sysctl reads
     (``live_reclaimable_bytes``, ``unwired_bytes``) and the free-RAM reads
     under it.
     Starts on ``default()``."""
@@ -249,7 +249,7 @@ def real(name: str):
     if name == "sysconf":
         return os.sysconf
     if name == "wired_limit_mb":
-        from gmlx.serve import capacity
+        from gmlx.memory import ceiling as capacity
 
         return capacity.wired_limit_mb
     if name == "apc_free_ram":
@@ -257,7 +257,7 @@ def real(name: str):
 
         return apc._free_ram_bytes
     if name in ("snapshot", "live_reclaimable", "unwired"):
-        from gmlx.serve import kernel_vm
+        from gmlx.memory import kernel as kernel_vm
 
         return {"snapshot": kernel_vm.snapshot,
                 "live_reclaimable": kernel_vm.live_reclaimable_bytes,

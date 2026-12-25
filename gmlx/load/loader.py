@@ -2344,7 +2344,7 @@ def load_model(
 
     # Resident generation re-enters mlx-lm's wired_limit() every turn, and
     # its near-budget warning prints on every entry; cap it at one.
-    from gmlx.stream.wired_limit import _install_wired_limit_warn_once
+    from gmlx.memory.limits import install_wired_limit_warn_once as _install_wired_limit_warn_once
 
     _install_wired_limit_warn_once()
     from gmlx.gen.prefill_decay import note_resident_model

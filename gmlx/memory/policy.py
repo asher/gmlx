@@ -6,7 +6,6 @@ Owns every memory decision in gmlx.
 from __future__ import annotations
 
 from collections import deque
-import enum
 import logging
 import math
 import os
@@ -40,29 +39,20 @@ _INSTALLED_FLAG = "_kq_gguf_governor"
 GREEN, YELLOW, ORANGE, RED = 0, 1, 2, 3
 _BAND_NAMES = ("green", "yellow", "orange", "red")
 
-# Server-wide counters for /v1/metrics.
-_STATS = {
+# Server-wide counters for /v1/metrics (projected from pressure_stage and
+# kernel-floor actions).
+_STATS: dict[str, Any] = {
     "band": "green",
     "band_changed_at": 0.0,
-    "yellow_entries": 0,
-    "orange_evictions": 0,
-    "orange_retires": 0,
-    "retires_deferred": 0,
-    "removals_refused": 0,
-    "red_failures": 0,
-    "victim_repeats": 0,
-    "sheds_suppressed": 0,
     "last_action": None,
     "last_recovered_bytes": 0,
     "kernel_unwired_bytes": None,
     "kernel_free_page_waiters": None,
-    "kernel_floor_reds": 0,
     "kernel_floor": None,
     "kernel_floor_bytes": 0,
     "kernel_floor_actions_total": 0,
     "kernel_floor_released_bytes_total": 0,
     "kernel_floor_last": None,
-    "shortfall_evictions": 0,
     "outside_wired_bytes": None,
 }
 
@@ -120,89 +110,31 @@ def _record_kernel_floor_action(
     }
 
 
-def _env_f(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, str(default)))
-    except ValueError:
-        return default
-
-
-_inject_memo: tuple[str, tuple] = ("", ())
-
-
-def _inject_directives() -> tuple:
-    """Parsed GMLX_OOM_INJECT directives (U5 fault injection): a
-    comma-separated list of kind@tick, e.g. ``yellow@40,orange@120,
-    red@200``. The governor forces the named band's condition at that
-    tick, once; ``throw``, ``cbfail`` and ``kill`` belong to the tick
-    guard.
-    Never set in production."""
-    global _inject_memo
-    raw = os.environ.get("GMLX_OOM_INJECT", "")
-    if raw == _inject_memo[0]:
-        return _inject_memo[1]
-    out = []
-    for part in raw.split(","):
-        if "@" not in part:
-            continue
-        kind, _, t = part.partition("@")
-        if kind.strip() in ("throw", "cbfail", "kill"):
-            continue  # the tick guard's
-        try:
-            out.append((kind.strip(), int(t)))
-        except ValueError:
-            _log.warning("GMLX_OOM_INJECT: unparsable directive %r", part)
-    _inject_memo = (raw, tuple(out))
-    return _inject_memo[1]
-
-
-# Directives fire once per process, not per batch generator: tick
-# counters restart with every batch cycle, and a soak crosses the
-# trigger tick once per cycle.
-_INJECT_FIRED: set = set()
-
-
-def _fire_injections(st: "_GovState") -> set:
-    fired = set()
-    for kind, tick in _inject_directives():
-        key = (kind, tick)
-        if st.tick_no >= tick and key not in _INJECT_FIRED:
-            _INJECT_FIRED.add(key)
-            st.injected.add(key)
-            if kind in ("yellow", "orange", "red"):
-                fired.add(kind)
-                _log.warning("[governor] INJECT: forcing %s at tick %d",
-                             kind, st.tick_no)
-    return fired
-
-
 def governor_enabled() -> bool:
     return os.environ.get("GMLX_GOVERNOR", "1") != "0"
-
 
 
 def governor_stats() -> dict:
     # enabled distinguishes guards-off from guards-quiet in metrics
     out: dict[str, Any] = dict(_STATS, enabled=governor_enabled())
-    # If _STATS["band"] was driven by _record_pressure() and pressure has now
-    # cleared or aged past _PRESSURE_WINDOW_S, project green so /health?ready=1
-    # never stays stuck at 503 on an idle server.
+    active, live_stage = readiness_pressure()
+    band_stage = (
+        live_stage
+        if (active or live_stage != "kernel_floor")
+        else "a"
+    )
+    _, live_band = _stage_to_band(band_stage)
     with _PRESSURE_LOCK:
-        had_pressure = _PRESSURE_AT > 0.0
-    if had_pressure:
-        active, live_stage = readiness_pressure()
-        if not active and live_stage == "none":
-            _STATS["band"] = "green"
-            out["band"] = "green"
+        if _STATS.get("band") != live_band:
+            _STATS["band"] = live_band
+            _STATS["band_changed_at"] = time.monotonic()
+        out["band"] = _STATS["band"]
+        out["band_changed_at"] = _STATS["band_changed_at"]
     last = out.get("kernel_floor_last")
     if isinstance(last, dict):
         out["kernel_floor_last"] = dict(last)
     floor_now = armed_kernel_floor_bytes()
     out["kernel_floor_bytes"] = int(floor_now)
-    # The tick samples the kernel only while a batch decodes. A read at
-    # idle gets a live sample, not the last tick's. It runs on the event
-    # loop, so it never clears MLX's cache: the landed peer bytes it may
-    # hold read as unwired, as the tick's cleared read finds them.
     if floor_now > 0:
         try:
             unw, waiters = _kernel_unwired(), _kernel_waiters()
@@ -218,84 +150,22 @@ def governor_stats() -> dict:
 class _GovState:
     def __init__(self):
         self.band = GREEN
-        self.band_entered = time.perf_counter()
         self.tick_no = 0
-        self.green_streak = 0
-        self.tok_ema = 1.0
-        self.rows_prev = 0
-        # yellow arm/restore
-        self.saved_mem_limit: int | None = None
-        self.saved_cache_limit: int | None = None
-        # the limits the throttle set in their place
-        self.throttle_mem_limit: int | None = None
-        self.throttle_cache_limit: int | None = None
-        # the held tables' bytes the throttle's memory limit counts
-        self.throttle_table_bytes = 0
-        # the generator was collected unclosed (_drop_gone)
-        self.gone = False
-        self.saved_prefill_step: int | None = None
         self.width_clamped = False
-        # demand-rung measurement (peak rate per tick)
-        self.rung = 0
-        self.rung_tick = 0
-        self.rung_peak = 0.0
-        self.rung_rate_before: float | None = None
-        # orange
-        self.evict_fraction = 0.5
-        self.orange_failed = False
-        self.shed_times: list = []
-        self.pending_shed_bytes = 0.0
-        self.shed_measure_from: float | None = None
-        # the ``_reclaim.Shed`` the last shed booked its peer bytes
-        # to, which its measure reads, or None
-        self.shed_peer_from: Any = None
-        # time.monotonic() when the last tick, and the last shed's tick,
-        # began asking for table drops: a shed counts as recovered only
-        # the drops asked at or after its tick began.
-        self.tick_asked_from: float | None = None
-        self.shed_asked_from: float | None = None
-        # The held tables whose drop had not begun at the last shed
-        # (``watch_drops``): one that drops before the next tick for
-        # another asker is no recovery of the shed's.
-        self.shed_watch: list | None = None
-        # observed per-tick active growth (EMA); clamps claimed rate
-        self.obs_delta_ema = 0.0
         self.last_active: float | None = None
-        # this model's recent per-tick live cache growth (window decays spikes)
         self.last_live: float | None = None
         self.last_live_rows = 0
         self.last_live_uids: tuple = ()
         self.live_sampled_tick = -999
         self.step_growth_window: deque[float] = deque(maxlen=16)
-        # cached slow samples
-        self.reg_bytes = 0.0
-        self.reg_sampled_tick = -999
-        self.last_victim_uid = None
-        # a shed whose removal the allocator refused: no retry before
-        self.refused_until = 0.0
-        # kernel-floor trend: last sub-floor sample of the memory not
-        # wired, and the last wall time a stable (non-collapsing) breach
-        # was logged
         self.floor_prev: int | None = None
         self.kernel_sampled_tick: int | None = None
         self.kernel_last: int | None = None
         self.kernel_prompt_prev = False
         self.prompt_time_seen: float | None = None
         self.floor_warned_at = 0.0
-        # last time the pool could not cover a join's shortfall
-        self.shortfall_missed_at: float | None = None
-        # the uids of the join whose shortfall waits for peer segments'
-        # teardowns, until the pass after they land or the join leaves
-        # the queue
-        self.shortfall_pending: frozenset | None = None
-        # the uids whose last shortfall pass deferred on an async peer
-        # teardown while still over the governed budget
-        self.shortfall_deferred_uids: frozenset | None = None
-        # the count of landed takes of peer bytes at the last pass that
-        # looked: a count that moved since makes the next pass measure
-        self.landings_seen = _reclaim.peer_landings()
-        # U5 fault injection: (kind, tick) directives already fired
-        self.injected: set = set()
+        self.shed_times: deque[float] = deque()
+        self.refusal_until: float = 0.0
 
 
 def _state(gen) -> _GovState:
@@ -305,476 +175,24 @@ def _state(gen) -> _GovState:
     return st
 
 
-def admission_hold_reason(gen) -> str | None:
-    """Non-green bands stop admitting; the admit gate consults this."""
-    st = getattr(gen, "_kq_governor", None)
-    if st is None or st.band == GREEN:
-        return None
-    return f"governor {_BAND_NAMES[st.band]}"
-
-
 def _clear_cache() -> None:
-    """Clear MLX's buffer cache and reset cluster landed-cache dirty state so
-    subsequent headroom and governor reads do not over-credit cleared buffers."""
+    """Clear MLX's buffer cache and reset cluster landed-cache dirty state."""
     _mx().clear_cache()
     _reclaim.note_cache_cleared()
 
 
-def make_room_for_admission(gen) -> None:
-    """The 60 s admit-ceiling handoff: shed, then the gate admits.
-
-    Supersedes blind admission: before the one-row past-ceiling admit,
-    evict registered caches outright and reclaim the buffer pool so
-    the admit lands into recovered headroom. No-op when disabled."""
-    if not governor_enabled():
-        return
-    st = _state(gen)
-    freed = _evict_registered(1.0)
-    _clear_cache()
-    _STATS["last_action"] = "ceiling-handoff evict"
-    _log.warning("[governor] admit-ceiling handoff: evicted %.2f GB of "
-                 "registered caches before past-ceiling admit",
-                 freed / 1e9)
-    st.pending_shed_bytes = 0.0
-
-
-# A join the pool could not cover asks again this often, since the answer
-# walks every block of the pool.
-_SHORTFALL_RETRY_S = 1.0
-
-class _Booking:
-    """The peer bytes one pass took for the join of ``uids`` on ``st``:
-    the consumer the takes are booked to in the pool
-    (``_reclaim.evict_peer_bytes``), which counts them as coming
-    back for this booking alone, item by item, until each lands."""
-
-    __slots__ = ("st", "uids")
-
-    def __init__(self, st: "_GovState", uids):
-        self.st = st
-        self.uids = frozenset(uids)
-
-
-# The bookings of the passes whose peer bytes are coming back, oldest
-# first. A join counts as its own only the bytes of its bookings' takes
-# not yet landed; bytes taken for anything else, another join, a load, a
-# LoRA turn, an upload or a shed, count for it as none.
-_PEER_BOOK: list = []
-_PEER_BOOK_LOCK = threading.Lock()
-
-
-def _own_pending(st: "_GovState", uids) -> int:
-    """The peer bytes coming back that the join of ``uids`` took: those of
-    its bookings' takes not landed yet. A booking all of whose takes
-    landed, or count as used again, leaves the book."""
-    with _PEER_BOOK_LOCK:
-        mine = [b for b in _PEER_BOOK
-                if b.st is st and not b.uids.isdisjoint(uids)]
-    total, done = 0, []
-    for b in mine:
-        n = _reclaim.peer_pending_bytes(owner=b)
-        total += n
-        if n <= 0:
-            done.append(b)
-    if done:
-        with _PEER_BOOK_LOCK:
-            _PEER_BOOK[:] = [b for b in _PEER_BOOK
-                             if not any(b is d for d in done)]
-    return total
-
-
-def _booked(st: "_GovState") -> bool:
-    """Whether a join of ``st`` has a booking in the book."""
-    return any(b.st is st for b in _PEER_BOOK)
-
-
-def _book_pending(booking: _Booking, nbytes: int) -> None:
-    """Keep ``booking`` while ``nbytes`` of its takes are coming back."""
-    if nbytes > 0:
-        with _PEER_BOOK_LOCK:
-            _PEER_BOOK.append(booking)
-
-
-def _unbook(st: "_GovState", gone) -> None:
-    """Drop the bookings of the joins of ``st`` that ``gone(uids)`` says
-    were admitted or left the queue: their bytes coming back count for no
-    join from now on."""
-    with _PEER_BOOK_LOCK:
-        _PEER_BOOK[:] = [b for b in _PEER_BOOK
-                         if b.st is not st or not gone(b.uids)]
-
-
-def _unbook_closed(gen) -> None:
-    """A generator that closes drops every booking of its joins: their
-    bytes coming back count for no join."""
-    st = getattr(gen, "_kq_governor", None)
-    if st is not None and _PEER_BOOK:
-        _unbook(st, lambda u: True)
-
-
-def _unbook_gone() -> None:
-    """Drop the bookings of generators collected unclosed, which take no
-    lock as they go (``drop_gone_throttles``)."""
-    if any(b.st.gone for b in list(_PEER_BOOK)):
-        with _PEER_BOOK_LOCK:
-            _PEER_BOOK[:] = [b for b in _PEER_BOOK if not b.st.gone]
-
-
-def _peer_landed(st: "_GovState") -> bool:
-    """Whether a take of peer bytes of this Mac's landed since this
-    generator's last look, whoever it was taken for; the look is taken
-    now either way."""
-    n = _reclaim.peer_landings()
-    landed = n != st.landings_seen
-    st.landings_seen = n
-    return landed
-
-
 def _clear_landed() -> None:
-    """Under the wired cap, where MLX's buffer cache reads as used, clear
-    it once before a measure when a take of peer bytes landed since the
-    last clear (``_reclaim.clear_if_dirty``): the landed buffers may
-    sit there."""
-    _reclaim.clear_if_dirty(_ceiling.cap_applies)
-
-
-def _admission_shortfall(gen, st: "_GovState", projected: float):
-    """Bytes a join of ``projected`` is over the budget by yellow's own
-    test: what the clock needs with the join charged, less the headroom
-    there is, a held table this worker asked for counted as room until its
-    drop. Negative when the join fits. None without a reading."""
-    from gmlx.memory.ceiling import margin as _cap_margin
-
-    _clear_landed()
-    head, _ = _headroom_and_ws(_cap_margin())
-    if head is None:
-        return None
-    from gmlx.stream.table_hold import dropping
-
-    head += dropping(mine=True)
-    rate, _ = _demand_bytes(gen, st)
-    rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
-    ky = _env_f("GMLX_GOV_KY", 16.0)
-    return st.pending_shed_bytes + projected + ky * rate - head
-
-
-def admission_over_budget(gen, projected: float) -> bool:
-    """Whether a join of ``projected`` is over the governed budget by
-    yellow's test (``_admission_shortfall``). False when the governor is
-    off, has not run on ``gen`` or has no reading."""
-    st = getattr(gen, "_kq_governor", None)
-    if st is None or not governor_enabled():
-        return False
-    short = _admission_shortfall(gen, st, projected)
-    return short is not None and short >= 0
-
-
-def _shortfall_pool(gen):
-    """The prompt cache pool a join's shortfall can take from, or None."""
-    mgr = getattr(gen, "apc_manager", None)
-    return mgr if hasattr(mgr, "evict_bytes") else None
-
-
-def _shortfall_spec(gen):
-    """The drafter's prefix layer a join's shortfall can take from, or
-    None."""
-    spec = _reclaim.spec_prefix_of(gen)
-    return spec if hasattr(spec, "evict_bytes") else None
-
-
-def _peer_bytes_held() -> bool:
-    """Whether this Mac holds peer bytes, or has some coming back."""
-    return (_reclaim.peer_reclaimable_bytes() > 0
-            or _reclaim.peer_pending_bytes() > 0)
-
-
-def shortfall_eviction_due(gen, uids=()) -> bool:
-    """Whether ``cover_admission_shortfall`` may evict for the join of
-    ``uids`` now: a governed batch with a prompt cache pool, a drafter's
-    prefix layer or peer bytes, in green or yellow, that has not just
-    found them short; the join that waits for peer segments' teardowns;
-    or, while a join of its generator waits or has peer bytes of its own
-    coming back, any join once a take of peer bytes landed since the
-    generator's last look, whose pass measures again. The last two take
-    no retry back-off. Orange and red own the caches with their own
-    rungs."""
-    if not governor_enabled():
-        return False
-    st = getattr(gen, "_kq_governor", None)
-    if st is None or st.band > YELLOW:
-        return False
-    if _waits(st, uids):
-        return True
-    if ((st.shortfall_pending is not None or _booked(st))
-            and _reclaim.peer_landings() != st.landings_seen):
-        return True
-    return _evicts(gen, st)
-
-
-def _evicts(gen, st: "_GovState") -> bool:
-    """Whether a pass may evict: a prompt cache pool, a drafter's prefix
-    layer or peer bytes, and no retry back-off."""
-    if (_shortfall_pool(gen) is None and _shortfall_spec(gen) is None
-            and not _peer_bytes_held()):
-        return False
-    missed = st.shortfall_missed_at
-    return (missed is None
-            or time.perf_counter() - missed >= _SHORTFALL_RETRY_S)
-
-
-def shortfall_join_admitted(gen, uids) -> None:
-    """Clear the wait of the join a peer teardown held once any of its
-    ``uids`` is admitted, and the bytes booked to it."""
-    st = getattr(gen, "_kq_governor", None)
-    if st is None:
-        return
-    flag = st.shortfall_pending
-    if flag is not None and not flag.isdisjoint(uids):
-        st.shortfall_pending = None
-    dflag = st.shortfall_deferred_uids
-    if dflag is not None and not dflag.isdisjoint(uids):
-        st.shortfall_deferred_uids = (dflag - frozenset(uids)) or None
-    if _PEER_BOOK:
-        _unbook(st, lambda u: not u.isdisjoint(uids))
-
-
-def shortfall_join_queued(gen, queued) -> None:
-    """Clear the wait of the join a peer teardown held once none of its
-    uids is in ``queued``, the uids still waiting for admission, and the
-    bytes booked to each such join."""
-    st = getattr(gen, "_kq_governor", None)
-    if st is None:
-        return
-    flag = st.shortfall_pending
-    if flag is not None and flag.isdisjoint(queued):
-        st.shortfall_pending = None
-    dflag = st.shortfall_deferred_uids
-    if dflag is not None:
-        st.shortfall_deferred_uids = (dflag & frozenset(queued)) or None
-    if _PEER_BOOK:
-        _unbook(st, lambda u: u.isdisjoint(queued))
-
-
-def _clear_deferred_uids(st: "_GovState", uids) -> None:
-    dflag = st.shortfall_deferred_uids
-    if dflag is not None and not dflag.isdisjoint(uids):
-        st.shortfall_deferred_uids = (dflag - frozenset(uids)) or None
-
-
-def shortfall_waiting(gen, uids) -> bool:
-    """Whether ``uids`` deferred on an async peer-segment teardown started
-    by :func:`cover_admission_shortfall` while still over the governed
-    budget."""
-    st = getattr(gen, "_kq_governor", None)
-    if st is None:
-        return False
-    flag = st.shortfall_deferred_uids
-    return (flag is not None and not flag.isdisjoint(uids)
-            and _own_pending(st, uids) > 0)
-
-
-def _waits(st: "_GovState", uids) -> bool:
-    """Whether the join of ``uids`` is the one that waits for peer
-    segments' teardowns: one with any of its rows, such as the rest of a
-    waiting join the defer ceiling admitted the head of. The gate clears
-    the wait once that join is admitted or leaves the queue; until then
-    another join can come first, as a row the tick guard requeues at the
-    head of the queue does, and it waits for nothing."""
-    flag = st.shortfall_pending
-    return flag is not None and not flag.isdisjoint(uids)
-
-
-def _landing(st: "_GovState", uids) -> bool:
-    """Whether this pass is the first of the waiting join, ``uids``, after
-    the takes it waits for, its own, landed. Another join's pass never
-    lands, and the wait stays the join's: it measures again once bytes
-    landed, and a join that fits then takes the room."""
-    return _waits(st, uids) and _own_pending(st, uids) == 0
-
-
-def _fits_without_tables(gen, st: "_GovState", projected: float) -> bool:
-    """Whether a join of ``projected`` fits by yellow's test with no table
-    held in memory to ask for and none of this worker's dropping: the
-    headroom counts those as room, and the gate asks for them before a
-    join that needs their room is admitted."""
-    left = _admission_shortfall(gen, st, projected)
-    if left is None or left >= 0:
-        return False
-    from gmlx.stream.table_hold import dropping, reclaimable_bytes
-
-    return not reclaimable_bytes() and not dropping(mine=True)
-
-
-def cover_admission_shortfall(gen, projected: float, slack: float,
-                              uids=()) -> bool:
-    """Evict what a pending join of ``uids`` is over budget: peer bytes
-    first, then the prompt cache pool, the coldest first, then the
-    drafter's prefix layer, least recently used first, so the gate admits
-    the join now and not after the deferral. ``slack`` is the gate's price
-    of what the batch grows by before the join lands. True when the
-    eviction gave the shortfall and the join then fits.
-
-    Nothing is evicted when the join fits already or when all of them
-    cannot cover the whole shortfall: the deferral and its handoff stand.
-    Peer bytes still coming back count as freed for the join they were
-    taken for alone (``_PEER_BOOK``). While any count toward the
-    shortfall the join defers, with no retry back-off for the join that
-    waits, and the first pass after they land measures it again. The
-    first pass of any join after a take of peer bytes landed measures
-    again too, and a join that fits then takes the room; the wait stays
-    the waiting join's, whose own pass lands. A held table counted as
-    room keeps those passes from admitting: the gate asks for its drop
-    first, as for a join with no peer bytes. A waiting join whose bytes
-    coming back cover it defers without reading the caches. Every measure
-    under the wired cap clears MLX's cache first once a take landed
-    (``_clear_landed``)."""
-    if not shortfall_eviction_due(gen, uids):
-        return False
-    st = gen._kq_governor
-    landed = _peer_landed(st)
-    if _landing(st, uids):
-        st.shortfall_pending = None
-        if _fits_without_tables(gen, st, projected):
-            _clear_deferred_uids(st, uids)
-            st.shortfall_missed_at = None
-            _log.info("[governor] the peer bytes a join waited for are "
-                      "back; the join fits")
-            return True
-    elif landed:
-        if _fits_without_tables(gen, st, projected):
-            _clear_deferred_uids(st, uids)
-            st.shortfall_missed_at = None
-            _log.info("[governor] peer bytes are back; the join fits")
-            return True
-        if not _waits(st, uids) and not _evicts(gen, st):
-            return False
-    mgr, spec = _shortfall_pool(gen), _shortfall_spec(gen)
-    short = _admission_shortfall(gen, st, projected)
-    if short is None or short < 0:
-        _clear_deferred_uids(st, uids)
-        return False
-    now = time.perf_counter()
-    want = short + max(0.0, slack)
-    from gmlx.stream.table_hold import (dropping, reclaim_held_tables,
-                                        reclaimable_bytes)
-
-    # The headroom counts the tables held in memory as room, and those
-    # this worker asked for until they drop: they are dropped before peer
-    # bytes or the prompt cache give any. The ask does not wait, so the
-    # model's running rows go on; a join that counts on the room of a drop
-    # this worker asked for is judged again at a later tick, once it ran.
-    # The room of a drop another load or cache asked for is theirs: the
-    # join neither counts on it nor waits for it.
-    held = reclaimable_bytes()
-    if held:
-        reclaim_held_tables(held, wait=False)
-    if dropping(mine=True):
-        return False
-    # The bytes coming back belong to the join they were freed for.
-    theirs = st.shortfall_pending is not None and not _waits(st, uids)
-    pending = _own_pending(st, uids)
-    if pending and pending >= want:
-        # They cover it: the join waits, and nothing needs the pool's walk.
-        return _cover_with_peer_bytes(gen, st, projected, uids, want, short,
-                                      pending, theirs)
-    peer = _reclaim.peer_reclaimable_bytes()
-    room = ((mgr.reclaimable_bytes() if mgr is not None else 0)
-            + (spec.governor_bytes() if spec is not None else 0)
-            + peer + pending)
-    if room < want:
-        st.shortfall_missed_at = now
-        return False
-    if peer or pending:
-        return _cover_with_peer_bytes(gen, st, projected, uids, want, short,
-                                      pending, theirs)
-    pool_freed = mgr.evict_bytes(want) if mgr is not None else 0
-    spec_freed = (spec.evict_bytes(want - pool_freed)
-                  if spec is not None and pool_freed < want else 0)
-    _reclaim._record_eviction("apc", pool_freed)
-    _reclaim._record_eviction("spec_prefix", spec_freed)
-    freed = pool_freed + spec_freed
-    _clear_cache()
-    _STATS["shortfall_evictions"] += 1
-    _STATS["last_action"] = (
-        f"admission shortfall evict freed {freed / 1e9:.2f} GB")
-    left = _admission_shortfall(gen, st, projected)
-    fits = left is not None and left < 0
-    st.shortfall_missed_at = None if fits else now
-    _log.info("[governor] admission shortfall %.2f GB: evicted %.2f GB of "
-              "the prompt cache pool, coldest first, and %.2f GB of the "
-              "drafter's prefix layer; the join %s",
-              short / 1e9, pool_freed / 1e9, spec_freed / 1e9,
-              "fits" if fits else "is still over budget")
-    return fits
-
-
-def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
-                           want: float, short: float, pending: int,
-                           theirs: bool = False) -> bool:
-    """The rest of ``cover_admission_shortfall`` when peer bytes count:
-    the ones still coming back come off ``want`` first, then peer bytes
-    are evicted, then the prompt cache pool and the drafter's prefix layer
-    give what is still short. ``theirs``: another join waits for the bytes
-    coming back, so a pass with bytes of its own coming back defers with
-    the retry back-off and leaves that join's wait as it is; its later
-    passes count them as freed and evict no more for them."""
-    mgr, spec = _shortfall_pool(gen), _shortfall_spec(gen)
-    rest = want - pending
-    peer_freed = peer_pending = 0
-    if rest > 0:
-        booking = _Booking(st, uids)
-        peer_freed, peer_pending = _reclaim.evict_peer_bytes(
-            math.ceil(rest), owner=booking)
-        rest -= peer_freed + peer_pending
-        _book_pending(booking, peer_pending)
-    pool_freed = mgr.evict_bytes(rest) if mgr is not None and rest > 0 else 0
-    spec_freed = (spec.evict_bytes(rest - pool_freed)
-                  if spec is not None and pool_freed < rest else 0)
-    _reclaim._record_eviction("peer_snapshots", peer_freed)
-    _reclaim._record_eviction("peer_segments", peer_pending)
-    _reclaim._record_eviction("apc", pool_freed)
-    _reclaim._record_eviction("spec_prefix", spec_freed)
-    freed = peer_freed + pool_freed + spec_freed
-    if freed or peer_pending:
-        # A pass that only waits evicts and logs nothing.
-        if freed:
-            _clear_cache()
-        _STATS["shortfall_evictions"] += 1
-        _STATS["last_action"] = (
-            f"admission shortfall evict freed {freed / 1e9:.2f} GB, "
-            f"{(pending + peer_pending) / 1e9:.2f} GB coming back")
-        _log.info("[governor] admission shortfall %.2f GB: evicted %.2f GB "
-                  "of peer bytes now and %.2f GB in teardown, %.2f GB of the "
-                  "prompt cache pool and %.2f GB of the drafter's prefix "
-                  "layer; %.2f GB were already coming back",
-                  short / 1e9, peer_freed / 1e9, peer_pending / 1e9,
-                  pool_freed / 1e9, spec_freed / 1e9, pending / 1e9)
-    if pending or peer_pending:
-        st.shortfall_deferred_uids = (
-            (st.shortfall_deferred_uids or frozenset()) | frozenset(uids)
-        )
-        if theirs:
-            st.shortfall_missed_at = time.perf_counter()
-            return False
-        # The join waits for the teardowns: no retry stamp, and no cache
-        # is evicted for the bytes they give back.
-        st.shortfall_pending = frozenset(uids)
-        return False
-    left = _admission_shortfall(gen, st, projected)
-    fits = left is not None and left < 0
-    if fits:
-        _clear_deferred_uids(st, uids)
-    st.shortfall_missed_at = None if fits else time.perf_counter()
-    return fits
+    """Clear MLX's buffer cache when peer teardown bytes landed since last clear."""
+    _reclaim.clear_if_dirty()
 
 
 # ---------------------------------------------------------------- sampling
 
-def _ceiling_bytes(ws: float, margin: float) -> float:
-    """The governed ceiling (``_ceiling.wired_cap_bytes``)."""
+def _ceiling_bytes(ws: float) -> float:
+    """The active ceiling (``_ceiling.wired_cap_bytes``)."""
     from gmlx.memory.ceiling import wired_cap_bytes
 
-    return wired_cap_bytes(ws, margin) or 0.0
+    return wired_cap_bytes(ws) or 0.0
 
 
 _PRESSURE_LOCK = threading.Lock()
@@ -784,15 +202,149 @@ _PRESSURE_NEED: float = 0.0
 _KERNEL_COLLAPSING: bool = False
 _PRESSURE_WINDOW_S = 5.0
 _STEP_B_MIN_CHUNK = 512
-_ADMIT_RESERVE_WARNED = False
-_PREFLIGHT_ENV_WARNED = False
+_SHEDS_PER_MIN = 4
+_REFUSAL_BACKOFF_S = 5.0
 _CURRENT_GEN = threading.local()
 
 
+def _shed_allowed(st: _GovState) -> bool:
+    now = time.perf_counter()
+    while st.shed_times and now - st.shed_times[0] > 60.0:
+        st.shed_times.popleft()
+    return len(st.shed_times) < _SHEDS_PER_MIN
+
+
+def _note_shed(st: _GovState) -> None:
+    st.shed_times.append(time.perf_counter())
+
+
+def _refusal_backoff(st: _GovState) -> bool:
+    return time.perf_counter() < st.refusal_until
+
+
+def decode_arena_pressure_step(
+    level: int, current_steps: int, max_steps: int
+) -> int:
+    """Decide how many pressure-ladder steps the decode arena should shrink
+    for a macOS VM pressure ``level`` (2 = warn, 4 = critical)."""
+    if current_steps >= max_steps or level < 2:
+        return 0
+    step = 2 if level >= 4 else 1
+    return min(step, max_steps - current_steps)
+
+
+def cover_admission_shortfall(
+    gen, short_bytes: float, slack_bytes: float = 0.0
+) -> tuple[bool, bool]:
+    """Cover an admission shortfall ``short_bytes`` on ``gen`` before deferring.
+
+    Returns ``(made_progress, waiting_async)``.
+
+    ``headroom_bytes()`` already counts held lookup tables, so ``short_bytes``
+    is the deficit beyond held tables; held tables are never double-counted
+    here. Pending peer teardowns already in flight count toward covering
+    ``short_bytes`` so waiting ticks do not clear MLX's cache or over-evict
+    caches. If total reclaimable bytes cannot cover the remaining deficit,
+    nothing is evicted (including Step a caches).
+    """
+    short = max(0.0, float(short_bytes))
+    if short <= 0.0:
+        return False, False
+
+    pending_peer = max(0, int(_reclaim.peer_pending_bytes() or 0))
+    need_more = max(0.0, short - pending_peer)
+    if need_more <= 0.0:
+        return False, True
+
+    mlx_avail = int(_mlx_cache_bytes()) if _ceiling.cap_applies() else 0
+    audio_avail = sum(
+        max(0, int(bfn() or 0))
+        for _, _, bfn, _ in _reclaim.reclaimables("audio_rows")
+    )
+    peer_recl = max(0, int(_reclaim.peer_reclaimable_bytes() or 0))
+    snap_store = _reclaim.snapshot_store()
+    snap_avail = max(0, int(snap_store.nbytes() or 0)) if snap_store is not None else 0
+    apc_mgr = getattr(gen, "apc_manager", None)
+    apc_avail = 0
+    if apc_mgr is not None and callable(getattr(apc_mgr, "reclaimable_bytes", None)):
+        try:
+            apc_avail = max(0, int(apc_mgr.reclaimable_bytes() or 0))
+        except Exception:
+            apc_avail = 0
+    spec_cache = _reclaim.spec_prefix_of(gen)
+    spec_avail = 0
+    if spec_cache is not None and callable(getattr(spec_cache, "governor_bytes", None)):
+        try:
+            spec_avail = max(0, int(spec_cache.governor_bytes() or 0))
+        except Exception:
+            spec_avail = 0
+
+    if mlx_avail + audio_avail + peer_recl + apc_avail + spec_avail < need_more:
+        return False, pending_peer > 0
+
+    freed_sync = 0
+    pending_new = 0
+    rem = need_more
+
+    if mlx_avail > 0 or audio_avail > 0 or snap_avail > 0:
+        fa, pa = _reclaim.run_step_a(
+            int(max(64e6, rem)),
+            include_arena=False,
+            set_cache_cap=False,
+            clear_mlx_cache=mlx_avail > 0,
+        )
+        freed_sync += fa
+        pending_new += pa
+        rem = max(0.0, rem - (fa + pa))
+        if rem <= 0.0:
+            waiting = (pending_peer + pending_new) > 0
+            return freed_sync > 0, waiting
+
+    if rem > 0.0 and _reclaim.peer_reclaimable_bytes() > 0:
+        fp, pp = _reclaim.evict_peer_bytes(int(rem))
+        freed_sync += fp
+        pending_new += pp
+        rem = max(0.0, rem - (fp + pp))
+        if rem <= 0.0:
+            waiting = (pending_peer + pending_new) > 0
+            return freed_sync > 0, waiting
+
+    need_d = int(rem + max(0.0, float(slack_bytes)))
+    if need_d <= 0:
+        return freed_sync > 0, (pending_peer + pending_new) > 0
+
+    _reclaim._maybe_register_apc(gen)
+    fd, pd_b = _reclaim.run_step_d(need_d)
+    freed_d = fd + pd_b
+    left = max(0, need_d - freed_d)
+    direct = 0
+    if left > 0 and apc_mgr is not None and callable(getattr(apc_mgr, "evict_bytes", None)):
+        try:
+            got = max(0, int(apc_mgr.evict_bytes(left) or 0))
+            direct += got
+            left = max(0, left - got)
+        except Exception:
+            _log.debug("[memory] direct apc evict_bytes failed", exc_info=True)
+    if left > 0 and spec_cache is not None and callable(getattr(spec_cache, "evict_bytes", None)):
+        try:
+            got = max(0, int(spec_cache.evict_bytes(left) or 0))
+            direct += got
+        except Exception:
+            _log.debug("[memory] direct spec_prefix evict_bytes failed", exc_info=True)
+    if direct > 0:
+        _clear_cache()
+    total = freed_sync + freed_d + direct
+    if total > 0:
+        _STATS["last_action"] = (
+            f"admission shortfall evict freed {total / _GB:.2f} GB"
+        )
+    return total > 0, (pending_peer + pending_new) > 0
+
+
 def _stage_to_band(stage: str) -> tuple[int, str]:
-    if stage in ("e", "solo_fail", "kernel_floor"):
+    if stage in ("e", "solo_fail"):
         return RED, "red"
-    if stage in ("c", "d"):
+    if stage in ("c", "d", "kernel_floor"):
         return ORANGE, "orange"
     if stage in ("a", "b"):
         return YELLOW, "yellow"
@@ -804,15 +356,15 @@ def _record_pressure(
 ) -> None:
     global _PRESSURE_STAGE, _PRESSURE_AT, _PRESSURE_NEED, _KERNEL_COLLAPSING
     now = time.monotonic()
+    _lvl, name = _stage_to_band(stage)
     with _PRESSURE_LOCK:
         _PRESSURE_STAGE = stage
         _PRESSURE_AT = now if stage != "none" else 0.0
         _PRESSURE_NEED = max(0.0, float(need))
         _KERNEL_COLLAPSING = bool(collapsing)
-    _lvl, name = _stage_to_band(stage)
-    if _STATS.get("band") != name:
-        _STATS["band"] = name
-        _STATS["band_changed_at"] = now
+        if _STATS.get("band") != name:
+            _STATS["band"] = name
+            _STATS["band_changed_at"] = now
 
 
 def readiness_pressure() -> tuple[bool, str]:
@@ -854,7 +406,7 @@ def readiness_pressure() -> tuple[bool, str]:
             if room is None or room < need or stage in ("e", "solo_fail"):
                 return True, stage
         return False, "none"
-    if stage in ("a", "b") and now - at <= _PRESSURE_WINDOW_S:
+    if stage in ("a", "b", "kernel_floor") and now - at <= _PRESSURE_WINDOW_S:
         return False, stage
     return False, "none"
 
@@ -1084,18 +636,8 @@ def _batch_attn_path(batch):
 
 
 def _true_macos_headroom_bytes() -> float | None:
-    """True free room under the real macOS GPU limit (margin 0).
-
-    Used before pausing (Step e) or failing a request so the raised-limit
-    chunk-sizing margin never pauses or stops work while real room remains.
-    Falls back to ``macos_headroom_bytes()`` when a test stubs it with a
-    zero-argument callable.
-    """
-    fn = _ceiling.macos_headroom_bytes
-    try:
-        return fn(m=0.0)
-    except TypeError:
-        return fn()
+    """Measured free room under the active macOS GPU limit / ceiling."""
+    return _ceiling.macos_headroom_bytes()
 
 
 def _mlx_cache_bytes() -> float:
@@ -1326,7 +868,6 @@ def check_step(
             st.kernel_last = unw2
             _STATS["kernel_unwired_bytes"] = int(unw)
     if unw is not None and floor > 0 and unw < floor:
-        _STATS["kernel_floor_reds"] += 1
         prev = st.floor_prev
         collapsing = _floor_collapsing(unw, prev, floor)
         reclaimed_now = prev is None or collapsing
@@ -1386,47 +927,57 @@ def check_step(
                     "step": step_size,
                 }
             _record_pressure("kernel_floor", need, collapsing=True)
-            if not _refusal_backoff(st) and _shed_allowed(st):
-                if batch_rows(gen) > 1:
-                    paused_uid = _tg.pause_newest(gen)
-                    if paused_uid is not None:
-                        _reclaim.note_step_e()
-                        _reclaim._clear_mlx_cache_measured()
-                        _record_kernel_floor_action(
-                            unw, cur, freed_total, float(fa), False
-                        )
-                        return {
-                            "ok": True,
-                            "stage": "e",
-                            "room": _ceiling.macos_headroom_bytes(),
-                            "step": step_size,
-                            "paused": paused_uid,
-                        }
-                why = (
-                    f"memory not wired {cur / _GB:.2f} GB collapsing under "
-                    f"{floor / _GB:.2f} GB floor"
+            if batch_rows(gen) > 1:
+                paused_uid = _tg.pause_newest(gen)
+                if paused_uid is not None:
+                    _reclaim.note_step_e()
+                    _reclaim._clear_mlx_cache_measured()
+                    _record_kernel_floor_action(
+                        unw, cur, freed_total, float(fa), False
+                    )
+                    return {
+                        "ok": True,
+                        "stage": "e",
+                        "room": _ceiling.macos_headroom_bytes(),
+                        "step": step_size,
+                        "paused": paused_uid,
+                    }
+            why = (
+                f"memory not wired {cur / _GB:.2f} GB collapsing under "
+                f"{floor / _GB:.2f} GB floor"
+            )
+            has_live = (
+                batch_rows(gen) > 0
+                or getattr(gen, "_prompt_batch", None) is not None
+            )
+            failed = False
+            if has_live and (_refusal_backoff(st) or not _shed_allowed(st)):
+                _STATS["last_action"] = (
+                    "kernel floor refusal backoff"
+                    if _refusal_backoff(st)
+                    else "kernel floor shed rate-limited"
                 )
-                failed = False
-                if batch_rows(gen) > 0:
-                    failed = bool(_fail_largest(gen, st, why))
-                elif getattr(gen, "_prompt_batch", None) is not None:
-                    failed = bool(_fail_prefill_batch(gen, st, why))
-                if failed:
-                    _reclaim.note_solo_failure()
-                    _record_pressure("solo_fail", need, collapsing=True)
-                _record_kernel_floor_action(unw, cur, freed_total, float(fa), failed)
-                return {
-                    "ok": not failed,
-                    "stage": "solo_fail" if failed else "kernel_floor",
-                    "room": _ceiling.macos_headroom_bytes(),
-                    "step": step_size,
-                }
-            _record_kernel_floor_action(unw, cur, freed_total, float(fa), False)
+            elif batch_rows(gen) > 0:
+                failed = bool(_fail_largest(gen, st, why))
+                if not failed:
+                    st.refusal_until = time.perf_counter() + _REFUSAL_BACKOFF_S
+                    _STATS["last_action"] = "kernel floor fail refused"
+            elif getattr(gen, "_prompt_batch", None) is not None:
+                failed = bool(_fail_prefill_batch(gen, st, why))
+                if not failed:
+                    st.refusal_until = time.perf_counter() + _REFUSAL_BACKOFF_S
+                    _STATS["last_action"] = "kernel floor fail refused"
+            if failed:
+                _note_shed(st)
+                _reclaim.note_solo_failure()
+                _record_pressure("solo_fail", need, collapsing=True)
+            _record_kernel_floor_action(unw, cur, freed_total, float(fa), failed)
             return {
-                "ok": True,
-                "stage": "kernel_floor",
+                "ok": not failed,
+                "stage": "solo_fail" if failed else "kernel_floor",
                 "room": _ceiling.macos_headroom_bytes(),
                 "step": step_size,
+                "already_failed": failed,
             }
         _record_pressure("none", 0.0, collapsing=False)
         _STATS["last_action"] = "kernel floor stable; no shed"
@@ -1569,44 +1120,11 @@ def _read_outside_wired() -> None:
         _STATS["outside_wired_bytes"] = int(_ceiling.priced_outside_wired_bytes())
 
 
-def _headroom_and_ws(margin: float):
-    """The headroom under the governed ceiling, and the working set."""
-    from gmlx.memory.ceiling import headroom_bytes
-
-    from gmlx.memory.ceiling import cap_applies, working_set_bytes
-
-    engaged = cap_applies()
-    head = headroom_bytes(margin) if engaged else headroom_bytes()
-    if head is None:
-        return None, 0.0
-    ws = working_set_bytes()
-    if ws is None:
-        return None, 0.0
-    if engaged:
-        # Measured under the wired cap already.
-        return head, ws
-    # headroom_bytes is measured against the full WS; shift it down to
-    # the governed ceiling
-    return head - (ws - _ceiling_bytes(ws, margin)), ws
-
-
-def _headroom_again(margin: float):
-    """The headroom read again within a tick, a held table asked for
-    counted as room until its holder's next step boundary drops it, and a
-    shed's peer bytes until they are back, as in the tick's first read."""
-    back = _shed_pending()
-    head, _ = _headroom_and_ws(margin)
-    if head is None:
-        return None
-    from gmlx.stream.table_hold import dropping
-
-    return head + dropping() + back
-
-
 def _floor_collapsing(cur: float, prev, floor: float) -> bool:
-    return bool(cur < 0.25 * floor
-                or (prev is not None
-                    and (cur < 0.5 * floor or prev - cur > 1e9)))
+    return bool(
+        cur < 0.25 * floor
+        or (prev is not None and (cur < 0.5 * floor or prev - cur > 1e9))
+    )
 
 
 def _kernel_unwired():
@@ -1621,7 +1139,6 @@ def _kernel_floor_bytes() -> float:
     return _kernel.kernel_floor_bytes()
 
 
-# Compatibility mirror of gmlx.memory.kernel._ARMED_FLOOR.
 _ARMED_FLOOR = float(
     getattr(sys.modules.get("gmlx.memory.kernel"), "_ARMED_FLOOR", 0.0)
 )
@@ -1631,266 +1148,14 @@ def armed_kernel_floor_bytes() -> float:
     return _ARMED_FLOOR
 
 
-def _sample_registered(st: _GovState) -> float:
-    if st.tick_no - st.reg_sampled_tick < 16:
-        return st.reg_bytes
-    st.reg_sampled_tick = st.tick_no
-    total = 0.0
-    with _reclaim._REG_LOCK:
-        names = list(_reclaim._REG)
-    for name in names:
-        with _reclaim._REG_LOCK:
-            entry = _reclaim._REG.get(name)
-        if entry is None:
-            continue
-        bytes_fn, _ = entry
-        try:
-            total += float(bytes_fn())
-        except Exception:
-            _log.warning("[governor] registered cache %r bytes() failed; "
-                         "dropping registrant", name, exc_info=True)
-            _reclaim.unregister_cache(name)
-    st.reg_bytes = total
-    return total
-
-
-def _demand_bytes(gen, st: _GovState) -> tuple:
-    """(rate, oneshot). Rate recurs every tick and may be multiplied
-    by lookahead factors. Oneshot (admission projection, pending shed
-    transient) is charged against headroom once; multiplying it into
-    the rate math turns a deep pending prompt batch into a false
-    collision."""
-    from gmlx.serve.mem_preflight import FixedRows
-
-    rates = getattr(gen, "_kq_admit_kv_rates", None)
-    state_only = bool(getattr(gen, "_kq_admit_state_only", False))
-    if not rates and not state_only:
-        from gmlx.serve.capacity import boot_kv_rates
-
-        rates = boot_kv_rates(getattr(gen, "model", None))
-    rate_sum = sum(
-        k.get("rate", 0.0) for k in (rates or {}).values()
-        if not isinstance(k.get("window"), FixedRows)
-    )
-    rows = batch_rows(gen)
-    rate = rate_sum * rows * max(st.tok_ema, 1.0)
-    oneshot = st.pending_shed_bytes
-    proj = getattr(gen, "_kq_admit_last_projection", None)
-    if proj is not None:
-        oneshot += _join_charge(gen, proj)
-    return rate, oneshot
-
-
-# How long a projection prices a join that has not started.
-_JOIN_WAIT_S = 30.0
-
-
-def _join_charge(gen, proj) -> float:
-    """What the join the admission projection ``proj`` priced has still
-    to take from the headroom. ``proj`` is ``(stamp, projected, uids)``,
-    the uids those of the join's candidates. The gate projects no join
-    while a prompt batch runs, so the batch is that join's when it holds
-    one of them: what its caches hold already came out of the headroom,
-    and only the rest is still to come, however long its prefill runs. A
-    join the gate admitted without a projection is not the one priced,
-    and neither is a join that has gone: the stamp charges for neither.
-    A join still waiting, or a stamp with no uids, charges for
-    ``_JOIN_WAIT_S`` after it."""
-    projected = proj[1]
-    uids = set(proj[2]) if len(proj) > 2 else None
-    batch = gen._prompt_batch
-    if batch is not None and uids is not None and uids & set(
-            getattr(batch, "uids", ()) or ()):
-        return max(0.0, projected - _joined_bytes(batch))
-    if time.perf_counter() - proj[0] >= _JOIN_WAIT_S:
-        return 0.0
-    if batch is not None and uids is None:
-        return max(0.0, projected - _joined_bytes(batch))
-    pending = gen._unprocessed_sequences
-    if pending and (uids is None or uids & {s[0] for s in pending}):
-        return projected
-    return 0.0
-
-
 def _joined_bytes(batch) -> float:
-    """Bytes the caches of an in-flight prompt batch hold, from array
-    metadata (no eval, no sync)."""
+    """Bytes the caches of an in-flight prompt batch hold, from array metadata."""
     from gmlx.cache.kv_cache import cache_nbytes
 
     try:
         return float(cache_nbytes(getattr(batch, "prompt_cache", None)))
     except Exception:
         return 0.0
-
-
-def _shed_transient_bytes(gen, st: _GovState) -> float:
-    """Priced cost of orange's own action: extract of the largest row
-    plus the per-cache filter gather, summed (extract runs first)."""
-    live = float(getattr(gen, "_kq_admit_live_bytes", 0.0))
-    rows = max(1, batch_rows(gen))
-    n_caches = max(1, int(getattr(gen, "_kq_admit_n_caches", 1)))
-    row_bytes = 2.0 * live / rows  # largest row bounded by 2x the mean
-    gather = live / (rows * n_caches)
-    return row_bytes + gather
-
-
-# ---------------------------------------------------------------- rungs
-
-def _pause_admission(gen, st: _GovState) -> None:
-    pass  # the hold is the band itself; admit_gate reads admission_hold_reason
-
-
-# The throttles that hold a memory or cache limit they set, oldest
-# first: only the newest that holds a limit puts its saved one back
-# (_disarm_throttle). A generator's close takes its throttle off
-# (release_throttle), and one collected unclosed goes at the next arm,
-# disarm or tick of any generator, or at a model's unload
-# (drop_gone_throttles).
-_HOLDERS: list = []
-_HOLDERS_LOCK = threading.Lock()
-
-
-def _drop_gone() -> None:
-    """Disarm the throttles whose generator was collected unclosed. The
-    collection only marks them, since it can run on a thread that holds
-    a lock; the caller holds _HOLDERS_LOCK."""
-    for h in [h for h in _HOLDERS if h.gone]:
-        _disarm_locked(h)
-
-
-def drop_gone_throttles() -> None:
-    """Put back the limits of the throttles whose generator was collected
-    unclosed (``_drop_gone``). Each tick calls it, so a new generator that
-    ticks green from its start still drops them, and a model's unload
-    calls it after its collection, when no generator may tick again. The
-    caller holds no limit lock. The bookings of those generators' joins
-    go too (``_unbook_gone``)."""
-    if _PEER_BOOK:
-        _unbook_gone()
-    if not any(h.gone for h in list(_HOLDERS)):
-        return
-    with _HOLDERS_LOCK:
-        _drop_gone()
-
-
-def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
-    from . import limits as _limits
-
-    key = ("throttle", id(st))
-    with _HOLDERS_LOCK, _limits.LIMIT_LOCK:
-        _drop_gone()
-        if st.saved_mem_limit is None:
-            tables = _tables_in_memory_as_room()
-            limit = _throttle_limit(ws, margin, tables)
-            try:
-                st.saved_mem_limit = _limits.hold_memory_limit(
-                    key, limit, how="set", holder="throttle"
-                )
-                st.throttle_mem_limit = limit
-                st.throttle_table_bytes = tables
-            except Exception:
-                st.saved_mem_limit = None
-                _log.warning("[governor] set_memory_limit failed",
-                             exc_info=True)
-        if st.saved_cache_limit is None:
-            cap = int(_env_f("GMLX_GOV_THROTTLE_CACHE_GB", 2.0) * 1e9)
-            try:
-                st.saved_cache_limit = _limits.hold_cache_limit(
-                    key, cap, how="lower", holder="throttle"
-                )
-                st.throttle_cache_limit = cap
-            except Exception:
-                st.saved_cache_limit = None
-        held = (st.saved_mem_limit is not None
-                or st.saved_cache_limit is not None)
-        if held and not any(h is st for h in _HOLDERS):
-            _HOLDERS.append(st)
-
-
-def _tables_in_memory_as_room() -> int:
-    """Bytes of the tables held in memory that count as room: those a
-    reclaim can drop, and those a reclaim asked for that are still in
-    memory until their holder's next step boundary."""
-    from gmlx.stream.table_hold import dropping, reclaimable_bytes
-
-    return reclaimable_bytes() + dropping()
-
-
-def _throttle_limit(ws: float, margin: float, tables: int) -> int:
-    """The throttle's MLX memory limit: the governed ceiling in allocator
-    terms. Allocator-tracked streamed expert bytes sit inside it without
-    occupying working set, and ``tables``, the tables held in memory, sit
-    inside it as room, as in headroom_bytes."""
-    from gmlx.memory.ceiling import streamed_tracked_bytes, untracked_weight_bytes
-
-    return int(_ceiling_bytes(ws, margin) + untracked_weight_bytes()
-               + streamed_tracked_bytes() + tables)
-
-
-def _rearm_throttle(st: _GovState) -> None:
-    """An armed throttle's limit follows the held tables: one dropped
-    since the arm leaves the room it stood for. The other terms keep
-    their values from the arm."""
-    from . import limits as _limits
-
-    tables = _tables_in_memory_as_room()
-    with _HOLDERS_LOCK, _limits.LIMIT_LOCK:
-        ours = st.throttle_mem_limit
-        if ours is None or tables == st.throttle_table_bytes:
-            return
-        limit = int(ours + tables - st.throttle_table_bytes)
-        try:
-            if _limits.update_if_top("memory", ("throttle", id(st)), limit):
-                st.throttle_mem_limit = limit
-                st.throttle_table_bytes = tables
-        except Exception:
-            _log.warning("[governor] set_memory_limit failed",
-                         exc_info=True)
-
-
-def _disarm_throttle(gen, st: _GovState) -> None:
-    """Release this throttle's memory and cache limit holds."""
-    with _HOLDERS_LOCK:
-        _drop_gone()
-        _disarm_locked(st)
-
-
-def _disarm_locked(st: _GovState) -> None:
-    from . import limits as _limits
-
-    i = next((k for k, h in enumerate(_HOLDERS) if h is st), None)
-    if i is not None:
-        del _HOLDERS[i]
-    key = ("throttle", id(st))
-    for which in ("mem", "cache"):
-        saved = getattr(st, f"saved_{which}_limit")
-        setattr(st, f"saved_{which}_limit", None)
-        setattr(st, f"throttle_{which}_limit", None)
-        if saved is None:
-            continue
-        try:
-            if which == "mem":
-                _limits.release_memory_limit(key)
-            else:
-                _limits.release_cache_limit(key)
-        except Exception:
-            _log.warning("[governor] %s limit restore failed; the "
-                         "throttle limit stays",
-                         "memory" if which == "mem" else "cache",
-                         exc_info=True)
-
-
-def release_throttle(gen) -> None:
-    """Take the throttle of ``gen`` off the holders when the generator
-    closes (each batch's end, and the model's unload): its saved limits go
-    back, or pass to the next holder, as at its disarm
-    (``_disarm_throttle``), so the limits the oldest throttle found come
-    back when the last one goes. A closed generator never ticks green
-    again to disarm."""
-    st = getattr(gen, "_kq_governor", None)
-    if st is not None and (st.saved_mem_limit is not None
-                           or st.saved_cache_limit is not None):
-        _disarm_throttle(gen, st)
 
 
 def _clamp_spec_width(gen, st: _GovState) -> bool:
@@ -1907,195 +1172,21 @@ def _clamp_spec_width(gen, st: _GovState) -> bool:
     return True
 
 
-def _arm_demand_rung(gen, st: _GovState) -> None:
-    """Advance the yellow demand ladder one rung. Rung 1 halves the
-    prefill chunk (the serve peak is the last chunk's score transient,
-    linear in step); rung 2 clamps speculative width (verify transient
-    is width x block x vocab). Client cost is latency only."""
-    if st.rung == 0:
-        step = getattr(gen, "prefill_step_size", None)
-        if isinstance(step, int) and step > 512:
-            st.saved_prefill_step = step
-            gen.prefill_step_size = max(512, step // 2)
-            _STATS["last_action"] = f"prefill step {step}->{step // 2}"
-            _log.warning("[governor] yellow rung: prefill step %d -> %d",
-                         step, gen.prefill_step_size)
-        st.rung = 1
-        return
-    if st.rung == 1:
-        if not st.width_clamped and getattr(gen, "draft_model", None) \
-                is not None:
-            from gmlx.spec.speculative import set_governor_width_clamp
-
-            clamp = max(1, batch_rows(gen) // 2)
-            set_governor_width_clamp(clamp)
-            st.width_clamped = True
-            _STATS["last_action"] = f"spec width clamp {clamp}"
-            _log.warning("[governor] yellow rung: speculative width "
-                         "clamped to %d", clamp)
-        st.rung = 2
-
-
 def _restore_demand_rungs(gen, st: _GovState) -> None:
-    if st.saved_prefill_step is not None:
-        gen.prefill_step_size = st.saved_prefill_step
-        st.saved_prefill_step = None
     if st.width_clamped:
         try:
             from gmlx.spec.speculative import set_governor_width_clamp
 
             set_governor_width_clamp(0)
         except Exception:
-            _log.warning("[governor] speculative width clamp release failed",
+            _log.warning("[memory] speculative width clamp release failed",
                          exc_info=True)
         st.width_clamped = False
-    st.rung = 0
-    st.rung_rate_before = None
-
-
-def _refusal_backoff(st: _GovState) -> bool:
-    """Whether a refused removal's back-off holds. Orange and red skip
-    their whole shed step until it ends: the evict, the reclaim and the
-    removal would each repeat at tick rate against the same refusal.
-    The kernel floor collapse skips only its failure; its evict and
-    cache clear still run."""
-    return time.perf_counter() < st.refused_until
-
-
-def _refused(st: _GovState, what: str, victim) -> None:
-    """Book a shed whose removal the allocator refused at every try: the
-    row still decodes, so nothing is shed, and the next try waits out
-    the back-off. Logged once per back-off window; with the back-off
-    off, a refusal that persists logs at every tick."""
-    backoff = _refusal_backoff_s()
-    st.refused_until = time.perf_counter() + backoff
-    _STATS["removals_refused"] += 1
-    _STATS["last_action"] = f"{what} uid={victim} refused"
-    _log.warning("[governor] %s of row %s refused at every try; the row "
-                 "still decodes, trying again in %.3g s", what, victim,
-                 backoff)
-
-
-_REFUSAL_BACKOFF_MAX_S = 60.0
-
-
-def _refusal_backoff_s() -> float:
-    """GMLX_GOV_REFUSAL_BACKOFF_S, at most a minute so no value blocks
-    every shed; 0, a negative value or NaN turns the back-off off."""
-    v = _env_f("GMLX_GOV_REFUSAL_BACKOFF_S", 5.0)
-    if not v > 0.0:
-        return 0.0
-    return min(v, _REFUSAL_BACKOFF_MAX_S)
-
-
-def _shed_allowed(st: _GovState) -> bool:
-    now = time.perf_counter()
-    cap = int(_env_f("GMLX_GOV_SHEDS_PER_MIN", 4))
-    st.shed_times = [t for t in st.shed_times if now - t < 60.0]
-    if len(st.shed_times) >= cap:
-        _STATS["sheds_suppressed"] += 1
-        return False
-    return True
-
-
-def _registered_bytes() -> float:
-    total = 0.0
-    with _reclaim._REG_LOCK:
-        names = list(_reclaim._REG)
-    for name in names:
-        with _reclaim._REG_LOCK:
-            entry = _reclaim._REG.get(name)
-        if entry is None:
-            continue
-        bytes_fn, _ = entry
-        try:
-            total += float(bytes_fn() or 0)
-        except Exception:
-            _log.warning("[governor] registered cache %r bytes() failed; "
-                         "dropping registrant", name, exc_info=True)
-            _reclaim.unregister_cache(name)
-    return total
 
 
 def _floor_deficit(recl: float, floor: float) -> float:
-    """Bytes a first sub-floor sample reclaims: the deficit plus half a
-    floor of margin. A decode arena is tens of GB; taking all of it for a
-    50 MB dip costs every later token."""
+    """Bytes a first sub-floor sample reclaims: deficit plus half a floor."""
     return (floor - recl) + 0.5 * floor
-
-
-def _bytes_fraction(want: float, have: float) -> float:
-    """Share of ``have`` registered bytes that frees ``want``: all of it
-    with nothing registered."""
-    if have <= 0:
-        return 1.0
-    return min(1.0, max(0.0, want / have))
-
-
-# The sheds whose takes of peer bytes are still coming back
-# (``_reclaim.Shed``), oldest first.
-_SHEDS: list = []
-_SHEDS_LOCK = threading.Lock()
-
-
-def _book_shed(shed) -> None:
-    """Keep ``shed`` while any of its takes is coming back."""
-    if _reclaim.peer_pending_bytes(owner=shed) > 0:
-        with _SHEDS_LOCK:
-            _SHEDS.append(shed)
-
-
-def _shed_pending() -> int:
-    """The peer bytes the governor's sheds took that are still coming back:
-    segments tearing down, snapshots not dropped yet. Every read of the
-    memory after a shed counts them as freed, as it counts a held table
-    asked for, and reads them first: a byte that leaves memory between the
-    two reads counts twice, never not at all. A shed none of whose takes
-    is coming back leaves the book. 0 without a cluster."""
-    if not _SHEDS:
-        return 0
-    with _SHEDS_LOCK:
-        sheds = list(_SHEDS)
-    total, done = 0, []
-    for shed, (n, _) in zip(sheds, _reclaim.peer_shed_figures(sheds)):
-        total += n
-        if n <= 0:
-            done.append(shed)
-    if done:
-        with _SHEDS_LOCK:
-            _SHEDS[:] = [x for x in _SHEDS if not any(x is d for d in done)]
-    return total
-
-
-def _peer_recovered(shed) -> float:
-    """The peer bytes ``shed`` freed that MLX's active bytes do not show:
-    its takes still coming back, which count as freed, and the zero-copy
-    weights of its segments whose teardown landed, which MLX's active
-    bytes never held, read as one. A take that counts as used again adds
-    nothing. 0 for None."""
-    if shed is None:
-        return 0.0
-    (pending, landed), = _reclaim.peer_shed_figures([shed])
-    return float(pending + landed)
-
-
-def _took_peer_bytes(shed) -> bool:
-    """Whether ``shed`` took any peer bytes."""
-    return shed.weights > 0 or _reclaim.peer_pending_bytes(owner=shed) > 0
-
-
-def _evict_peer_first(want: float, local: float, shed) -> tuple:
-    """Take up to ``want`` bytes of peer bytes for ``shed``, then the
-    fraction of the ``local`` registered bytes that sheds the rest. A
-    segment in teardown counts as freed."""
-    freed, pending = _reclaim.evict_peer_bytes(math.ceil(want), shed)
-    _reclaim._record_eviction("peer_snapshots", freed)
-    _reclaim._record_eviction("peer_segments", pending)
-    took = float(freed + pending)
-    rest = want - took
-    if rest <= 0 or local <= 0:
-        return took, 0.0
-    return took, min(1.0, rest / local)
 
 
 def _wired_limit_raised() -> bool:
@@ -2105,242 +1196,32 @@ def _wired_limit_raised() -> bool:
 
 
 def _shed_pending_wired() -> int:
-    """:func:`_shed_pending` as the kernel's memory not wired counts it:
-    those bytes while MLX's wired limit is raised, where they read as
-    wired until back; 0 at limit 0, where they read as unwired already
-    (``_reclaim.landed_wired``)."""
-    back = _shed_pending()
-    return back if back and _wired_limit_raised() else 0
-
-
-def _evict_registered(fraction: float | None = None, *,
-                      want: float | None = None, shed=None) -> float:
-    """Shed the registered caches, after asking for the drop of the tables
-    models hold in memory. The headroom counted those as room already, so
-    the caches give what the caller needs, as on main. The need is
-    ``want`` bytes, or ``fraction`` of the registered and peer reclaimable
-    bytes. Peer bytes go first, booked to ``shed`` (a fresh
-    ``_reclaim.Shed`` when None), and the caches shed the rest; a
-    full fraction takes all of both. Returns the bytes freed."""
-    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
-
-    # Asked without a wait: the worker's running rows go on, and the
-    # tables leave at their holder's next step boundary.
-    held = reclaimable_bytes()
-    if held:
-        dropped_tbl = reclaim_held_tables(held, wait=False)
-        if dropped_tbl:
-            _reclaim._record_eviction("table_hold", dropped_tbl)
-    freed = 0.0
-    peer = _reclaim.peer_reclaimable_bytes()
-    if peer > 0:
-        local = _registered_bytes()
-        if shed is None:
-            shed = _reclaim.Shed()
-        if want is None and fraction >= 1.0:
-            got, pending = _reclaim.evict_peer_bytes(peer, shed)
-            _reclaim._record_eviction("peer_snapshots", got)
-            _reclaim._record_eviction("peer_segments", pending)
-            freed = float(got + pending)
-        else:
-            need = want if want is not None else fraction * (local + peer)
-            freed, fraction = _evict_peer_first(need, local, shed)
-        _book_shed(shed)
-        if fraction <= 0.0:
-            return freed
-    elif want is not None:
-        fraction = _bytes_fraction(want, _registered_bytes())
-    with _reclaim._REG_LOCK:
-        names = list(_reclaim._REG)
-    for name in names:
-        with _reclaim._REG_LOCK:
-            entry = _reclaim._REG.get(name)
-        if entry is None:
-            continue
-        _, evict_fn = entry
-        try:
-            took = float(evict_fn(fraction) or 0)
-            freed += took
-            if took > 0:
-                _reclaim._record_eviction(name.split(":", 1)[0], took)
-        except Exception:
-            _log.warning("[governor] registered cache %r evict() failed; "
-                         "dropping registrant", name, exc_info=True)
-            _reclaim.unregister_cache(name)
-    return freed
-
-
-def _apc_disk_armed(gen) -> bool:
-    mgr = getattr(gen, "apc_manager", None)
-    return mgr is not None and getattr(mgr, "disk", None) is not None
-
-
-class RetireOutcome(enum.Enum):
-    """What ``_retire_largest`` did. Compare by identity: an outcome has
-    no truth value."""
-
-    RETIRED = "retired"
-    NONE = "none"          # every row was passed over
-    REFUSED = "refused"    # the allocator refused the removal
-
-    def __bool__(self):
-        raise TypeError("compare a RetireOutcome by identity")
-
-
-def _retire_largest(gen, st: _GovState) -> RetireOutcome:
-    """Orange's width lever: remove the largest decode row and requeue
-    it as itself through the tick guard's ledger (replay = prompt +
-    delivered; APC makes the re-prefill warm). A row in the middle of a
-    forced close is passed over: the retire can wait, and a close is a
-    few tokens long. A speaking row is passed over too: it cannot
-    replay, so a retire would end its reply. Returns REFUSED when the
-    allocator refused the removal at every try and the row still
-    decodes."""
-    from gmlx.stream.table_hold import watch_drops
-
-    from gmlx.serve import tick_guard as tg
-
-    tg_st = tg._state(gen)
-    victim = tg._pick_victim(gen, tg_st, spare=tg.mid_close,
-                             spare_uid=lambda uid: tg.speaks(gen, uid))
-    if victim is None:
-        return RetireOutcome.NONE
-    st.shed_asked_from = st.tick_asked_from
-    # The memory first: a table watched after it was in it.
-    before = _mx().get_active_memory()
-    st.shed_watch = watch_drops()
-    pending = _shed_transient_bytes(gen, st)
-    if not tg._rebuild_row(gen, tg_st, victim):
-        _refused(st, "retire", victim)
-        return RetireOutcome.REFUSED
-    if victim == st.last_victim_uid:
-        _STATS["victim_repeats"] += 1
-    st.last_victim_uid = victim
-    tg_st.last_victim = victim
-    st.pending_shed_bytes = pending
-    st.shed_times.append(time.perf_counter())
-    st.shed_measure_from = float(before)
-    st.shed_peer_from = None
-    _STATS["orange_retires"] += 1
-    _STATS["last_action"] = f"retire uid={victim}"
-    return RetireOutcome.RETIRED
-
-
-def _live_rows(gen) -> bool:
-    from gmlx.serve import tick_guard as tg
-
-    return bool(tg._live_decode_rows(gen))
+    """Peer teardown bytes still wired while MLX's wired limit is raised."""
+    if not _wired_limit_raised():
+        return 0
+    return int(_reclaim.peer_pending_bytes())
 
 
 def _fail_largest(gen, st: _GovState, why: str) -> bool:
-    """Red: fail the largest decode row for good. False when there is
-    none, or when the allocator refused its removal at every try and the
-    row still decodes; nothing is booked then."""
-    from gmlx.stream.table_hold import watch_drops
-
+    """Fail the largest decode row permanently when a solo request cannot fit."""
     from gmlx.serve import tick_guard as tg
 
     tg_st = tg._state(gen)
     victim = tg._pick_victim(gen, tg_st)
     if victim is None:
         return False
-    st.shed_asked_from = st.tick_asked_from
-    # The memory first: a table watched after it was in it.
-    before = _mx().get_active_memory()
-    st.shed_watch = watch_drops()
     if not tg._fail_row_permanently(gen, tg_st, victim, why):
-        _refused(st, "red fail", victim)
         return False
-    if victim == st.last_victim_uid:
-        _STATS["victim_repeats"] += 1
-    st.last_victim_uid = victim
     tg_st.last_victim = victim
-    st.shed_times.append(time.perf_counter())
-    st.shed_measure_from = float(before)
-    st.shed_peer_from = None
-    _STATS["red_failures"] += 1
-    _STATS["last_action"] = f"red fail uid={victim}"
+    _STATS["last_action"] = f"solo fail uid={victim}"
     return True
 
 
-# ---------------------------------------------------------------- bands
-
-def _enter(gen, st: _GovState, band: int, ws: float, margin: float) -> None:
-    global _PEAK_HIGH
-    if band == st.band:
-        return
-    up = band > st.band
-    _log.warning("[governor] band %s -> %s", _BAND_NAMES[st.band],
-                 _BAND_NAMES[band])
-    st.band = band
-    st.band_entered = time.perf_counter()
-    _STATS["band"] = _BAND_NAMES[band]
-    # wall-clock stamp: the band is per batch cycle and goes stale when
-    # the engine idles; metrics readers get the age, not a false green
-    _STATS["band_changed_at"] = time.time()
-    if band >= YELLOW and up:
-        try:
-            _mx().reset_peak_memory()
-        except Exception:  # noqa: S110 - peak reset is advisory
-            pass
-        _PEAK_HIGH = 0.0
-        st.rung_peak = 0.0
-        st.rung_tick = st.tick_no
-        st.rung_rate_before = None
-    if band >= YELLOW:
-        if st.saved_mem_limit is None and st.saved_cache_limit is None:
-            _STATS["yellow_entries"] += 1
-        _arm_throttle(gen, st, ws, margin)
-    if band == GREEN:
-        _disarm_throttle(gen, st)
-        _restore_demand_rungs(gen, st)
-        st.evict_fraction = 0.5
-        st.orange_failed = False
-        # a refusal before the pressure passed says nothing of the next
-        st.refused_until = 0.0
-
-
-_PEAK_HIGH = 0.0
-
-
-def note_peak_reset(peak: float) -> None:
-    """Keep the highest peak seen before an external mx.reset_peak_memory()
-    so yellow demand-rung measurement never observes a spurious drop."""
-    global _PEAK_HIGH
-    if peak > _PEAK_HIGH:
-        _PEAK_HIGH = float(peak)
-
-
-def _measure_rung(gen, st: _GovState) -> None:
-    """Escalate the yellow demand ladder only on a measured miss: the
-    peak-growth rate over the rung window did not fall."""
-    window = max(2, int(_env_f("GMLX_GOV_RUNG_TICKS", 4)))
-    if st.tick_no - st.rung_tick < window:
-        return
-    try:
-        peak = max(float(_mx().get_peak_memory()), _PEAK_HIGH)
-    except Exception:
-        return
-    rate = (peak - st.rung_peak) / max(1, st.tick_no - st.rung_tick)
-    st.rung_peak = peak
-    st.rung_tick = st.tick_no
-    if st.rung_rate_before is None:
-        st.rung_rate_before = rate
-        return
-    if rate >= st.rung_rate_before and st.rung < 2:
-        _arm_demand_rung(gen, st)
-    st.rung_rate_before = rate
-
-
 def _prompt_may_step(gen) -> bool:
-    """A prompt chunk can run on this tick: one is in flight, or the queue
-    holds a prompt the gate is not holding and the batch has at least one
-    free decode slot."""
+    """Whether a prompt chunk can run on this tick."""
     if getattr(gen, "_prompt_batch", None) is not None:
         return True
     if not getattr(gen, "_unprocessed_sequences", None):
-        return False
-    if admission_hold_reason(gen) is not None:
         return False
     room = getattr(gen, "completion_batch_size", None)
     if room is None:
@@ -2352,31 +1233,22 @@ def _prompt_may_step(gen) -> bool:
 
 
 def _kernel_sample(gen, st: "_GovState", floor: float):
-    """The kernel's unwired bytes for this tick. Read live on the first
-    tick, every 16 ticks after, on a tick where a prompt chunk can run
-    and on the tick after any step that ran one (the tick runs before the
-    step, a chunk can wire GBs, and a request inserted mid-step is
-    admitted at the end of the same step), and on every tick while the
-    last read sat under twice the floor; a plain decode tick between
-    reuses the last read, since a decode step moves memory by a few MB
-    and the read is three sysctl calls. A read that failed is retried
-    next tick. A floor of 0 reads nothing."""
+    """Sample unwired RAM on first tick, every 16 ticks, around prompts, or below 2x floor."""
     if floor <= 0:
         return None
     last = st.kernel_last
     prompt_now = _prompt_may_step(gen)
     st.prompt_time_seen = getattr(gen, "_prompt_time_counter", None)
-    due = (st.kernel_sampled_tick is None
-           or last is None
-           or st.tick_no - st.kernel_sampled_tick >= 16
-           or last < 2 * floor
-           or prompt_now
-           or st.kernel_prompt_prev)
+    due = (
+        st.kernel_sampled_tick is None
+        or last is None
+        or st.tick_no - st.kernel_sampled_tick >= 16
+        or last < 2 * floor
+        or prompt_now
+        or st.kernel_prompt_prev
+    )
     st.kernel_prompt_prev = prompt_now
     if due:
-        # The buffers of peer bytes that landed read as wired while a
-        # generation holds MLX's wired limit raised, cap or not: the floor
-        # rung would evict for them.
         _reclaim.clear_if_dirty()
         st.kernel_last = _kernel_unwired()
         st.kernel_sampled_tick = st.tick_no
@@ -2384,8 +1256,7 @@ def _kernel_sample(gen, st: "_GovState", floor: float):
 
 
 def _fail_prefill_batch(gen, st: _GovState, why: str) -> bool:
-    """Red with no decode rows to fail: stop the in-flight prompt batch
-    alone with ``why`` so other queued requests and the server carry on."""
+    """Stop an in-flight solo prompt batch permanently with ``why``."""
     pb = getattr(gen, "_prompt_batch", None)
     if pb is None:
         return False
@@ -2396,8 +1267,7 @@ def _fail_prefill_batch(gen, st: _GovState, why: str) -> bool:
     tg._drop_prompt_batch(gen, RuntimeError(why))
     for uid in uids:
         tg._fail_row_permanently(gen, tg_st, uid, why, remove=False)
-    _STATS["red_failures"] += len(uids) or 1
-    _STATS["last_action"] = f"red fail prefill uids={uids}"
+    _STATS["last_action"] = f"solo fail prefill uids={uids}"
     return bool(uids)
 
 
@@ -2417,27 +1287,18 @@ def _peer_reclaim_fn_for(gen):
 
 def _governor_tick(gen) -> None:
     """Before-step engine tick: sample measured step growth and delegate to
-    :func:`check_step`.
-
-    Estimates never refuse, evict, pause, or fail a request. Bands are kept
-    only as a read-only projection of the active pressure stage.
-    """
-    drop_gone_throttles()
+    :func:`check_step`."""
     st = _state(gen)
     _read_outside_wired()
     _clear_landed()
     walk_changed_batch(gen)
     rows_now = batch_rows(gen)
-    _sample_registered(st)
 
     try:
         active = float(_mx().get_active_memory())
     except Exception:
         active = 0.0
     active_grew = st.last_active is not None and (active - st.last_active) > 1e6
-    if st.last_active is not None:
-        delta = max(0.0, active - st.last_active)
-        st.obs_delta_ema = 0.8 * st.obs_delta_ema + 0.2 * delta
     st.last_active = active
 
     uids_now = tuple(
@@ -2474,8 +1335,6 @@ def _governor_tick(gen) -> None:
         st.live_sampled_tick = -999
     _sample_live_kv(gen, st.last_live)
 
-    # Use this batch's own measured KV growth only: never charge another
-    # model's or job's process-wide allocation (obs_delta_ema) to idle replies.
     next_need = (
         max(float(getattr(gen, "_kq_step_growth_bytes", 0.0) or 0.0), 0.0)
         if rows_now > 0
@@ -2491,9 +1350,13 @@ def _governor_tick(gen) -> None:
     stage = str(res.get("stage", "none"))
     lvl, _name = _stage_to_band(stage)
     st.band = lvl
-    if not res.get("ok", True) and stage == "solo_fail":
+    if (
+        not res.get("ok", True)
+        and stage == "solo_fail"
+        and not res.get("already_failed", False)
+    ):
         room = res.get("room")
-        lim = _ceiling.macos_gpu_limit_bytes() or 0.0
+        lim = _ceiling.wired_cap_bytes() or _ceiling.macos_gpu_limit_bytes() or 0.0
         why = (
             f"measured free memory {(room or 0.0) / _GB:.2f} GB under the "
             f"{lim / _GB:.2f} GB limit cannot run the solo request"
@@ -2504,25 +1367,8 @@ def _governor_tick(gen) -> None:
             _fail_prefill_batch(gen, st, why)
 
 
-def _harvest_tick(gen, st: _GovState, out) -> None:
-    """Post-tick: fold emitted tokens per row into the tokens/tick EMA
-    the demand model uses, and mark a step that ran a prompt chunk so the
-    next tick reads the kernel live."""
-    seen = st.prompt_time_seen
-    if seen is not None and getattr(gen, "_prompt_time_counter", seen) != seen:
-        st.kernel_prompt_prev = True
-    try:
-        responses = out[1]
-    except Exception:
-        return
-    rows = max(1, batch_rows(gen))
-    per_row = len(responses) / rows if responses else 0.0
-    st.tok_ema = 0.8 * st.tok_ema + 0.2 * per_row if per_row else st.tok_ema
-
 def install_governor() -> bool:
-    """Wrap BatchGenerator._next with the band ladder. Install after
-    the trace wrapper and before the tick guard, so the guard contains
-    any memory error a governor action itself trips. Idempotent."""
+    """Wrap BatchGenerator._next with the runtime memory step hook. Idempotent."""
     if not governor_enabled():
         return False
     from gmlx._vendor.mlx_vlm.generate import ar as _ar
@@ -2530,27 +1376,24 @@ def install_governor() -> bool:
     if wrapped_with(_ar.BatchGenerator._next, _INSTALLED_FLAG):
         return True
     _orig = _ar.BatchGenerator._next
-    harvest_warned = [False]
 
     def _governed_next(self, **kwargs):
         try:
             _governor_tick(self)
         except Exception:
-            _log.warning("[governor] tick decision failed; running "
-                         "ungoverned", exc_info=True)
+            _log.warning("[memory] tick check failed; running unchecked",
+                         exc_info=True)
         prev_gen = getattr(_CURRENT_GEN, "gen", None)
         _CURRENT_GEN.gen = self
         try:
             out = _orig(self, **kwargs)
         finally:
             _CURRENT_GEN.gen = prev_gen
-        try:
-            _harvest_tick(self, _state(self), out)
-        except Exception:
-            if not harvest_warned[0]:
-                harvest_warned[0] = True
-                _log.warning("[governor] harvest failed; band inputs may "
-                             "go stale (warn-once)", exc_info=True)
+        st = getattr(self, "_kq_governor", None)
+        if st is not None:
+            seen = st.prompt_time_seen
+            if seen is not None and getattr(self, "_prompt_time_counter", seen) != seen:
+                st.kernel_prompt_prev = True
         return out
 
     setattr(_governed_next, _INSTALLED_FLAG, True)
@@ -2559,28 +1402,16 @@ def install_governor() -> bool:
 
     def _governed_close(self):
         try:
-            release_throttle(self)
-        except Exception:
-            _log.warning("[governor] throttle release at close failed",
-                         exc_info=True)
-        try:
             from gmlx.serve import tick_guard as _tg
 
             _tg.forget_engine(self)
         except Exception:  # noqa: S110 - close cleanup is advisory
             pass
         _LIVE_KV.pop(id(self), None)
-        _unbook_closed(self)
         return _orig_close(self)
 
     def _collected(self):
-        # A collection can run on a thread that holds a lock (including
-        # tick_guard._PAUSED_LOCK or a limit lock), so a collected generator
-        # takes no lock: it marks its throttle, and the next normal call drops
-        # gone throttles and dead weakref pause entries.
-        st = getattr(self, "_kq_governor", None)
-        if st is not None:
-            st.gone = True
+        # Take no lock in __del__ (collection can run while a lock is held).
         _LIVE_KV.pop(id(self), None)
         _orig_close(self)
 
@@ -2593,19 +1424,14 @@ def install_governor() -> bool:
     global _ARMED_FLOOR
     _ARMED_FLOOR = armed_floor
     try:
-        margin = _ceiling.margin()
         ws = _ceiling.working_set_bytes()
         ceiling = (
-            f"{_ceiling_bytes(ws, margin) / 1e9:.1f} GB"
+            f"{_ceiling_bytes(ws) / 1e9:.1f} GB"
             if ws is not None
             else "unknown"
         )
     except Exception:
         ceiling = "unknown"
-    # Startup banner, not an ops message: install runs before uvicorn's
-    # dictConfig wires the gmlx logger, so an INFO record here would be
-    # dropped silently (the 2026-08-24 crash log has no governor line
-    # at all). print keeps the armed state visible.
     print(f"[governor] installed: ceiling {ceiling}, kernel floor "
           f"{floor_note}")
     return True
@@ -2652,7 +1478,6 @@ def idle_release(why: str) -> int:
     # Clear pending before mx.clear_cache() so a concurrent worker arming a
     # new deferred clear after the cache flush is not wiped out.
     deferred_clear.settled()
-    _ceiling.note_own_before_clear()
     mx.clear_cache()
     _reclaim.note_cache_cleared()
     _log.info(
@@ -2770,28 +1595,10 @@ def _round_block(n: float) -> int:
     return -(-int(n) // _STEP_BLOCK) * _STEP_BLOCK
 
 
-def _reserve_env() -> float | None:
-    env = os.environ.get("GMLX_ADMIT_RESERVE_GB", "")
-    if env:
-        try:
-            return max(0.0, float(env)) * 1e9
-        except ValueError:
-            pass
-    return None
-
-
 def admit_reserve_bytes(ws_bytes: float, gen=None, *,
                         tight: bool | None = None) -> float:
-    """Deprecated growth reserve: estimates never hold back or stop requests.
-
-    Always returns 0.0. Logs a one-time deprecation warning if
-    ``GMLX_ADMIT_RESERVE_GB`` is set.
-    """
-    global _ADMIT_RESERVE_WARNED
+    """Zero growth reserve: estimates never hold back or stop requests."""
     del ws_bytes, gen, tight
-    if _reserve_env() is not None and not _ADMIT_RESERVE_WARNED:
-        _ADMIT_RESERVE_WARNED = True
-        _log.warning("GMLX_ADMIT_RESERVE_GB is deprecated and has no effect")
     return 0.0
 
 
@@ -2849,17 +1656,7 @@ def join_reserve_bytes(gen, ws_bytes: float, joiners: int, prompt: int,
 
 
 def priced_admit_reserve_bytes(costs, depth: int, rows: int) -> float:
-    """``admit_reserve_bytes`` priced from the header before any walk: the
-    same one-cache transient plus whole-shed term, for a batch of
-    ``rows`` rows at ``depth`` tokens over the per-layer KV ``costs``
-    (``mem_preflight.kv_layer_costs``). GMLX_ADMIT_RESERVE_GB overrides.
-    Decimal GB (1e9)."""
-    env = os.environ.get("GMLX_ADMIT_RESERVE_GB", "")
-    if env:
-        try:
-            return max(0.0, float(env)) * 1e9
-        except ValueError:
-            pass
+    """Header-only one-cache transient plus shed term for planning commands."""
     from gmlx.serve.mem_preflight import span_tokens
 
     per_row = [bpt * span_tokens(w, depth) for w, bpt in costs or ()]
@@ -3468,12 +2265,9 @@ def preload_gate(weight_bytes: float, model_id: str, *,
                 and ws is not None):
             # headroom_bytes() is measured against Metal's full
             # recommended working set; a load is judged against the serve
-            # ceiling (margin and kernel reserve, ceiling_bytes), the same
-            # ceiling the boot table and request admission use. Judged
-            # raw, the gate admitted an 86.7 GB load next to a pinned
-            # 31.5 GB resident (118 GB on a 112 GB wire limit) and Metal
-            # OOM'd in the mmap warm (2026-08-25). Under the wired cap,
-            # the headroom is measured against the cap.
+            # ceiling (ceiling_bytes), matching the boot table and request
+            # admission. Under the wired cap, headroom is measured against
+            # the cap.
             head -= max(0.0, ws - budget)
         if head is not None and reserved_bytes > 0:
             head -= reserved_bytes
@@ -3500,9 +2294,7 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     if budget is not None and weight_bytes > budget:
         lower = (", or RAM less the reserve and the memory wired outside "
                  "the server when lower" if engaged else "")
-        m = _ceiling.margin(ws)
-        limit_desc = (f"working set x {1 - m:.2f}{lower}" if m > 0
-                      else f"working set{lower}")
+        limit_desc = f"working set{lower}"
         raise RuntimeError(
             f"model does not fit: {model_id} {what} "
             f"{weight_bytes / _GB:.1f} GB exceed this box's working "
@@ -3590,12 +2382,9 @@ _defer_warned_at = 0.0
 
 def _defer(msg: str, *, quiet: bool = False,
            short: float | None = None) -> NoReturn:
-    """Log and raise a LoadDeferred. The 503 body reaches only the client,
-    so without this line a refusing gate leaves no server-side trace at
-    all (2026-08-26: two bench arms deferred for their whole 240 s startup
-    window with an empty log). Rate-limited so a client retry loop cannot
-    flood. ``quiet`` raises without the line; ``short`` is the measured
-    room's shortfall (``LoadDeferred.short_bytes``)."""
+    """Log and raise a LoadDeferred. Rate-limited so a client retry loop
+    cannot flood the server log. ``quiet`` raises without logging; ``short``
+    is the measured room shortfall (``LoadDeferred.short_bytes``)."""
     err = LoadDeferred(msg)
     err.short_bytes = short
     if not quiet:
@@ -3621,14 +2410,11 @@ _SETTLE_RISE = 256 * 1024 * 1024   # a sample must gain this much to count as ri
 
 
 def _settle_unwired(sample, free, need: float):
-    """Re-sample the memory not wired while it is still rising, for at
-    most ``_SETTLE_S``. The kernel unwires a torn-down model's pages
-    asynchronously: a request that arrives right after an unload (a
-    reload, or the switch that caused the eviction) would otherwise read
-    the pre-release number and be deferred for memory that lands a moment
-    later (2026-08-25: a 104 GB reload deferred straight after its own
-    unload). Two consecutive samples that do not rise, or ``need``
-    reached, end the wait; the caller re-judges the returned reading."""
+    """Re-sample unwired memory while it is still rising, for at most
+    ``_SETTLE_S``. The kernel unwires a torn-down model's pages
+    asynchronously, so an immediate reload can read the pre-release number
+    unless settled. Two consecutive flat samples, or ``need`` reached, end
+    the wait; the caller re-judges the returned reading."""
     import time
 
     deadline = time.monotonic() + _SETTLE_S
@@ -3653,14 +2439,12 @@ def _kernel_gate(weight_bytes: float, model_id: str,
                  floor_bytes: float = 0.0, *,
                  streaming: bool = False, quiet: bool = False,
                  freeing_bytes: Freeing = 0.0, settle: bool = True) -> None:
-    """The kernel's side of the same question: MLX accounting cannot see
-    other processes' pages (2026-08-25: another process's wired memory
-    let an 81 GB load through and Metal OOM'd). The weights wire once
-    they run, so a load that would leave less than the governor's kernel
-    floor unwired is deferred, not started. Reads the armed floor (0
-    without a governor: CLI paths, tests) and the memory not wired
-    (``gmlx.memory.kernel.unwired_bytes``): other apps' memory counts, since the
-    kernel compresses or swaps it, and so do the model's own cached
+    """The kernel's side of the load gate: MLX accounting cannot see other
+    processes' wired pages. Weights wire once they run, so a load that would
+    leave less than the kernel floor unwired is deferred, not started. Reads
+    the armed floor (0 without a server hook: CLI paths, tests) and unwired
+    memory (``gmlx.memory.kernel.unwired_bytes``): other apps' memory counts
+    since the kernel compresses or swaps it, and so do the model's own cached
     pages, once. ``reserved_bytes`` is the RAM a resident streamed model
     keeps (``preload_gate``), held back too, and ``floor_bytes`` the host
     floor its arena leaves free. Both floors are free RAM kept for the
@@ -3837,15 +2621,8 @@ def _token_ids(prompt) -> list | None:
 
 def preflight_prompt_memory(rg, prompt, images=None, audio=None,
                             videos=None, args=None, held_bytes: int = 0) -> None:
-    """Prompt estimates never refuse a request up front.
-
-    Logs a one-time deprecation warning if ``GMLX_PREFLIGHT_MEM`` is set.
-    """
-    global _PREFLIGHT_ENV_WARNED
+    """Prompt estimates never refuse a request up front."""
     del rg, prompt, images, audio, videos, args, held_bytes
-    if "GMLX_PREFLIGHT_MEM" in os.environ and not _PREFLIGHT_ENV_WARNED:
-        _PREFLIGHT_ENV_WARNED = True
-        _log.warning("GMLX_PREFLIGHT_MEM is deprecated; prompt estimates no longer refuse")
 
 
 def scoring_kv_costs(model):
@@ -4055,11 +2832,10 @@ def _chunk_need_bytes(batch, step: int) -> tuple[float, bool]:
 def _credit_pending(head: float | None, governor=None) -> float | None:
     if head is None:
         return None
-    gov = sys.modules[__name__] if governor is None else governor
     try:
         from gmlx.stream.table_hold import dropping
 
-        return head + dropping() + gov._shed_pending()
+        return head + dropping() + _reclaim.peer_pending_bytes()
     except Exception:
         return head
 
@@ -4142,24 +2918,17 @@ def _prefill_wait_s() -> float:
 
 def _wait_for_macos_room(governor, head_macos: float,
                          ws_macos: float) -> tuple[float, float]:
+    del governor
     wait_s = _prefill_wait_s()
     if wait_s <= 0:
         return head_macos, ws_macos
     deadline = time.monotonic() + wait_s
     while head_macos <= 0 and time.monotonic() < deadline:
         _poll_sleep(min(_PREFILL_POLL_S, max(0.0, deadline - time.monotonic())))
-        if governor is not None:
-            governor._clear_cache()
-            head2, ws2 = governor._headroom_and_ws(0.0)
-            if head2 is not None:
-                credited = _credit_pending(head2, governor)
-                if credited is not None:
-                    head_macos, ws_macos = credited, ws2
-        else:
-            _reclaim._clear_mlx_cache_measured()
-            head2 = _true_macos_headroom_bytes()
-            if head2 is not None:
-                head_macos = head2
+        _reclaim._clear_mlx_cache_measured()
+        head2 = _ceiling.macos_headroom_bytes()
+        if head2 is not None:
+            head_macos = head2
     return head_macos, ws_macos
 
 
@@ -4306,7 +3075,12 @@ def _prefill_chunk_guard(batch, step: int) -> int:
         if len(uids) <= 1:
             _reclaim.note_solo_failure()
             _record_pressure("solo_fail", need)
-        limit_b = _ceiling.macos_gpu_limit_bytes() or 0.0
+        ws_lim = _ceiling.macos_gpu_limit_bytes()
+        limit_b = (
+            _ceiling.wired_cap_bytes(ws_lim)
+            if _ceiling.cap_applies()
+            else (_ceiling.ceiling_bytes(ws_lim) if ws_lim else None)
+        ) or ws_lim or 0.0
         err = PrefillMemoryError(
             f"prompt stopped mid-prefill: measured free memory "
             f"{real_room / 1e9:.2f} GB under the {limit_b / 1e9:.2f} GB "
@@ -4375,7 +3149,6 @@ def _record_chunk_growth(batch, cols: int, before_cache: float | None,
             size,
             after_cache=after_cache,
             min_step=min_step,
-            on_peak_reset=note_peak_reset,
         )
         if used is not None:
             peaks = getattr(batch, "_kq_chunk_peaks", None)
@@ -4391,10 +3164,6 @@ def _record_chunk_growth(batch, cols: int, before_cache: float | None,
             after_peak = float(_mx().get_peak_memory())
         except Exception:
             after_peak = None
-        try:
-            note_peak_reset(max(outer_peak, after_peak or 0.0))
-        except Exception:  # noqa: S110 - peak relay is advisory
-            pass
     if cols <= 0:
         return
     kv_delta = 0.0
@@ -4427,9 +3196,83 @@ def _chunk_cols(res) -> int:
 
 
 def check_tool_fit(est: dict | None, refusal_text_fn) -> None:
-    """Exit 2 with refusal text when a one-shot tool estimate does not fit."""
-    if est is not None and not est["fits"]:
+    """Refuse a one-shot tool (exit 2) only when known weights exceed the limit.
+
+    With GMLX_OVERCOMMIT=1, tool_preflight sets ``working_set`` to physical RAM,
+    so weights past GPU working set pass up to RAM and weights past RAM refuse.
+    When weights fit but estimated KV plus transient exceeds the limit, log a
+    warning and proceed (runtime chunk guard and OOM recovery protect the run).
+    """
+    if est is None or est["fits"]:
+        return
+    weights = float(est.get("weights") or 0.0)
+    limit = float(est.get("working_set") or 0.0)
+    if limit > 0 and weights > limit:
         print(f"error: {refusal_text_fn(est)}", file=sys.stderr)
         raise SystemExit(2)
+    need = float(est.get("need") or 0.0)
+    ctx = int(est.get("ctx") or 0)
+    limit_kind = (
+        est.get("against")
+        or ("RAM" if _ceiling.overcommit() else "GPU working set")
+    )
+    print(
+        f"warning: {ctx}-token context is estimated to need ~{need / _GB:.1f} GB "
+        f"(weights {weights / _GB:.1f} GB), above the {limit / _GB:.1f} GB "
+        f"{limit_kind}; proceeding with runtime memory checks.",
+        file=sys.stderr,
+    )
+
+
+def check_image_fit(plan, err: Exception):
+    """Refuse an image request only when known phase weights exceed the budget.
+
+    When known weights fit after applying levers, log a warning and return the
+    levered plan so runtime stage checks and Metal OOM recovery govern the run.
+    """
+    if _ceiling.overcommit():
+        return plan
+    budget = getattr(plan, "budget", None)
+    known = getattr(plan, "known_weight_peak", None)
+    if budget is not None and known is not None and known > budget:
+        raise err
+    _log.warning("[memory] image estimate exceeds budget; proceeding with levers: %s", err)
+    return plan
+
+
+def check_video_fit(plan, what: str, err: Exception) -> None:
+    """Refuse a video request only when known phase weights exceed the budget."""
+    if _ceiling.overcommit():
+        return
+    budget = getattr(plan, "budget", None)
+    known = getattr(plan, "known_weight_peak", None)
+    if budget is not None and known is not None and known > budget:
+        raise err
+    _log.warning("[memory] %s estimate exceeds budget; proceeding: %s", what, err)
+
+
+def check_rl_fit(plan, msg: str, *, force: bool = False, log_fn=None) -> None:
+    """Refuse an RL training run only when known weights (base + LoRA/AdamW)
+    exceed the budget."""
+    warn_msg = msg.replace(
+        "RL memory preflight refused:", "RL memory preflight warning:", 1
+    )
+    if force or _ceiling.overcommit():
+        if log_fn is not None:
+            log_fn(f"[rl] warn: {warn_msg}")
+        else:
+            _log.warning(warn_msg)
+        return
+    budget = float(getattr(plan, "working_budget", 0.0) or 0.0)
+    base = float(getattr(plan, "base_bytes", 0.0) or 0.0)
+    lora_opt = float(getattr(plan, "lora_opt_bytes", 0.0) or 0.0)
+    if budget > 0 and (base + lora_opt) > budget:
+        from gmlx.tune.rl_preflight import RLMemoryRefused
+
+        raise RLMemoryRefused(msg)
+    if log_fn is not None:
+        log_fn(f"[rl] warn: {warn_msg}")
+    else:
+        _log.warning(warn_msg)
 
 

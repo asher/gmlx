@@ -74,7 +74,7 @@ def test_maybe_pin_weights_env_off(tmp_path, monkeypatch, capsys):
 
 
 def _vm_stat():
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
     page = int(re.search(r"page size of (\d+)", out).group(1))

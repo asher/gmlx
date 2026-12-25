@@ -43,7 +43,7 @@ def media_job():
     and the working set as the wired limit, under which a MiniMax-H3-Image
     edit's encode held 43 GB more and everything the job loaded wired.
     Every image and video measurement ran in this state."""
-    from gmlx.stream.wired_limit import wired_limit_held
+    from gmlx.memory.limits import wired_limit_held
 
     from .cb_phase import hold
 

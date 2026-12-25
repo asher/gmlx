@@ -55,13 +55,13 @@ def _arena_clamp(monkeypatch):
 
 
 def _idle_release(monkeypatch):
-    from gmlx.serve import idle_release
+    from gmlx.memory import policy as idle_release
 
-    return idle_release._unwired()
+    return idle_release._idle_unwired()
 
 
 def _governor_stats(monkeypatch):
-    from gmlx.serve import governor
+    from gmlx.memory import policy as governor
 
     monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", 1)
     monkeypatch.setattr(_mem_policy, "_kernel_waiters", lambda: 0)
@@ -261,7 +261,7 @@ def test_teardown_land_preserves_concurrent_snapshot_and_governor_clears_reset_d
         monkeypatch):
     import mlx.core as mx
 
-    from gmlx.serve import governor
+    from gmlx.memory import policy as governor
     from test_residency import make_pool
 
     monkeypatch.setattr(cm, "_dirty", False)

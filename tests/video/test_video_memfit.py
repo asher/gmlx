@@ -16,7 +16,7 @@ import struct
 import pytest
 from video_fixtures import load_json
 
-from gmlx.serve import capacity
+from gmlx.memory import ceiling as capacity
 from gmlx.video import memfit
 from gmlx.video.families.h3 import family as hf
 from gmlx.video.layout import AnchorRows
@@ -328,6 +328,13 @@ def _refusal(plan) -> str:
     return str(e.value)
 
 
+def _warned(plan, caplog) -> str:
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+        memfit.check(plan)
+    return caplog.text
+
+
 def test_on_24_gb_every_clip_names_the_encoder(no_overcommit):
     budget = capacity.ram_budget_bytes(24 * GiB)
     for shape in ((1344, 768, 124), (768, 768, 124), (512, 512, 22)):
@@ -341,16 +348,17 @@ def test_on_24_gb_every_clip_names_the_encoder(no_overcommit):
 
 
 def test_on_32_gb_the_default_clip_fits_and_a_prompt_can_be_too_long(
-        no_overcommit):
+        no_overcommit, caplog):
     budget = capacity.ram_budget_bytes(32 * GiB)
     assert _h3(1344, 768, 124, budget=budget).fits
     # About 2.6 KB of English, priced by its tokens.
     assert _h3(1344, 768, 124, text=600, budget=budget).fits
     assert _h3(512, 512, 22, text=7000, budget=budget).fits
-    msg = _refusal(_h3(1344, 768, 243, budget=budget))
+    # Known weights fit on 32 GB; estimated denoise/encode peaks warn rather than refuse.
+    msg = _warned(_h3(1344, 768, 243, budget=budget), caplog)
     assert "with the denoise over it. Try a smaller size or a shorter clip" \
         in msg
-    msg = _refusal(_h3(512, 512, 22, text=30_000, budget=budget))
+    msg = _warned(_h3(512, 512, 22, text=30_000, budget=budget), caplog)
     assert "Try a shorter prompt." in msg
 
 
@@ -411,23 +419,23 @@ def test_h3_base_and_portrait_clips_match_the_video_page(no_overcommit):
 
 
 def test_on_32_gb_fasth3_makes_768x768_clips_and_not_the_default(
-        no_overcommit):
-    """FastH3's plan for 1344x768x124 puts the denoise phase over a 32 GB
-    Mac's default-limit budget, so the plan refuses the default clip there."""
+        no_overcommit, caplog):
+    """FastH3's plan for 1344x768x124 puts the estimated denoise phase over a
+    32 GB Mac's default-limit budget (known weights fit), so check warns."""
     budget = capacity.ram_budget_bytes(32 * GiB)
     plan = _fasth3(1344, 768, 124, budget)
     assert plan.phases["denoise"] > budget
-    assert "with the denoise over it. Try a smaller size" in _refusal(plan)
+    assert "with the denoise over it. Try a smaller size" in _warned(plan, caplog)
     assert _fasth3(768, 768, 124, budget).fits
     assert _fasth3(1344, 768, 124, capacity.ram_budget_bytes(36 * GiB)).fits
 
 
 @pytest.mark.parametrize("gap", [1, 1 << 20, 4 << 20, 9 << 20])
 def test_a_refusal_never_prints_a_phase_on_the_wrong_side(no_overcommit,
-                                                          gap):
+                                                          gap, caplog):
     plan = _h3(512, 512, 22, budget=1.0)
     plan.budget = plan.peak - gap
-    msg = _refusal(plan)
+    msg = _warned(plan, caplog)
     budget = float(re.search(r"working budget of ([\d.]+) GiB", msg)[1])
     for phase, b in plan.phases.items():
         shown = float(re.search(rf"{phase} ([\d.]+) GiB", msg)[1])
@@ -739,14 +747,18 @@ def _mode(monkeypatch, mode, w, h, mac, frames=124):
 @pytest.mark.parametrize("mode", list(_MODES))
 def test_each_mode_runs_on_the_mac_the_table_names(monkeypatch,
                                                    no_overcommit, mode,
-                                                   size):
+                                                   size, caplog):
     mac = _TABLE[mode][size == (768, 768)]
     frames = _FRAMES.get(mode, 124)
     assert _mode(monkeypatch, mode, *size, mac, frames).fits
-    msg = _refusal(_mode(monkeypatch, mode, *size, _SMALLER[mac], frames))
+    smaller = _mode(monkeypatch, mode, *size, _SMALLER[mac], frames)
     if mac == 32:
+        # 24 GB Mac: encoder weights alone exceed budget -> Rule 2 refusal.
+        msg = _refusal(smaller)
         assert "The text encoder needs more memory than this Mac has" in msg
     else:
+        # 48/64 GB Mac: known weights fit, estimated denoise exceeds -> Rule 1 warn.
+        msg = _warned(smaller, caplog)
         assert "with the denoise over it. Try a smaller size or a shorter " \
                "clip." in msg
 
@@ -763,10 +775,11 @@ def test_on_32_gb_the_default_clip_has_the_room_the_table_gives(
 
 
 def test_on_32_gb_a_long_prompt_with_keyframes_names_them(monkeypatch,
-                                                          no_overcommit):
+                                                          no_overcommit,
+                                                          caplog):
     """Two 512x512 keyframes with a prompt of 16,000 text rows run the
-    encode over a 32 GB Mac's default-limit budget, where the prompt alone
-    runs."""
+    estimated encode over a 32 GB Mac's default-limit budget, where known
+    weights fit, so check warns with the keyframe hint."""
     budget = capacity.ram_budget_bytes(32 * GiB)
     text = 16_000
     rows, audio = memfit.clip_rows(hf.FAMILY, frames=22, width=512,
@@ -776,13 +789,13 @@ def test_on_32_gb_a_long_prompt_with_keyframes_names_them(monkeypatch,
               lora_dtypes=["BF16"], rows=rows, audio_latents=audio,
               pixels=512 * 512, budget=budget)
     assert memfit.plan_memory("h3", text=text, **kw).fits
-    msg = _refusal(memfit.plan_memory(
+    msg = _warned(memfit.plan_memory(
         "h3", text=text + 2 * 264, mmproj=KF["files"]["mmproj"],
-        tower=TOWER, blocks=(256, 256), **kw))
-    assert msg.startswith("this clip does not fit in memory: encode ")
-    assert msg.endswith("with the encode over it. Try a shorter prompt or "
-                        "a smaller size, or one keyframe. GMLX_OVERCOMMIT=1 "
-                        "overrides.")
+        tower=TOWER, blocks=(256, 256), **kw), caplog)
+    assert "this clip does not fit in memory: encode " in msg
+    assert ("with the encode over it. Try a shorter prompt or "
+            "a smaller size, or one keyframe. GMLX_OVERCOMMIT=1 "
+            "overrides.") in msg
 
 
 # Int8 linears: H3's 200 block linears at one int8 byte a weight and one

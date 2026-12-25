@@ -2190,8 +2190,7 @@ def _run_vlm(args) -> int:
         model, getattr(processor, "tokenizer", processor), prompt,
         speech[1] if speech else 0, args.max_tokens, step)
     if why:
-        print(f"error: {why}.", file=sys.stderr)
-        return 1
+        print(f"warning: {why}.", file=sys.stderr)
     print(
         f"[generate] max_tokens={max_tokens_label(args)} temp={args.temp} "
         f"images={len(images)} audios={len(audios)}\n"
@@ -2295,8 +2294,7 @@ def _run_vlm_mtp(args) -> int:
         why = unfit_request(model, tok, prompt, speech[1] if speech else 0,
                             args.max_tokens, step_check)
         if why:
-            print(f"error: {why}.", file=sys.stderr)
-            return 1
+            print(f"warning: {why}.", file=sys.stderr)
         if not args.no_chat_template:
             messages = ([{"role": "system", "content": args.system_prompt}]
                         if args.system_prompt else [])
@@ -2804,7 +2802,7 @@ def _decide_table_cap(args) -> None:
     _apply_tables_key(args)
     if getattr(args, "report_only", False):
         return
-    from gmlx.serve.capacity import decide_cap
+    from gmlx.memory.ceiling import decide_cap
     from gmlx.stream.table_stream import table_install_follows
 
     path = getattr(args, "gguf", None)

@@ -1056,7 +1056,7 @@ def test_a_tracked_or_untracked_table_leaves_the_same_resident_weights(
 
     import gmlx.stream.budget as sbudget
     from gmlx.load.loader import _warm_mmap_residency
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     monkeypatch.setenv("GMLX_GPU_RESIDENT", "0")

@@ -7,6 +7,7 @@ limit as for any tracked table. Only a process that decided the wired cap
 before its first load maps one; any other keeps MLX's limits."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mc
 import ast
 from pathlib import Path
 
@@ -107,7 +108,7 @@ def _under_the_cap(path, monkeypatch, stream=None) -> None:
     mlx-kquant can map the table untracked; the spies below stand in for
     one that cannot."""
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: True)
-    assert capacity.decide_cap([(path, stream)])
+    assert _mc.decide_cap([(path, stream)])
     assert mem_limits.wired_capped()
 
 
@@ -135,7 +136,7 @@ def test_a_streamed_table_loads_untracked_and_leaves_the_limit_free(
     assert _settled() - before < wire.nbytes // 4
     model = _model(arrays)
     assert ts.mark_untracked_tables(model, [path]) == wire.nbytes
-    assert capacity.cap_applies()
+    assert _mc.cap_applies()
     limit = mx.set_wired_limit
     ts.install_table_streaming(model)
     assert not mem_limits.wired_pinned()
@@ -182,7 +183,7 @@ def test_a_table_that_cannot_load_untracked_loads_tracked_and_pins(
     calls = _spy_kq_load(monkeypatch, error)
     arrays = load_gguf_wire_bytes(path, zero_copy=True, shards=[path])[0]
     assert calls == [[TABLE], []]
-    assert capacity.cap_applies()
+    assert _mc.cap_applies()
     model = _model(arrays)
     assert ts.mark_untracked_tables(model, [path]) == 0
     ts.install_table_streaming(model)
@@ -213,7 +214,7 @@ def test_a_load_no_caller_follows_with_the_install_maps_the_table_tracked(
     load_gguf_wire_bytes(path, zero_copy=True, shards=[path])
     assert calls == [[], []]
     # Nothing mapped untracked: MLX's limits.
-    assert not capacity.cap_applies()
+    assert not _mc.cap_applies()
     assert mx.set_wired_limit is stock
     assert mx.get_memory_limit() == limit
     _under_the_cap(path, monkeypatch)
@@ -255,7 +256,7 @@ def test_a_stream_placement_predicts_the_map(flash_next_gguf, monkeypatch):
     assert not ts.predicts_untracked(path)
     assert ts.predicts_untracked(path, "cpu")
     assert ts.predicts_untracked(path, "experts")
-    assert capacity.decide_cap([("/models/dense.gguf", None), (path, "cpu")])
+    assert _mc.decide_cap([("/models/dense.gguf", None), (path, "cpu")])
     assert mem_limits.wired_capped()
 
 
@@ -410,7 +411,7 @@ def _install_takes_the_map(model, mapped) -> None:
     emb = model.model.ple_embed
     assert emb.weight is mapped, "the load copied the table before its install"
     assert emb._kq_table_untracked
-    assert capacity.cap_applies()
+    assert _mc.cap_applies()
     ts.install_table_streaming(model)
     assert not mem_limits.wired_pinned()
 
@@ -460,7 +461,6 @@ _DECLARERS = {("serve/residency_build.py", "_load_chat"),
 # The functions that decide the wired cap: serve at start, from its
 # configured models, and the CLI's decision, from a command's one model.
 _DECIDERS = {("serve/server.py", "_serve"),
-             ("serve/capacity.py", "decide_cap"),
              ("commands/cli.py", "_decide_table_cap")}
 _CLI_DECLARERS = {("commands/cli.py", "_main"), ("tui/chat.py", "cmd_chat"),
                   ("commands/capture.py", "cmd_capture"),

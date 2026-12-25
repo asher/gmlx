@@ -286,9 +286,9 @@ def estimate(spec, fam, plan, s: dict, prompt: str, sizes, rewrites: bool,
     alone when the upsampler rewrites it, a lower bound, against the
     budget less the pinned models beside the entry, from the pool's
     figures with no lock. Over it, 413."""
+    from gmlx.memory.ceiling import overcommit
     from gmlx.video import memfit
 
-    from ..capacity import overcommit
     from ..residency import _installed_pool
     from ..video_service import plan_clip
 

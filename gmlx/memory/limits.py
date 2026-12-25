@@ -14,11 +14,12 @@ Resolution rules:
      to ``ceiling.wired_cap_bytes()`` when ``install_wired_cap`` is active.
   3. With no holds and no outside asks, restore 0.
 - memory_limit:
-  Any active ``cap`` hold (lower cap such as wired_cap or throttle) takes
-  min(active caps). Otherwise active ``raise`` holds take max(active raises).
-  Plain ``set`` holds fall back to newest-wins; releasing a holder restores
-  the remaining resolved limit or MLX's default limit when none remain.
-  External writes detected via ``mx.get_memory_limit()`` stand over older holds.
+  Plain ``set`` holds (or an external write detected via
+  ``mx.get_memory_limit()``) set the baseline (newest wins). Active ``raise``
+  holds raise the baseline via max(baseline, active raises), and active
+  ``cap`` / ``lower`` holds cap the result via min(result, active caps).
+  Releasing a holder recomputes from remaining holds or restores MLX's
+  default limit when none remain.
 - cache_limit:
   Resolved limit is min(newest base ``set`` hold or MLX base, all active
   ``lower`` holds), where 0 is a valid minimum. Releasing any holder
@@ -412,7 +413,7 @@ def _limit_memory_to_cap(cap: float) -> None:
         return
     ws = _ceiling.working_set_bytes() or 0.0
     why = (
-        f"working set {ws / 1e9:.1f} GB less {_ceiling.margin():.0%}, or "
+        f"working set {ws / 1e9:.1f} GB, or "
         f"RAM less the reserve and the "
         f"{_ceiling.priced_outside_wired_bytes() / 1e9:.1f} GB wired outside "
         f"the server, whichever is lower"

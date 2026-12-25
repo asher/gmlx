@@ -460,7 +460,7 @@ def test_the_weights_gate_refuses_over_budget_and_defers_to_capacity(
 
 
 def test_budget_comes_from_capacity_by_default(z_view, monkeypatch):
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: BUDGET_16)
@@ -1370,10 +1370,14 @@ def test_a_kv_edit_counts_each_reference_and_names_the_count_that_fits():
     assert one.terms["prefix_cache"] == 2 * GiB
     assert two.terms["prefix_cache"] == 4 * GiB and two.fits
     for latents in (False, True):
-        with pytest.raises(memfit.ImageMemoryError) as e:
-            plan(4, latents)
-        assert "the largest that fit are 2 of the 4 reference images" in str(
-            e.value), latents
+        # Known DiT weights (10 GiB) fit in 20 GiB budget; estimated prefix
+        # cache over budget warns and returns the plan with fits=False.
+        p = plan(4, latents)
+        assert not p.fits, latents
+        # Known weights exceeding budget still refuse.
+        with pytest.raises(memfit.ImageMemoryError):
+            api.plan_request(pipe, height=1024, width=1024, budget=5 * GiB,
+                             overcommit=False)
 
 
 def test_the_flux2_9b_encode_term_covers_every_measured_encode():
@@ -1921,14 +1925,10 @@ def test_vae_tiling_picks_whole_then_tiles_then_refuses(monkeypatch):
                              **kw) is True
     assert memfit.vae_tiling("decode", 2048, 2048, tiled=True, free=tiles,
                              **kw) is True
-    with pytest.raises(ImageMemoryError, match="try a smaller image") as e:
-        memfit.vae_tiling("decode", 2048, 2048, free=tiles - 1, **kw)
-    msg = str(e.value)
-    assert f"needs {tiles / GiB:.2f} GiB" in msg and "in tiles" in msg
-    with pytest.raises(ImageMemoryError,
-                       match=f"a tiled pass needs {tiles / GiB:.2f} GiB"):
-        memfit.vae_tiling("decode", 2048, 2048, tiled=False,
-                          free=whole - 1, **kw)
+    # Estimated VAE peak over free warns and returns choice rather than refusing.
+    assert memfit.vae_tiling("decode", 2048, 2048, free=tiles - 1, **kw) is True
+    assert memfit.vae_tiling("decode", 2048, 2048, tiled=False,
+                             free=whole - 1, **kw) is False
     assert memfit.vae_tiling("decode", 2048, 2048, tiled=False, free=0,
                              family="z_image", itemsize=2,
                              overcommit=True) is False
@@ -1940,9 +1940,8 @@ def test_vae_tiling_runs_a_small_image_whole(monkeypatch):
     kw = dict(family="z_image", itemsize=4)
     assert memfit.vae_tiling("encode", 512, 512, tiled=True, free=one,
                              overcommit=False, **kw) is False
-    with pytest.raises(ImageMemoryError, match="whole needs"):
-        memfit.vae_tiling("encode", 512, 512, free=one - 1, overcommit=False,
-                          **kw)
+    assert memfit.vae_tiling("encode", 512, 512, free=one - 1, overcommit=False,
+                             **kw) is False
     assert memfit.vae_peak("encode", 512, 512, batch=3, **kw) == 3 * one
 
 

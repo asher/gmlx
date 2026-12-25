@@ -34,7 +34,7 @@ from gmlx.cluster.placement import (
 )
 from gmlx.cluster.segment import Segment
 from gmlx.config import ModelClusterCfg
-from gmlx.serve.capacity import DrainDeferred
+from gmlx.memory.policy import DrainDeferred
 from split_macs import Mac, Spec, drive, pair_both, whole_logits, wont_fit
 from test_loader_api import _mint_tiny_llama
 from test_residency import make_pool

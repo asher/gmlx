@@ -64,8 +64,7 @@ def test_a_short_follower_moves_the_prefill_and_admission_reads_and_not_the_gove
     import mlx.core as mx
 
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.governor as gov
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
     from gmlx.stream import budget
     from test_admit_gate import FakeGen, _pending
 
@@ -80,7 +79,7 @@ def test_a_short_follower_moves_the_prefill_and_admission_reads_and_not_the_gove
         verdict = sm.project_admission(g, [_pending(2, 300, 200)])
         return {"split": pd.split_headroom_bytes(), "seed cap": pd._seed_cap_bytes(),
                 "admission": verdict[1:], "follower": verdict.peer,
-                "governor": gov._headroom_and_ws(0.05),
+                "governor": mem_ceiling.macos_headroom_bytes(),
                 "governor tick": budget.governor_headroom_bytes(),
                 "local": pd.headroom_bytes()}
     alone = reads()
@@ -124,7 +123,7 @@ def test_the_gate_projects_a_split_models_join_here_and_on_its_tightest_follower
     priced at its share of the new KV and the transient, with no reserve
     of this Mac's, named in its parts."""
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
     from test_admit_gate import FakeGen, _pending
 
     monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 10e9)
@@ -241,7 +240,7 @@ def test_split_admission_prices_state_only_coordinator_and_deep_window_skew(
     import mlx.core as mx
 
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
     from gmlx.cache.kv_cache import ArraysCache, BatchRotatingKVCache
     from gmlx.serve.mem_preflight import FixedRows
     from test_admit_gate import FakeBatch, FakeGen, _pending
@@ -367,7 +366,7 @@ def test_fused_attention_profile_skips_remote_and_fit_cut_and_prefill_plan_bind_
 def test_split_admission_uses_live_bytes_not_snapshots_and_tracks_remote_live_depth(
         monkeypatch):
     import mlx.core as mx
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
     from gmlx.cache.kv_cache import ArraysCache
     from gmlx.cluster.coordinator import Split
     from gmlx.cluster.hop import Hop
@@ -421,8 +420,7 @@ def test_fixed_rows_boot_rates_and_state_only_slack_and_governor_demand(monkeypa
     import gmlx.gen.prefill_decay as prefill_decay
     import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as cap
-    import gmlx.serve.governor as gov
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
     from gmlx.serve.mem_preflight import FixedRows
     from test_admit_gate import FakeGen, _pending
 
@@ -457,22 +455,14 @@ def test_fixed_rows_boot_rates_and_state_only_slack_and_governor_demand(monkeypa
     assert verdict2[0] == pytest.approx(
         2 * (50_000_000.0 + 1024.0 * 1024) - (50_000_000.0 + 1024.0 * 500)
     )
-    assert sm.admission_slack_bytes(g_cold, 1) == pytest.approx(1024.0 * 2 * sm._STEP_BLOCK)
-    st_cold = gov._state(g_cold)
-    st_cold.tok_ema = 10.0
-    rate_cold, _ = gov._demand_bytes(g_cold, st_cold)
-    assert rate_cold == pytest.approx(1024.0 * 1 * 10.0)
+    assert sm.admission_slack_bytes(g_cold, 1) == pytest.approx(1024.0 * 2 * _mem_policy._STEP_BLOCK)
 
     # State-only coordinator (_kq_admit_state_only=True, _kq_admit_kv_rates={}):
-    # neither admission_slack_bytes nor _demand_bytes falls back to boot_kv_rates.
+    # admission_slack_bytes does not fall back to boot_kv_rates.
     g_state = FakeGen(rows=2)
     g_state._kq_admit_kv_rates = {}
     g_state._kq_admit_state_only = True
     assert sm.admission_slack_bytes(g_state, 1) == 0.0
-    st_state = gov._state(g_state)
-    st_state.tok_ema = 10.0
-    rate_state, _ = gov._demand_bytes(g_state, st_state)
-    assert rate_state == 0.0
 
 
 def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_held(
@@ -480,7 +470,7 @@ def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_
     import mlx.core as mx
 
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.mem_preflight as mp
+    import gmlx.memory.policy as mp
     from gmlx.cache.kv_cache import KVCache
     from gmlx.serve.residency_types import SEGMENT_KIND
     from test_residency import GB, make_pool
@@ -567,7 +557,7 @@ def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_
 
 def test_project_admission_binds_cluster_split_for_score_transient_only(monkeypatch):
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
     from test_admit_gate import FakeGen, _pending
 
     local_head = 40e9
@@ -595,7 +585,7 @@ def test_project_admission_binds_cluster_split_for_score_transient_only(monkeypa
 
     # A5: mem_preflight._need_bytes checks KV bytes alone up front and does not
     # invoke score_transient_bytes.
-    import gmlx.serve.mem_preflight as mp
+    import gmlx.memory.policy as mp
 
     seen_bound.clear()
     monkeypatch.setattr(pd, "drafter_held_bytes", lambda model, n_toks: 0.0)

@@ -41,14 +41,11 @@ def enabled() -> bool:
 
 
 def clear_now() -> None:
-    """Book what the process holds, clear the cache, and settle a deferred
-    clear."""
+    """Clear the cache and settle a deferred clear."""
     global _pending, _clears
-    from gmlx.memory.ceiling import note_own_before_clear
     from gmlx.memory.reclaim import note_cache_cleared
 
     _pending = False
-    note_own_before_clear()
     mx.clear_cache()
     note_cache_cleared()
     _clears += 1
@@ -64,7 +61,7 @@ def can_defer() -> bool:
     ``gmlx.memory.ceiling.own_wired_bytes``) below
     ``gmlx.memory.ceiling.working_budget_bytes()`` (or ``ceiling_bytes(ws)``).
     On hosts without Metal counters (e.g. CPU-only Linux CI), returns True."""
-    gov = sys.modules.get("gmlx.memory.policy") or sys.modules.get("gmlx.serve.governor")
+    gov = sys.modules.get("gmlx.memory.policy")
     if gov is not None:
         stats = getattr(gov, "_STATS", None)
         if isinstance(stats, dict) and stats.get("band", "green") != "green":

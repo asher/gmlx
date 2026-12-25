@@ -41,7 +41,7 @@ from gmlx.load.cvec import load_control_vector, save_control_vector  # noqa: E40
 from gmlx.load.cvec_runtime import install_control_vectors  # noqa: E402
 import gmlx.serve.bridge_vlm as serving  # noqa: E402
 from gmlx.serve import residency  # noqa: E402
-from gmlx.serve.capacity import DrainDeferred  # noqa: E402
+from gmlx.memory.policy import DrainDeferred  # noqa: E402
 from gmlx.serve.patches import request_flow, routes  # noqa: E402
 from gmlx.serve.residency_types import (  # noqa: E402
     ClusterSplitReloadError,

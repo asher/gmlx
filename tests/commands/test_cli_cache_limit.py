@@ -14,7 +14,7 @@ import pytest
 
 import gmlx.commands.cli as cli
 import gmlx.memory.ceiling as mem_ceiling
-import gmlx.serve.memory as memory
+import gmlx.memory.ceiling as memory
 
 GIB = memory.GIB
 WS = 100 * GIB

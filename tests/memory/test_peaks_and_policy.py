@@ -446,17 +446,18 @@ def test_decode_feeder_evict_bytes_takes_fewest_steps():
     assert shrunk == [1]
 
 
-def test_macos_headroom_honors_margin(monkeypatch):
-    """macos_headroom_bytes respects margin() (tight raised limit / GMLX_GOV_MARGIN)."""
+def test_macos_headroom_has_no_margin_and_honors_reserve_gb(monkeypatch):
+    """macos_headroom_bytes has no 5% margin and honors optional server.reserve_gb."""
     monkeypatch.setattr(ceiling, "cap_applies", lambda: False)
     monkeypatch.setattr(ceiling, "macos_gpu_limit_bytes", lambda: 100.0 * GB)
     monkeypatch.setattr(ceiling._kernel, "ram_bytes", lambda: 128.0 * GB)
-    monkeypatch.setattr(ceiling, "margin", lambda *a, **k: 0.05)
     monkeypatch.setattr(ceiling, "untracked_weight_bytes", lambda: 0.0)
     monkeypatch.setattr(ceiling, "streamed_tracked_bytes", lambda: 0.0)
-    monkeypatch.setattr(ceiling, "reserve_bytes", lambda ws: 0.0)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 10 * GB)
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    ceiling.set_server_reserve_gb(0.0)
+    assert ceiling.macos_headroom_bytes() == pytest.approx(90.0 * GB)
+    ceiling.set_server_reserve_gb(33.0)
     assert ceiling.macos_headroom_bytes() == pytest.approx(85.0 * GB)
 
 
@@ -729,19 +730,18 @@ def test_unhashable_nn_module_releases_memory_after_unload():
     assert peaks.stats()["buckets_count"] == 0
 
 
-def test_chunk_guard_shrinks_at_governed_stops_at_macos_limit(monkeypatch):
-    """On a raised GPU limit with 5% margin, chunk guard shrinks chunks under
-    the governed ceiling but stops prompts only at margin 0 (real macOS limit)."""
+def test_chunk_guard_shrinks_under_tight_room_and_stops_past_macos_limit(monkeypatch):
+    """Chunk guard shrinks to fit tight room under the macOS limit and fails
+    solo prompts only when measured room drops to <= 0."""
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
-    state = {"active": int(116 * GB), "cache": 0}
+    state = {"active": int(119.26 * GB), "cache": 0}
     monkeypatch.setattr(mx, "get_active_memory", lambda: state["active"])
     monkeypatch.setattr(mx, "get_cache_memory", lambda: state["cache"])
     monkeypatch.setattr(mx, "clear_cache", lambda: state.__setitem__("cache", 0))
     monkeypatch.setattr(ceiling, "cap_applies", lambda: False)
     monkeypatch.setattr(ceiling, "macos_gpu_limit_bytes", lambda: 120.26 * GB)
     monkeypatch.setattr(ceiling._kernel, "ram_bytes", lambda: 128.0 * GB)
-    monkeypatch.setattr(ceiling, "margin", lambda *a, **k: 0.05)
     monkeypatch.setattr(ceiling, "untracked_weight_bytes", lambda: 0.0)
     monkeypatch.setattr(ceiling, "streamed_tracked_bytes", lambda: 0.0)
     monkeypatch.setattr(policy, "_chunk_est_bytes", lambda b, s: 6 * GB * s / 2048.0)
@@ -749,8 +749,7 @@ def test_chunk_guard_shrinks_at_governed_stops_at_macos_limit(monkeypatch):
     batch = SimpleNamespace(
         model=None, prompt_cache=[], uids=[1], prefill_step_size=2048, _inputs_embeds=None
     )
-    # 116 GB active on 120.26 GB limit -> governed room is -1.75 GB, real room is +4.26 GB:
-    # shrinks to 256 and runs cleanly instead of failing.
+    # 1.0 GB free on 120.26 GB limit -> shrinks to 256 (0.75 GB est) and runs cleanly.
     assert policy._prefill_chunk_guard(batch, 2048) == 256
 
     # Past real 120.26 GB limit -> real room <= 0 -> fails solo prompt.
@@ -775,7 +774,6 @@ def test_chunk_guard_clears_mlx_cache_before_shrinking(monkeypatch):
     monkeypatch.setattr(ceiling, "cap_applies", lambda: False)
     monkeypatch.setattr(ceiling, "macos_gpu_limit_bytes", lambda: 100.0 * GB)
     monkeypatch.setattr(ceiling._kernel, "ram_bytes", lambda: 128.0 * GB)
-    monkeypatch.setattr(ceiling, "margin", lambda *a, **k: 0.0)
     monkeypatch.setattr(ceiling, "untracked_weight_bytes", lambda: 0.0)
     monkeypatch.setattr(ceiling, "streamed_tracked_bytes", lambda: 0.0)
     monkeypatch.setattr(policy, "_chunk_est_bytes", lambda b, s: 6 * GB * s / 2048.0)
@@ -794,11 +792,10 @@ def test_other_job_allocation_does_not_pause_idle_growth_replies(monkeypatch):
     monkeypatch.setattr(mx, "get_active_memory", lambda: int(active[0]))
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
     monkeypatch.setattr(mx, "clear_cache", lambda: None)
-    monkeypatch.setattr(ceiling, "macos_headroom_bytes", lambda m=None: 109 * GB - active[0])
+    monkeypatch.setattr(ceiling, "macos_headroom_bytes", lambda: 109 * GB - active[0])
     monkeypatch.setattr(policy, "_kernel_floor_bytes", lambda: 0.0)
     monkeypatch.setattr(policy, "live_cache_bytes", lambda g: 1 * GB)
     monkeypatch.setattr(policy, "walk_changed_batch", lambda g: None)
-    monkeypatch.setattr(policy, "_sample_registered", lambda s: 0.0)
     ran: list[str] = []
     monkeypatch.setattr(reclaim, "run_step_a", lambda *a, **k: ran.append("a") or (0, 0))
     monkeypatch.setattr(reclaim, "run_step_c", lambda *a, **k: ran.append("c") or (0, 0))
@@ -919,7 +916,7 @@ def test_chunk_guard_does_not_clear_mlx_cache_when_full_chunk_already_fits(monke
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     lim = 120.26 * GB
     # 12 GB free above active, 3 GB in MLX cache -> 9 GB room >= 6 GB chunk (< 12 GB fast path).
-    state = {"active": int(lim * 0.95 - 12 * GB), "cache": 0, "clears": 0}
+    state = {"active": int(lim - 12 * GB), "cache": 0, "clears": 0}
 
     def fake_clear():
         state["cache"] = 0
@@ -931,7 +928,6 @@ def test_chunk_guard_does_not_clear_mlx_cache_when_full_chunk_already_fits(monke
     monkeypatch.setattr(ceiling, "cap_applies", lambda: False)
     monkeypatch.setattr(ceiling, "macos_gpu_limit_bytes", lambda: lim)
     monkeypatch.setattr(ceiling._kernel, "ram_bytes", lambda: 128.0 * GB)
-    monkeypatch.setattr(ceiling, "margin", lambda *a, **k: 0.05)
     monkeypatch.setattr(ceiling, "untracked_weight_bytes", lambda: 0.0)
     monkeypatch.setattr(ceiling, "streamed_tracked_bytes", lambda: 0.0)
     monkeypatch.setattr(policy, "_chunk_est_bytes", lambda b, t: 6 * GB * t / 2048.0)

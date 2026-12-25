@@ -112,7 +112,7 @@ class _LoraTurn:
         sheds no model or LoRA memory; landed peer snapshots that cover
         what the budget is short of go first, taken only when the measured
         room, with their bytes read as coming free, admits ``n`` too."""
-        from .capacity import overcommit
+        from gmlx.memory.ceiling import overcommit
 
         over = overcommit()
         with self._lock:
@@ -168,7 +168,7 @@ class _LoraTurn:
         more than once; the rest keeps the wait for the build lock.
         Raises LoraRefused: 413 when no unload makes room, else 503 with
         Retry-After."""
-        from .capacity import overcommit
+        from gmlx.memory.ceiling import overcommit
 
         self._worker_guard(owner)
         need = max(0, int(need))
@@ -628,7 +628,7 @@ class _LoraTurn:
         its deadline. The measure and the deadline are read before the
         pool's lock; the measure waits for nothing, as the deadline has
         passed."""
-        from .capacity import overcommit
+        from gmlx.memory.ceiling import overcommit
 
         retry = self._retry()
         with self._deadline_scope(time.monotonic()):
@@ -660,7 +660,7 @@ class _LoraTurn:
         """A route's check of ``n`` bytes its job's turn would book, from
         ``figures`` with no lock: the 413 when no unload makes room beside
         the job's own entries, ``owner`` and ``beside``."""
-        from .capacity import overcommit
+        from gmlx.memory.ceiling import overcommit
 
         f = self.figures
         if overcommit():
@@ -685,7 +685,7 @@ class _LoraTurn:
         """``_measured_lora_room`` with ``coming`` bytes read as free, a
         number or a callable read after the headroom
         (``capacity.freeing_now``)."""
-        from .capacity import freeing_now
+        from gmlx.memory.policy import freeing_now
 
         def plus(head):
             # With nothing coming the figure is the measure's own, its type
@@ -694,10 +694,9 @@ class _LoraTurn:
             return head + n if n else head
         if self._headroom_fn is not None:
             return plus(self._headroom_fn())
-        from gmlx.gen.prefill_decay import headroom_bytes
-
-        from .capacity import (cap_applies, working_budget_bytes,
-                               working_set_bytes)
+        from gmlx.memory.ceiling import (cap_applies, headroom_bytes,
+                                         working_budget_bytes,
+                                         working_set_bytes)
 
         head = plus(headroom_bytes())
         if head is None:

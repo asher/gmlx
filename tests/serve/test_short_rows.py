@@ -18,7 +18,7 @@ import pytest
 import gmlx.cache.fresh_gate as fg
 import gmlx.serve.admit_gate as ag
 import gmlx.serve.bridge_vlm as serving
-import gmlx.serve.governor as gov
+import gmlx.memory.policy as gov
 import gmlx.serve.short_rows as sr
 import gmlx.spec.engine as engine
 import gmlx.spec.mtp_prefill as mtp_prefill
@@ -567,6 +567,9 @@ def test_the_stock_body_takes_the_group(monkeypatch):
 
 def test_the_admit_gate_prices_the_group(monkeypatch):
     gen = _site_gen(monkeypatch, _SEVEN)
+    # Give the engine one active decoding row so admit_gate evaluates joining candidates.
+    gen._generation_batch = types.SimpleNamespace(uids=[99], _finished=[False])
+    gen.completion_batch_size = 4
     priced = []
     monkeypatch.setattr(_mem_policy, "project_admission",
                         lambda g, cands: priced.append(
@@ -597,7 +600,6 @@ def test_the_fresh_gate_walks_the_group(monkeypatch):
 
 def test_the_governor_sees_the_group(monkeypatch):
     gen = _site_gen(monkeypatch, _SEVEN)
-    monkeypatch.setattr(_mem_policy, "admission_hold_reason", lambda g: None)
     assert gov._prompt_may_step(gen) is True
     assert sr.admit_width(gen) == 3
     assert _pending(gen) == _AFTER

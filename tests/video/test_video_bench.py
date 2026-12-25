@@ -55,7 +55,7 @@ def _room(monkeypatch):
     stub tokenizer in place of the encoder file's. Returns the family and
     path each tokenizer was built for."""
     from gmlx.load import dtypes
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
     from gmlx.video import encoder
 
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 100 << 30)
@@ -300,7 +300,7 @@ def test_a_step_peak_holds_the_dit_not_the_encoder(bench, capsys):
 
 
 def test_no_decode_reads_no_vae(bench, monkeypatch, tmp_path, capsys):
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
     from gmlx.video import io
 
     def never(*a):
@@ -540,10 +540,10 @@ def test_fasth3_without_nax_is_refused_before_any_load(bench, monkeypatch,
                                     "64x64x5,1344x768x124",
                                     "64x64x5,1344x768x124,96x64x22"])
 def test_a_shape_over_the_budget_is_refused_before_any_load(
-        bench, monkeypatch, capsys, shapes):
-    """A budget the small shapes fit and 1344x768x124 does not, wherever
-    it is in the list."""
-    from gmlx.serve import capacity
+        bench, monkeypatch, caplog, shapes):
+    """A budget the small shapes fit and 1344x768x124 does not: with tiny
+    known weights, bench warns with the shape name and proceeds."""
+    from gmlx.memory import ceiling as capacity
 
     files = {k: {"bytes": 1} for k in ("dit", "encoder", "vae",
                                        "audio_vae")}
@@ -557,12 +557,10 @@ def test_a_shape_over_the_budget_is_refused_before_any_load(
                         lambda: (small + big) / 2)
     monkeypatch.setenv("GMLX_OVERCOMMIT", "0")
     argv = ["--shapes", shapes, "--steps", "1", "--no-decode"]
-    assert bench(*argv) == 1
-    assert ("error: the 1344x768x124 shape does not fit in memory: encode "
-            in capsys.readouterr().err)
-    assert [e[0] for e in bench.ev] == ["identify"]
-    monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
-    assert bench(*argv) == 0
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+        assert bench(*argv) == 0
+    assert "the 1344x768x124 shape does not fit in memory: encode " in caplog.text
     assert len(_kinds(bench.ev, "generate")) == len(shapes.split(","))
 
 
@@ -589,10 +587,11 @@ SIZE_HINT = "Try a smaller size or a shorter clip"
      "the denoise", SIZE_HINT),
 ])
 def test_the_largest_phases_name_the_refused_shape(
-        bench, monkeypatch, tmp_path, capsys, ram, lora, shapes, named,
+        bench, monkeypatch, tmp_path, capsys, caplog, ram, lora, shapes, named,
         over, hint):
-    """The measured file sizes, as sparse files."""
-    from gmlx.serve import capacity
+    """The measured file sizes, as sparse files: 24 GB refuses on known
+    encoder weights (Rule 2); 30 GB warns on estimated denoise peak (Rule 1)."""
+    from gmlx.memory import ceiling as capacity
 
     for k, n in SIZES.items():
         os.truncate(bench.files[k], n)
@@ -610,16 +609,21 @@ def test_the_largest_phases_name_the_refused_shape(
             f.write(struct.pack("<Q", len(head)) + head)
             f.truncate(LORA)
         argv += ["--adapter", str(path)]
-    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
-    monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     budget = capacity.ram_budget_bytes(ram * GiB)
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: budget)
     monkeypatch.setenv("GMLX_OVERCOMMIT", "0")
-    assert bench(*argv) == 1
-    err = capsys.readouterr().err
-    assert f"error: {named} does not fit in memory: encode " in err
-    assert f", with {over} over it. {hint}" in err
-    assert _kinds(bench.ev, "load_encoder") == []
+    if ram == 24:
+        assert bench(*argv) == 1
+        err = capsys.readouterr().err
+        assert f"error: {named} does not fit in memory: encode " in err
+        assert f", with {over} over it. {hint}" in err
+        assert _kinds(bench.ev, "load_encoder") == []
+    else:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+            assert bench(*argv) == 0
+        assert f"{named} does not fit in memory: encode " in caplog.text
+        assert f", with {over} over it. {hint}" in caplog.text
 
 
 def test_the_bench_prices_a_lone_bf16_lora_at_its_file(tmp_path):
@@ -642,11 +646,10 @@ def test_the_bench_prices_a_lone_bf16_lora_at_its_file(tmp_path):
 
 
 def test_a_long_prompt_can_stop_the_bench_alone(bench, monkeypatch,
-                                                capsys):
-    """The check prices the prompt's rows: a budget between this
-    prompt's denoise and its encode refuses on the encode, which is the
-    same at every shape."""
-    from gmlx.serve import capacity
+                                                caplog):
+    """With tiny known weights, a long prompt warns on estimated encode
+    peak with the prompt hint and proceeds."""
+    from gmlx.memory import ceiling as capacity
 
     prompt = "x" * 30_000
     files = {k: {"bytes": 1} for k in ("dit", "encoder", "vae",
@@ -658,12 +661,12 @@ def test_a_long_prompt_can_stop_the_bench_alone(bench, monkeypatch,
     budget = (plan.phases["denoise"] + plan.phases["encode"]) / 2
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: budget)
     monkeypatch.setenv("GMLX_OVERCOMMIT", "0")
-    assert bench("--shapes", "64x64x5", "--no-decode", "--prompt",
-                 prompt) == 1
-    err = capsys.readouterr().err
-    assert "error: this bench does not fit in memory: encode " in err
-    assert "with the encode over it. Try a shorter prompt." in err
-    assert _kinds(bench.ev, "load_encoder") == []
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+        assert bench("--shapes", "64x64x5", "--no-decode", "--prompt",
+                     prompt) == 0
+    assert "this bench does not fit in memory: encode " in caplog.text
+    assert "with the encode over it. Try a shorter prompt." in caplog.text
 
 
 def test_the_shapes_that_ran_keep_their_records(bench, tmp_path, capsys):

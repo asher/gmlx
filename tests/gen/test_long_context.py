@@ -155,7 +155,7 @@ def _load(path):
     arches that fit keep the sweep's existing behaviour untouched.
     """
     from gmlx import load_model
-    from gmlx.serve.memory import apply_local_cache_limit
+    from gmlx.memory.ceiling import apply_local_cache_limit
 
     # The cache bound run and chat set before a load: without it a deep
     # prefill of a model near the working set keeps gigabytes of freed

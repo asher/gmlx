@@ -1,30 +1,8 @@
-"""Prompt-side memory preflight (GMLX_PREFLIGHT_MEM).
+"""KV cache geometry and per-token byte calculators.
 
-A request whose KV cannot fit dies mid-stream today, or trips the
-pressure machinery late. An error before the SSE stream opens is
-retryable and reportable by every client; a mid-stream abort is a
-half-answer. This preflight estimates the prompt-side peak (prompt KV
-at the model's per-token cost plus the prefill score transient) and
-rejects with HTTP 400 and the numbers in the body only on prompt-side
-impossibility: the prompt alone cannot fit even with the batch drained.
-
-Generation-side risk is deliberately not rejected. ``max_tokens`` is
-counted only when the client pinned it explicitly, and even then only
-prompt plus pinned-max against the drained budget. Default-max requests
-are never rejected on generation length; the pressure machinery owns
-the tail. Preflight declines the impossible, not the unlikely.
-
-Every estimate errs on the admit side: quantized KV prices at its bits
-without scale overhead, sliding windows cap the token count, MLA prices
-the compressed latent, and unprobeable geometry skips the check. Media
-requests skip too (image KV and encoder transients are not estimated
-in v1). The media limits of :mod:`gmlx.serve.media_decode` bound the
-memory that decoding a request's media takes. Errors raise a
-PromptTooLongError subclass, so every existing handler mapping to 400
-applies unchanged.
-
-Knobs:
-    GMLX_PREFLIGHT_MEM=0   kill switch, checked per request
+Estimates per-layer KV costs, recurrent state sizes, and prompt KV bytes for
+capacity planning and admission projections. Request admission and runtime
+memory enforcement live in ``gmlx.memory.policy``.
 """
 
 from __future__ import annotations
@@ -34,8 +12,6 @@ from dataclasses import dataclass, replace
 
 
 _log = logging.getLogger(__name__)
-
-_INSTALLED_FLAG = "_kq_gguf_mem_preflight"
 GB = 1e9
 
 
@@ -639,59 +615,3 @@ def _policy_costs(rg, model):
 
 def prompt_kv_bytes(costs, tokens: int) -> float:
     return sum(bpt * span_tokens(w, tokens) for w, bpt in costs)
-
-
-
-from gmlx.memory import policy as _mem_policy  # noqa: E402
-
-
-def available_drained_bytes():
-    return _mem_policy.available_drained_bytes()
-
-
-def _measured_kv_bytes(*a, **k):
-    return _mem_policy._measured_kv_bytes(*a, **k)
-
-
-def _need_bytes(*a, **k):
-    return _mem_policy._need_bytes(*a, **k)
-
-
-def _audio_cost(*a, **k):
-    return _mem_policy._audio_cost(*a, **k)
-
-
-def _token_ids(*a, **k):
-    return _mem_policy._token_ids(*a, **k)
-
-
-def preflight_prompt_memory(*a, **k) -> None:
-    return _mem_policy.preflight_prompt_memory(*a, **k)
-
-
-def scoring_kv_costs(*a, **k):
-    return _mem_policy.scoring_kv_costs(*a, **k)
-
-
-def preflight_scoring(*a, **k) -> None:
-    return _mem_policy.preflight_scoring(*a, **k)
-
-
-def preflight_decision(*a, **k):
-    return _mem_policy.preflight_decision(*a, **k)
-
-
-def _check_request_fit(*a, **k) -> bool:
-    return _mem_policy._check_request_fit(*a, **k)
-
-
-def _pinned_max_tokens(*a, **k):
-    return _mem_policy._pinned_max_tokens(*a, **k)
-
-
-def _check_media(*a, **k) -> None:
-    return _mem_policy._check_media(*a, **k)
-
-
-def install_memory_preflight() -> None:
-    return _mem_policy.install_memory_preflight()

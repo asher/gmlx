@@ -42,8 +42,7 @@ is already running does not see a variable you export later.
 | `GMLX_SSE_KEEPALIVE_S` | Interval in seconds of the SSE keepalive comment while a stream is silent. The default is `15`, and `0` disables it. |
 | `GMLX_FAITHFUL_HISTORY=0` | Restore mlx-vlm's stock chat-history rebuild, which drops `reasoning_content` from plain assistant turns, and its stock `/v1/messages` conversion. |
 | `GMLX_IGNORE_EOS=1` | Never stop on end-of-sequence in `serve`, as `--ignore-eos` does. |
-| `GMLX_GOV_KERNEL_FLOOR_GB` | GB of memory not wired under which the governor goes red and reclaims caches. The default is the lower of `4` and 10% of RAM, and `0` disables it. |
-| `GMLX_GOV_RESERVE_GB` | RAM the server leaves to the kernel and other processes, in its memory limit and in its wired cap when it has one. Default: the larger of `2` and 10% of RAM. |
+| `GMLX_GOV_KERNEL_FLOOR_GB` | GB of memory not wired under which memory reclaim runs to protect the kernel. The default is the lower of `4` and 10% of RAM, and `0` disables it. |
 | `MLX_VLM_RESIDENT_TTL_DISABLE` | `1`, `true`, `yes` or `on` disables the idle-TTL reaper, and the re-home of a split model with it. LRU eviction still applies. |
 | `MLX_VLM_RESIDENT_TTL_TICK` | Interval in seconds at which the idle reaper wakes. The default is `30`. |
 
@@ -505,7 +504,6 @@ other layer adds its delta on stock ops.
 | `GMLX_DECODE_PAGECACHE_GB` | Page-cache reserve in GiB that arena sizing adds to the host floor. The default is `2.5`. |
 | `GMLX_DECODE_PROCESS_GB` | GiB of the process's own memory outside MLX that arena sizing leaves free. The default is `2`. |
 | `GMLX_DECODE_RESIDENT_CACHE_GB` | GiB of file pages that stay resident under load, which arena sizing leaves free. The default is 1/16 of RAM, at most `8`. |
-| `GMLX_DECODE_PRESSURE=0` | Keep the arena at its sized capacity under memory pressure, instead of shrinking it and regrowing it when pressure clears. |
 | `GMLX_PREFILL_NOCACHE=0` | Route prefill ring reads through the page cache, as [The lossless settings](../streaming.md#the-lossless-settings) explains. |
 | `GMLX_RING_TIMESHARE=0` | Keep the prefill ring's room apart from the decode arena for the life of the process, instead of lending it between prefill and decode. |
 | `GMLX_RING_FROM_ARENA=0` | Read every expert of a prefill pass from the disk, instead of copying the ones the decode arena holds. |

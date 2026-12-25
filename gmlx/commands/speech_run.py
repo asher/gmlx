@@ -160,8 +160,7 @@ def run(args) -> int:
     why = cli.unfit_request(model, tokenizer, prompt, 0, args.max_tokens,
                             step)
     if why:
-        print(f"error: {why}.", file=sys.stderr)
-        return 1
+        print(f"warning: {why}.", file=sys.stderr)
     rep = args.repetition_penalty
     sampler = make_sampler(temp=args.temp, top_p=args.top_p,
                            top_k=args.top_k, min_p=args.min_p)

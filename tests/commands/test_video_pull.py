@@ -42,7 +42,7 @@ def _mac(monkeypatch):
     from video_fixtures import vsa_kernel
 
     from gmlx.load import dtypes
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     monkeypatch.setattr(dtypes, "_arch_gen", 15)
     vsa_kernel(monkeypatch, nax=False)
@@ -385,7 +385,7 @@ def test_an_m2_is_refused_unless_forced(lib, monkeypatch, capsys):
 
 def test_a_mac_too_small_for_any_clip_is_refused_unless_forced(
         lib, monkeypatch, capsys):
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     _, cfg, got = lib
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 1 << 20)
@@ -409,7 +409,7 @@ def test_the_checks_run_chip_then_memory_then_files(lib, monkeypatch,
     """On a small M2 the chip refusal shows. On a small M3 the memory
     refusal shows before a file in the way, under --dry-run too."""
     from gmlx.load import dtypes
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     root, cfg, got = lib
     dest = root / "lightx2v__Minimax-h3-Turbo" / REAL.lora.file
@@ -464,7 +464,7 @@ def test_found_files_too_large_for_this_mac_give_way(
     takes stays, the recipe's own before a larger one, and so does a large
     vision tower, which the check does not price."""
     from gmlx.config import load_config, resolve_video_model
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     root, cfg, got = lib
     mine = root / "mine"
@@ -508,7 +508,7 @@ def test_a_pull_that_adds_no_entry_keeps_the_files_it_finds(
     already, the pull registers nothing, so it downloads nothing in place
     of a found file too large for this Mac."""
     from gmlx.load import dtypes
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     root, cfg, got = lib
     _sparse(root / "mine" / "Qwen3-VL-32B-Instruct-Q8_0.gguf", 3 << 30)
@@ -534,7 +534,7 @@ def test_every_recipe_needs_more_than_24_gb(name, monkeypatch):
     """Priced from the real pins: on a 24 GB Mac the text encoder alone
     is over the budget, and a 32 GB Mac runs the smallest clip. The
     refusal prices fasth3's denoise on its own step line."""
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     r = catalog.RECIPES[name]
     plan = video_pull.Plan(r, [video_pull.Part(role, pin, "", False)

@@ -207,6 +207,7 @@ class VideoPlan:
     budget: float | None
     rows: int
     encoder_load: int = 0           # the encode's part no prompt changes
+    encoder_bytes: int = 0          # full encoder weight bytes before trimming
     keyframes: bool = False         # the encode runs the vision tower
     linears: str = "file"           # the DiT's block linears
     fallback: str = "off or attention"  # int8 settings that keep them
@@ -214,6 +215,20 @@ class VideoPlan:
     @property
     def peak(self) -> int:
         return max(self.phases.values())
+
+    @property
+    def known_weight_peak(self) -> int:
+        """Largest simultaneous known file weights across phases."""
+        weight_keys = (
+            "encoder", "mmproj", "tower", "dit", "lora", "vae", "audio_vae",
+        )
+        peaks = [
+            sum(int(v) for k, v in phase_terms.items() if k in weight_keys)
+            for phase_terms in self.terms.values()
+        ]
+        if self.encoder_bytes:
+            peaks.append(int(self.encoder_bytes))
+        return max(peaks) if peaks else 0
 
     @property
     def largest(self) -> str:
@@ -336,14 +351,15 @@ def plan_memory(family: str, *, dit: int, encoder: int, vae: int,
         terms["decode"] = {"vae": vae, "chunk": (
             p.tiny_decode if tiny else p.decode).bytes(pixels)}
     if budget is None:
-        from gmlx.serve.capacity import working_budget_bytes
+        from gmlx.memory.ceiling import working_budget_bytes
 
         budget = working_budget_bytes()
     phases = {ph: int(sum(t.values())) for ph, t in terms.items()}
     from .registry import get_family, int8_fallback
 
     return VideoPlan(phases=phases, terms=terms, budget=budget, rows=rows,
-                     encoder_load=int(floor), keyframes=bool(blocks),
+                     encoder_load=int(floor), encoder_bytes=int(encoder),
+                     keyframes=bool(blocks),
                      linears=linears, fallback=int8_fallback(
                          get_family(family), variant or ""))
 
@@ -538,13 +554,13 @@ def plan_run(fam, *, dit: str, encoder: str, vae: str, audio_vae: str,
 
 
 def check(plan: VideoPlan, what: str = "this clip", resize=None) -> None:
-    """Raise ``VideoMemoryError`` when the plan does not fit, unless
-    GMLX_OVERCOMMIT=1. For a plan refused for its denoise, ``resize()``
-    names a size or length that fits in place of the plan's own hint,
-    or returns None to keep it."""
-    from gmlx.serve import capacity
+    """Refuse via ``VideoMemoryError`` only when known phase weights exceed the
+    budget (unless GMLX_OVERCOMMIT=1); warn when only the estimated activation
+    peak exceeds the budget."""
+    from gmlx.memory import ceiling as _mem_ceiling
+    from gmlx.memory.policy import check_video_fit
 
-    if plan.fits or capacity.overcommit():
+    if plan.fits or _mem_ceiling.overcommit():
         return
     hint = plan.hint()
     if resize is not None and plan.cause == "denoise":
@@ -553,6 +569,7 @@ def check(plan: VideoPlan, what: str = "this clip", resize=None) -> None:
             hint = f"run with int8 {plan.fallback}, or {sized}"
         elif sized:
             hint = sized
-    raise VideoMemoryError(
+    err = VideoMemoryError(
         f"{what} does not fit in memory: {plan.describe()}. "
         f"{hint[0].upper()}{hint[1:]}. GMLX_OVERCOMMIT=1 overrides.")
+    check_video_fit(plan, what, err)

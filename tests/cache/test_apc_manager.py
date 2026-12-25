@@ -112,7 +112,7 @@ def test_build_rebinds_the_free_ram_read_in_process(monkeypatch):
     it to the mach counters, and no program runs while they read."""
     import subprocess
 
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     if kernel_vm.snapshot() is None:
         pytest.skip("mach counters unavailable")
@@ -611,7 +611,7 @@ def _weights_held(monkeypatch, held=0):
 
 
 def _autosize_rig(monkeypatch, budget):
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as capacity
 
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: budget)
     _weights_held(monkeypatch)
@@ -814,7 +814,7 @@ def _pick(monkeypatch, tmp_path, costs, room, held=0):
     of the budget once it loads, beside ``held`` bytes of weights already
     loaded, every APC setting at its default. The pick reads neither."""
     import gmlx.cache.apc_manager as am
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as capacity
     import gmlx.commands.tool_preflight as tp
 
     for k in ("APC_BLOCK_SIZE", "APC_NUM_BLOCKS", "APC_MAX_POOL_TENSORS"):
@@ -834,7 +834,7 @@ def _pick(monkeypatch, tmp_path, costs, room, held=0):
 def _block_size_on_a_mac(monkeypatch, tmp_path, costs, weights, gib, held=0):
     """(block size, cache room after the load) for a model of ``weights``
     file bytes on a Mac of ``gib`` GiB, governor settings at default."""
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as capacity
 
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
@@ -980,7 +980,7 @@ def test_exact_tier_byte_budget(monkeypatch):
 
     from gmlx._vendor.mlx_vlm.apc import APCExactCacheEntry
 
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as capacity
     import gmlx.gen.prefill_decay as prefill_decay
 
     monkeypatch.delenv("APC_EXACT_CACHE_ENTRIES", raising=False)

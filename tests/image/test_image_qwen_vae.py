@@ -1729,12 +1729,12 @@ def test_a_pass_is_priced_by_the_family_row_and_the_config_of_the_vae(
 
 
 def test_above_one_tile_the_automatic_choice_is_whole_when_that_fits(
-        vae, monkeypatch):
+        vae, monkeypatch, caplog):
     """The row of this VAE is measured and does not take tiles first. A
     pass above one tile runs whole with room for it and in tiles one byte
-    under that, and a forced whole pass is refused there."""
+    under that, and a forced whole pass warns and runs check_stage there."""
     from gmlx.image import memfit
-    from gmlx.image.memfit import GiB, ImageMemoryError
+    from gmlx.image.memfit import GiB
 
     row = memfit.VAE_ROWS[FAMILY]
     assert row.measured is True and row.tiles_first is False
@@ -1780,14 +1780,16 @@ def test_above_one_tile_the_automatic_choice_is_whole_when_that_fits(
         # An image no larger than one tile runs whole.
         ran(run, x, False, whole, free=1e12)
         ran(run, x, False, whole, tiled=False, free=need_whole, **cut)
-        with pytest.raises(ImageMemoryError) as e:
-            run(vae, x, tiled=False, free=need_whole - 1, **cut)
-        msg = str(e.value)
-        assert (f"VAE {op} of 1 x {high}x{wide} whole needs "
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="gmlx.image.memfit"):
+            ran(run, x, False, whole, tiled=False, free=need_whole - 1, **cut)
+        msg = "\n".join(r.message for r in caplog.records)
+        assert (f"VAE {op} of 1 x {high}x{wide} whole estimate "
                 f"{need_whole / GiB:.2f} GiB") in msg
-        assert msg.endswith("GMLX_OVERCOMMIT=1 overrides.")
-        with pytest.raises(ImageMemoryError, match="in tiles needs"):
-            run(vae, x, free=need_tiles - 1, **cut)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="gmlx.image.memfit"):
+            ran(run, x, True, tiles, free=need_tiles - 1, **cut)
+        assert any("in tiles estimate" in r.message for r in caplog.records)
         with monkeypatch.context() as mp:
             mp.setenv("GMLX_OVERCOMMIT", "1")
             ran(run, x, False, whole, tiled=False, free=0, **cut)

@@ -544,7 +544,7 @@ def _check_memory(rg, model, texts: list[str], waves, digests: list[str],
     """The memory check for the request. The row cache yields to it, least
     recently used entry first, and the request is refused only once no
     other entry is left."""
-    from .. import mem_preflight
+    from gmlx.memory import policy as mem_policy
 
     gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
     own = set(digests)
@@ -552,7 +552,7 @@ def _check_memory(rg, model, texts: list[str], waves, digests: list[str],
     mine = capture_bytes(model, waves) if CAPTURE.get() is not None else 0
     while True:
         try:
-            mem_preflight.preflight_prompt_memory(
+            mem_policy.preflight_prompt_memory(
                 getattr(rg, "_rg", rg), "\n".join(texts),
                 # A capture re-encodes even the clips the cache holds.
                 audio=waves if mine else _priced(model, waves, digests),

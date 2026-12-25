@@ -833,7 +833,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     if ctx < 1:
         raise ValueError(f"ctx must be >= 1, got {ctx}")
     if overcommit is None:
-        from gmlx.serve.capacity import overcommit as _overcommit
+        from gmlx.memory.ceiling import overcommit as _overcommit
 
         overcommit = _overcommit()
     pr = _Pricer(layer_costs, ctx, width, profile, objective, prefill_weight, chunk)
@@ -1365,8 +1365,9 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
                     scale_dense_rows=True, hold_at_cap=hold_at_cap))
             # Unknown chip defaults conservatively to non-NAX.
             nax = bool(_chip_nax(offer.chip))
+            from gmlx.memory import ceiling as mem_ceiling
             if offer.ram_bytes > 0:
-                peer_ws = capacity.working_set_for_ram(float(offer.ram_bytes))
+                peer_ws = mem_ceiling.working_set_for_ram(float(offer.ram_bytes))
                 peer_cap = max(2e9, 0.05 * float(peer_ws))
             else:
                 peer_cap = None
@@ -1407,16 +1408,16 @@ def local_room_bytes(budget_bytes: int | None = None) -> int:
     serve working budget less the admission reserve, capped by
     ``budget_bytes`` (``server.budget_gb``) when set. Without Metal, the
     budget a Mac of this RAM plans under."""
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.memory.policy import admit_reserve_bytes
 
     from .identity import ram_bytes
 
-    ws = capacity.working_set_bytes()
-    budget = capacity.wired_cap_bytes(ws) if ws else None
+    ws = mem_ceiling.working_set_bytes()
+    budget = mem_ceiling.wired_cap_bytes(ws) if ws else None
     if not ws or budget is None:
         ram = float(ram_bytes())
-        ws, budget = capacity.working_set_for_ram(ram), capacity.ram_budget_bytes(ram)
+        ws, budget = mem_ceiling.working_set_for_ram(ram), mem_ceiling.ram_budget_bytes(ram)
     room = max(0, int(budget - admit_reserve_bytes(ws)))
     if budget_bytes:
         room = min(room, max(0, int(budget_bytes)))
@@ -1445,7 +1446,7 @@ def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
     else the budget of a Mac of its RAM, marked estimated, with the chip
     and GPU cores it reports. None when it reports neither room nor
     RAM. Raises ValueError for a room or RAM that is not a byte count."""
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.memory.policy import admit_reserve_bytes
 
     from .identity import clean_cores, peer_text
@@ -1464,8 +1465,8 @@ def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
     if not ram:
         return None
     ram_f = float(ram)
-    ws_peer = capacity.working_set_for_ram(ram_f)
-    room = capacity.ram_budget_bytes(ram_f) - admit_reserve_bytes(ws_peer, tight=False)
+    ws_peer = mem_ceiling.working_set_for_ram(ram_f)
+    room = mem_ceiling.ram_budget_bytes(ram_f) - admit_reserve_bytes(ws_peer, tight=False)
     return Offer(name, max(0, int(room)), estimated=True, node_id=node_id, chip=chip,
                  gpu_cores=cores, ram_bytes=ram)
 

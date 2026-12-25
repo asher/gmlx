@@ -849,20 +849,16 @@ def _tick_step(base: int) -> int | None:
 _HEADROOM_FRACTION = 0.5
 
 
-def headroom_bytes(m: float | None = None) -> float | None:
-    return (
-        _mem_ceiling.headroom_bytes()
-        if m is None
-        else _mem_ceiling.headroom_bytes(m)
-    )
+def headroom_bytes() -> float | None:
+    return _mem_ceiling.headroom_bytes()
 
 
-def _headroom_bytes(m: float | None = None) -> float | None:
-    return headroom_bytes() if m is None else headroom_bytes(m)
+def _headroom_bytes() -> float | None:
+    return headroom_bytes()
 
 
-def split_headroom_bytes(m: float | None = None) -> float | None:
-    return cluster_floor(headroom_bytes() if m is None else headroom_bytes(m))
+def split_headroom_bytes() -> float | None:
+    return cluster_floor(headroom_bytes())
 
 
 def _prefill_room() -> float | None:
@@ -1547,7 +1543,7 @@ def prefill_room_bytes() -> float | None:
             resident = sum(union.values())
             seen = _RESIDENCY[0]
     if not hit:
-        from gmlx.serve.capacity import wired_cap_bytes
+        from gmlx.memory.ceiling import wired_cap_bytes
 
         cap = wired_cap_bytes()
         room = None if cap is None else cap - resident

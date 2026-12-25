@@ -31,7 +31,7 @@ from gmlx.device import metal_value
 from gmlx.envflags import env_bool, env_int
 
 if TYPE_CHECKING:
-    from gmlx.serve.capacity import Freeing
+    from gmlx.memory.policy import Freeing
 
 _DEFAULT_CTX = 32768
 _LEGACY_RESERVE_GB = 8.0
@@ -72,7 +72,7 @@ class KvRoom:
 def ceiling_bytes() -> float | None:
     """The serve governor's ceiling on tracked bytes, or None when the
     device cannot be read."""
-    from gmlx.serve.capacity import ceiling_bytes as _ceiling, working_set_bytes
+    from gmlx.memory.ceiling import ceiling_bytes as _ceiling, working_set_bytes
 
     ws = working_set_bytes()
     return None if ws is None else _ceiling(ws)
@@ -99,10 +99,10 @@ def _unwired_plus(freeing_bytes: Freeing) -> int | None:
     the read (``capacity.freeing_now``): the wire checks' read. MLX's cache
     is cleared first when a take of peer bytes landed since the last
     clear, cap or not, as it reads as wired while a generation holds MLX's
-    wired limit raised (``gmlx.cluster.memory.clear_if_dirty``)."""
+    wired limit raised (``gmlx.memory.reclaim.clear_if_dirty``)."""
     from gmlx.gen import deferred_clear
     from gmlx.memory import reclaim as cluster_memory
-    from gmlx.serve.capacity import freeing_now
+    from gmlx.memory.policy import freeing_now
 
     cluster_memory.clear_if_dirty()
     deferred_clear.run()
@@ -113,13 +113,13 @@ def _unwired_plus(freeing_bytes: Freeing) -> int | None:
 def unwired_cleared() -> int | None:
     """``unwired_ram_bytes`` for a read off the decode path: MLX's cache is
     cleared first when a take of peer bytes landed since the last clear
-    (``gmlx.cluster.memory.clear_if_dirty``)."""
+    (``gmlx.memory.reclaim.clear_if_dirty``)."""
     return _unwired_plus(0)
 
 
 def unwired_ram_bytes() -> int | None:
     """RAM a wire can take: every page that is neither wired nor holding
-    compressed data (``kernel_vm.unwired_bytes``), read at the moment of
+    compressed data (``gmlx.memory.kernel.unwired_bytes``), read at the moment of
     the call, since a wire of tens of GB commits within one refresh of
     the mach counters. Other apps' memory counts: the kernel compresses
     or swaps it. Wired memory, such as another model's weights and KV
@@ -492,7 +492,8 @@ def kv_room_bytes(gguf_path: str | None, env: dict | None = None,
     if os.environ.get("GMLX_DECODE_KV_RESERVE_GB", "") or not gguf_path:
         return price_room(None, None, 0, 0, depth=depth)
     try:
-        from gmlx.serve.capacity import boot_costs, working_set_bytes
+        from gmlx.memory.ceiling import working_set_bytes
+        from gmlx.serve.capacity import boot_costs
 
         priced = boot_costs(gguf_path, env)
         ws = working_set_bytes()
@@ -961,7 +962,7 @@ def check_resident_wire(wire_bytes: int, *, room_bytes: int,
     GMLX_OVERCOMMIT=1 or an unreadable box admits, except a set larger
     than RAM, which fails on the budget leg. ``freeing_bytes`` are wired
     bytes already let go of and not yet freed, read as unwired."""
-    from gmlx.serve.capacity import cap_applies, wired_cap_bytes
+    from gmlx.memory.ceiling import cap_applies, wired_cap_bytes
 
     ram = ram_bytes()
     keep = wire_keep_bytes(room_bytes)
@@ -1091,7 +1092,7 @@ def settled_wire_check(judge, freeing_bytes: Freeing = 0) -> WireCheck:
     drops the drafter or reads the tables from the file of a load that
     fits (``capacity._settle_unwired``). ``freeing_bytes``, which
     ``judge`` read as unwired, are read so again."""
-    from gmlx.serve.capacity import _settle_unwired
+    from gmlx.memory.policy import _settle_unwired
 
     check = judge()
     if (check.unwired_bytes is None

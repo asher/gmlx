@@ -55,36 +55,29 @@ def rig(monkeypatch, tmp_path):
 def test_working_set_for_ram_and_the_reserve(monkeypatch):
     """The planner's working set is 2/3 of RAM under 64 GiB and 3/4 from
     it, and the budget still reads it. The reserve defaults to 0 (off) and
-    is set via server.reserve_gb or deprecated GMLX_GOV_RESERVE_GB."""
-    import gmlx.memory.ceiling as mem_ceiling
-
-    monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
-    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
-    mem_ceiling.set_server_reserve_gb(0.0)
+    is set via server.reserve_gb."""
+    _mem_ceiling.set_server_reserve_gb(0.0)
     GiB = 1 << 30
-    assert cap.working_set_for_ram(8 * GiB) == pytest.approx(8 * GiB * 2 / 3)
-    assert cap.working_set_for_ram(32 * GiB) == pytest.approx(32 * GiB * 2 / 3)
-    assert cap.working_set_for_ram(64 * GiB) == pytest.approx(64 * GiB * 3 / 4)
-    assert cap.working_set_for_ram(128 * GiB) == pytest.approx(128 * GiB * 3 / 4)
+    assert _mem_ceiling.working_set_for_ram(8 * GiB) == pytest.approx(8 * GiB * 2 / 3)
+    assert _mem_ceiling.working_set_for_ram(32 * GiB) == pytest.approx(32 * GiB * 2 / 3)
+    assert _mem_ceiling.working_set_for_ram(64 * GiB) == pytest.approx(64 * GiB * 3 / 4)
+    assert _mem_ceiling.working_set_for_ram(128 * GiB) == pytest.approx(128 * GiB * 3 / 4)
     for ram in (16 * GiB, 128 * GiB):
-        ws_ram = cap.working_set_for_ram(ram)
-        assert cap.ram_budget_bytes(ram) == pytest.approx(min(
-            ws_ram * (1 - cap.margin(ws_ram, ram, wired_mb=0)),
-            ram - cap.reserve_bytes(ram)))
-    assert cap.reserve_bytes(8 * GiB) == 0.0
-    assert cap.reserve_bytes(16 * GiB) == 0.0
-    assert cap.reserve_bytes(32 * GiB) == 0.0
-    assert cap.reserve_bytes(128 * GiB) == 0.0
-    mem_ceiling.set_server_reserve_gb(5.0)
-    assert cap.reserve_bytes(128 * GiB) == 5e9
-    mem_ceiling.set_server_reserve_gb(0.0)
-    monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "5")
-    assert cap.reserve_bytes(128 * GiB) == 5e9
+        ws_ram = _mem_ceiling.working_set_for_ram(ram)
+        assert _mem_ceiling.ram_budget_bytes(ram) == pytest.approx(min(
+            ws_ram, ram - _mem_ceiling.reserve_bytes(ram)))
+    assert _mem_ceiling.reserve_bytes(8 * GiB) == 0.0
+    assert _mem_ceiling.reserve_bytes(16 * GiB) == 0.0
+    assert _mem_ceiling.reserve_bytes(32 * GiB) == 0.0
+    assert _mem_ceiling.reserve_bytes(128 * GiB) == 0.0
+    _mem_ceiling.set_server_reserve_gb(5.0)
+    assert _mem_ceiling.reserve_bytes(128 * GiB) == 5e9
+    _mem_ceiling.set_server_reserve_gb(0.0)
 
 
 def _ceiling_before(ws: float, mem: float) -> float:
     """The serve ceiling for a box of ``ws`` and ``mem`` without outside wired."""
-    return min(ws * (1.0 - cap.margin(ws, mem)), mem - cap.reserve_bytes(mem))
+    return min(ws, mem - _mem_ceiling.reserve_bytes(mem))
 
 
 def _a_mac(monkeypatch, mem: float, ws: float, *, wired_mb: int = 0) -> None:
@@ -116,25 +109,25 @@ def test_a_stock_mac_plans_under_the_ceiling_it_had(monkeypatch, gib):
     32 GiB, and lower past it. Any other process plans under that ceiling
     at any share."""
     mem = gib * (1 << 30)
-    ws = cap.working_set_for_ram(mem)
+    ws = _mem_ceiling.working_set_for_ram(mem)
     _a_mac(monkeypatch, mem, ws)
     before = _ceiling_before(ws, mem)
-    edge = (mem - cap.reserve_bytes(mem) - ws * (1.0 - cap.margin(ws, mem, wired_mb=0))) / mem
+    edge = (mem - _mem_ceiling.reserve_bytes(mem) - ws) / mem
     assert edge == pytest.approx({16: 1 / 3, 24: 1 / 3, 32: 1 / 3, 64: 0.25, 128: 0.25}[gib], abs=5e-4)
     import gmlx.memory.ceiling as mem_ceiling
 
     for share in (0.0, 0.10, edge - 1e-3, edge + 1e-3, 0.5):
         monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", share * mem)
-        assert cap.wired_cap_bytes() == pytest.approx(before)
-        assert cap.working_budget_bytes() == pytest.approx(before)
+        assert _mem_ceiling.wired_cap_bytes() == pytest.approx(before)
+        assert _mem_ceiling.working_budget_bytes() == pytest.approx(before)
     monkeypatch.setattr(mem_ceiling, "_CAP", True)
     for share in (0.0, 0.10, edge - 1e-3):
         monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", share * mem)
-        assert cap.wired_cap_bytes() == pytest.approx(before)
-        assert cap.working_budget_bytes() == pytest.approx(before)
+        assert _mem_ceiling.wired_cap_bytes() == pytest.approx(before)
+        assert _mem_ceiling.working_budget_bytes() == pytest.approx(before)
     monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", (edge + 1e-3) * mem)
-    assert cap.wired_cap_bytes() == pytest.approx(before - 1e-3 * mem)
-    assert cap.wired_cap_bytes() < before
+    assert _mem_ceiling.wired_cap_bytes() == pytest.approx(before - 1e-3 * mem)
+    assert _mem_ceiling.wired_cap_bytes() < before
 
 
 @pytest.mark.parametrize("engaged", [True, False])
@@ -152,9 +145,9 @@ def test_a_raised_working_set_meets_the_memory_wired_outside(
     _a_mac(monkeypatch, mem, ws)
     monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 0.20 * mem)
     monkeypatch.setattr(mem_ceiling, "_CAP", engaged)
-    want = mem - cap.reserve_bytes(mem) - 0.20 * mem
+    want = mem - _mem_ceiling.reserve_bytes(mem) - 0.20 * mem
     assert want < _ceiling_before(ws, mem)
-    assert cap.wired_cap_bytes() == pytest.approx(
+    assert _mem_ceiling.wired_cap_bytes() == pytest.approx(
         want if engaged else _ceiling_before(ws, mem))
 
 
@@ -180,16 +173,16 @@ def test_the_cap_is_decided_once_before_the_first_load(monkeypatch):
                         lambda announce=False: installs.append(announce))
     before = _ceiling_before(ws, mem)
     monkeypatch.setattr(mem_ceiling, "_CAP", None)
-    assert not cap.decide_cap([("/m/dense.gguf", None)])
-    assert not cap.decide_cap([("/m/flash.gguf", None)])
-    assert not cap.cap_applies() and installs == []
-    assert cap.wired_cap_bytes() == pytest.approx(before)
+    assert not _mem_ceiling.decide_cap([("/m/dense.gguf", None)])
+    assert not _mem_ceiling.decide_cap([("/m/flash.gguf", None)])
+    assert not _mem_ceiling.cap_applies() and installs == []
+    assert _mem_ceiling.wired_cap_bytes() == pytest.approx(before)
     monkeypatch.setattr(mem_ceiling, "_CAP", None)
-    assert cap.decide_cap([("/m/dense.gguf", None),
+    assert _mem_ceiling.decide_cap([("/m/dense.gguf", None),
                            ("/m/flash.gguf", None)], announce=True)
-    assert cap.decide_cap([])
-    assert cap.cap_applies() and installs == [True]
-    assert cap.wired_cap_bytes() < before
+    assert _mem_ceiling.decide_cap([])
+    assert _mem_ceiling.cap_applies() and installs == [True]
+    assert _mem_ceiling.wired_cap_bytes() < before
 
 
 @pytest.mark.parametrize("entry", ["model_dirs", "hf", "var"])
@@ -252,11 +245,10 @@ def test_serve_decides_from_the_paths_its_builds_load(
     with pytest.raises(Decided):
         _serve(cfg, None, None)
     assert asked == [(str(dense), None), (str(flash), "experts")]
-    assert cap.cap_applies()
+    assert _mem_ceiling.cap_applies()
 
 
 def test_table_math_and_monotone_frontier(rig, monkeypatch):
-    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
     path = rig(weights_gb=10.0, ws_gb=20.0)
     t = cap.derive_table(path)
     # Default macOS wired limit (0% margin): budget 20, minus weights 10
@@ -273,9 +265,6 @@ def test_table_math_and_monotone_frontier(rig, monkeypatch):
     assert 10.0 * GB + kv + tr + 1.0 * GB <= t["budget_bytes"]
     assert t["max_width_at_depth"][4096] >= 1
     assert t["trained_ctx"] == 65536
-    # Explicit margin still trims the working-set budget.
-    monkeypatch.setenv("GMLX_GOV_MARGIN", "0.05")
-    assert cap.derive_table(path)["budget_bytes"] == int(20.0 * GB * 0.95)
 
 
 def test_max_buffer_ceiling_binds(rig):
@@ -530,13 +519,13 @@ def test_preload_gate(rig, monkeypatch):
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 20.0 * GB)
     monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **k: None)
 
-    cap.preload_gate(4.0 * GB, "small")       # fits: no raise
-    with pytest.raises(cap.LoadDeferred, match="deferred"):
-        cap.preload_gate(10.0 * GB, "busybox")           # typed: the 503 seam
+    _mem_policy.preload_gate(4.0 * GB, "small")       # fits: no raise
+    with pytest.raises(_mem_policy.LoadDeferred, match="deferred"):
+        _mem_policy.preload_gate(10.0 * GB, "busybox")           # typed: the 503 seam
     with pytest.raises(RuntimeError, match="does not fit"):
-        cap.preload_gate(25.0 * GB, "huge")
+        _mem_policy.preload_gate(25.0 * GB, "huge")
     monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
-    cap.preload_gate(25.0 * GB, "huge")       # override skips
+    _mem_policy.preload_gate(25.0 * GB, "huge")       # override skips
 
 
 def test_preload_gate_judges_the_serve_ceiling(rig, monkeypatch):
@@ -549,9 +538,9 @@ def test_preload_gate_judges_the_serve_ceiling(rig, monkeypatch):
     monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 5.0 * GB)
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 18.0 * GB)
     monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **k: None)
-    cap.preload_gate(3.0 * GB, "fits")                   # 5 - (20 - 18) = 3
-    with pytest.raises(cap.LoadDeferred, match="free working set 3.0 GB") as ei:
-        cap.preload_gate(3.5 * GB, "edge")
+    _mem_policy.preload_gate(3.0 * GB, "fits")                   # 5 - (20 - 18) = 3
+    with pytest.raises(_mem_policy.LoadDeferred, match="free working set 3.0 GB") as ei:
+        _mem_policy.preload_gate(3.5 * GB, "edge")
     # What the measure is short by, for the drain of a load of this Mac's.
     assert ei.value.short_bytes == pytest.approx(0.5 * GB)
 
@@ -586,10 +575,10 @@ def test_preload_gate_judges_the_wired_cap(rig, monkeypatch, engaged):
     else:
         # The 20 GB working set less 14 GB held -> 6.0 GB free.
         fits, free = 5.9, 6.0
-    cap.preload_gate(fits * GB, "fits")
-    with pytest.raises(cap.LoadDeferred,
+    _mem_policy.preload_gate(fits * GB, "fits")
+    with pytest.raises(_mem_policy.LoadDeferred,
                        match=f"free working set {free:.1f} GB"):
-        cap.preload_gate((free + 0.2) * GB, "edge")
+        _mem_policy.preload_gate((free + 0.2) * GB, "edge")
 
 
 def test_preload_gate_keeps_a_streamed_residents_room(rig, monkeypatch):
@@ -601,10 +590,10 @@ def test_preload_gate_keeps_a_streamed_residents_room(rig, monkeypatch):
     monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 5.0 * GB)
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 20.0 * GB)
     monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **k: None)
-    cap.preload_gate(4.0 * GB, "fits")
-    with pytest.raises(cap.LoadDeferred, match="working set 2.0 GB less the 3.0 GB"):
-        cap.preload_gate(4.0 * GB, "room-taker", reserved_bytes=3.0 * GB)
-    cap.preload_gate(2.0 * GB, "fits-beside", reserved_bytes=3.0 * GB)
+    _mem_policy.preload_gate(4.0 * GB, "fits")
+    with pytest.raises(_mem_policy.LoadDeferred, match="working set 2.0 GB less the 3.0 GB"):
+        _mem_policy.preload_gate(4.0 * GB, "room-taker", reserved_bytes=3.0 * GB)
+    _mem_policy.preload_gate(2.0 * GB, "fits-beside", reserved_bytes=3.0 * GB)
 
 
 def test_preload_gate_kernel_floor(rig, monkeypatch):
@@ -618,15 +607,15 @@ def test_preload_gate_kernel_floor(rig, monkeypatch):
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 20.0 * GB)
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: 6.0 * GB)
     monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 0.0)
-    cap.preload_gate(4.0 * GB, "unarmed")               # no governor: MLX only
+    _mem_policy.preload_gate(4.0 * GB, "unarmed")               # no governor: MLX only
     monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
-    cap.preload_gate(3.0 * GB, "fits")                   # 6 - 3 floor = 3
-    with pytest.raises(cap.LoadDeferred,
+    _mem_policy.preload_gate(3.0 * GB, "fits")                   # 6 - 3 floor = 3
+    with pytest.raises(_mem_policy.LoadDeferred,
                        match="the 6.0 GB of memory not wired less the 3.0 GB") as ei:
-        cap.preload_gate(4.0 * GB, "squeezed")
+        _mem_policy.preload_gate(4.0 * GB, "squeezed")
     assert ei.value.short_bytes == pytest.approx(1.0 * GB)
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: None)
-    cap.preload_gate(4.0 * GB, "no-probe")               # probe unavailable admits
+    _mem_policy.preload_gate(4.0 * GB, "no-probe")               # probe unavailable admits
 
 
 def test_preload_gate_reads_memory_coming_free_as_free(rig, monkeypatch):
@@ -642,15 +631,15 @@ def test_preload_gate_reads_memory_coming_free_as_free(rig, monkeypatch):
     monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 5.0 * GB)
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 20.0 * GB)
     monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 0.0)
-    with pytest.raises(cap.LoadDeferred, match="free working set 5.0 GB"):
-        cap.preload_gate(6.0 * GB, "short")
-    cap.preload_gate(6.0 * GB, "coming", freeing_bytes=1.0 * GB)
+    with pytest.raises(_mem_policy.LoadDeferred, match="free working set 5.0 GB"):
+        _mem_policy.preload_gate(6.0 * GB, "short")
+    _mem_policy.preload_gate(6.0 * GB, "coming", freeing_bytes=1.0 * GB)
     monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 50.0 * GB)
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: 6.0 * GB)
     monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
-    with pytest.raises(cap.LoadDeferred, match="6.0 GB of memory not wired"):
-        cap.preload_gate(4.0 * GB, "squeezed")
-    cap.preload_gate(4.0 * GB, "coming", freeing_bytes=1.0 * GB)
+    with pytest.raises(_mem_policy.LoadDeferred, match="6.0 GB of memory not wired"):
+        _mem_policy.preload_gate(4.0 * GB, "squeezed")
+    _mem_policy.preload_gate(4.0 * GB, "coming", freeing_bytes=1.0 * GB)
 
 
 def test_preload_gate_reads_coming_bytes_after_the_headroom(rig, monkeypatch):
@@ -668,7 +657,7 @@ def test_preload_gate_reads_coming_bytes_after_the_headroom(rig, monkeypatch):
     monkeypatch.setattr(mem_kernel, "unwired_bytes", read("unwired", 50.0 * GB))
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 20.0 * GB)
     monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
-    cap.preload_gate(6.0 * GB, "coming", freeing_bytes=read("coming", GB))
+    _mem_policy.preload_gate(6.0 * GB, "coming", freeing_bytes=read("coming", GB))
     assert reads == ["memory", "coming", "unwired", "coming"]
 
 
@@ -684,10 +673,10 @@ def test_kernel_gate_judges_the_whole_model_against_unwired_memory(
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 200.0 * GB)
     monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 4.0 * GB)
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: 125.0 * GB)
-    cap.preload_gate(90.0 * GB, "idle")
+    _mem_policy.preload_gate(90.0 * GB, "idle")
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: 85.0 * GB)
-    with pytest.raises(cap.LoadDeferred, match="hold the rest wired"):
-        cap.preload_gate(90.0 * GB, "beside-another-model")
+    with pytest.raises(_mem_policy.LoadDeferred, match="hold the rest wired"):
+        _mem_policy.preload_gate(90.0 * GB, "beside-another-model")
 
 
 def test_kernel_gate_holds_a_resident_stream_s_room(rig, monkeypatch):
@@ -700,12 +689,12 @@ def test_kernel_gate_holds_a_resident_stream_s_room(rig, monkeypatch):
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 200.0 * GB)
     monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 4.0 * GB)
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: 40.0 * GB)
-    cap.preload_gate(30.0 * GB, "alone")
-    with pytest.raises(cap.LoadDeferred, match="a resident streamed model"):
-        cap.preload_gate(30.0 * GB, "beside", reserved_ram_bytes=10.0 * GB)
-    cap.preload_gate(26.0 * GB, "fits-beside", reserved_ram_bytes=10.0 * GB)
-    with pytest.raises(cap.LoadDeferred, match="every-token weights 40.0 GB"):
-        cap.preload_gate(40.0 * GB, "streamed", streaming=True)
+    _mem_policy.preload_gate(30.0 * GB, "alone")
+    with pytest.raises(_mem_policy.LoadDeferred, match="a resident streamed model"):
+        _mem_policy.preload_gate(30.0 * GB, "beside", reserved_ram_bytes=10.0 * GB)
+    _mem_policy.preload_gate(26.0 * GB, "fits-beside", reserved_ram_bytes=10.0 * GB)
+    with pytest.raises(_mem_policy.LoadDeferred, match="every-token weights 40.0 GB"):
+        _mem_policy.preload_gate(40.0 * GB, "streamed", streaming=True)
 
 
 def test_memfit_delegates_to_capacity(monkeypatch):
@@ -737,13 +726,13 @@ def test_kernel_gate_waits_for_memory_still_being_freed(rig, monkeypatch):
     readings = iter([60.0 * GB, 100.0 * GB, 120.0 * GB, 120.0 * GB])
     monkeypatch.setattr(mem_kernel, "unwired_bytes",
                         lambda: next(readings, 120.0 * GB))
-    cap.preload_gate(104.0 * GB, "reload")             # first read 60: waits, admits
+    _mem_policy.preload_gate(104.0 * GB, "reload")             # first read 60: waits, admits
     assert len(slept) == 2                              # 100, then 120 cleared it
     # flat: 20 -> 20 -> 20: two non-rising samples end the wait, deferred
     slept.clear()
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: 20.0 * GB)
-    with pytest.raises(cap.LoadDeferred, match="20.0 GB of memory not wired"):
-        cap.preload_gate(104.0 * GB, "other-process")
+    with pytest.raises(_mem_policy.LoadDeferred, match="20.0 GB of memory not wired"):
+        _mem_policy.preload_gate(104.0 * GB, "other-process")
     assert len(slept) == 2
     # rising but never enough: the deadline ends it
     slept.clear()
@@ -754,8 +743,8 @@ def test_kernel_gate_waits_for_memory_still_being_freed(rig, monkeypatch):
         clock[0] += 1.0
         return 20.0 * GB + clock[0] * GB
     monkeypatch.setattr(mem_kernel, "unwired_bytes", creeping)
-    with pytest.raises(cap.LoadDeferred):
-        cap.preload_gate(104.0 * GB, "creeping")
+    with pytest.raises(_mem_policy.LoadDeferred):
+        _mem_policy.preload_gate(104.0 * GB, "creeping")
     assert 0 < len(slept) <= 4
 
 
@@ -933,15 +922,15 @@ def test_preload_gate_names_every_token_weights_when_streaming(rig, monkeypatch)
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 20.0 * GB)
     monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **k: None)
     with pytest.raises(RuntimeError) as e:
-        cap.preload_gate(25.0 * GB, "huge", streaming=True)
+        _mem_policy.preload_gate(25.0 * GB, "huge", streaming=True)
     msg = str(e.value)
     assert "huge every-token weights 25.0 GB exceed" in msg
     assert "smaller every-token tensors" in msg
     assert "--stream-experts" not in msg
     with pytest.raises(RuntimeError, match="huge weights 25.0 GB exceed"):
-        cap.preload_gate(25.0 * GB, "huge")
-    with pytest.raises(cap.LoadDeferred, match="busybox every-token weights"):
-        cap.preload_gate(10.0 * GB, "busybox", streaming=True)
+        _mem_policy.preload_gate(25.0 * GB, "huge")
+    with pytest.raises(_mem_policy.LoadDeferred, match="busybox every-token weights"):
+        _mem_policy.preload_gate(10.0 * GB, "busybox", streaming=True)
 
 
 # DeepSeek-V4.1-Flash-1017's engram table: 768,022,850 rows at Q5_K, Q6_K

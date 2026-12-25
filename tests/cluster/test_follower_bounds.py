@@ -1205,7 +1205,6 @@ def test_zero_budget_enforces_cluster_reserve_on_eviction_and_snapshot_booking(m
 
     from gmlx.memory import reclaim as cm
     from gmlx.gen import prefill_decay as pd
-    from gmlx.serve import capacity as cap_mod
     from gmlx.stream import table_hold as th
 
     _, pool3, _ = make_pool(0, {})
@@ -1234,7 +1233,8 @@ def test_zero_budget_enforces_cluster_reserve_on_eviction_and_snapshot_booking(m
     with pool4._lock:
         pool4._entries[seg4.cache_key] = seg4
     monkeypatch.setattr(pd, "headroom_bytes", lambda: 1 * GB)
-    monkeypatch.setattr(cap_mod, "cap_applies", lambda: True)
+    from gmlx.memory import ceiling as _mc
+    monkeypatch.setattr(_mc, "cap_applies", lambda: True)
     monkeypatch.setattr(cm, "landed_in_cache", lambda: 3 * GB)
     monkeypatch.setattr(th, "reclaimable_bytes", lambda *a, **k: 0)
     assert pool4.book_snapshot(seg4, 1, 3 * GB) == []
@@ -1294,7 +1294,8 @@ def test_segment_eviction_and_victim_kinds_include_drains_hold(monkeypatch):
 def test_hyv4_top_k_per_row_bounds_shape_and_untrusted_reply_size():
     from types import SimpleNamespace
 
-    from gmlx.cluster import contract, families, hop as hop_mod, memory as cm
+    from gmlx.cluster import contract, families, hop as hop_mod
+    from gmlx.memory import reclaim as cm
     from gmlx.cluster.errors import ClusterProtocolError
 
     loop = contract.adapter_for("hy_v4")
@@ -1990,7 +1991,8 @@ def test_hop_ranges_enforces_per_row_bounds_and_missing_carries_fail_protocol():
     required family carries raise ClusterProtocolError instead of skipping."""
     from types import SimpleNamespace
 
-    from gmlx.cluster import contract, hop as hop_mod, memory as cm
+    from gmlx.cluster import contract, hop as hop_mod
+    from gmlx.memory import reclaim as cm
     from gmlx.cluster.errors import ClusterProtocolError
 
     # 1. Hop._outputs enforces per-row bounds on HyV4 top_k replies.
@@ -2118,7 +2120,8 @@ def test_host_admit_promote_live_before_layers_reply_meta_grid_copied_bytes_and_
 
     from gmlx.cache import kv_cache as kc
     from gmlx.cache.kv_append import grid_capacity, mark_ring_own, ring_owned, seal_ring_own
-    from gmlx.cluster import host as hm, memory as cm
+    from gmlx.cluster import host as hm
+    from gmlx.memory import reclaim as cm
     from gmlx.cluster.host import Hosting, SegmentHost, _Held, _Link, _copied_bytes, _variant
 
     # 1. _admit refuses promote past kv_bytes when live headroom is negative.
@@ -2362,7 +2365,7 @@ def test_copied_bytes_pooled_size4_subclasses_local_aux_live_pairing_overflow_le
 def test_cluster_startup_rollback_and_splits_closed_fences(monkeypatch):
     from types import SimpleNamespace
 
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     from gmlx.serve.patches import cluster as pc
     from test_residency import GB, make_pool
 
@@ -3424,8 +3427,9 @@ def test_derive_table_width_join_port_and_serve_session_clears_payload(tmp_path,
         capacity, "boot_costs",
         lambda *_a, **_k: ({}, [(None, 1024.0)], 32, True),
     )
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 16 * (1 << 30))
-    monkeypatch.setattr(capacity, "wired_cap_bytes", lambda ws: float(ws) * 0.75)
+    from gmlx.memory import ceiling as _mc
+    monkeypatch.setattr(_mc, "working_set_bytes", lambda: 16 * (1 << 30))
+    monkeypatch.setattr(_mc, "wired_cap_bytes", lambda ws: float(ws) * 0.75)
     from gmlx.commands import tool_preflight
     from gmlx import device
     from gmlx.gen import prefill_decay

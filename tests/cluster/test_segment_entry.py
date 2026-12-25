@@ -1389,7 +1389,7 @@ def test_a_split_models_followers_bytes_show_in_its_view_and_count_nowhere_here(
 
 
 def test_closing_the_hosting_unloads_its_segments_and_counts_no_peer_bytes(follower):
-    from gmlx.cluster import memory as cm
+    from gmlx.memory import reclaim as cm
 
     f = follower
     _load(f)

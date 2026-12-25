@@ -249,7 +249,7 @@ def test_the_generation_path_refuses_what_the_walk_missed(images, audio, videos)
     # other error, an HTTPException among them, with 500.
     from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
 
-    from gmlx.serve import mem_preflight as mp
+    from gmlx.memory import policy as mp
 
     mg.install_media_gate(False, app=FastAPI())
     with pytest.raises(PromptTooLongError) as e:
@@ -261,7 +261,7 @@ def test_the_generation_path_refuses_what_the_walk_missed(images, audio, videos)
 def test_the_generation_path_counts_the_media_before_it_decodes(monkeypatch):
     from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
 
-    from gmlx.serve import mem_preflight as mp
+    from gmlx.memory import policy as mp
 
     monkeypatch.setattr(mg, "MEDIA_MAX_TOTAL_PIXELS", 7)
     with pytest.raises(PromptTooLongError, match="image of 2x2 pixels brings the images "
@@ -277,13 +277,13 @@ def test_the_installed_generation_wrappers_run_the_check(monkeypatch, method):
     from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
     from gmlx._vendor.mlx_vlm.server.generation import ResponseGenerator as RG
 
-    from gmlx.serve import mem_preflight as mp
+    from gmlx.memory import policy as mp
 
     reached = []
     monkeypatch.setattr(RG, method, lambda self, *a, **k: reached.append(a))
     monkeypatch.setattr(RG, "generate" if method != "generate"
                         else "validate_context_budget", lambda self, *a, **k: None)
-    monkeypatch.setattr(RG.generate, mp._INSTALLED_FLAG, False, raising=False)
+    monkeypatch.setattr(RG.generate, mp._PREFLIGHT_INSTALLED_FLAG, False, raising=False)
     mp.install_memory_preflight()
     mg.install_media_gate(False, app=FastAPI())
     with pytest.raises(PromptTooLongError):

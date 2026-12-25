@@ -1116,10 +1116,10 @@ def test_offline_session_skips_kv_policy_and_runs_preflight(monkeypatch):
     monkeypatch.setattr(sess_mod.mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(sess_mod.mx, "set_wired_limit", lambda _v: 0)
     monkeypatch.setattr(sess_mod.mx, "set_cache_limit", lambda _v: 0)
-    monkeypatch.setattr(sess_mod.capacity, "working_set_bytes", lambda: 16e9)
-    monkeypatch.setattr(sess_mod.capacity, "cap_applies", lambda: False)
-    monkeypatch.setattr(sess_mod.capacity, "ceiling_bytes", lambda _ws, outside=0: 10e9)
-    monkeypatch.setattr(sess_mod.capacity, "reserve_bytes", lambda _mem: 1e9)
+    monkeypatch.setattr(sess_mod.mem_ceiling, "working_set_bytes", lambda: 16e9)
+    monkeypatch.setattr(sess_mod.mem_ceiling, "cap_applies", lambda: False)
+    monkeypatch.setattr(sess_mod.mem_ceiling, "ceiling_bytes", lambda _ws, outside=0: 10e9)
+    monkeypatch.setattr(sess_mod.mem_ceiling, "reserve_bytes", lambda _mem: 1e9)
     monkeypatch.setattr(sess_mod.kernel_vm, "wired_bytes", lambda: 1e9)
     monkeypatch.setattr(sess_mod.kernel_vm, "unwired_bytes", lambda: 12e9)
     monkeypatch.setattr(sess_mod, "metal_value", lambda _k: 16e9)
@@ -1143,7 +1143,7 @@ def test_offline_session_skips_kv_policy_and_runs_preflight(monkeypatch):
         assert sess.memory_plan.rollout_kv_bytes == 0.0
 
     # Refusal path on offline runs must also skip probing kv_bits=8.
-    monkeypatch.setattr(sess_mod.capacity, "ceiling_bytes", lambda _ws, outside=0: 0.2e9)
+    monkeypatch.setattr(sess_mod.mem_ceiling, "ceiling_bytes", lambda _ws, outside=0: 0.2e9)
     with pytest.raises(rl_preflight.RLMemoryRefused):
         with TrainingSession(
             model,

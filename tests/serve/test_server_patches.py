@@ -1548,7 +1548,7 @@ def test_chat_load_offload_deferred_load_is_a_typed_503(monkeypatch):
     """The gate's retryable refusal never reaches the stock handler (which
     would 500 with a traceback): the pre-warm answers 503 with the typed
     body and a Retry-After."""
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     import gmlx.serve.patches.capacity_routes as cr
 
     ran = []
@@ -1890,7 +1890,7 @@ def test_a_resolve_on_the_loop_that_meets_a_drain_is_a_503_and_frees_the_warm(
     from test_residency import busy_count, make_pool
 
     import gmlx.serve.patches.capacity_routes as cr
-    from gmlx.serve.capacity import DrainDeferred
+    from gmlx.memory.policy import DrainDeferred
     from gmlx.serve.residency import _http_from_load_deferred
 
     _proxy, pool, _ = make_pool(64, {"/split.gguf": 8})
@@ -1993,7 +1993,7 @@ def test_spawn_preload_warm_retries_deferred(monkeypatch):
     # verdict: the preload must retry with backoff, not silently give
     # up on its first attempt (2026-08-26 stalls: the preload died on
     # the transient and the server never warmed).
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
 
     calls = []
     naps = []
@@ -2016,7 +2016,7 @@ def test_spawn_preload_warm_retries_the_503_the_pooled_resolver_defers_with(
     # The preload loads through the pooled resolver, which answers a
     # deferral with its typed 503 raised from the LoadDeferred: that is
     # the same transient, and the preload retries it.
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     from gmlx.serve.residency import _http_from_load_deferred
 
     app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app")
@@ -2037,7 +2037,7 @@ def test_spawn_preload_warm_retries_the_503_the_pooled_resolver_defers_with(
 
 
 def test_spawn_preload_warm_deferred_gives_up_at_deadline(monkeypatch):
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
 
     calls = []
 

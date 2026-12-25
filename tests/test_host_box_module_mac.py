@@ -41,7 +41,7 @@ def _real_ram():
 
 def _reads():
     from gmlx._vendor.mlx_vlm import apc
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     return apc._free_ram_bytes(), kernel_vm.available_bytes()
 

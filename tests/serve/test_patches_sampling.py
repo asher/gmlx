@@ -435,19 +435,19 @@ def test_mtp_row_behind_a_busy_host_forces_nothing(_first_token, monkeypatch,
 def test_mtp_thinking_flags_carry_through_preflight(_mtp_seams):
     # The defer wrap carries earlier flags forward and stamps its own, so a
     # later mem_preflight re-install must see its flag and not double-wrap.
-    from gmlx.serve import mem_preflight as mp
+    from gmlx.memory import policy as mp
     gen, _ar = _mtp_seams
     cls = gen.ResponseGenerator
 
     def stub(self, prompt, images=None, audio=None, args=None, videos=None):
         return "gen"
 
-    stub.__dict__[mp._INSTALLED_FLAG] = True             # preflight installed
+    stub.__dict__[mp._PREFLIGHT_INSTALLED_FLAG] = True             # preflight installed
     cls.generate = stub
     sp_mtp.install_mtp_thinking_budget()
     wrapped = cls.generate
     assert wrapped is not stub
-    assert getattr(wrapped, mp._INSTALLED_FLAG, False)   # carried forward
+    assert getattr(wrapped, mp._PREFLIGHT_INSTALLED_FLAG, False)   # carried forward
     mp.install_memory_preflight()
     assert cls.generate is wrapped                       # no double wrap
     sp_mtp._install_defer(cls)

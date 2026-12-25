@@ -1148,10 +1148,10 @@ def test_a_held_encoder_serves_a_moss_image_pull_where_it_fits(
     serves. Under an 8 GB reserve the budget is 8.5 GB, where it does not
     fit, so the pull takes the class's Q4_K_M and says so, unless
     --encoder-quant asks for the held one."""
+    from gmlx.memory import ceiling as mem_ceiling
+
     root, _ = lib
-    monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
-    if reserve_gb is not None:
-        monkeypatch.setenv("GMLX_GOV_RESERVE_GB", str(reserve_gb))
+    mem_ceiling.set_server_reserve_gb(float(reserve_gb) if reserve_gb is not None else 0.0)
     d = root / "unsloth__Qwen3.5-9B-GGUF"
     d.mkdir()
     with open(d / f"Qwen3.5-9B-{held}.gguf", "wb") as f:

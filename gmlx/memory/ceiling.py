@@ -1,8 +1,8 @@
 """Memory ceilings, wired cap state, cache policy, and weight registries.
 
 Single owner for the GPU working set limit, ceiling calculation, startup
-and live outside-wired accounting, wired cap regime decision, MLX buffer
-cache sizing, and zero-copy/streamed weight accounting.
+outside-wired accounting, wired cap regime decision, MLX buffer cache
+sizing, and zero-copy/streamed weight accounting.
 """
 
 from __future__ import annotations
@@ -10,8 +10,6 @@ from __future__ import annotations
 import logging
 import os
 import threading
-import time
-from collections import deque
 
 from . import kernel as _kernel
 
@@ -22,8 +20,6 @@ GIB = 1 << 30
 
 TIGHT_SHARE = 0.65
 OVER_SHARE = 0.85
-
-RAISED_OUTSIDE_MIN_BYTES = 32e9
 
 _AUTO_PRESSURE = 0.6
 _AUTO_SLACK_FRACTION = 0.25
@@ -42,63 +38,9 @@ def wired_limit_mb() -> int:
     return _kernel.wired_limit_mb()
 
 
-def _explicit_margin() -> float | None:
-    if "GMLX_GOV_MARGIN" not in os.environ:
-        return None
-    raw = os.environ.get("GMLX_GOV_MARGIN", "").strip()
-    if not raw:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return 0.05
-
-
 def working_set_for_ram(ram: float) -> float:
     """Assumed Metal working set without Metal: 2/3 of RAM, 3/4 from 64 GiB."""
     return ram * (3 / 4 if ram >= 64 << 30 else 2 / 3)
-
-
-def tight_raised_limit(
-    ws: float | None = None,
-    mem: float | None = None,
-    wired_mb: int | None = None,
-    *,
-    hypothetical: bool = False,
-) -> bool:
-    """Whether a raised GPU wired limit leaves under 32 GB of RAM outside it."""
-    if mem is None:
-        mem = _kernel.ram_bytes()
-    if hypothetical:
-        if ws is None or mem is None or mem <= 0:
-            return False
-        if ws <= working_set_for_ram(mem) * 1.01:
-            return False
-        return (mem - ws) < RAISED_OUTSIDE_MIN_BYTES
-    if wired_mb is None:
-        wired_mb = wired_limit_mb()
-    if wired_mb <= 0:
-        return False
-    if mem is None or mem <= 0:
-        return True
-    limit_bytes = float(wired_mb) * (1 << 20)
-    if ws is not None:
-        limit_bytes = max(limit_bytes, float(ws))
-    return (mem - limit_bytes) < RAISED_OUTSIDE_MIN_BYTES
-
-
-def margin(
-    ws: float | None = None,
-    mem: float | None = None,
-    wired_mb: int | None = None,
-    *,
-    hypothetical: bool = False,
-) -> float:
-    """Margin fraction taken off the GPU working set."""
-    explicit = _explicit_margin()
-    if explicit is not None:
-        return explicit
-    return 0.05 if tight_raised_limit(ws, mem, wired_mb, hypothetical=hypothetical) else 0.0
 
 
 def working_set_bytes() -> float | None:
@@ -129,7 +71,6 @@ def stream_budget_bytes() -> int | None:
 
 
 _SERVER_RESERVE_GB: float = 0.0
-_RESERVE_ENV_WARNED: bool = False
 
 
 def set_server_reserve_gb(gb: float | None) -> float:
@@ -145,49 +86,32 @@ def server_reserve_bytes() -> float:
     return max(0.0, _SERVER_RESERVE_GB) * GB
 
 
-def reserve_bytes(mem_size: float) -> float:
-    """Optional RAM reserve in bytes (server.reserve_gb, default 0.0).
-
-    GMLX_GOV_RESERVE_GB still acts as a deprecated override with a one-time
-    warning until removed in cleanup.
-    """
-    global _RESERVE_ENV_WARNED
+def reserve_bytes(mem_size: float = 0.0) -> float:
+    """Optional RAM reserve in bytes (server.reserve_gb, default 0.0)."""
     del mem_size
-    raw = os.environ.get("GMLX_GOV_RESERVE_GB")
-    if raw is not None and raw.strip() != "":
-        if not _RESERVE_ENV_WARNED:
-            _RESERVE_ENV_WARNED = True
-            _log.warning(
-                "GMLX_GOV_RESERVE_GB is deprecated; set server.reserve_gb in gmlx.yaml"
-            )
-        try:
-            return max(0.0, float(raw) * GB)
-        except ValueError:
-            return server_reserve_bytes()
     return server_reserve_bytes()
 
 
 def ceiling_terms(
-    ws: float, m: float | None = None, outside: float = 0.0
-) -> tuple[float, float | None, float]:
-    """Return (working_set_term, ram_term_or_None, effective_margin)."""
+    ws: float, outside: float = 0.0
+) -> tuple[float, float | None]:
+    """Return (macos_gpu_limit_term, ram_reserve_term_or_None)."""
     mem = _kernel.ram_bytes()
-    eff_m = margin(ws, mem, wired_mb=wired_limit_mb()) if m is None else m
-    by_ws = ws * (1.0 - eff_m)
+    by_ws = float(ws)
     if mem is None:
-        return by_ws, None, eff_m
-    return by_ws, mem - reserve_bytes(mem) - outside, eff_m
+        return by_ws, None
+    return by_ws, mem - reserve_bytes(mem) - outside
 
 
-def ceiling_bytes(ws: float, m: float | None = None, outside: float = 0.0) -> float:
-    """Lower of working set less margin and RAM less reserve and outside wired."""
-    by_ws, by_ram, _ = ceiling_terms(ws, m, outside)
+def ceiling_bytes(ws: float, outside: float = 0.0) -> float:
+    """Lower of macOS GPU limit and RAM less optional reserve and outside wired."""
+    by_ws, by_ram = ceiling_terms(ws, outside)
     if by_ram is None:
         return by_ws
     return min(by_ws, by_ram)
 
 
-# ---- startup and live outside_wired -----------------------------------------
+# ---- startup outside_wired --------------------------------------------------
 
 _OUTSIDE_WIRED: float | None = None
 
@@ -209,28 +133,6 @@ def outside_wired_bytes() -> float:
 def outside_wired_raw() -> float | None:
     """Startup outside-wired reading, or None if not yet recorded."""
     return _OUTSIDE_WIRED
-
-
-_OUTSIDE_LIVE: float | None = None
-_WIRED_SEEN: float | None = None
-_OWN_PEAK: float | None = None
-_LIVE_READS: deque = deque()
-_LIVE_WINDOW_S = 1.0
-_now = time.monotonic
-
-
-def note_live_outside_wired(wired: float, own: float) -> None:
-    """Retired: outside-wired memory is priced once at startup only."""
-    del wired, own
-
-
-def note_own_held(own: float) -> None:
-    """Retired: outside-wired memory is priced once at startup only."""
-    del own
-
-
-def note_own_before_clear() -> None:
-    """Retired: outside-wired memory is priced once at startup only."""
 
 
 def priced_outside_wired_bytes() -> float:
@@ -268,17 +170,15 @@ def cap_applies() -> bool:
     return bool(_CAP)
 
 
-def wired_cap_bytes(
-    ws: float | None = None, m: float | None = None
-) -> float | None:
+def wired_cap_bytes(ws: float | None = None) -> float | None:
     """Ceiling this process plans under (with outside_wired when capped)."""
     if ws is None:
         ws = working_set_bytes()
     if ws is None:
         return None
     if not cap_applies():
-        return ceiling_bytes(ws, m)
-    return max(0.0, ceiling_bytes(ws, m, priced_outside_wired_bytes()))
+        return ceiling_bytes(ws)
+    return max(0.0, ceiling_bytes(ws, priced_outside_wired_bytes()))
 
 
 def working_budget_bytes() -> float | None:
@@ -289,7 +189,7 @@ def working_budget_bytes() -> float | None:
 def ram_budget_bytes(ram: float) -> float:
     """Working budget for a box with this physical RAM size."""
     ws = working_set_for_ram(ram)
-    return min(ws * (1.0 - margin(ws, ram, wired_mb=0)), ram - reserve_bytes(ram))
+    return min(ws, ram - reserve_bytes(ram))
 
 
 def classify_weight_share(size_bytes: int, ram_bytes: int) -> str:
@@ -309,15 +209,10 @@ def ceiling_in_force() -> dict | None:
     if ws is None or cap is None:
         return None
     outside = priced_outside_wired_bytes() if cap_applies() else 0.0
-    by_ws, by_ram, eff_m = ceiling_terms(ws, None, outside)
+    by_ws, by_ram = ceiling_terms(ws, outside)
     mem = _kernel.ram_bytes()
     reserve = None if mem is None else int(reserve_bytes(mem))
-    if by_ram is not None and by_ram < by_ws:
-        term = "ram_reserve"
-    elif eff_m == 0.0:
-        term = "macos_gpu_limit"
-    else:
-        term = "working_set"
+    term = "ram_reserve" if (by_ram is not None and by_ram < by_ws) else "macos_gpu_limit"
     return {
         "ceiling_bytes": int(cap),
         "ceiling_term": term,
@@ -860,27 +755,20 @@ def own_wired_bytes() -> float | None:
     return active + cache + untracked_weight_bytes() - streamed_tracked_bytes()
 
 
-def macos_headroom_bytes(m: float | None = None) -> float | None:
+def macos_headroom_bytes() -> float | None:
     """Measured free room under the macOS GPU limit (or startup wired cap).
 
-    Unlike legacy ``headroom_bytes()``, held tables (``table_hold``) and open
-    build credit are NOT added back as free room: held tables count as in-use
-    memory until Step c actually drops them.
-
-    - ``m=None`` (default): honors ``margin()`` (0 on default limits; tight
-      raised-limit margin or explicit ``GMLX_GOV_MARGIN`` when set) for chunk
-      sizing and reclaim escalation.
-    - ``m=0.0``: true free room under the real macOS GPU limit (used before
-      pausing or failing a request).
+    Held tables (``table_hold``) and open build credit are NOT added back as
+    free room: held tables count as in-use memory until Step c drops them.
     """
     import mlx.core as mx
 
     try:
         if cap_applies():
-            base = wired_cap_bytes(m=m)
+            base = wired_cap_bytes()
         else:
             ws = macos_gpu_limit_bytes()
-            base = None if ws is None else ceiling_bytes(ws, m=m)
+            base = None if ws is None else ceiling_bytes(ws)
         cache = float(mx.get_cache_memory())
         active = float(mx.get_active_memory())
     except Exception:
@@ -896,13 +784,13 @@ def macos_headroom_bytes(m: float | None = None) -> float | None:
     )
 
 
-def headroom_bytes(m: float | None = None) -> float | None:
+def headroom_bytes() -> float | None:
     """Estimated live free working set."""
     import mlx.core as mx
 
     try:
         if cap_applies():
-            base = wired_cap_bytes(m=m)
+            base = wired_cap_bytes()
             cache = float(mx.get_cache_memory())
         else:
             base = working_set_bytes()
@@ -927,8 +815,8 @@ def headroom_bytes(m: float | None = None) -> float | None:
     )
 
 
-def split_headroom_bytes(m: float | None = None) -> float | None:
+def split_headroom_bytes() -> float | None:
     """Minimum of local headroom_bytes and any bound split followers' headroom."""
     from gmlx.memory.reclaim import floor as cluster_floor
 
-    return cluster_floor(headroom_bytes() if m is None else headroom_bytes(m))
+    return cluster_floor(headroom_bytes())

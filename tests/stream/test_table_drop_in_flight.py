@@ -7,6 +7,7 @@ load that waited for it and measures the memory then is not refused for
 them, and the other threads run while it waits."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mc, policy as _mp
 from gmlx.memory import policy as _mem_policy
 import contextlib
 import threading
@@ -21,7 +22,6 @@ import mlx.nn as nn
 import gmlx.device as device
 import gmlx.gen.prefill_decay as pd
 import gmlx.memory.ceiling as mem_ceiling
-import gmlx.serve.capacity as capacity
 import gmlx.serve.residency_keepalive as keepalive
 import gmlx.spec.helpers as spec_helpers
 import gmlx.stream.table_hold as th
@@ -171,7 +171,7 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
     the boundary). Another thread, as another model's worker, runs
     throughout."""
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     arrays = _load(path)
     model = _Model(arrays)
@@ -182,7 +182,7 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
     launches, iters = _launches_for(STEP_S)
     monkeypatch.setattr(_mem_policy, "before_load_gate", lambda: 0)
     monkeypatch.setattr(keepalive, "yield_for_load", lambda *a, **k: 0.0)
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 1e15)
+    monkeypatch.setattr(_mc, "working_budget_bytes", lambda: 1e15)
     monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **k: None)
 
     ready, go, done = threading.Event(), threading.Event(), threading.Event()
@@ -264,7 +264,7 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
         ticker.start()
         go.set()
         # Fits once the table is gone, and not beside it.
-        capacity.preload_gate(head + held / 2, "B")
+        _mp.preload_gate(head + held / 2, "B")
         measured.set()
         assert done.wait(30)
         ticking.clear()
@@ -293,7 +293,7 @@ def test_a_drop_in_a_speculative_round_waits_for_the_default_stream_step(
     stream still gathering from the held map. The drop returns once that
     step left the GPU and the map's bytes left MLX's active memory."""
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     arrays = _load(path)
     model = _Model(arrays)
@@ -338,7 +338,7 @@ def test_a_drop_a_watch_lists_is_in_the_memory_measured_before_it(
     Once the drop is done it lists it no more, and the bytes are out of
     memory."""
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     arrays = _load(path)
     model = _Model(arrays)
@@ -409,7 +409,7 @@ def test_a_watch_reads_back_as_dropped_only_what_left_the_memory(
     that left the memory, and none that stayed."""
     path, table = q4_gguf
     if cap == "decided":
-        assert capacity.decide_cap([(path, None)])
+        assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     arrays = _load(path)
     model = _Model(arrays)
@@ -459,7 +459,7 @@ def test_a_drop_lets_go_of_the_map_once_gone_with_the_holders_lock_free(
     lock free: the step boundaries, ticks and asks of the other workers,
     which take that lock, never wait on the release."""
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     arrays = _load(path)
     model = _Model(arrays)
@@ -505,7 +505,7 @@ def test_a_dropped_map_leaves_the_mlx_cache_other_models_allocate_from(
     nothing to MLX's cache: the buffers there, which the other models
     allocate from, stay."""
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     arrays = _load(path)
     model = _Model(arrays)

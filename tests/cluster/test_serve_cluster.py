@@ -19,7 +19,7 @@ import pytest
 
 from gmlx.cluster import cli, discovery
 from gmlx.cluster import listener as listener_mod
-from gmlx.cluster import memory as cm
+from gmlx.memory import reclaim as cm
 from gmlx.cluster.protocol import Op
 from gmlx.config import ClusterCfg
 from gmlx.serve import procname

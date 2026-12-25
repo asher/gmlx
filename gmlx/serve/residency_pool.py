@@ -10,9 +10,8 @@ from typing import Any, Callable
 
 import gmlx.load.loadlog as loadlog
 from gmlx.cluster.errors import NeedsPeers, SplitDeferred, SplitYielded
+from gmlx.memory.policy import DrainDeferred, LoadDeferred, _defer
 from gmlx.stream import table_hold as _table_hold
-
-from .capacity import DrainDeferred, LoadDeferred, _defer
 from .residency_build import _clear_table_step
 from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
                                   _plain_footprint, _prefill_feeder_of,

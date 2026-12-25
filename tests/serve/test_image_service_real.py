@@ -12,7 +12,8 @@ import pytest
 
 from gmlx.config import ResolvedImageModel
 from gmlx.image import catalog, memfit
-from gmlx.serve import capacity, image_service
+from gmlx.memory import ceiling as capacity
+from gmlx.serve import image_service
 
 pytestmark = pytest.mark.integration
 

@@ -27,8 +27,8 @@ the room. An acquire for a draining entry's key is refused with the
 retryable ``DrainDeferred``, but for the warm, which waits for its
 teardown and builds fresh; a draining segment's own load is refused.
 
-The memory governor takes idle segments too, for its peer bytes
-(``gmlx.cluster.memory``): each leaves the pool at once and tears down on
+The memory reclaim path takes idle segments too, for its peer bytes
+(``gmlx.memory.reclaim``): each leaves the pool at once and tears down on
 a thread of its own, and its bytes are pending until that teardown ends.
 That teardown takes no build lock, which a cold build holds for as long
 as it loads: the join the governor frees the bytes for would wait that
@@ -930,9 +930,8 @@ class _Segments:
             # snapshots still sitting in MLX's cache are reusable space.
             reclaimable = reclaimable_bytes()
             if self._headroom_fn is None:
+                from gmlx.memory.ceiling import cap_applies
                 from gmlx.memory.reclaim import landed_in_cache
-
-                from .capacity import cap_applies
 
                 if cap_applies():
                     head = head + landed_in_cache()
@@ -1111,7 +1110,7 @@ class _Segments:
         measure read: a measure that defers, or returns a figure, while
         one landed reads once more, after the clear. A measure that passes
         (None) stands."""
-        from .capacity import LoadDeferred
+        from gmlx.memory.policy import LoadDeferred
 
         owner = _OWNER.get()
 
@@ -1438,7 +1437,7 @@ class _Segments:
         if not self._segment_over_capacity(incoming, held, count,
                                            fallback_budget, existing=existing):
             return
-        from .capacity import overcommit
+        from gmlx.memory.ceiling import overcommit
 
         if overcommit():
             return
@@ -1635,9 +1634,9 @@ class _Segments:
 def clear_landed() -> None:
     """Under the wired cap, where MLX's buffer cache reads as used, clear
     it once before a measure when a take of peer bytes of this Mac's
-    landed since the last clear (``gmlx.cluster.memory.clear_if_dirty``).
+    landed since the last clear (``gmlx.memory.reclaim.clear_if_dirty``).
     Called with no pool lock held."""
-    from .capacity import cap_applies
+    from gmlx.memory.ceiling import cap_applies
 
     cluster_memory.clear_if_dirty(cap_applies)
 

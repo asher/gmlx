@@ -128,6 +128,10 @@ def test_concurrency_stats_without_pool(monkeypatch):
 # readiness
 def _ready_env(monkeypatch, band="green", in_flight=0, width=4, waiting=0):
     monkeypatch.setattr(_mem_policy, "governor_stats", lambda: {"band": band})
+    monkeypatch.setattr(
+        _mem_policy, "readiness_pressure",
+        lambda: (band in ("orange", "red"), band),
+    )
     monkeypatch.setattr(qc, "concurrency_stats", lambda: {
         "decode_batch": width, "queue_cap": 2 * width,
         "in_flight": in_flight, "waiting": waiting})

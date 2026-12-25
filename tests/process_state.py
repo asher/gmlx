@@ -70,7 +70,6 @@ import queue
 import sys
 import threading
 import warnings
-import weakref
 
 import mlx.core as mx
 
@@ -108,8 +107,6 @@ _VLM_BINDINGS = (
 _MISSING = object()
 # The module that names the step functions and methods its installs wrap.
 _CB_PHASE_MODULE = "gmlx.serve.cb_phase"
-# Every serve governor state the session creates.
-_governor_states: weakref.WeakSet = weakref.WeakSet()
 # KQ_* keys mlx-kquant reads at each call. A key it reads once and keeps
 # is any other, so a key a new test sets fails the end-of-run check until
 # the kq source shows it is read at each call and it joins this set.
@@ -152,22 +149,6 @@ def _record_seed(fn):
 
     seed._gmlx_test_recorder = fn
     return seed
-
-
-def _track_governor_states() -> None:
-    from gmlx.memory import policy
-
-    cls = policy._GovState
-    init = cls.__init__
-    if getattr(init, "_gmlx_test_recorder", None) is not None:
-        return
-
-    def tracked(self, *args, **kwargs):
-        init(self, *args, **kwargs)
-        _governor_states.add(self)
-
-    tracked._gmlx_test_recorder = init
-    cls.__init__ = tracked
 
 
 def start_session() -> None:
@@ -217,7 +198,6 @@ def start_session() -> None:
                 pass
     except ImportError:
         pass
-    _track_governor_states()
     # The run keeps the session's MLX_ENABLE_TF32, TF32 on unless the
     # session sets it to 0. An in-process ``gmlx train`` or ``gmlx distill``
     # test runs under it too: the CLI sets MLX_ENABLE_TF32=0 after this
@@ -395,16 +375,6 @@ _LIMIT_SCALARS = {
     "_WANT": 0,
     "_WANT_BY": None,
 }
-
-
-# A governor state's throttle fields: the limits it saved and the ones it
-# set in their place.
-_THROTTLE_FIELDS = ("saved_mem_limit", "saved_cache_limit",
-                    "throttle_mem_limit", "throttle_cache_limit")
-
-
-def _throttle_fields(st) -> tuple:
-    return tuple(getattr(st, name, None) for name in _THROTTLE_FIELDS)
 
 
 def _decay_registries(ceil) -> dict | None:
@@ -691,8 +661,6 @@ def capture() -> dict:
             for mod in [sys.modules.get(_APC_MODULE)] if mod],
         "vlm_bindings": vlm_bindings(),
         "cb_phase_bindings": cb_phase_bindings(),
-        "governor": {st: _throttle_fields(st) for st in _governor_states},
-        "throttle_holders": list(getattr(gov, "_HOLDERS", ())),
         "governor_evicted": ({k: list(v) for k, v in rec._EVICTED.items()}
                              if rec is not None else None),
         "reclaim_reg": (dict(rec._REG) if rec is not None else None),
@@ -717,10 +685,6 @@ def capture() -> dict:
             if kern is not None else None
         ),
         "outside_wired": getattr(ceil, "_OUTSIDE_WIRED", None),
-        "outside_live": (getattr(ceil, "_OUTSIDE_LIVE", None),
-                         getattr(ceil, "_WIRED_SEEN", None),
-                         getattr(ceil, "_OWN_PEAK", None),
-                         tuple(getattr(ceil, "_LIVE_READS", ()))),
         "cap_decision": getattr(ceil, "_CAP", None),
         "serving_ended": getattr(_subservice(), "_SERVING_ENDED", False),
         "exit_join_also": list(getattr(_exit_join(), "_also", ())),
@@ -732,9 +696,6 @@ def capture() -> dict:
         ),
         "table_sample": (dict(ra._SAMPLE) if ra is not None else None),
         "server_reserve_gb": getattr(ceil, "_SERVER_RESERVE_GB", 0.0),
-        "reserve_env_warned": getattr(ceil, "_RESERVE_ENV_WARNED", False),
-        "preflight_env_warned": getattr(gov, "_PREFLIGHT_ENV_WARNED", False),
-        "admit_reserve_warned": getattr(gov, "_ADMIT_RESERVE_WARNED", False),
         "governor_band_stats": (
             (gov._STATS.get("band", "green"), gov._STATS.get("band_changed_at", 0.0))
             if gov is not None else ("green", 0.0)
@@ -843,19 +804,7 @@ def restore(state: dict) -> list:
             mod._free_ram_bytes = fn
     changed += put_back(state["vlm_bindings"])
     changed += peel_cb_phase(state["cb_phase_bindings"])
-    governor = False
-    for st in list(_governor_states):
-        saved = state["governor"].get(st, (None,) * len(_THROTTLE_FIELDS))
-        if _throttle_fields(st) != saved:
-            governor = True
-            for name, value in zip(_THROTTLE_FIELDS, saved):
-                setattr(st, name, value)
-    if governor:
-        changed.append("governor saved limits")
     gov = _governor()
-    if gov is not None and gov._HOLDERS != state["throttle_holders"]:
-        changed.append("governor throttle holders")
-        gov._HOLDERS[:] = state["throttle_holders"]
     if gov is not None and gov._ARMED_FLOOR != state["armed_floor"]:
         changed.append("governor armed floor")
         gov._ARMED_FLOOR = state["armed_floor"]
@@ -929,15 +878,6 @@ def restore(state: dict) -> list:
             ceil._OUTSIDE_WIRED != state["outside_wired"]:
         changed.append("outside wired reading")
         ceil._OUTSIDE_WIRED = state["outside_wired"]
-    if ceil is not None and (
-            ceil._OUTSIDE_LIVE, ceil._WIRED_SEEN,
-            ceil._OWN_PEAK, tuple(ceil._LIVE_READS)) \
-            != state["outside_live"]:
-        changed.append("live outside wired reading")
-        (ceil._OUTSIDE_LIVE, ceil._WIRED_SEEN,
-         ceil._OWN_PEAK, reads) = state["outside_live"]
-        ceil._LIVE_READS.clear()
-        ceil._LIVE_READS.extend(reads)
     if ceil is not None and ceil._CAP != state["cap_decision"]:
         changed.append("wired cap decision")
         ceil._CAP = state["cap_decision"]
@@ -975,13 +915,7 @@ def restore(state: dict) -> list:
         if ceil._SERVER_RESERVE_GB != state["server_reserve_gb"]:
             changed.append("server_reserve_gb")
             ceil._SERVER_RESERVE_GB = state["server_reserve_gb"]
-        if ceil._RESERVE_ENV_WARNED != state["reserve_env_warned"]:
-            ceil._RESERVE_ENV_WARNED = state["reserve_env_warned"]
     if gov is not None:
-        if gov._PREFLIGHT_ENV_WARNED != state["preflight_env_warned"]:
-            gov._PREFLIGHT_ENV_WARNED = state["preflight_env_warned"]
-        if gov._ADMIT_RESERVE_WARNED != state["admit_reserve_warned"]:
-            gov._ADMIT_RESERVE_WARNED = state["admit_reserve_warned"]
         want_band, want_band_at = state["governor_band_stats"]
         if (
             gov._STATS.get("band") != want_band

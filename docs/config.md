@@ -722,6 +722,7 @@ share one loaded copy.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | <a id="serverbudget_gb"></a>`budget_gb` | 0.8 of the GPU working set | Memory that loaded models may use together, in GB |
+| <a id="serverreserve_gb"></a>`reserve_gb` | `0` | Optional RAM in decimal GB held outside the GPU limit for macOS and other apps |
 | <a id="servermax_models"></a>`max_models` | no limit | Most models loaded at once, checked after the budget |
 | <a id="servercache_limit_gb"></a>`cache_limit_gb` | 4 to 12 GiB, set at start | Limit of the MLX buffer cache, in GiB. `0` turns the cache off, a negative value removes the limit. |
 | <a id="serverdefaultsmodel"></a>`defaults.model` | the only model, else none | Model for requests that name none, and the first one loaded when no model is pinned |

@@ -411,7 +411,7 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     install_request_timing_log()
     from ..queue_cap import install_queue_depth_cap
     install_queue_depth_cap()
-    from ..mem_preflight import install_memory_preflight
+    from gmlx.memory.policy import install_memory_preflight
     install_memory_preflight()
     # After tbfix + seed (its criteria wrapper must be outermost), after the
     # owned MTP prefill (its transport wrap must land outside _mtp_generate,
@@ -433,9 +433,9 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     # admission work.
     from gmlx.serve.memtrace import install_serve_memtrace
     install_serve_memtrace()
-    # Outside the trace (band decisions and shed work show up as tick
+    # Outside the trace (memory checks and reclaim work show up as tick
     # time, which the trace should attribute) and inside the tick guard
-    # (a memory error a governor action itself trips must be contained
+    # (a memory error a reclaim action itself trips must be contained
     # like any other).
     from gmlx.memory.policy import install_governor
     install_governor()

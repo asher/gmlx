@@ -1569,7 +1569,7 @@ def test_install_prices_the_host_overhead_at_its_cap_on_a_cold_cache(
     8 GiB of file pages, the cap: DeepSeek V4.1 Flash held 8.6 to 8.7 GiB
     of file pages under prefill. Priced from the cold cache it was 4 GiB,
     and the arena took 6 GiB the pages need once they are read."""
-    import gmlx.serve.kernel_vm as kvm
+    import gmlx.memory.kernel as kvm
 
     GB = 1 << 30
     cold = dict(kvm.snapshot() or {})

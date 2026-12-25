@@ -6,8 +6,8 @@ import queue
 
 import pytest
 
-import gmlx.serve.capacity as capacity
-import gmlx.serve.idle_release as ir
+import gmlx.memory.policy as capacity
+import gmlx.memory.policy as ir
 from gmlx._vendor.mlx_vlm.server import generation as _GEN
 
 GB = 1 << 30
@@ -21,12 +21,13 @@ def rig(monkeypatch):
         state["clears"] += 1
         state["cache"] = 0
 
+    import mlx.core as mx
     from gmlx.gen import deferred_clear
 
     monkeypatch.setenv("GMLX_SPEC_KEEP_BUFFERS", "1")
     monkeypatch.setattr(deferred_clear, "_pending", False)
-    monkeypatch.setattr(ir.mx, "get_cache_memory", lambda: state["cache"])
-    monkeypatch.setattr(ir.mx, "clear_cache", clear)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: state["cache"])
+    monkeypatch.setattr(mx, "clear_cache", clear)
     monkeypatch.setattr(_mem_policy, "_idle_pressure_level", lambda: state["level"])
     monkeypatch.setattr(_mem_policy, "_idle_unwired", lambda: state["unwired"])
     monkeypatch.setattr(_mem_policy, "_idle_floor", lambda: 4e9)

@@ -625,7 +625,7 @@ _PACE_MARGIN = 256 << 20
 
 
 def _free_bytes():
-    from gmlx.serve.kernel_vm import _sysctl_count
+    from gmlx.memory.kernel import _sysctl_count
 
     n = _sysctl_count("vm.page_free_count")
     return None if n is None else n * os.sysconf("SC_PAGESIZE")

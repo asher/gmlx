@@ -585,21 +585,28 @@ def plan_request(pipe: ImagePipeline, *, height: int, width: int,
 
         price = {op: tiling.price_args(pipe.vae, op, 1)
                  for op in ("decode", "encode")}
-    plan = memfit.plan_memory(
-        pipe.weights.get("dit", 0),
-        pipe.weights.get("encoder", 0) if resident else 0,
-        pipe.weights.get("vae", 0),
-        pipe.weights.get("mmproj", 0) if resident else 0,
-        adapters=pipe.adapters.bytes + pipe.tables.bytes,
-        family=pipe.family.name,
-        height=height, width=width,
-        cfg=pipe.defaults.cfg if cfg is None else cfg, dtype=act,
-        vae_dtype=vae_dtype,
-        encoder_owned=bool(resident and enc.owned and not keep_encoder),
-        cache_bytes=caches, init_image=init_image, vae_price=price,
-        attention=getattr(pipe.dit, "attention", "dense"),
-        linears=getattr(pipe.dit, "linears", "file"),
-        budget=budget, overcommit=overcommit, **terms)
+    from gmlx.memory.policy import check_image_fit
+
+    try:
+        plan = memfit.plan_memory(
+            pipe.weights.get("dit", 0),
+            pipe.weights.get("encoder", 0) if resident else 0,
+            pipe.weights.get("vae", 0),
+            pipe.weights.get("mmproj", 0) if resident else 0,
+            adapters=pipe.adapters.bytes + pipe.tables.bytes,
+            family=pipe.family.name,
+            height=height, width=width,
+            cfg=pipe.defaults.cfg if cfg is None else cfg, dtype=act,
+            vae_dtype=vae_dtype,
+            encoder_owned=bool(resident and enc.owned and not keep_encoder),
+            cache_bytes=caches, init_image=init_image, vae_price=price,
+            attention=getattr(pipe.dit, "attention", "dense"),
+            linears=getattr(pipe.dit, "linears", "file"),
+            budget=budget, overcommit=overcommit, **terms)
+    except memfit.ImageMemoryError as e:
+        if e.plan is None:
+            raise
+        plan = check_image_fit(e.plan, e)
     if plan.shed_bytes:
         shed_states(pipe, plan.shed_bytes, _states(conds), live)
     return plan

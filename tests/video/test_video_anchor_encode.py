@@ -247,7 +247,7 @@ def _guide_job(todo_kw):
 
 
 def test_a_guide_no_window_fits_is_refused_before_the_vae_loads(
-        monkeypatch):
+        monkeypatch, caplog):
     from types import SimpleNamespace
 
     from gmlx.serve import video_jobs as vj
@@ -264,10 +264,22 @@ def test_a_guide_no_window_fits_is_refused_before_the_vae_loads(
         3 << 30, 1 << 30, 0))
     placed = SimpleNamespace(frame=0, video_frames=56, audio_t=None)
     job, served, t = _guide_job({"video": "g.mp4", "placed": placed})
+    # Rule 2: known VAE weights alone over free room refuse before VAE load.
+    served.plan = SimpleNamespace(vae_bytes=2 << 30)
     with pytest.raises(StepError) as ei:
         vj.encode_anchors(job, None, served, [t])
     assert str(ei.value).endswith("no window fits; the clip needs 3.00 GiB, "
                                   "and 1.00 GiB is free")
+    # Rule 1: when known VAE weights fit and only the estimate exceeds free
+    # room, warn and proceed to load the VAE.
+    served.plan = SimpleNamespace(vae_bytes=256 << 20)
+    loaded = []
+    monkeypatch.setattr(reader, "load_vae", lambda *a, **k: loaded.append(1) or (_ for _ in ()).throw(RuntimeError("stop-after-load")))
+    with caplog.at_level("WARNING", logger="gmlx.serve.video_jobs"):
+        with pytest.raises(RuntimeError, match="stop-after-load"):
+            vj.encode_anchors(job, None, served, [t])
+    assert loaded == [1]
+    assert "no window fits; the clip needs 3.00 GiB, and 1.00 GiB is free" in caplog.text
 
 
 def test_an_audio_guides_latents_reach_the_jobs_anchors(monkeypatch):

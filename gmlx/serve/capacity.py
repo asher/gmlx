@@ -1,9 +1,9 @@
-"""Boot capacity derivation: one accounting for what fits (U4).
+"""Boot capacity derivation: one accounting for what fits.
 
 At model build time the serve path derives a capacity table from the
 same admit-side cost model requests are priced with (kv_layer_costs
 windows and MLA latents included, the prefill score transient, the
-admission reserve) against the working budget WS x (1 - M):
+admission reserve) against the active working budget:
 
 - max context at width 1, max width at representative depths, and the
   depth-width frontier across widths;
@@ -37,13 +37,11 @@ import logging
 import os
 import weakref
 from types import SimpleNamespace
-from typing import NoReturn
 
 from gmlx.memory import ceiling as _mem_ceiling
 from gmlx.memory.ceiling import (
     GB as GB,
     OVER_SHARE as OVER_SHARE,
-    RAISED_OUTSIDE_MIN_BYTES as RAISED_OUTSIDE_MIN_BYTES,
     TIGHT_SHARE as TIGHT_SHARE,
 )
 
@@ -61,101 +59,6 @@ _BOOT_KV_COSTS: dict = {}
 _UNSTAMPED_WARNED: dict = {}
 
 
-def overcommit() -> bool:
-    return _mem_ceiling.overcommit()
-
-
-def wired_limit_mb() -> int:
-    return _mem_ceiling.wired_limit_mb()
-
-
-def _explicit_margin() -> float | None:
-    return _mem_ceiling._explicit_margin()
-
-
-def tight_raised_limit(ws: float | None = None, mem: float | None = None,
-                       wired_mb: int | None = None, *,
-                       hypothetical: bool = False) -> bool:
-    return _mem_ceiling.tight_raised_limit(
-        ws, mem, wired_mb, hypothetical=hypothetical)
-
-
-def margin(ws: float | None = None, mem: float | None = None,
-           wired_mb: int | None = None, *,
-           hypothetical: bool = False) -> float:
-    return _mem_ceiling.margin(ws, mem, wired_mb, hypothetical=hypothetical)
-
-
-def working_set_bytes() -> float | None:
-    return _mem_ceiling.working_set_bytes()
-
-
-def reserve_bytes(mem_size: float) -> float:
-    return _mem_ceiling.reserve_bytes(mem_size)
-
-
-def ceiling_bytes(ws: float, m: float | None = None,
-                  outside: float = 0.0) -> float:
-    return _mem_ceiling.ceiling_bytes(ws, m, outside)
-
-
-def ceiling_in_force() -> dict | None:
-    return _mem_ceiling.ceiling_in_force()
-
-
-def note_outside_wired() -> float:
-    return _mem_ceiling.note_outside_wired()
-
-
-def outside_wired_bytes() -> float:
-    return _mem_ceiling.outside_wired_bytes()
-
-
-def note_live_outside_wired(wired: float, own: float) -> None:
-    _mem_ceiling.note_live_outside_wired(wired, own)
-
-
-def note_own_held(own: float) -> None:
-    _mem_ceiling.note_own_held(own)
-
-
-def note_own_before_clear() -> None:
-    _mem_ceiling.note_own_before_clear()
-
-
-def priced_outside_wired_bytes() -> float:
-    return _mem_ceiling.priced_outside_wired_bytes()
-
-
-def decide_cap(loads, env=None, announce: bool = False) -> bool:
-    return _mem_ceiling.decide_cap(loads, env=env, announce=announce)
-
-
-def cap_applies() -> bool:
-    return _mem_ceiling.cap_applies()
-
-
-def wired_cap_bytes(ws: float | None = None,
-                    m: float | None = None) -> float | None:
-    return _mem_ceiling.wired_cap_bytes(ws, m)
-
-
-def working_budget_bytes() -> float | None:
-    return _mem_ceiling.working_budget_bytes()
-
-
-def working_set_for_ram(ram: float) -> float:
-    return _mem_ceiling.working_set_for_ram(ram)
-
-
-def ram_budget_bytes(ram: float) -> float:
-    return _mem_ceiling.ram_budget_bytes(ram)
-
-
-def classify_weight_share(size_bytes: int, ram_bytes: int) -> str:
-    return _mem_ceiling.classify_weight_share(size_bytes, ram_bytes)
-
-
 def get_table() -> dict | None:
     return _TABLE
 
@@ -165,7 +68,7 @@ def frontier_width(min_ctx: int = _FRONTIER_MIN_CTX) -> int | None:
     from the installed table; None without one (or with overcommit
     armed, which disables derived ceilings)."""
     t = _TABLE
-    if t is None or overcommit():
+    if t is None or _mem_ceiling.overcommit():
         return None
     best = None
     for w in _WIDTHS:
@@ -374,7 +277,7 @@ def derive_table(gguf_path: str, weight_bytes: float | None = None,
         weights = (float(weight_bytes) if weight_bytes else
                    float(sum(os.path.getsize(p) for p in shards)))
         priced = boot_costs(gguf_path, env)
-        ws = working_set_bytes()
+        ws = _mem_ceiling.working_set_bytes()
         if not (priced and ws):
             return None
         cfg, costs, heads, kv_fp16 = priced
@@ -390,7 +293,7 @@ def derive_table(gguf_path: str, weight_bytes: float | None = None,
         _log.debug("capacity derivation skipped", exc_info=True)
         return None
 
-    budget = wired_cap_bytes(ws) or 0.0
+    budget = _mem_ceiling.wired_cap_bytes(ws) or 0.0
     reserve = admit_reserve_bytes(ws)
 
     def fits(w: int, d: int) -> bool:
@@ -431,7 +334,7 @@ def derive_table(gguf_path: str, weight_bytes: float | None = None,
         "path": gguf_path,
         "weight_bytes": int(weights),
         "working_set_bytes": int(ws),
-        "margin": margin(),
+        "margin": 0.0,
         "budget_bytes": int(budget),
         "reserve_bytes": int(reserve),
         "max_buffer_length": int(max_buffer),
@@ -440,7 +343,7 @@ def derive_table(gguf_path: str, weight_bytes: float | None = None,
         "max_ctx": ctx_by_width,
         "max_width_at_depth": width_at_depth,
         "kv_costs": [(w, float(bpt)) for w, bpt in costs],
-        "overcommit": overcommit(),
+        "overcommit": _mem_ceiling.overcommit(),
     }
 
 
@@ -966,47 +869,6 @@ def preload_gate_bytes(footprint: int, stream, expert_bytes: int) -> int:
 
 
 from gmlx.memory import policy as _mem_policy  # noqa: E402
-from gmlx.memory.policy import (  # noqa: E402
-    DrainDeferred as DrainDeferred,
-    Freeing as Freeing,
-    LoadDeferred as LoadDeferred,
-)
-
-_MOVED_POLICY_ATTRS = frozenset({
-    "_defer_warned_at",
-    "_DEFER_WARN_S",
-    "_SETTLE_S",
-    "_SETTLE_STEP_S",
-    "_SETTLE_RISE",
-})
-
-
-def freeing_now(*a, **k) -> float:
-    return _mem_policy.freeing_now(*a, **k)
-
-
-def over_budget(*a, **k) -> float | None:
-    return _mem_policy.over_budget(*a, **k)
-
-
-def preload_gate(*a, **k) -> None:
-    return _mem_policy.preload_gate(*a, **k)
-
-
-def _defer(*a, **k) -> NoReturn:
-    return _mem_policy._defer(*a, **k)
-
-
-def say_deferred(*a, **k) -> None:
-    return _mem_policy.say_deferred(*a, **k)
-
-
-def _settle_unwired(*a, **k):
-    return _mem_policy._settle_unwired(*a, **k)
-
-
-def _kernel_gate(*a, **k) -> None:
-    return _mem_policy._kernel_gate(*a, **k)
 
 
 def install_boot_table(gguf_path: str, weight_bytes: float | None,
@@ -1116,15 +978,9 @@ def max_context_at_width_1(gguf_path) -> int | None:
     the model it was derived from (the boot model); None otherwise, or
     with overcommit armed."""
     t = _TABLE
-    if t is None or overcommit() or not gguf_path:
+    if t is None or _mem_ceiling.overcommit() or not gguf_path:
         return None
     if str(t.get("path")) != str(gguf_path):
         return None
     v = t["max_ctx"].get(1)
     return int(v) if isinstance(v, int) and v > 0 else None
-
-
-def __getattr__(name: str):
-    if name in _MOVED_POLICY_ATTRS:
-        return getattr(_mem_policy, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

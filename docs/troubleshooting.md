@@ -180,9 +180,12 @@ the message, with the command that copies a file into the media folder.
 ### `server_overloaded_shed`
 
 A streamed reply ends early with an error of type `server_overloaded_shed`,
-code `row_shed` and `finish_reason: shed`. The memory governor stopped this
-request to keep the other requests running. Send it again, and read
-[Memory](#memory) if it happens often.
+code `row_shed` and `finish_reason: shed`. Under memory pressure, concurrent
+requests are paused and resumed automatically once room returns. A request
+fails with `server_overloaded_shed` only when it runs alone and still cannot
+fit at `GMLX_PREFILL_MIN_STEP` after all caches are reclaimed. Send it again
+with a shorter prompt or smaller context, and read [Memory](#memory) if it
+happens often.
 
 ### A web page or browser extension gets 403 or a CORS error
 
@@ -216,8 +219,8 @@ The weights plus the KV cache need more memory than the GPU may use.
   [`server.budget_gb`](config.md#serverbudget_gb) or
   [`server.max_models`](config.md#servermax_models).
 
-To try anyway on `run` and `chat`, set
-[`GMLX_TOOL_PREFLIGHT=0`](env-vars.md#commands).
+To try anyway when the model weights exceed the GPU limit, set
+[`GMLX_OVERCOMMIT=1`](env-vars.md#commands).
 
 ### `the experts stream because the model is over its memory budget` or `the experts stream because they do not fit in the memory free now`
 
@@ -275,8 +278,12 @@ gmlx sync-models
 
 ### `image request does not fit`
 
-The image at this size needs more memory than gmlx may use, and the message
-names the largest part. Try these in order:
+The estimated peak for the image at this size exceeds the working budget,
+and the message names the largest part. When the model weights themselves
+exceed the budget, the load is refused. When the weights fit, gmlx logs this
+message as a warning, applies available memory levers such as releasing the
+text encoder or tiling VAE decode, and proceeds under runtime memory checks.
+To lower memory use, try these in order:
 
 - A smaller image, such as `--size 768x768` on `gmlx image generate`, or
   `"size": "768x768"` in a request.
@@ -285,16 +292,19 @@ names the largest part. Try these in order:
 - A smaller text encoder as well, with `--encoder-quant Q4_K_M` on that
   pull.
 
-`GMLX_OVERCOMMIT=1` skips the check. The run then takes more memory than
-macOS can give it, so the Mac swaps and slows down. On a 16 GB Mac it can
-stop responding until it restarts.
+`GMLX_OVERCOMMIT=1` skips the weight check. The run can then take more
+memory than macOS can give it, so the Mac swaps and slows down. On a 16 GB
+Mac it can stop responding until it restarts.
 
-### `VAE decode of ... needs ... GiB, and ... GiB is free`
+### `VAE decode of ... estimate ... exceeds ... free`
 
-The last step, which turns the result into pixels, does not fit in the
-memory that is free at this size. A `VAE encode` message is the same check
-for the image an edit starts from. Make a smaller image, or quit apps that
-hold a lot of memory. `GMLX_OVERCOMMIT=1` overrides it, with the risk the
+The VAE decode (or `VAE encode` for an edit) is estimated to need more
+memory than is currently free at this size. Automatic mode switches to
+tiled VAE passes when whole-image decode does not fit. When tiling is
+forced off or even tiled decode exceeds free memory, gmlx logs a warning,
+reclaims available caches, and proceeds. Make a smaller image or quit apps
+that hold a lot of memory if the pass slows down or hits an out-of-memory
+error. `GMLX_OVERCOMMIT=1` suppresses the check, with the risk the
 [`image request does not fit`](#image-request-does-not-fit) entry describes.
 
 ### `The ... weights of ... GiB exceed the working budget of ... GiB`
@@ -491,10 +501,14 @@ clip.
 ### `this clip does not fit in memory`
 
 `gmlx video generate` checks the clip against the Mac's memory before it
-loads anything, and the message names the setting to change.
+loads models, and the message names the setting to change. When the known
+model weights of a phase exceed the working budget, the run stops before
+loading. When the weights fit and only the estimated activation peak exceeds
+the budget, gmlx logs a warning and runs with runtime cache reclaim between
+phases.
 [Clip length, size and memory](video.md#clip-length-size-and-memory)
-lists the largest clip each Mac makes. `GMLX_OVERCOMMIT=1` skips the
-check, and the Mac then swaps, as
+lists the largest clip each Mac makes. `GMLX_OVERCOMMIT=1` skips the weight
+check, and the Mac can then swap, as
 [`image request does not fit`](#image-request-does-not-fit) describes.
 
 ### `MiniMax-H3 needs an M3 or newer`

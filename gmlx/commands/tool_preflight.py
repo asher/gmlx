@@ -20,7 +20,6 @@ arch, or any estimator failure skips the check silently. Expert
 streaming skips too (resident bytes are policy there, not file size).
 
 Knobs:
-    GMLX_TOOL_PREFLIGHT=0   kill switch
     GMLX_OVERCOMMIT=1       judges against physical RAM in place of the
                             working set
 """
@@ -39,10 +38,6 @@ GB = 1e9
 # Stock prefill step. The decay only shrinks it, and the MoE wide step runs
 # only with 20 GiB of working set to spare.
 _SCORE_CHUNK = 2048
-
-
-def _enabled() -> bool:
-    return os.environ.get("GMLX_TOOL_PREFLIGHT", "1") != "0"
 
 
 def _shards(gguf_path: str) -> list[str]:
@@ -139,8 +134,8 @@ def estimate(gguf_path: str, ctx_tokens: int | None = None, *,
     tracker) is judged against the cap, where its MLX memory limit
     sits."""
     try:
-        from gmlx.serve.capacity import (cap_applies, deferred_table_bytes,
-                                         gathered_hold_bytes, wired_cap_bytes)
+        from gmlx.memory.ceiling import cap_applies, wired_cap_bytes
+        from gmlx.serve.capacity import deferred_table_bytes, gathered_hold_bytes
 
         shards = _shards(gguf_path)
         # The load maps the wire bytes, less the lookup tables it reads
@@ -213,7 +208,7 @@ def refusal_text(est: dict) -> str:
             f"(weights {est['weights'] / GB:.1f} GB), this box's "
             f"{against} is {est['working_set'] / GB:.1f} GB; {fit}. "
             "For MoE models --stream-experts serves the experts from "
-            "disk; GMLX_TOOL_PREFLIGHT=0 overrides.")
+            "disk; GMLX_OVERCOMMIT=1 overrides.")
 
 
 def refuse_decision_or_exit(gguf_path: str) -> None:
@@ -238,7 +233,7 @@ def check_or_exit(gguf_path: str, ctx_tokens: int | None = None,
     from gmlx.stream.budget import overcommit, ram_bytes
 
     refuse_decision_or_exit(gguf_path)
-    if not _enabled() or streaming:
+    if streaming:
         return None
     limit = None
     if overcommit():

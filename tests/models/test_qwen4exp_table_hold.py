@@ -25,7 +25,7 @@ from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
 
 import gmlx.device as device
 import gmlx.load.headerscan as hs
-import gmlx.serve.capacity as capacity
+import gmlx.memory.ceiling as capacity
 import gmlx.stream.table_hold as th
 import gmlx.stream.table_pread as tpr
 import gmlx.stream.table_stream as ts

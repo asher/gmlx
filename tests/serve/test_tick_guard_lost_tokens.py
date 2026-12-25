@@ -654,37 +654,6 @@ def test_cancel_removal_refused(engine, monkeypatch, caplog, where):
     assert fin == ref_fin and set(fin) == {0}
 
 
-def test_governor_retire_whose_removal_stays_refused(engine, monkeypatch):
-    """The governor's orange retire picks the largest row, passing over a
-    speaking one, and the allocator refuses the removal at every try. The
-    retire gives up: every row goes on decoding in the same batch, none
-    fails, and the speaking row is not requeued."""
-    from gmlx.serve import governor as gov
-
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    monkeypatch.setattr(tg, "speaks", lambda gen, uid: uid == 1)
-    removal = _Removal(monkeypatch, "stays", times=tg._REMOVE_TRIES)
-    done = []
-
-    def plan(t, gen, out):
-        if done or len(out.get(1, [])) != 2:
-            return
-        removal.arm(gen)
-        rows = list(gen._generation_batch.uids)
-        assert rows == [0, 1]
-        assert gov._retire_largest(gen, gov._GovState()) is gov.RetireOutcome.REFUSED
-        assert gen._generation_batch is removal.batch
-        assert gen._generation_batch.uids == rows
-        assert not gen._unprocessed_sequences
-        done.append(t)
-
-    check(engine, types.SimpleNamespace(fired=1), plan=plan, b_max=6)
-    assert done and failed == []
-    assert removal.fired == tg._REMOVE_TRIES
-
-
 @pytest.mark.parametrize("where", ["stays", "cbfail"])
 def test_strike_fails_a_rebuilt_victim_whose_removal_fails(
         engine, monkeypatch, where):
@@ -1116,13 +1085,12 @@ def test_a_cancel_that_drops_the_batch_frees_it(engine, monkeypatch, where):
         gen.close()
 
 
-@pytest.mark.parametrize("action", ["retire", "fail"])
 def test_a_governor_removal_that_drops_the_engine_frees_the_batch(
-        engine, monkeypatch, action):
-    """The governor's orange retire and red fail each take the largest row
-    out, and the removal hits a command buffer failure. The old batch is
-    freed when the governor's call returns."""
-    from gmlx.serve import governor as gov
+        engine, monkeypatch):
+    """The governor's solo fail takes the largest row out, and the removal
+    hits a command buffer failure. The old batch is freed when the call
+    returns."""
+    from gmlx.memory import policy as gov
 
     monkeypatch.setattr(tg, "_row_failed_callbacks", [])
     gen, _lm = _decoding(engine)
@@ -1130,11 +1098,7 @@ def test_a_governor_removal_that_drops_the_engine_frees_the_batch(
     refs = _refs(gen._generation_batch)
 
     def path():
-        if action == "retire":
-            assert gov._retire_largest(gen, gov._GovState()) \
-                is gov.RetireOutcome.RETIRED
-        else:
-            assert gov._fail_largest(gen, gov._GovState(), "red")
+        assert gov._fail_largest(gen, gov._GovState(), "red")
 
     try:
         assert _dead_after(path, refs) == [True] * len(refs)

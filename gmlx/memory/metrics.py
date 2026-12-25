@@ -23,9 +23,7 @@ def governor_stats() -> dict:
 def readiness_pressure() -> bool:
     """Whether memory pressure makes the server not ready."""
     active, _stage = _policy.readiness_pressure()
-    if active:
-        return True
-    return governor_stats().get("band") in ("orange", "red")
+    return bool(active)
 
 
 def memory_view(failed=None) -> dict:

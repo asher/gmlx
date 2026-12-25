@@ -51,8 +51,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from gmlx.cluster.errors import NeedsPeers
-
-from .capacity import _defer
+from gmlx.memory.policy import _defer
 from .residency_footprint import _plain_footprint, text_adapter_bytes
 from .residency_teardown import close_split_soon
 from .residency_types import (_Entry, _log, _Rehoming, rehoming, rehoming_load,

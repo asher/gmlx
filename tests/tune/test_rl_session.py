@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mp
 import os
 from types import SimpleNamespace
 
@@ -17,7 +18,7 @@ from gmlx._vendor.mlx_lm.models.switch_layers import SwitchLinear
 from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
 from gmlx.cache import kv_cache as kvc
 from gmlx.models import kq_levers
-from gmlx.serve import cb_phase, mem_preflight
+from gmlx.serve import cb_phase
 from gmlx.serve.kv_policy import _config_head_dim
 from gmlx.tune import checkpoint as ckpt_mod
 from gmlx.tune import indices as idx_mod
@@ -182,7 +183,7 @@ def test_unwrapped_mlx_lm_config_and_kv_costs():
     model = _tiny_llama()
     assert getattr(model, "config", None) is None
     assert _config_head_dim(model) == 8
-    costs = mem_preflight.scoring_kv_costs(model)
+    costs = _mp.scoring_kv_costs(model)
     assert costs is not None and len(costs) == 2
 
 

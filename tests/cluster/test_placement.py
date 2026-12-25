@@ -1059,5 +1059,6 @@ def test_node_overhead_uses_peer_ram_working_set_cap(monkeypatch):
     assert offer is not None and offer.ram_bytes == (128 << 30)
     seen_caps.clear()
     costs.overhead_for(offer)
-    want_cap = max(2e9, 0.05 * capacity.working_set_for_ram(float(128 << 30)))
+    from gmlx.memory.ceiling import working_set_for_ram
+    want_cap = max(2e9, 0.05 * working_set_for_ram(float(128 << 30)))
     assert seen_caps == [pytest.approx(want_cap)]

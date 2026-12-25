@@ -307,7 +307,7 @@ def test_code_outside_the_chain_is_found():
 
 def test_origin_looks_through_a_decorator_written_elsewhere():
     from gmlx._vendor.mlx_vlm.generate import common
-    from gmlx.stream import wired_limit as wl
+    from gmlx.memory import limits as wl
 
     # contextlib's wrapper over the copy's function and over gmlx's.
     assert uc._origin(common.wired_limit) == "copy"
@@ -496,8 +496,8 @@ _CENSUSED = (
     "gmlx.serve.bridge_vlm",
     "gmlx.serve.cb_phase",
     "gmlx.serve.engine_jobs",
-    "gmlx.serve.governor",
-    "gmlx.serve.idle_release",
+    "gmlx.memory.policy",
+    "gmlx.memory.policy",
     "gmlx.serve.live_requests",
     "gmlx.serve.media_sinks",
     "gmlx.serve.mem_preflight",
@@ -528,7 +528,7 @@ _CENSUSED = (
     "gmlx.spec.engine",
     "gmlx.spec.kv_quant",
     "gmlx.spec.mtp_prefill",
-    "gmlx.stream.wired_limit",
+    "gmlx.memory.limits",
     "gmlx.tui.reasoning",
     "gmlx.upstream.cascade_sdpa",
     "gmlx.upstream.dsv32_patches",

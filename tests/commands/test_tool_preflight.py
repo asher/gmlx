@@ -68,7 +68,6 @@ def test_overcommit_judges_the_fit_against_ram(rig, monkeypatch, capsys):
     # past the working set through, and refuses one past RAM.
     import gmlx.stream.budget as budget
 
-    monkeypatch.delenv("GMLX_TOOL_PREFLIGHT", raising=False)
     monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
     monkeypatch.setattr(budget, "ram_bytes", lambda: 128 << 30)
     assert tp.check_or_exit(rig(weights_gb=125.0, ws_gb=120.3))["fits"]
@@ -105,12 +104,20 @@ def test_check_or_exit_refuses_with_numbers(rig, capsys):
     assert "cannot fit" in err and "30.0 GB" in err and "20.0 GB" in err
 
 
-def test_check_or_exit_permits_fit_skip_and_kill_switch(rig, monkeypatch):
+def test_check_or_exit_permits_fit_skip_and_warns_on_kv_estimate(rig, monkeypatch, capsys):
     path = rig(weights_gb=10.0, ws_gb=20.0)
     assert tp.check_or_exit(path)["fits"] is True
     assert tp.check_or_exit(path, streaming=True) is None
-    monkeypatch.setenv("GMLX_TOOL_PREFLIGHT", "0")
-    assert tp.check_or_exit(path) is None
+    # Weights fit (10 GB < 20 GB), only huge KV estimate exceeds limit -> warn and proceed.
+    est = tp.check_or_exit(path, ctx_tokens=1_000_000)
+    assert est is not None and est["fits"] is False
+    assert "warning:" in capsys.readouterr().err
+    # Weights exceed limit -> overcommit overrides (while under RAM).
+    import gmlx.stream.budget as budget
+    monkeypatch.setattr(budget, "ram_bytes", lambda: 64 << 30)
+    monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
+    over = rig(weights_gb=30.0, ws_gb=20.0)
+    assert tp.check_or_exit(over)["fits"] is True
 
 
 def test_estimator_failure_permits(rig, monkeypatch):

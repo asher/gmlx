@@ -384,20 +384,20 @@ def test_headroom_reads_the_wired_cap_only_where_it_applies(monkeypatch,
     _fresh_streamed(monkeypatch)
     _active(monkeypatch)                  # 120 GB working set, 10 GB active
     monkeypatch.setattr(pd.mx, "get_cache_memory", lambda: 3 * GB)
-    margins = []
+    called = []
 
-    def cap(ws=None, m=None):
-        margins.append(m)
+    def cap(ws=None):
+        called.append(ws)
         return 100 * GB
 
     monkeypatch.setattr(mem_ceiling, "wired_cap_bytes", cap)
     monkeypatch.setattr(mem_ceiling, "_CAP", engaged)
     if engaged:
-        assert pd.headroom_bytes(0.07) == 100 * GB - 10 * GB - 3 * GB
-        assert margins == [0.07]
+        assert pd.headroom_bytes() == 100 * GB - 10 * GB - 3 * GB
+        assert len(called) == 1
     else:
-        assert pd.headroom_bytes(0.07) == 120 * GB - 10 * GB
-        assert margins == []
+        assert pd.headroom_bytes() == 120 * GB - 10 * GB
+        assert called == []
 
 
 def test_build_credit_follows_active_growth_up_to_the_cap(monkeypatch):

@@ -30,8 +30,7 @@ Any variable not on either page is internal and may change between releases.
 | `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` | The `hf auth login` token | Hugging Face token for `pull` and `validate`, checked in that order. Needed for gated or private repos. |
 | `GMLX_PULL_RETRIES` | `10` | Failed attempts in a row that `pull` accepts on one file. An attempt that moves bytes resets the count, and `0` fails at once. |
 | `GMLX_PULL_TIMEOUT` | `60` | Socket timeout of `pull` in seconds, which also bounds one stalled read. |
-| `GMLX_TOOL_PREFLIGHT` | `1` | `0` skips the fit checks that `run`, `chat` and `image generate` make before a load. `run` and `chat` refuse with `cannot fit:`. |
-| `GMLX_OVERCOMMIT` | `0` | `1` skips load-time memory checks in `run`, `chat`, `image generate`, `video` and `serve` (see [Server](#server)). Past RAM, streaming or refusals still apply. |
+| `GMLX_OVERCOMMIT` | `0` | `1` skips known-weight refusals in `image`, `video`, `rl` and `serve`, and raises the `run` and `chat` weight limit to RAM. Past RAM, streaming still applies. |
 | `GMLX_NO_FAMILY_DEFAULTS` | Unset | Any value turns off the family sampling defaults on bare-path `run` and `chat`, as `--no-family-defaults` does. |
 | `GMLX_BASE_URL` | Settings `base_url`, `gmlx status` address, or `http://127.0.0.1:8080` | Server URL that the [ComfyUI node pack](comfyui.md) calls. `gmlx launch comfyui` sets it, and the pack also reads `GMLX_API_KEY`. |
 | `GMLX_COMFY_SETTINGS` | `~/.config/gmlx/comfyui.json` | ComfyUI node pack settings (`base_url`, `api_key`, install record). ComfyUI must see the same value, which Comfy Desktop cannot inherit from a shell. |
@@ -52,8 +51,7 @@ Any variable not on either page is internal and may change between releases.
 | `TOP_LOGPROBS_K` | `20` | Maximum `top_logprobs` allowed, up to 100. Chat clamps higher values, and `/v1/completions` returns HTTP 400 (see [Logprobs](api.md#logprobs)). |
 | `GMLX_DECODE_BATCH` | `8` | Requests decoded together per step (`1` serves one at a time, `0` restores upstream 32). Models near capacity start lower. |
 | `GMLX_QUEUE_DEPTH_CAP` | Twice the decode batch | Maximum queued requests before returning HTTP 503. `0` disables the cap. |
-| `GMLX_PREFLIGHT_MEM` | `1` | `0` disables the memory check that returns HTTP 400 when a prompt cannot fit. |
-| `GMLX_OVERCOMMIT` | `0` | `1` skips load-time memory checks (see [Commands](#commands)), letting a MoE [keep experts in memory](streaming.md#when-a-moe-streams-its-experts). |
+| `GMLX_OVERCOMMIT` | `0` | `1` skips known-weight load checks (see [Commands](#commands)), letting a MoE [keep experts in memory](streaming.md#when-a-moe-streams-its-experts). |
 | `GMLX_MTP_WIDTH_CAP` | Each drafter's default | Global speculative width cap overriding per-model `speculative_width_cap`. `0` removes the cap. |
 | `GMLX_CONTEXT_COPY` | Unset | `1` enables [context copy](speculative-decoding.md#context-copy) globally, `0` disables it. When unset, each model's `context_copy` applies. |
 | `GMLX_CONTEXT_COPY_MAX` | `24` | Maximum context copy length in tokens (up to 31, replacing 24 or 7 on Qwen4). Values under 4 disable copying. |
@@ -73,7 +71,7 @@ Any variable not on either page is internal and may change between releases.
 | `GMLX_FUSED_MOE` | `1` | `0` loads every MoE block unfused, which is slower. |
 | `GMLX_FUSED_MOE_BLOCK` | `1` | `0` loads the fused MoE blocks of models such as Qwen3.5 MoE and Gemma 4 unfused, which is slower. |
 | `GMLX_MOE_EXPERT_STORE` | Store for Flash-Next | `0` keeps Qwen3.8-Flash-Next's experts as zero-copy views of the GGUF with no packed copy: a shorter load, a slower prefill and decode. |
-| `GMLX_GOVERNOR` | `1` | `0` turns off the [governor](glossary.md#governor) that sheds requests when memory runs out. |
+| `GMLX_GOVERNOR` | `1` | `0` turns off the [governor](glossary.md#governor) that reclaims caches and pauses requests when memory runs short. |
 | `GMLX_SPARSE_ATTN` | `0` | `1` turns on top-k sparse attention for deep decode, which is lossy. |
 | `GMLX_SPARSE_K` | `2048` | Tokens that sparse attention reads in each step. |
 | `GMLX_SPARSE_MIN_S` | `8192` | Context depth in tokens where sparse attention starts. |

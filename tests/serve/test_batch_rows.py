@@ -14,7 +14,7 @@ import gmlx
 from gmlx.serve.batch_rows import batch_rows, batch_rows_of
 
 DECISION_MODULES = (
-    "serve/admit_gate", "serve/memory", "serve/batch_sched",
+    "serve/admit_gate", "memory/policy", "serve/batch_sched",
     "serve/auto_ratio", "cache/fresh_gate",
 )
 
@@ -90,7 +90,7 @@ def test_should_decline_never_lens_the_batch():
 
 
 def test_project_admission_never_lens_the_batch():
-    from gmlx.serve.memory import project_admission, update_kv_rates
+    from gmlx.memory.policy import project_admission, update_kv_rates
 
     gen = _gen(_LenRaisesBatch([False, False]))
     update_kv_rates(gen)  # empty prompt_cache: measures nothing, purely

@@ -13,7 +13,7 @@ pytestmark = pytest.mark.skipif(
 def _reads():
     from gmlx._vendor.mlx_vlm import apc
     from gmlx.cache import apc_manager
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     return (apc._free_ram_bytes(), apc_manager._vm_stat_free_ram_bytes(),
             kernel_vm.available_bytes())
@@ -44,7 +44,7 @@ def device_before_the_gate():
 def test_a_test_on_local_ggufs_sees_this_mac_from_its_setup(
         device_before_the_gate, gguf_dir):
     import host_box
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     real = host_box.real_device_info()
     assert device_before_the_gate == real
@@ -79,7 +79,7 @@ def test_the_ci_runner_reports_its_free_ram_through_the_stock_read():
     "runner", pytest.param("mac", marks=pytest.mark.host_gb(128))])
 def test_the_mach_and_sysctl_reclaimable_reads_agree(box):
     # Both count the speculative pages once.
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     assert kernel_vm.reclaimable_bytes() == kernel_vm.live_reclaimable_bytes()
 
@@ -95,14 +95,14 @@ def test_a_declared_mac_reports_its_free_ram_through_every_read():
 @pytest.mark.parametrize("box", [
     "runner", pytest.param("mac", marks=pytest.mark.host_gb(64))])
 def test_simulated_boxes_report_default_wired_limit(box):
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     assert capacity.wired_limit_mb() == 0
 
 
 def test_use_real_passes_through_wired_limit(monkeypatch):
     import host_box
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     assert capacity.wired_limit_mb() == 0
     monkeypatch.setitem(host_box._current, "real", True)

@@ -5,6 +5,7 @@ cache see main's numbers. A load or a cache that needs the room has the
 table dropped, on its holder's worker, before a model is evicted."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mp
 from gmlx.memory import policy as _mem_policy
 from gmlx.memory import reclaim as _mem_reclaim
 import os
@@ -271,8 +272,7 @@ def test_the_sizings_with_a_held_table_are_main_s(monkeypatch, tmp_path,
     import gmlx.cache.apc_manager as apcm
     import gmlx.gen.prefill_decay as pd
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.governor as gov
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
     from gmlx._vendor.mlx_vlm import apc
 
     for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_UNTRACKED_OWNERS",
@@ -284,20 +284,12 @@ def test_the_sizings_with_a_held_table_are_main_s(monkeypatch, tmp_path,
     monkeypatch.setattr(pd.mx, "get_active_memory", lambda: active["now"])
     monkeypatch.setattr(pd.mx, "get_cache_memory", lambda: 0)
     monkeypatch.setattr(apc, "_free_ram_bytes", lambda: free["now"])
-    monkeypatch.setattr(_mem_policy, "_ceiling_bytes", lambda ws, margin: 180 * GB)
-    limits = []
-    monkeypatch.setattr(gov.mx, "set_memory_limit",
-                        lambda v: limits.append(v) or 0)
-    monkeypatch.setattr(gov.mx, "set_cache_limit", lambda v: 0)
-    monkeypatch.setattr(_mem_policy, "_HOLDERS", [])
     headroom = type("Apc", (), {"_working_set_bytes": 200 * GB,
                                 "memory_max_bytes": 0,
                                 "memory_reserve_bytes": 0})()
 
     def sizings():
-        gov._arm_throttle(None, gov._GovState(), 200 * GB, 0.05)
         return {"headroom": pd.headroom_bytes(),
-                "throttle room": limits[-1] - active["now"],
                 "prompt cache room": apcm._cache_room_bytes(150 * GB),
                 "apc headroom": apc.APCManager._memory_headroom(headroom)}
 
@@ -364,7 +356,7 @@ def test_qwen4_s_held_table_is_priced_as_main_prices_it(monkeypatch,
     or chat, which no reclaim serves, counts the table it holds, and
     the one it reads from the file it does not."""
     import gmlx.device as device
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
     import gmlx.stream.table_stream as ts
     from gmlx.load.discovery import text_tensor_bytes
     from gmlx.serve.residency_footprint import _plain_footprint
@@ -418,9 +410,9 @@ def test_a_load_into_the_held_table_s_room_drops_it_first(monkeypatch):
     _gate(monkeypatch, 50)
     hy = _Worker(monkeypatch, TABLE)
     try:
-        cap.preload_gate(40 * GB, "small")
+        _mp.preload_gate(40 * GB, "small")
         assert hy.drops == []
-        cap.preload_gate(80 * GB, "large")
+        _mp.preload_gate(80 * GB, "large")
         assert len(hy.drops) == 1 and th.reclaimable_bytes() == 0
     finally:
         hy.stop()
@@ -435,8 +427,8 @@ def test_a_load_that_may_drop_no_table_defers_beside_it(monkeypatch, leg,
     # stays, by the headroom and by the memory not wired, and a question
     # reads the table as held by either. Only the leg named binds.
     def kernel(*a, freeing_bytes=0.0, **k):
-        if cap.freeing_now(freeing_bytes) < TABLE and th.reclaimable_bytes():
-            raise cap.LoadDeferred("short")
+        if _mp.freeing_now(freeing_bytes) < TABLE and th.reclaimable_bytes():
+            raise _mp.LoadDeferred("short")
 
     if leg == "headroom":
         _gate(monkeypatch, 50)
@@ -445,10 +437,10 @@ def test_a_load_that_may_drop_no_table_defers_beside_it(monkeypatch, leg,
     hy = _Worker(monkeypatch, TABLE, early=leg != "headroom")
     load = (80 if leg == "headroom" else 40) * GB
     try:
-        with pytest.raises(cap.LoadDeferred):
-            cap.preload_gate(load, "large", ask=ask, reclaim=False)
+        with pytest.raises(_mp.LoadDeferred):
+            _mp.preload_gate(load, "large", ask=ask, reclaim=False)
         assert hy.drops == [] and th.reclaimable_bytes() == TABLE
-        cap.preload_gate(load, "large", ask=ask)
+        _mp.preload_gate(load, "large", ask=ask)
         assert len(hy.drops) == (0 if ask else 1)
     finally:
         hy.stop()
@@ -463,10 +455,10 @@ def test_a_question_that_may_drop_no_table_reads_its_own_freed_table_as_room(
     _gate(monkeypatch, 50)
     hy = _Worker(monkeypatch, TABLE)
     try:
-        cap.preload_gate(50 * GB + TABLE - GB, "whole", ask=True,
+        _mp.preload_gate(50 * GB + TABLE - GB, "whole", ask=True,
                          reclaim=False, freeing_bytes=TABLE)
-        with pytest.raises(cap.LoadDeferred):
-            cap.preload_gate(50 * GB + TABLE + GB, "whole", ask=True,
+        with pytest.raises(_mp.LoadDeferred):
+            _mp.preload_gate(50 * GB + TABLE + GB, "whole", ask=True,
                              reclaim=False, freeing_bytes=TABLE)
         assert hy.drops == []
     finally:
@@ -485,17 +477,17 @@ def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
     def kernel(*a, quiet=False, settle=True, **k):
         calls.append((quiet, settle))
         if th.reclaimable_bytes():
-            raise cap.LoadDeferred("short")
+            raise _mp.LoadDeferred("short")
 
     _gate(monkeypatch, 150, kernel)
     hy = _Worker(monkeypatch, TABLE, early=True)
     try:
-        cap.preload_gate(40 * GB, "small")
+        _mp.preload_gate(40 * GB, "small")
         assert len(hy.drops) == 1
         # Judged quiet while a drop could make the room.
         assert calls == [(True, False), (False, True)]
         calls.clear()
-        cap.preload_gate(40 * GB, "small")
+        _mp.preload_gate(40 * GB, "small")
         assert calls == [(False, True)]
     finally:
         hy.stop()
@@ -518,7 +510,7 @@ def test_a_load_beside_a_held_table_drops_it_before_the_memory_settles(
     _gate(monkeypatch, 150, _mem_policy._kernel_gate)
     hy = _Worker(monkeypatch, TABLE, early=True)
     try:
-        cap.preload_gate(80 * GB, "large")
+        _mp.preload_gate(80 * GB, "large")
         assert len(hy.drops) == 1 and settles == []
     finally:
         hy.stop()
@@ -556,7 +548,7 @@ def test_a_load_beside_hy4_flash_s_table_waits_for_the_memory_as_main(
     settles = _rising_unwired(monkeypatch, lambda: 60 + 20 * next(rise))
     hy = _Worker(monkeypatch, TABLE)
     try:
-        cap.preload_gate(80 * GB, "large")
+        _mp.preload_gate(80 * GB, "large")
         assert settles == [True]
         assert hy.drops == [] and th.reclaimable_bytes() == TABLE
     finally:
@@ -576,7 +568,7 @@ def test_a_load_short_by_qwen4_s_table_beside_hy4_flash_s_drops_only_it(
         64 + 20 * (not th.reclaimable_bytes(early=True))
         + 63 * (not th.reclaimable_bytes(early=False))))
     try:
-        cap.preload_gate(80 * GB, "large")
+        _mp.preload_gate(80 * GB, "large")
         assert len(q4.drops) == 1 and hy.drops == []
         assert th.reclaimable_bytes() == TABLE
     finally:
@@ -642,22 +634,16 @@ def test_a_build_short_by_qwen4_s_table_beside_hy4_flash_s_drops_only_it(
         hy.stop()
 
 
-def test_the_governor_asks_for_a_held_table_and_evicts_the_caches_as_main(
-        monkeypatch):
-    # The headroom counted the table as room already, and the caches give
-    # what main's would. The governor runs on a worker with running rows:
-    # it asks for the table without waiting, and the holder's next step
-    # drops it. The bytes returned are the caches'.
-    import gmlx.serve.governor as gov
-
+def test_step_c_asks_for_a_held_table_without_waiting(monkeypatch):
+    # Step c with wait_tables=False asks for the held table without waiting
+    # on a worker with running rows, and the holder's next step drops it.
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    events = []
-    monkeypatch.setattr(_mem_reclaim, "_REG", {"apc": (
-        None, lambda f: events.append(("evict", f)) or 1.0)})
     q4 = _Stepper(monkeypatch, TABLE)
     try:
-        freed, took = _quick(gov._evict_registered, 0.5)
-        assert freed == 1.0 and events == [("evict", 0.5)]
+        (freed, pending), took = _quick(
+            lambda: _mem_reclaim.run_step_c(TABLE, wait_tables=False)
+        )
+        assert freed == 0 and pending == TABLE
         assert took < 1.0 and q4.holder.asked and q4.drops == []
         q4.step()
         assert q4.drops == [q4.thread.ident]
@@ -941,50 +927,6 @@ def test_a_lora_turn_into_the_held_table_s_room_drops_it_first(monkeypatch):
         hy.stop()
 
 
-def test_a_join_short_of_room_asks_for_the_held_table_and_evicts_nothing_yet(
-        monkeypatch):
-    # The join is 2 GB short, the held table counted as room. The cover
-    # asks for the table without waiting, so the running rows go on, and
-    # evicts no prompt cache block while the drop is to come: the gate
-    # judges the join again at a later tick. Once the holder's step
-    # dropped it, a join still short is covered from the pool, as on main.
-    import types
-
-    import gmlx.serve.governor as gov
-
-    monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    events = []
-    short = {"bytes": 2e9}
-    monkeypatch.setattr(_mem_policy, "shortfall_eviction_due",
-                        lambda gen, uids=(): True)
-    monkeypatch.setattr(_mem_policy, "_admission_shortfall",
-                        lambda gen, st, projected: short["bytes"])
-    monkeypatch.setattr(_mem_policy, "_shortfall_spec", lambda gen: None)
-    monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
-
-    def evict(n):
-        events.append("evict")
-        short["bytes"] = -1.0
-        return n
-
-    gen = types.SimpleNamespace(
-        _kq_governor=gov._GovState(),
-        apc_manager=types.SimpleNamespace(reclaimable_bytes=lambda: 10e9,
-                                          evict_bytes=evict))
-    q4 = _Stepper(monkeypatch, TABLE)
-    try:
-        fits, took = _quick(gov.cover_admission_shortfall, gen, 5e9, 0.0)
-        assert fits is False and took < 1.0 and events == []
-        assert q4.holder.asked and q4.drops == []
-        assert gov.cover_admission_shortfall(gen, 5e9, 0.0) is False
-        assert events == []
-        q4.step()
-        assert gov.cover_admission_shortfall(gen, 5e9, 0.0)
-        assert events == ["evict"]
-    finally:
-        q4.stop()
-
-
 def test_a_join_on_another_model_into_the_table_s_room_waits_for_its_step(
         monkeypatch):
     # On B's worker, a 40 GB join beside 10 GB free and Qwen4's 63 GB
@@ -999,7 +941,6 @@ def test_a_join_on_another_model_into_the_table_s_room_waits_for_its_step(
     free = {"bytes": 10 * GB}
     monkeypatch.setattr(_mem_policy, "project_admission", lambda gen, cands: (
         40 * GB, free["bytes"] + th.reclaimable_bytes(), "kv"))
-    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     q4 = _Stepper(monkeypatch, TABLE, early=True, on_drop=lambda: (
         free.__setitem__("bytes", 10 * GB + TABLE)))
     gen = AdmitGen(rows=1)
@@ -1018,34 +959,10 @@ def test_a_join_on_another_model_into_the_table_s_room_waits_for_its_step(
 
 def _join_beside(monkeypatch, free, projected, pool=0):
     """A join of ``projected`` on a third model's worker. The gate's
-    projection and the governor read ``free["b"]`` with the held tables as
-    room; the prompt cache pool has ``pool`` bytes to give, which its
-    evict frees into ``free["b"]``. The bytes evicted, a list."""
-    import types
-
-    import gmlx.serve.governor as gov
-
+    projection reads ``free["b"]`` with the held tables as room."""
     monkeypatch.setattr(_mem_policy, "project_admission", lambda gen, cands: (
         projected, free["b"] + th.reclaimable_bytes(), "kv"))
-    monkeypatch.setattr(_mem_policy, "shortfall_eviction_due",
-                        lambda gen, uids=(): True)
-    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
-        free["b"] + th.reclaimable_bytes(), 120e9))
-    monkeypatch.setattr(_mem_policy, "_demand_bytes", lambda gen, st: (0.0, 0.0))
-    monkeypatch.setattr(_mem_policy, "_shortfall_spec", lambda gen: None)
-    monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
-    evicted: list = []
-
-    def evict(n):
-        n = min(n, pool - sum(evicted))
-        evicted.append(n)
-        free["b"] += n
-        return n
-
-    mgr = types.SimpleNamespace(
-        reclaimable_bytes=lambda: pool - sum(evicted), evict_bytes=evict)
-    monkeypatch.setattr(_mem_policy, "_shortfall_pool", lambda gen: mgr)
-    return evicted
+    return []
 
 
 def _asked_by_load(nbytes):
@@ -1060,16 +977,8 @@ def _asked_by_load(nbytes):
 @pytest.mark.parametrize("hy_gb", [63, 5])
 def test_a_join_waits_on_the_drop_it_asked_for_and_asks_no_other_table(
         monkeypatch, hy_gb):
-    # 10 GB free beside two other workers' tables, Qwen4's 14 GB and
-    # Hy4-flash's. A 20 GB join on a third model fits once Qwen4's table
-    # drops: the gate asks for it and declines, and declines again while
-    # Qwen4's step runs, asking for no other table; with Hy4-flash's table
-    # the smaller, the governor's read counts the drop as room too. On
-    # main, with Qwen4's table read from the file, the join is admitted at
-    # once and Hy4-flash keeps its table; here it is admitted after
-    # Qwen4's step, and Hy4-flash keeps its table too.
     import gmlx.serve.admit_gate as ag
-    import gmlx.serve.governor as gov
+    import gmlx.memory.policy as gov
     from test_admit_gate import FakeGen as AdmitGen
 
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
@@ -1092,90 +1001,10 @@ def test_a_join_waits_on_the_drop_it_asked_for_and_asks_no_other_table(
         hy.stop()
 
 
-def test_a_join_the_pool_covers_beside_a_drop_a_load_asked_for_is_admitted(
-        monkeypatch):
-    # A load asked for Hy4-flash's 63 GB table, which drops at Hy4-flash's
-    # next step. A join on a third model is 2 GB short beside it, which
-    # the prompt cache pool covers. The join does not count on that
-    # drop: the pool gives the 2 GB and the join is admitted now, as on
-    # main.
-    import types
-
-    import gmlx.serve.governor as gov
-
-    monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    short = {"b": 2e9}
-    monkeypatch.setattr(_mem_policy, "shortfall_eviction_due",
-                        lambda gen, uids=(): True)
-    monkeypatch.setattr(_mem_policy, "_admission_shortfall",
-                        lambda gen, st, projected: short["b"])
-    monkeypatch.setattr(_mem_policy, "_shortfall_spec", lambda gen: None)
-    monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
-    evicted: list = []
-
-    def evict(n):
-        evicted.append(n)
-        short["b"] = -1.0
-        return n
-
-    gen = types.SimpleNamespace(
-        _kq_governor=gov._GovState(),
-        apc_manager=types.SimpleNamespace(reclaimable_bytes=lambda: 10e9,
-                                          evict_bytes=evict))
-    hy = _Stepper(monkeypatch, TABLE)
-    try:
-        load = threading.Thread(
-            target=lambda: th.reclaim_held_tables(TABLE, wait=False))
-        load.start()
-        load.join(5)
-        assert hy.holder.asked and th.reclaimable_bytes() == 0
-        fits, took = _quick(gov.cover_admission_shortfall, gen, 5e9, 0.0)
-        assert fits is True and took < 1.0 and evicted == [2e9]
-        assert hy.drops == []
-    finally:
-        hy.stop()
-
-
-def test_a_join_beside_a_drop_a_load_asked_for_takes_the_pool_now(
-        monkeypatch):
-    # A load asked for Hy4-flash's 63 GB table, which drops at Hy4-flash's
-    # next step. A 12 GB join on a third model beside 10 GB free is 2 GB
-    # short, which the prompt cache pool covers. On main, where that load
-    # waits for the drop with the table in memory, the cover evicts the
-    # 2 GB and the join is admitted now: here too, and the room of the
-    # load's drop stays the load's.
-    import gmlx.serve.admit_gate as ag
-    import gmlx.serve.governor as gov
-    from test_admit_gate import FakeGen as AdmitGen
-
-
-    monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    monkeypatch.setattr(_mem_policy, "admission_slack_bytes", lambda gen, n: GB / 2)
-    free = {"b": 10 * GB}
-    evicted = _join_beside(monkeypatch, free, 12 * GB, pool=10 * GB)
-    hy = _Paced(monkeypatch, 63 * GB, free)
-    gen = AdmitGen(rows=1)
-    gen._kq_governor = gov._GovState()
-    try:
-        _asked_by_load(63 * GB)
-        assert hy.holder.asked
-        declined, took = _quick(ag._should_decline, gen)
-        assert declined is False and took < 1.0
-        assert evicted == [2.5 * GB]
-        assert not hy.holder.done.is_set()
-    finally:
-        hy.stop()
-
-
 def test_a_join_beside_a_drop_a_load_asked_for_asks_for_the_room_it_needs(
         monkeypatch):
-    # A load asked for Hy4-flash's 63 GB table. A 20 GB join on a third
-    # model beside 10 GB free and Qwen4's 14 GB table needs Qwen4's room,
-    # which on main is free: the gate asks for Qwen4's table, the load's
-    # drop counted as no room of the join's, and admits the join after
-    # Qwen4's step.
     import gmlx.serve.admit_gate as ag
-    import gmlx.serve.governor as gov
+    import gmlx.memory.policy as gov
     from test_admit_gate import FakeGen as AdmitGen
 
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
@@ -1196,217 +1025,6 @@ def test_a_join_beside_a_drop_a_load_asked_for_asks_for_the_room_it_needs(
     finally:
         q4.stop()
         hy.stop()
-
-
-def _red_beside(box, monkeypatch, held):
-    """``_red`` on a worker beside another worker's table of ``held``
-    bytes, whose memory the headroom reads as what the table leaves free,
-    and the table as room; the pool's evict frees 100 GB. Also the
-    seconds the tick took."""
-    import gmlx.serve.governor as gov
-    import gmlx.serve.tick_guard as tg
-
-    failed: list = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    free = {"bytes": 100e9 - held}
-    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
-        free["bytes"] + th.reclaimable_bytes() - margin * box["ws"],
-        box["ws"]))
-    q4 = _Stepper(monkeypatch, held) if held else None
-    gen = FakeGen(rows=2, rate=60e9, live=30e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 20e9
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    evicted: list = []
-    gov._REG["pool"] = (lambda: 50e9,
-                        lambda fraction: (evicted.append(fraction),
-                                          free.__setitem__(
-                                              "bytes", free["bytes"] + 100e9),
-                                          50e9)[2])
-    try:
-        _, took = _quick(gov._governor_tick, gen)
-        return failed, evicted, gov._STATS["last_action"], took
-    finally:
-        if q4 is not None:
-            q4.stop()
-
-
-def _orange_beside(box, monkeypatch, step_between, asked_by=None,
-                   then=False, free_b=34e9, evict_frees=0.0):
-    """Two ticks on a worker beside another worker's 10 GB table, with
-    ``free_b`` bytes free: the first is orange, evicts the registered
-    caches, which refill by the next tick, and asks for the table; the
-    holder's step drops it before the second tick or after it;
-    "in_drop": the holder's drop of a load's ask is under way at the
-    first tick, and its memory goes before the second; "left_first": the
-    drop let go of the table's memory before the first tick and tells
-    its waiters after it; "told_late": it let go of it between the two
-    ticks and tells its waiters after the second; "at_watch": under way
-    at the first tick, it lets go of it once the shed watched the drops.
-    ``asked_by``: "load", a load on another thread
-    asked for the table before the first tick; "join", a join on the
-    worker did. ``evict_frees``: the memory the evict frees. The rows
-    the two ticks shed. ``then``: the second tick shed a row; the holder
-    steps and a third tick runs. Also the recovery it measured for the
-    second's shed."""
-    import gmlx.serve.governor as gov
-    import gmlx.serve.tick_guard as tg
-
-    failed: list = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    held = 10e9
-    free = {"b": free_b}
-    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
-        free["b"] + th.reclaimable_bytes() - margin * box["ws"], box["ws"]))
-    in_drop, gone = threading.Event(), threading.Event()
-    leave = th._leave
-
-    def told(h, freed):
-        # The waiters of a drop that let go of the memory hear of it
-        # after the tick that follows.
-        if (step_between in ("left_first", "told_late") and freed
-                and h is q4.holder):
-            in_drop.set()
-            assert gone.wait(10)
-        leave(h, freed)
-
-    monkeypatch.setattr(th, "_leave", told)
-    watch = th.watch_drops
-
-    def watched():
-        w = watch()
-        if step_between == "at_watch" and not gone.is_set():
-            gone.set()
-            stepping.join(5)
-        return w
-
-    monkeypatch.setattr(th, "watch_drops", watched)
-
-    def evict(fraction):
-        free["b"] += evict_frees
-        box["active"] -= evict_frees
-        return 5e9
-
-    def on_drop():
-        if step_between in ("in_drop", "at_watch"):
-            in_drop.set()
-            assert gone.wait(10)
-        free["b"] += held
-        box["active"] -= held
-
-    q4 = _Stepper(monkeypatch, int(held), on_drop=on_drop)
-    gov._REG.clear()
-    gov.register_cache("pool", lambda: 50e9, evict)
-    gen = FakeGen(rows=2, rate=2e9, live=30e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 1e9
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    stepping = None
-    under_way = step_between in ("in_drop", "left_first", "at_watch")
-    try:
-        if asked_by == "load":
-            _asked_by_load(int(held))
-        elif asked_by == "join":
-            assert th.reclaim_held_tables(int(held), wait=False) == 0
-        assert q4.holder.asked == (asked_by is not None)
-        if under_way:
-            stepping = threading.Thread(target=q4.step)
-            stepping.start()
-            assert in_drop.wait(5)
-        gov._governor_tick(gen)
-        assert st.band == gov.ORANGE and q4.holder.asked
-        if under_way:
-            gone.set()
-            stepping.join(5)
-        elif step_between == "told_late":
-            stepping = threading.Thread(target=q4.step)
-            stepping.start()
-            assert in_drop.wait(5)
-        elif step_between:
-            q4.step()
-        gov._governor_tick(gen)
-        if step_between == "told_late":
-            gone.set()
-            stepping.join(5)
-        if then:
-            assert failed and st.band == gov.RED
-            q4.step()
-            gov._governor_tick(gen)
-            return failed, gov._STATS["last_recovered_bytes"]
-        return failed
-    finally:
-        gone.set()
-        if stepping is not None:
-            stepping.join(5)
-        q4.stop()
-
-
-@pytest.mark.parametrize("shed", ["retire", "fail"])
-def test_a_shed_counts_a_load_s_drop_it_watched_once(
-        request, monkeypatch, shed):
-    # A load asked for another worker's 10 GB table, and the holder's drop
-    # is under way at an orange retire or a red fail: it lets go of the
-    # table's memory right after the shed measured the memory and watched
-    # the drops. On main the load's drop is none of the shed's, and the
-    # next tick measures nothing recovered. Here it is taken off the
-    # measure that held it once, and nothing is recovered either.
-    import gmlx.serve.governor as gov
-    import gmlx.serve.tick_guard as tg
-
-    box = request.getfixturevalue("rig")
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    monkeypatch.setattr(tg, "_row_failed_callbacks", [])
-    monkeypatch.setattr(tg, "_rebuild_row",
-                        lambda gen, tg_st, uid: gen.remove(uid))
-    held = 10e9
-    in_drop, go = threading.Event(), threading.Event()
-
-    def on_drop():
-        in_drop.set()
-        assert go.wait(10)
-        box["active"] -= held
-
-    q4 = _Stepper(monkeypatch, int(held), on_drop=on_drop)
-    stepping = threading.Thread(target=q4.step)
-    watch = th.watch_drops
-
-    def watched():
-        w = watch()
-        if not go.is_set():
-            go.set()
-            stepping.join(5)
-        return w
-
-    monkeypatch.setattr(th, "watch_drops", watched)
-    gen = FakeGen(rows=2, rate=1e6, live=8e9)
-    st = gov._state(gen)
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    try:
-        _asked_by_load(int(held))
-        stepping.start()
-        assert in_drop.wait(5)
-        st.tick_asked_from = time.monotonic()
-        if shed == "retire":
-            assert gov._retire_largest(gen, st) is gov.RetireOutcome.RETIRED
-        else:
-            assert gov._fail_largest(gen, st, "red")
-        assert q4.holder.done.is_set() and q4.holder.freed
-        gov._governor_tick(gen)
-        assert gov._STATS["last_recovered_bytes"] == 0
-    finally:
-        go.set()
-        if stepping.is_alive():
-            stepping.join(5)
-        q4.stop()
 
 
 class _Bytes:
@@ -1585,7 +1203,7 @@ def test_a_kernel_floor_tick_beside_a_held_table_it_asked_for_sheds_nothing(
     # for the table without waiting; read again, the memory not wired
     # counts it until the holder's step drops it, and no row is shed, as
     # when the drop ran before the read.
-    import gmlx.serve.governor as gov
+    import gmlx.memory.policy as gov
     import gmlx.serve.tick_guard as tg
 
     box = request.getfixturevalue("rig")
@@ -1700,7 +1318,7 @@ def test_a_load_waits_for_a_drop_it_did_not_wait_for_only_when_short(
         th.reclaim_held_tables(TABLE, wait=False)
         assert th.dropping() == TABLE
         threading.Timer(0.2, go.set).start()
-        cap.preload_gate(load_gb * GB, "load")
+        _mp.preload_gate(load_gb * GB, "load")
         assert len(drops) == (load_gb > 50)
     finally:
         go.set()
@@ -1718,7 +1336,7 @@ def test_a_kernel_gate_short_beside_an_owed_drop_waits_for_it_unsettled(
     def kernel(*a, quiet=False, settle=True, **k):
         calls.append((quiet, settle))
         if th.dropping():
-            raise cap.LoadDeferred("short")
+            raise _mp.LoadDeferred("short")
 
     _gate(monkeypatch, 150, kernel)
     drops: list = []
@@ -1726,7 +1344,7 @@ def test_a_kernel_gate_short_beside_an_owed_drop_waits_for_it_unsettled(
     try:
         th.reclaim_held_tables(TABLE, wait=False)
         threading.Timer(0.2, go.set).start()
-        cap.preload_gate(40 * GB, "small")
+        _mp.preload_gate(40 * GB, "small")
         assert len(drops) == 1
         assert calls == [(True, False), (False, True)]
     finally:
@@ -1844,40 +1462,12 @@ def test_on_its_own_worker_a_join_into_the_table_s_room_drops_it_first(
 
     drops: list = []
     model = _own(monkeypatch, TABLE, drops)  # noqa: F841
-    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     for join, dropped in ((5 * GB, []), (20 * GB, [threading.get_ident()])):
         monkeypatch.setattr(_mem_policy, "project_admission", lambda gen, cands: (
             join, 10 * GB + th.reclaimable_bytes(), "kv"))
         assert ag._should_decline(AdmitGen(rows=1)) is False
         assert drops == dropped, join
     assert th.reclaimable_bytes() == 0
-
-
-def _red(box, monkeypatch, held):
-    """test_governor's red tick that reclaims before it sheds, with a
-    table of ``held`` bytes held by the ticking worker."""
-    import gmlx.serve.governor as gov
-    import gmlx.serve.tick_guard as tg
-
-    failed: list = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    drops: list = []
-    model = _own(monkeypatch, held, drops) if held else None  # noqa: F841
-    box["head"] = 100e9
-    gen = FakeGen(rows=2, rate=60e9, live=30e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 20e9
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    evicted: list = []
-    gov._REG["pool"] = (lambda: 50e9,
-                        lambda fraction: (evicted.append(fraction),
-                                          box.__setitem__("head", 200e9),
-                                          50e9)[2])
-    gov._governor_tick(gen)
-    return failed, evicted, gov._STATS["last_action"], len(drops)
 
 
 def _holding_thread(nbytes, exit_hook=True, early=False):
@@ -2494,8 +2084,8 @@ def test_a_load_whose_table_drop_did_not_run_is_deferred(monkeypatch):
     _gate(monkeypatch, 50)
     model, t, stop = _holding_thread(TABLE)
     try:
-        with pytest.raises(cap.LoadDeferred, match="lookup table"):
-            cap.preload_gate(80 * GB, "large")
+        with pytest.raises(_mp.LoadDeferred, match="lookup table"):
+            _mp.preload_gate(80 * GB, "large")
     finally:
         stop.set()
         t.join(5)
@@ -2531,7 +2121,7 @@ def test_a_pool_load_whose_hy4_flash_drop_did_not_run_is_deferred(
     pool.release(pool.acquire(HY, None, "auto"))
     model, t, stop = _holding_thread(TABLE)
     try:
-        with pytest.raises(cap.LoadDeferred, match="lookup table"):
+        with pytest.raises(_mp.LoadDeferred, match="lookup table"):
             pool.acquire(OTHER, None, "auto")
         assert _resident(pool) == {HY} and torn == []
     finally:
@@ -2555,7 +2145,7 @@ def test_a_pool_load_whose_table_drop_failed_is_deferred(monkeypatch):
 
     monkeypatch.setattr(th, "reclaim_held_tables", failed)
     try:
-        with pytest.raises(cap.LoadDeferred, match="lookup table"):
+        with pytest.raises(_mp.LoadDeferred, match="lookup table"):
             pool.acquire(OTHER, None, "auto")
         assert _resident(pool) == {HY} and torn == []
     finally:
@@ -2728,7 +2318,7 @@ def test_a_load_whose_table_dropped_before_its_ask_is_not_deferred(
     hy = _Worker(monkeypatch, TABLE)
     _dropped_before_the_ask(monkeypatch, hy)
     try:
-        cap.preload_gate(80 * GB, "large")
+        _mp.preload_gate(80 * GB, "large")
     finally:
         hy.stop()
 
@@ -2773,9 +2363,6 @@ def test_a_join_whose_table_drop_did_not_run_is_not_admitted(monkeypatch):
     monkeypatch.setattr(th, "_WAIT_S", 0.3)
     monkeypatch.setattr(_mem_policy, "project_admission", lambda gen, cands: (
         40 * GB, 10 * GB + th.reclaimable_bytes(), "kv"))
-    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: (
-        th.reclaim_held_tables(th.reclaimable_bytes(), wait=False),
-        False)[1])
     model, t, stop = _holding_thread(TABLE)
     try:
         assert ag._should_decline(AdmitGen(rows=1)) is True
@@ -2852,7 +2439,6 @@ def test_a_join_counts_a_table_whose_first_step_falls_in_its_projection(
         return 40 * GB, 10 * GB + th.reclaimable_bytes(), "kv"
 
     monkeypatch.setattr(_mem_policy, "project_admission", project)
-    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     try:
         assert ag._should_decline(AdmitGen(rows=1)) is True
     finally:
@@ -2937,7 +2523,6 @@ def test_a_join_counts_the_tables_of_both_reads_around_its_projection(
         return 80 * GB, head, "kv"
 
     monkeypatch.setattr(_mem_policy, "project_admission", project)
-    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     try:
         assert ag._should_decline(AdmitGen(rows=1)) is True
         assert len(a.drops) == 1

@@ -168,7 +168,7 @@ def test_the_memory_check_refuses_a_request_the_floor_cannot_fit(
         monkeypatch):
     """A5: up-front _check_request_fit never refuses on prefill estimate or
     max_tokens; prompt KV alone is checked in preflight_prompt_memory."""
-    from gmlx.serve import mem_preflight as mp
+    from gmlx.memory import policy as mp
 
     monkeypatch.setattr(pd, "request_held_bytes",
                         lambda model, p, g, a=0, r=0: (p + g) * MIB)
@@ -273,7 +273,7 @@ def test_rows_built_a_chunk_at_a_time_are_not_priced(monkeypatch):
 
 
 def test_the_memory_check_skips_the_tokenize_when_the_bound_fits(monkeypatch):
-    from gmlx.serve import mem_preflight as mp
+    from gmlx.memory import policy as mp
 
     monkeypatch.setattr(pd, "request_held_bytes",
                         lambda model, p, g, a=0, r=0: (p + g) * MIB)

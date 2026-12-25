@@ -1928,7 +1928,7 @@ def _box(monkeypatch, *, ram_gb=64, ws_gb=48):
     """Pin the machine the plan fits on: the CPU default device (CI) has
     no working set to read."""
     import gmlx.load.memfit as memfit
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as cap
     monkeypatch.setattr(memfit, "total_ram_bytes", lambda: ram_gb * 1024**3)
     monkeypatch.setattr(cap, "working_set_bytes", lambda: ws_gb * 1e9)
 
@@ -1955,7 +1955,7 @@ def test_validate_reports_the_table_read_from_the_file(tmp_path, monkeypatch,
     resident, and --stream-experts streams them. On a 128 GB M5 Max they
     stream."""
     import gmlx.load.memfit as memfit
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as cap
     from gmlx.stream import plan as sp
 
     ram, ws = {"studio": (256 * 1024**3, 192 * 1024**3),
@@ -2136,7 +2136,7 @@ def test_validate_prices_the_auto_mtp_head_a_run_loads(
 
 
 def test_validate_local_moe_without_a_readable_box(tmp_path, monkeypatch, capsys):
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as cap
     monkeypatch.setattr(cap, "working_set_bytes", lambda: None)
     p = tmp_path / "moe.gguf"
     _mint_moe_bytes(p)

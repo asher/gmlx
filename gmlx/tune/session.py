@@ -26,7 +26,8 @@ from gmlx.cache.kv_policy import (
 )
 from gmlx.device import cpu_default_device, metal_value
 from gmlx.gen import prefill_decay
-from gmlx.serve import capacity, cb_phase, kernel_vm, mem_preflight
+from gmlx.memory import ceiling as mem_ceiling, kernel as kernel_vm, policy as mem_policy
+from gmlx.serve import cb_phase, mem_preflight
 from gmlx.serve.kv_policy import _config_head_dim, _probe_stack
 from gmlx.tune.attention import install_training_attention
 from gmlx.tune.checkpoint import checkpoint_layers, layer_list, set_checkpointing
@@ -35,7 +36,6 @@ from gmlx.tune.indices import install_index_stop_gradient
 from gmlx.tune.kernels import install_training_switch_gemm
 from gmlx.tune.rl_preflight import (
     RLMemoryPlan,
-    RLMemoryRefused,
     classify_rl_family,
     estimate_train_peak_bytes,
     format_preflight_refusal,
@@ -144,7 +144,7 @@ def resolve_rollout_kv_policy(
     ``ValueError`` when the policy returns ``"error"``.
     """
     if kv_bits is None:
-        return None, None, mem_preflight.scoring_kv_costs(model)
+        return None, None, mem_policy.scoring_kv_costs(model)
 
     stack = _probe_stack(model)
     try:
@@ -182,7 +182,7 @@ def resolve_rollout_kv_policy(
     if policy.verdict == "dropped":
         if warn:
             _log.warning(kv_line(model_name, policy))
-        return None, policy, mem_preflight.scoring_kv_costs(model)
+        return None, policy, mem_policy.scoring_kv_costs(model)
     costs = mem_preflight.kv_layer_costs(
         model,
         2.0,
@@ -517,7 +517,7 @@ class TrainingSession:
             if not cpu_default_device() and mx.metal.is_available():
                 from gmlx.memory import limits as _limits
 
-                ws = capacity.working_set_bytes()
+                ws = mem_ceiling.working_set_bytes()
                 wired_now = kernel_vm.wired_bytes()
                 unwired_now = kernel_vm.unwired_bytes()
                 if ws is not None:
@@ -538,17 +538,17 @@ class TrainingSession:
 
                 if ws is not None and unwired_pre is not None and self.kv_costs is not None:
                     cap = (
-                        capacity.working_budget_bytes()
-                        if capacity.cap_applies()
+                        mem_ceiling.working_budget_bytes()
+                        if mem_ceiling.cap_applies()
                         else None
                     )
                     if cap is None:
-                        cap = capacity.ceiling_bytes(ws, outside=outside)
+                        cap = mem_ceiling.ceiling_bytes(ws, outside=outside)
                     try:
                         mem = float(metal_value("memory_size"))
                     except Exception:
                         mem = 0.0
-                    unwired_budget = max(0.0, unwired_pre - capacity.reserve_bytes(mem))
+                    unwired_budget = max(0.0, unwired_pre - mem_ceiling.reserve_bytes(mem))
                     working_budget = min(float(cap), unwired_budget)
                     self.working_budget = working_budget
                     rollout_kv = (
@@ -653,12 +653,9 @@ class TrainingSession:
                             msg = format_preflight_refusal(
                                 plan, can_suggest_kv_bits=can_suggest_kv
                             )
-                            if not self.force:
-                                raise RLMemoryRefused(msg)
-                            if self._log_fn is not None:
-                                self._log_fn(f"[rl] warn: {msg}")
-                            else:
-                                _log.warning(msg)
+                            mem_policy.check_rl_fit(
+                                plan, msg, force=self.force, log_fn=self._log_fn
+                            )
                     self.cache_limit_bytes = int(cache_limit)
                     self._cache_hold_key = object()
                     _limits.hold_cache_limit(

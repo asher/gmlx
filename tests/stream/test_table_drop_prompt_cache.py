@@ -14,7 +14,7 @@ import pytest
 import mlx.core as mx
 
 import gmlx.memory.reclaim as mem_reclaim
-import gmlx.serve.capacity as capacity
+import gmlx.memory.ceiling as capacity
 import gmlx.stream.table_hold as th
 import gmlx.stream.table_stream as ts
 from gmlx._vendor.mlx_vlm import apc

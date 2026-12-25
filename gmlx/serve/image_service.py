@@ -385,9 +385,8 @@ def entry_plan(spec) -> EntryPlan:
                                 check_steps, sampler_defaults)
     from gmlx.image.dtypes import image_activation
     from gmlx.image.loader import identify_dit
+    from gmlx.memory.ceiling import overcommit, working_budget_bytes
     from gmlx.video.memfit import gib
-
-    from .capacity import overcommit, working_budget_bytes
 
     from gmlx.image.fingerprint import ImageModelError
 
@@ -509,20 +508,30 @@ def entry_plan(spec) -> EntryPlan:
     if got is None and overcommit():
         got = price(mode, 1.0), 1.0
     if got is None:
-        # An entry is refused only against a budget.
+        # An entry is refused only against known simultaneous phase weights.
         assert budget is not None
         need = price(mode, 0.0)
+        adp = sum(own)
+        if mode == "staged":
+            known_weights = max(enc + mmproj + adp, dit + vae + adp)
+        else:
+            known_weights = dit + vae + enc + mmproj + adp
         hint = "use a smaller quant of the DiT or of the text encoder"
         if linears == "int8":
             hint += f", or defaults.int8 {int8_fallback(fam)}"
         if spec.encoder_release == "never" and enc and fitted(
                 mode_of("auto")) is not None:
             hint = "set encoder_release: auto"
-        raise memfit.ImageMemoryError(
+        msg = (
             f"image model {spec.id!r} needs {gib(need, True)} GiB "
             f"for one {width}x{height} image, over the working budget of "
             f"{gib(budget, False)} GiB. Set a smaller defaults.size, or "
-            f"{hint}. GMLX_OVERCOMMIT=1 overrides.")
+            f"{hint}. GMLX_OVERCOMMIT=1 overrides."
+        )
+        if known_weights > budget:
+            raise memfit.ImageMemoryError(msg)
+        _log.warning("[memory] image entry estimate exceeds budget; proceeding: %s", msg)
+        got = min(need, int(known_weights)), 0.0
     footprint, share = got
     return EntryPlan(footprint=int(footprint), keep_encoder=mode == "keep",
                      family=fam.name, variant=ident.variant,
@@ -1602,8 +1611,10 @@ def _make_room(served: ServedImage, cfg: float, size: tuple, refs,
         plan = memfit.plan_memory(height=size[1], width=size[0],
                                   init_image=init, ref_sizes=sizes,
                                   _hint=False, **args)
-    except memfit.ImageMemoryError:
-        return
+    except memfit.ImageMemoryError as e:
+        plan = e.plan
+        if plan is None:
+            return
     if plan.shed_bytes:
         api.shed_states(pipe, plan.shed_bytes, own, _live_conds())
 
@@ -1665,8 +1676,21 @@ def fit_check(req: ImageRequest, served: ServedImage, size: tuple,
             return False
 
     w, h = size
-    if budget is None or fits(w, h, refs):
+    if budget is None:
         return
+    try:
+        if plan_memory(height=h, width=w, init_image=init,
+                       ref_sizes=refs, _hint=False, **args).fits:
+            return
+    except memfit.ImageMemoryError as e:
+        if e.plan is not None:
+            from gmlx.memory.policy import check_image_fit
+
+            try:
+                check_image_fit(e.plan, e)
+                return
+            except memfit.ImageMemoryError as ref:
+                raise _bad(str(ref), "model") from None
     unit = _stride(served)
     fam = pipe.family
     # The smaller sizes of the shape (shape_sizes) that the family takes,
@@ -1750,6 +1774,7 @@ def size_fits(served: ServedImage, width: int, height: int, budget, *,
     that does not fit raises its ImageMemoryError, which names what fits.
     ``int8`` is the step's int8 setting, else the entry's."""
     from gmlx.image import api, memfit
+    from gmlx.memory import policy as _mem_policy
 
     if budget is None:
         return True
@@ -1764,10 +1789,18 @@ def size_fits(served: ServedImage, width: int, height: int, budget, *,
         plan = memfit.plan_memory(height=int(height), width=int(width),
                                   init_image=init, held_in=held_in,
                                   _hint=hint, **args)
-    except memfit.ImageMemoryError:
-        if hint:
-            raise
-        return False
+    except memfit.ImageMemoryError as e:
+        plan = e.plan
+        if plan is not None and plan.shed_bytes:
+            api.shed_states(served.pipe, plan.shed_bytes, conds or (),
+                            _live_conds())
+        try:
+            _mem_policy.check_image_fit(plan, e)
+        except memfit.ImageMemoryError:
+            if hint:
+                raise
+            return False
+        return True
     if plan.shed_bytes:
         api.shed_states(served.pipe, plan.shed_bytes, conds or (),
                         _live_conds())

@@ -1236,7 +1236,7 @@ def test_each_row_of_a_kv_step_under_the_node_keeps_its_own_cache(
 
 
 def test_a_kv_edit_step_under_the_node_is_priced_with_the_cache_it_keeps(
-        host, kvpipe, monkeypatch):
+        host, kvpipe, monkeypatch, caplog):
     """The first step of a run under the Flux KV Cache node runs whole, the
     reference tokens joined to its rows, and keeps the K and V of its
     references. Its plan prices the step by the larger of the KV row's
@@ -1286,7 +1286,7 @@ def test_a_kv_edit_step_under_the_node_is_priced_with_the_cache_it_keeps(
                           ref_cache=True)
     try:
         host.budget_bytes = price - 1
-        _refused_by_its_plan(monkeypatch, step, re.escape(hint))
+        _warned_by_its_plan(monkeypatch, caplog, step, re.escape(hint))
         host.budget_bytes = price
         _reaches_the_dit(monkeypatch, step)
     finally:
@@ -2150,8 +2150,9 @@ def test_a_limited_family_holds_the_step_routes_to_its_limits(monkeypatch):
     ("vae/encode", {"image": np.zeros((1, 32, 48, 3), np.float32)},
      {"model": "zit"}),
 ])
-def test_a_step_or_vae_pass_that_does_not_fit_is_400(host, path, tensors,
-                                                     fields):
+def test_a_step_or_vae_pass_that_does_not_fit_is_400(host, monkeypatch, path,
+                                                     tensors, fields):
+    monkeypatch.setitem(host.served["zit"].pipe.weights, "dit", 10)
     host.budget_bytes = 1
     try:
         r = _put_container(path, tensors, fields)
@@ -2195,8 +2196,7 @@ def _bare_and_full(served, h, w, **full):
 
 def _refused_by_its_plan(monkeypatch, call, hint: str = "") -> None:
     """``call`` is refused by the plan of its rows before the DiT runs,
-    with ``hint`` after the refusal. A step the plan lets through stops at
-    the DiT, whose forward on these references would take gigabytes."""
+    with ``hint`` after the refusal."""
     def reached(*a, **k):
         raise AssertionError("the step reached the DiT")
 
@@ -2208,11 +2208,26 @@ def _refused_by_its_plan(monkeypatch, call, hint: str = "") -> None:
             call()
 
 
+def _warned_by_its_plan(monkeypatch, caplog, call, hint: str = "") -> None:
+    """``call`` exceeds its estimated peak budget (while known weights fit),
+    so ``size_fits`` logs the warning (including ``hint``) and proceeds to the
+    stubbed DiT under Rule 1."""
+    import re
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+        _reaches_the_dit(monkeypatch, call)
+    msgs = "\n".join(r.message for r in caplog.records)
+    assert "image estimate exceeds budget" in msgs
+    if hint:
+        assert re.search(hint, msgs), msgs
+
+
 def test_a_flux3_step_prices_the_reference_latents_of_its_rows(
-        host, fpipes, monkeypatch):
+        host, fpipes, monkeypatch, caplog):
     """Four reference latents of 1024 pixels join every step's rows, so a
-    step that fits as text to image is refused with them, and more than
-    the family's 10 references in a row are refused by count."""
+    step that fits as text to image warns with them under Rule 1, and more
+    than the family's 10 references in a row are refused by count."""
     from gmlx.image import memfit
 
     _serve(host, "f3d", fpipes[True])
@@ -2232,9 +2247,12 @@ def test_a_flux3_step_prices_the_reference_latents_of_its_rows(
     assert full > bare
     host.budget_bytes = (bare + full) / 2
     try:
-        assert c.step("f3d", None, x, [0.75], rows,
-                      sample_sigmas=SIGMAS).shape == F3_SHAPE
-        _refused_by_its_plan(monkeypatch, lambda: c.step(
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+            assert c.step("f3d", None, x, [0.75], rows,
+                          sample_sigmas=SIGMAS).shape == F3_SHAPE
+        assert not caplog.records
+        _warned_by_its_plan(monkeypatch, caplog, lambda: c.step(
             "f3d", None, x, [0.75], with_refs, sample_sigmas=SIGMAS))
     finally:
         host.budget_bytes = None
@@ -2272,7 +2290,8 @@ def test_each_row_of_a_step_takes_ten_references_and_no_more(
 
 
 def test_a_qwen_step_prices_the_reference_prefix_of_its_rows(host,
-                                                            monkeypatch):
+                                                            monkeypatch,
+                                                            caplog):
     """Two reference latents of 1024 pixels in a Qwen-Image 2.1 row put
     their tokens in the prefix of every block, which the plan of the step
     counts."""
@@ -2296,9 +2315,12 @@ def test_a_qwen_step_prices_the_reference_prefix_of_its_rows(host,
     host.budget_bytes = (bare + full) / 2
     try:
         plain = {"cond": row["cond"], "num_tokens": text}
-        assert c.step("qit", None, x, [0.75], [plain]).shape == x.shape
-        _refused_by_its_plan(monkeypatch,
-                             lambda: c.step("qit", None, x, [0.75], [row]))
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+            assert c.step("qit", None, x, [0.75], [plain]).shape == x.shape
+        assert not caplog.records
+        _warned_by_its_plan(monkeypatch, caplog,
+                            lambda: c.step("qit", None, x, [0.75], [row]))
     finally:
         host.budget_bytes = None
     assert host.held == 0
@@ -2342,17 +2364,20 @@ def _reaches_the_dit(monkeypatch, call) -> None:
     assert seen
 
 
-def _priced_to_the_byte(host, monkeypatch, served, h, w, terms, step):
-    """``step`` runs on the least budget of the plan of ``terms`` with
-    guidance, and is refused by the plan of its rows one byte below it."""
+def _priced_to_the_byte(host, monkeypatch, caplog, served, h, w, terms, step):
+    """``step`` runs cleanly on the least budget of the plan of ``terms`` with
+    guidance, and warns one byte below it while still proceeding."""
     price = _least_budget(served, h, w, 2.0, terms)
     # The rows' plan, not the size check before the rows load, decides.
     assert _least_budget(served, h, w, 2.0, {}) < price - 1
     try:
         host.budget_bytes = price - 1
-        _refused_by_its_plan(monkeypatch, step)
+        _warned_by_its_plan(monkeypatch, caplog, step)
         host.budget_bytes = price
-        _reaches_the_dit(monkeypatch, step)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+            _reaches_the_dit(monkeypatch, step)
+        assert not caplog.records
     finally:
         host.budget_bytes = None
     assert host.held == 0
@@ -2360,7 +2385,7 @@ def _priced_to_the_byte(host, monkeypatch, served, h, w, terms, step):
 
 
 def test_a_guided_flux3_step_is_priced_at_its_rows_to_the_byte(
-        host, fpipes, monkeypatch):
+        host, fpipes, monkeypatch, caplog):
     """Two rows whose second holds the most reference pixels: one small
     reference in the first row and four of 1024 pixels in the second.
     Pricing the references of the first row, or the family's most text
@@ -2386,7 +2411,7 @@ def test_a_guided_flux3_step_is_priced_at_its_rows_to_the_byte(
     conds = _on_worker(lambda: [steps.conditioning(
         r, steps.STATE.tensors, "flux3_klein") for r in rows])
     assert api.plan_terms(pipe, conds, height=h, width=w) == terms
-    price = _priced_to_the_byte(host, monkeypatch, served, h, w, terms,
+    price = _priced_to_the_byte(host, monkeypatch, caplog, served, h, w, terms,
                                 lambda: c.step("f3d", None, x, [0.75], rows,
                                                sample_sigmas=SIGMAS))
     assert _least_budget(served, h, w, 2.0, {
@@ -2396,7 +2421,7 @@ def test_a_guided_flux3_step_is_priced_at_its_rows_to_the_byte(
 
 
 def test_a_guided_qwen_step_is_priced_at_both_prefix_states_to_the_byte(
-        host, monkeypatch):
+        host, monkeypatch, caplog):
     """A guided pair of two conditionings, each with two reference latents
     of 1024 pixels, holds two prefix states. Pricing one, as an unguided
     step would, misses the budget of the plan by a byte or more."""
@@ -2423,7 +2448,7 @@ def test_a_guided_qwen_step_is_priced_at_both_prefix_states_to_the_byte(
     conds = _on_worker(lambda: [steps.conditioning(
         r, steps.STATE.tensors, "qwen_image21") for r in rows])
     assert api.plan_terms(pipe, conds, height=h, width=w) == terms
-    price = _priced_to_the_byte(host, monkeypatch, served, h, w, terms,
+    price = _priced_to_the_byte(host, monkeypatch, caplog, served, h, w, terms,
                                 lambda: c.step("qit", None, x, [0.75], rows))
     assert _least_budget(served, h, w, 1.0, terms) < price
 

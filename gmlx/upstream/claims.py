@@ -133,13 +133,12 @@ CLAIMS: tuple[Claim, ...] = (
           wrappers=("gmlx.cache.apc_pooling", "gmlx.cache.kvarn_serve",
                     "gmlx.spec.engine")),
     Claim("gmlx._vendor.mlx_vlm.generate.ar", "BatchGenerator.close",
-          "memory.policy.install_governor (a closed generator takes its "
-          "throttle off the holders, so the limits the oldest throttle "
-          "found come back)",
+          "memory.policy.install_governor (clears live KV tracking and "
+          "paused-engine records on close)",
           wrappers=("gmlx.memory.policy",)),
     Claim("gmlx._vendor.mlx_vlm.generate.ar", "BatchGenerator.__del__",
-          "memory.policy.install_governor (a generator collected unclosed marks "
-          "its throttle and takes no lock; the copy's calls close)",
+          "memory.policy.install_governor (clears live KV tracking without "
+          "taking a lock when collected unclosed)",
           wrappers=("gmlx.memory.policy",)),
     # cache.refusals relies on it too: to_batch is tried before the
     # isinstance chain.

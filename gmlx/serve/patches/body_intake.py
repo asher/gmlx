@@ -110,7 +110,7 @@ def _pool_free() -> int | None:
     (no pool, no working budget, or GMLX_OVERCOMMIT set). The landed
     snapshots other Macs keep here count as free: they are the first
     bytes any room check takes, a body's too (:func:`_snapshot_room`)."""
-    from ..capacity import overcommit
+    from gmlx.memory.ceiling import overcommit
 
     if overcommit():
         return None
