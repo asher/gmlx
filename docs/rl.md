@@ -392,10 +392,11 @@ on any Apple Silicon Mac with a local GGUF (no external dataset downloads
 required):
 
 - [`examples/rl/rlvr-and-dpo.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
-  improves verifiable arithmetic and concise answers with LoRA adapters using
-  single-turn `dr_grpo`, continuing from an existing adapter (`--init-adapter`
-  with KL anchoring or stacked delta-only DPO), offline and online `simpo`,
-  and a single-load `gmlx kld` drift check.
+  teaches a model to end arithmetic replies with a checkable `ANSWER:` line
+  and give concise answers with LoRA adapters using single-turn `dr_grpo`,
+  continuing from an existing adapter (`--init-adapter` with KL anchoring or
+  stacked delta-only DPO), offline and online `simpo`, and a single-load
+  `gmlx kld` drift check.
 - [`examples/rl/multiturn-env-rlvr.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/multiturn-env-rlvr.ipynb):
   teaches a model a 4-turn binary-search game from interactive feedback using
   both an in-process Python environment (`EnvStepInput` and `EnvStepOutput`)

@@ -8,7 +8,7 @@ small GGUF chat model and no external dataset downloads.
 
 | Notebook | What it covers |
 | --- | --- |
-| `rlvr-and-dpo.ipynb` | Improve arithmetic and concise answers with LoRA (`dr_grpo`, `init_adapter`, stacked DPO, `simpo`, `kld`). |
+| `rlvr-and-dpo.ipynb` | Teach a checkable `ANSWER:` format on arithmetic and concise replies (`dr_grpo`, `init_adapter`, stacked DPO, `simpo`, `kld`). |
 | `multiturn-env-rlvr.ipynb` | Teach a 4-turn binary-search game from interactive feedback (Python env, JSONL `--env-cmd`, `kld`). |
 | `adapter-types-and-cvec-rl.ipynb` | Compare size, drift, and steering across `lora`, `vera`, `tinylora`, and `cvec` (DPO, `kld`, RLVR). |
 
