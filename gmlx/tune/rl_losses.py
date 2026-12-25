@@ -82,7 +82,7 @@ def apply_overlong_handling(
     start_ramp = l_max - l_buf
 
     for traj, r, ok in zip(trajs, rewards, reward_valid):
-        is_trunc = traj.finish_reason == "length"
+        is_trunc = traj.finish_reason in ("length", "episode_length")
         if is_trunc:
             truncated += 1
         r_out = float(r)
@@ -92,8 +92,15 @@ def apply_overlong_handling(
             keep_i = bool(ok)
         else:
             keep_i = bool(ok)
-            length = len(traj.completion_ids)
-            frac = min(1.0, max(0.0, (length - start_ramp) / float(l_buf)))
+            if is_trunc:
+                frac = 1.0
+            else:
+                length = (
+                    int(traj.max_turn_completion_tokens)
+                    if traj.max_turn_completion_tokens is not None
+                    else len(traj.completion_ids)
+                )
+                frac = min(1.0, max(0.0, (length - start_ramp) / float(l_buf)))
             r_out = r_out - max_pen * frac
         if not keep_i:
             traj.loss_mask = [0] * len(traj.completion_ids)

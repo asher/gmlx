@@ -701,10 +701,13 @@ def test_join_copies_one_layer_at_a_time(route, decode_caps, monkeypatch):
     mx.synchronize()
     peak = mx.get_peak_memory() - base
 
-    # One row of one layer, at the joined capacity.
+    # One row of one layer, at the joined capacity. Each layer's join holds
+    # 7 * row of transients (3 old + 3 padded live + 1 padded joiner). Allow up
+    # to three layers' transients for async Metal completion-handler release
+    # under parallel load (all layers at once peaks at 128 * row).
     row = (live[0].keys.nbytes + live[0].values.nbytes) // 4
     assert JOIN_LAYERS * row > 60 << 20
-    assert peak <= (JOIN_LAYERS + 12) * row
+    assert peak <= (JOIN_LAYERS + 21) * row
 
     # The first append after the join still writes into each layer's buffer.
     k, v = _rows(1, 999, b=4)

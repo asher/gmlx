@@ -94,6 +94,14 @@ def effective_steps(
     return 100
 
 
+def effective_max_turns(cfg: Any, *, has_env: bool) -> int:
+    """Resolve default ``max_turns`` (``4`` with an environment, ``1`` otherwise)."""
+    mt = getattr(cfg, "max_turns", None)
+    if mt is not None:
+        return int(mt)
+    return 4 if has_env else 1
+
+
 def rl_fingerprint(
     cfg: RLConfig,
     *,
@@ -104,6 +112,7 @@ def rl_fingerprint(
     init_adapter_ident: dict[str, Any] | None = None,
     dpo_pairs_hash: str | None = None,
     n_dpo_pairs: int | None = None,
+    has_env: bool = False,
 ) -> dict[str, Any]:
     """Fields that must match when resuming an RL checkpoint."""
     norm_adv = (
@@ -204,6 +213,25 @@ def rl_fingerprint(
     }
     if is_cvec:
         fp["cvec_layers"] = getattr(cfg, "cvec_layers", None)
+    if has_env:
+        env_cmd = (
+            None
+            if cfg.env_cmd is None
+            else (
+                cfg.env_cmd
+                if isinstance(cfg.env_cmd, str)
+                else list(cfg.env_cmd)
+            )
+        )
+        fp["max_turns"] = effective_max_turns(cfg, has_env=True)
+        fp["max_obs_tokens"] = int(cfg.max_obs_tokens)
+        fp["max_episode_tokens"] = (
+            None
+            if cfg.max_episode_tokens is None
+            else int(cfg.max_episode_tokens)
+        )
+        fp["env_cmd"] = env_cmd
+        fp["on_env_error"] = cfg.on_env_error
     return fp
 
 

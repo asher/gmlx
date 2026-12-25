@@ -757,7 +757,8 @@ codes.
 ### An RL or preference run stalls, truncates, or overfits
 
 [Reinforcement learning troubleshooting](rl.md#troubleshooting) covers
-RLVR runs (`novar=1.00`, truncation, verifier errors, and drift),
+RLVR runs (`novar=1.00`, truncation, verifier or environment errors, and
+drift),
 [Preference troubleshooting](rl-preference.md#troubleshooting) covers
 DPO, SimPO, and `--init-adapter` issues, and
 [Exit codes](cli.md#exit-codes) lists `gmlx rl` exit codes.

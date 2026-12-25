@@ -152,9 +152,9 @@ install method, upgrading and
   alongside the base model and mixed per request.
 - [Reinforcement learning and preference optimization](https://asher.github.io/gmlx/rl.html)
   with Dr.GRPO, GRPO, DAPO, DPO, and SimPO (`gmlx rl`) directly over a
-  frozen resident GGUF base, supporting in-process Python verifiers,
-  persistent subprocess workers, offline preference pairs, and
-  `--init-adapter` continuation from SFT LoRAs.
+  frozen resident GGUF base, supporting single-turn verifiers, multi-turn
+  RLVR environments, offline preference pairs, and `--init-adapter`
+  continuation from SFT LoRAs.
 - Offline [distillation](https://asher.github.io/gmlx/distill.html) from a
   larger teacher GGUF into a small student LoRA.
 - [Activation capture and steering](https://asher.github.io/gmlx/capture.html)

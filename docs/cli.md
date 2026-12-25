@@ -38,7 +38,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Media | [`gmlx video`](#gmlx-video) | Generate video clips with sound from MiniMax-H3 recipes. |
 | Media | [`gmlx comfyui`](#gmlx-comfyui) | Put the gmlx node pack into ComfyUI, or remove it. |
 | Training | [`gmlx train`](#gmlx-train) | Train a LoRA adapter on a GGUF base. |
-| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter or control vector with a verifier (RLVR) or preference pairs (DPO, SimPO). |
+| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter or control vector with a verifier or multi-turn environment (RLVR) or preference pairs (DPO, SimPO). |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
 | Training | [`gmlx cvec`](#gmlx-cvec) | Build, merge and inspect llama.cpp-compatible control-vector GGUFs. |
@@ -1130,9 +1130,9 @@ in the formats mlx-lm's trainer accepts.
 ## gmlx rl
 
 `gmlx rl` trains a LoRA adapter (or a control vector with `--adapter-type
-cvec`) with RLVR (Dr.GRPO, GRPO, or DAPO) or preference optimization (DPO
-or SimPO) over a frozen resident GGUF base and exports a GGUF file. See
-[Reinforcement learning](rl.md),
+cvec`) with single-turn or multi-turn RLVR (Dr.GRPO, GRPO, or DAPO) or
+preference optimization (DPO or SimPO) over a frozen resident GGUF base
+and exports a GGUF file. See [Reinforcement learning](rl.md),
 [Preference optimization and SFT continuation](rl-preference.md), and
 [RL reference](rl-reference.md) for worked steps, protocols, and
 `--init-adapter` details.
@@ -1140,6 +1140,8 @@ or SimPO) over a frozen resident GGUF base and exports a GGUF file. See
 ```sh
 gmlx rl base-Q8_0.gguf --prompts prompts.jsonl --reward verifier.py:score \
     --adapter-out rl-lora.gguf --algo dr_grpo --steps 50
+gmlx rl base-Q8_0.gguf --prompts prompts.jsonl --env-cmd "python3 env_worker.py" \
+    --adapter-out mt-lora.gguf --algo dr_grpo --max-turns 4 --steps 50
 gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 ```
 
@@ -1151,10 +1153,17 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--eval-prompts PATH` | None | Read held-out greedy eval prompts from this JSONL file (RLVR or online DPO/SimPO, refused with `--dpo-data`). |
 | `--dpo-data PATH` | None | Read offline preference pairs JSONL (`chosen`, `rejected`, optional `split: eval`) for DPO or SimPO. |
 | `--eval-dpo-data PATH` | None | Read held-out preference pairs JSONL scored at step 0, every `--eval-every` steps, and at completion (offline `--dpo-data` only). |
-| `--reward SPEC` | None | Load an in-process Python verifier (`module:fn` or `file.py:fn`) for RLVR or online DPO/SimPO (mutually exclusive with `--reward-cmd`). |
-| `--reward-cmd CMD` | None | Spawn a persistent JSONL reward worker before model load for RLVR or online DPO/SimPO (mutually exclusive with `--reward`). |
+| `--reward SPEC` | None | Load an in-process Python verifier (`module:fn` or `file.py:fn`) for RLVR or online DPO/SimPO (mutually exclusive with `--reward-cmd`/`--env`/`--env-cmd`). |
+| `--reward-cmd CMD` | None | Spawn a persistent JSONL reward worker before model load for RLVR or online DPO/SimPO (mutually exclusive with `--reward`/`--env`/`--env-cmd`). |
 | `--reward-timeout SEC` | `30.0` | Timeout each `--reward-cmd` step batch after this many seconds. |
 | `--on-reward-error POLICY` | `abort` | Handle per-item verifier errors with `abort`, `mask`, or `zero`. |
+| `--env SPEC` | None | Load an in-process Python multi-turn RLVR env (`module:fn` or `file.py:fn`, refused on `dpo`/`simpo` and with `--reward`/`--reward-cmd`/`--env-cmd`). |
+| `--env-cmd CMD` | None | Spawn a persistent JSONL multi-turn RLVR env worker before model load (refused on `dpo`/`simpo` and with `--reward`/`--reward-cmd`/`--env`). |
+| `--env-timeout SEC` | `60.0` | Timeout each `--env-cmd` turn batch after this many seconds. |
+| `--on-env-error POLICY` | `abort` | Handle per-item environment errors with `abort`, `mask`, or `zero`. |
+| `--max-turns N` | `4` with env, `1` otherwise | Cap assistant turns per episode (must be at least `2` with `--env`/`--env-cmd`, `1` otherwise). |
+| `--max-obs-tokens N` | `512` | Cap tokens per appended environment observation turn including its chat-template wrapper. |
+| `--max-episode-tokens N` | Prompt + turn caps | Cap total tokens across prompt, assistant replies, and observations (requires `--env`/`--env-cmd` and must exceed the longest prompt). |
 | `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter (or control-vector GGUF with `--adapter-type cvec`) here. |
 | `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, or `simpo`. |
 | `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps. |
@@ -1163,7 +1172,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--rollout-batch-size N` | Device default | Cap concurrent decode rows during rollouts (prefill stays 1 row). |
 | `--micro-batch N` | `1` | Accumulate this many right-padded trajectories (or pairs in DPO/SimPO) per chunk. |
 | `--mu-steps N` | `1` | Perform this many optimizer updates per rollout batch. |
-| `--max-completion-tokens N` | `1024` | Cap generated tokens per completion. |
+| `--max-completion-tokens N` | `1024` | Cap generated tokens per completion (or per assistant turn in multi-turn). |
 | `--overlong POLICY` | `mask` | Handle overlong completions with `mask` (drop truncated), `soft_penalty` (keep truncated at full penalty and ramp near cap), or `keep`. |
 | `--overlong-buffer N` | `256` | Ramp `soft_penalty` linearly over this many tokens at the cap. |
 | `--overlong-max-penalty F` | `1.0` | Subtract at most this penalty under `soft_penalty`. |
@@ -1733,7 +1742,7 @@ These verbs also use other codes:
 | `capture` | 1 when the model fails to load or the run fails, 2 when a flag, the model path, a prompt file, an adapter or a control vector is wrong. |
 | `cvec` | 1 on read, write, inspect, width mismatch, non-finite values or empty result, 2 on bad flags, missing file, set or `.rows`, overwrite or `--layers`. |
 | `kld` | 1 when a model or tokenizer fails to load, 2 when a flag, file or tokenizer match is wrong, the text is short, `TMPDIR` lacks space or a head cannot be scored. |
-| `rl` | 1 on a runtime, verifier or gap-guard failure, 2 on a flag, validation or memory-preflight refusal, 130 on graceful stop after the first Ctrl-C. |
+| `rl` | 1 on a runtime, verifier, environment or gap-guard failure, 2 on a flag, validation or memory-preflight refusal, 130 on graceful stop after the first Ctrl-C. |
 | `doctor` | 1 when a check failed, 2 when the `--config` file does not exist. |
 | `image` | 1 on a refusal or runtime failure, 2 on a usage error, 130 on interrupt. |
 | `video` | 1 on a refusal or runtime failure, 2 on a usage error, 130 on interrupt. |

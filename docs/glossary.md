@@ -300,9 +300,9 @@ Loaded and ready to answer. Several models can be resident within the
 ## RLVR
 
 Reinforcement learning with verifiable rewards. The model tries each
-prompt several times, a [verifier](#verifier) scores each try, and `gmlx rl`
-updates a LoRA adapter or control vector toward higher-scoring replies. See
-[Reinforcement learning](rl.md).
+prompt several times, a [verifier](#verifier) or multi-turn environment
+scores each try, and `gmlx rl` updates a LoRA adapter or control vector
+toward higher-scoring replies. See [Reinforcement learning](rl.md).
 
 ## RoPE and YaRN
 
