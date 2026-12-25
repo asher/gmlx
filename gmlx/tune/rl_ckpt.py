@@ -9,7 +9,7 @@ import os
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from gmlx.tune.rl import RLConfig
@@ -63,14 +63,31 @@ def effective_dpo_beta(cfg: Any) -> float:
 def effective_learning_rate(cfg: Any) -> float:
     """Resolve default ``learning_rate`` by adapter type and algorithm.
 
+    Backprop defaults:
     - ``lora``: ``1e-5`` for DPO/SimPO, ``3e-5`` for RLVR
     - ``vera``: ``1e-3`` for DPO/SimPO, ``1e-2`` for RLVR
-    - ``tinylora``: ``3e-3`` for all algorithms
-    - ``cvec``: ``1e-5`` for all algorithms
+    - ``tinylora``: ``3e-3`` for all backprop algorithms
+    - ``cvec``: ``1e-5`` for all backprop algorithms
+
+    ES defaults (normalized RGE updates without ``1 / sigma``):
+    - ``tinylora``: ``1e-2``
+    - ``vera``: ``1e-2``
+    - ``cvec``: ``5e-3``
+    - ``lora``: ``1e-3``
     """
     if cfg.learning_rate is not None:
         return float(cfg.learning_rate)
-    adapter_type = getattr(cfg, "adapter_type", "lora")
+    adapter_type = getattr(cfg, "adapter_type", None) or (
+        "tinylora" if cfg.algo == "es" else "lora"
+    )
+    if cfg.algo == "es":
+        if adapter_type == "cvec":
+            return 5e-3
+        if adapter_type == "tinylora":
+            return 1e-2
+        if adapter_type == "vera":
+            return 1e-2
+        return 1e-3
     is_pref = cfg.algo in ("dpo", "simpo")
     if adapter_type == "cvec":
         return 1e-5
@@ -196,7 +213,7 @@ def rl_fingerprint(
         "lora_plus_ratio": float(cfg.lora_plus_ratio),
         "warmup": float(cfg.warmup),
         "weight_decay": float(cfg.weight_decay),
-        "grad_clip": float(cfg.grad_clip),
+        "grad_clip": 0.0 if cfg.grad_clip is None else float(cfg.grad_clip),
         "num_layers": None if is_cvec else cfg.num_layers,
         "keys": None if (is_cvec or cfg.keys is None) else list(cfg.keys),
         "kv_bits": cfg.kv_bits,
@@ -213,6 +230,9 @@ def rl_fingerprint(
     }
     if is_cvec:
         fp["cvec_layers"] = getattr(cfg, "cvec_layers", None)
+    if cfg.algo == "es":
+        fp["es_sigma"] = float(cfg.es_sigma)
+        fp["es_pop"] = int(cfg.es_pop)
     if has_env:
         env_cmd = (
             None
@@ -349,19 +369,47 @@ def check_ckpt_fingerprint(
 
 
 def save_rl_checkpoint(
-    ckpt_dir: Path, model: Any, opt: Any, state: dict[str, Any]
+    ckpt_dir: Path,
+    model: Any,
+    opt: Any,
+    state: dict[str, Any],
+    *,
+    master_params: dict[str, Any] | None = None,
 ) -> None:
-    """Atomically write trainable weights, optimizer state, and run state to ``ckpt_dir/last``."""
+    """Atomically write trainable weights, optional optimizer state, and run state to ``ckpt_dir/last``.
+
+    When ``opt is None`` (ES mode), writes exact float32 master weights to
+    ``trainable.safetensors`` and skips ``optimizer.safetensors``.
+    """
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
-    subs = getattr(opt, "optimizers", (opt,))
-    if not any(
-        set(getattr(sub, "state", None) or ()) - {"step", "learning_rate"}
-        for sub in subs
-    ):
-        opt.init(model.trainable_parameters())
-    mx.eval(model.trainable_parameters(), opt.state)
+    is_es = opt is None or state.get("algo") == "es"
+    if is_es:
+        if master_params is not None:
+            params: dict[str, Any] = {
+                k: mx.contiguous(v.astype(mx.float32))
+                for k, v in master_params.items()
+            }
+        else:
+            flat_t = cast(
+                list[tuple[str, Any]], tree_flatten(model.trainable_parameters())
+            )
+            params = {
+                k: mx.contiguous(v.astype(mx.float32)) for k, v in flat_t
+            }
+        mx.eval(list(params.values()))
+        ostate: dict[str, Any] | None = None
+    else:
+        subs = getattr(opt, "optimizers", (opt,))
+        if not any(
+            set(getattr(sub, "state", None) or ()) - {"step", "learning_rate"}
+            for sub in subs
+        ):
+            opt.init(model.trainable_parameters())
+        mx.eval(model.trainable_parameters(), opt.state)
+        params = dict(tree_flatten(model.trainable_parameters()))
+        ostate = dict(tree_flatten(opt.state))
 
     last = ckpt_dir / "last"
     tmp = ckpt_dir / "last.tmp"
@@ -371,12 +419,11 @@ def save_rl_checkpoint(
             shutil.rmtree(stale)
     tmp.mkdir(parents=True)
     try:
-        params: dict[str, Any] = dict(tree_flatten(model.trainable_parameters()))
-        ostate: dict[str, Any] = dict(tree_flatten(opt.state))
         mx.save_safetensors(str(tmp / "trainable.safetensors"), params)
-        mx.save_safetensors(str(tmp / "optimizer.safetensors"), ostate)
         _fsync_file(tmp / "trainable.safetensors")
-        _fsync_file(tmp / "optimizer.safetensors")
+        if ostate is not None:
+            mx.save_safetensors(str(tmp / "optimizer.safetensors"), ostate)
+            _fsync_file(tmp / "optimizer.safetensors")
         _write_json_fsync(tmp / "state.json", state)
         if last.exists():
             os.replace(last, old)
@@ -395,16 +442,52 @@ def load_rl_checkpoint(
     model: Any,
     opt: Any,
     expected_fingerprint: dict[str, Any],
+    *,
+    master_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate fingerprint and restore trainable weights and optimizer state."""
+    """Validate fingerprint and restore trainable weights (and optimizer state for backprop).
+
+    When ``opt is None`` (ES mode), skips ``optimizer.safetensors``, populates
+    ``master_out`` (if provided) with the exact float32 master tensors, and
+    updates ``model`` in each parameter's live dtype.
+    """
     import mlx.core as mx
-    from mlx.utils import tree_unflatten
+    from mlx.utils import tree_flatten, tree_unflatten
 
     state = check_ckpt_fingerprint(ckpt_dir, expected_fingerprint)
+    is_es = opt is None or expected_fingerprint.get("algo") == "es"
+    if is_es:
+        es_rng = state.get("es_rng")
+        if isinstance(es_rng, dict):
+            scheme = es_rng.get("scheme")
+            if scheme is not None and scheme != "blake2b-v1":
+                raise ValueError(
+                    f"unsupported ES RNG scheme {scheme!r} in checkpoint"
+                )
     last = ckpt_dir / "last"
     params = mx.load(str(last / "trainable.safetensors"))
     if not isinstance(params, dict):
         raise ValueError(f"unexpected trainable.safetensors payload in {last}")
+
+    if is_es:
+        flat_live = cast(
+            list[tuple[str, Any]], tree_flatten(model.trainable_parameters())
+        )
+        live_dtypes = {k: v.dtype for k, v in flat_live}
+        casted = []
+        for k, v in params.items():
+            v_f32 = mx.contiguous(v.astype(mx.float32))
+            if master_out is not None:
+                master_out[k] = v_f32
+            target_dt = live_dtypes.get(k, v_f32.dtype)
+            casted.append((k, v_f32 if v_f32.dtype == target_dt else v_f32.astype(target_dt)))
+        model.update(tree_unflatten(casted))
+        if master_out is not None:
+            mx.eval(model.trainable_parameters(), list(master_out.values()))
+        else:
+            mx.eval(model.trainable_parameters())
+        return state
+
     model.update(tree_unflatten(list(params.items())))
     ostate = mx.load(str(last / "optimizer.safetensors"))
     if not isinstance(ostate, dict):

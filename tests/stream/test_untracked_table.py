@@ -457,7 +457,8 @@ def test_a_step_that_copies_the_table_fails_the_install_check(
 # That a declared load hands its install the table it mapped is the drive
 # test's (test_the_declared_load_hands_the_mapped_table_to_its_install).
 _DECLARERS = {("serve/residency_build.py", "_load_chat"),
-              ("commands/cli.py", "_decide_table_cap")}
+              ("commands/cli.py", "_decide_table_cap"),
+              ("tune/rl.py", "train_rl")}
 # The functions that decide the wired cap: serve at start, from its
 # configured models, and the CLI's decision, from a command's one model.
 _DECIDERS = {("serve/server.py", "_serve"),
@@ -496,10 +497,12 @@ def _callers_of(name: str) -> set:
 
 
 def test_only_loads_the_table_install_follows_declare_it():
-    """The declaration is made in two places: the serve build, whose
+    """The declaration is made in three places: the serve build, whose
     bridge installs the stream placement on what it loads (serve and its
-    batch path), and the CLI's decision, which run, chat, capture and kld
-    make directly or through the CLI's stream setup. The wired cap is
+    batch path), the CLI's decision, which run, chat, capture and kld
+    make directly or through the CLI's stream setup, and ``train_rl``
+    when ``--stream-experts`` follows the load with
+    ``install_expert_streaming``. The wired cap is
     decided in two: serve at start and the CLI's decision. Every other
     entry point (train, the distill teacher and student, the Python
     load_model, the image, video, speech and drafter loads) never

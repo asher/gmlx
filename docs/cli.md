@@ -38,7 +38,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Media | [`gmlx video`](#gmlx-video) | Generate video clips with sound from MiniMax-H3 recipes. |
 | Media | [`gmlx comfyui`](#gmlx-comfyui) | Put the gmlx node pack into ComfyUI, or remove it. |
 | Training | [`gmlx train`](#gmlx-train) | Train a LoRA adapter on a GGUF base. |
-| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter or control vector with a verifier or multi-turn environment (RLVR) or preference pairs (DPO, SimPO). |
+| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter or control vector with RLVR, preference pairs (DPO, SimPO), or forward-only Evolution Strategies (ES). |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
 | Training | [`gmlx cvec`](#gmlx-cvec) | Build, merge and inspect llama.cpp-compatible control-vector GGUFs. |
@@ -1130,8 +1130,9 @@ in the formats mlx-lm's trainer accepts.
 ## gmlx rl
 
 `gmlx rl` trains a LoRA adapter (or a control vector with `--adapter-type
-cvec`) with single-turn or multi-turn RLVR (Dr.GRPO, GRPO, or DAPO) or
-preference optimization (DPO or SimPO) over a frozen resident GGUF base
+cvec`) with single-turn or multi-turn RLVR (Dr.GRPO, GRPO, or DAPO),
+preference optimization (DPO or SimPO), or forward-only Evolution
+Strategies (ES, resident or `--stream-experts`) over a frozen GGUF base
 and exports a GGUF file. See [Reinforcement learning](rl.md),
 [Preference optimization and SFT continuation](rl-preference.md), and
 [RL reference](rl-reference.md) for worked steps, protocols, and
@@ -1142,6 +1143,9 @@ gmlx rl base-Q8_0.gguf --prompts prompts.jsonl --reward verifier.py:score \
     --adapter-out rl-lora.gguf --algo dr_grpo --steps 50
 gmlx rl base-Q8_0.gguf --prompts prompts.jsonl --env-cmd "python3 env_worker.py" \
     --adapter-out mt-lora.gguf --algo dr_grpo --max-turns 4 --steps 50
+gmlx rl moe-Q6_K-00001-of-00002.gguf --algo es --stream-experts \
+    --prompts prompts.jsonl --reward verifier.py:score \
+    --adapter-out moe-es.gguf --steps 20
 gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 ```
 
@@ -1149,43 +1153,46 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 |------|---------|---------|
 | `model`, positional | Required | Train on this base GGUF or config id. |
 | `--config FILE` | First default location | Resolve a model id or alias against this YAML config. |
-| `--prompts PATH` | None | Read training prompts from this JSONL file for RLVR or online DPO/SimPO (`split: eval` goes to eval). |
-| `--eval-prompts PATH` | None | Read held-out greedy eval prompts from this JSONL file (RLVR or online DPO/SimPO, refused with `--dpo-data`). |
+| `--prompts PATH` | None | Read training prompts from this JSONL file for RLVR, ES, or online DPO/SimPO (`split: eval` goes to eval). |
+| `--eval-prompts PATH` | None | Read held-out greedy eval prompts from this JSONL file (RLVR, ES, or online DPO/SimPO, refused with `--dpo-data`). |
 | `--dpo-data PATH` | None | Read offline preference pairs JSONL (`chosen`, `rejected`, optional `split: eval`) for DPO or SimPO. |
 | `--eval-dpo-data PATH` | None | Read held-out preference pairs JSONL scored at step 0, every `--eval-every` steps, and at completion (offline `--dpo-data` only). |
-| `--reward SPEC` | None | Load an in-process Python verifier (`module:fn` or `file.py:fn`) for RLVR or online DPO/SimPO (mutually exclusive with `--reward-cmd`/`--env`/`--env-cmd`). |
-| `--reward-cmd CMD` | None | Spawn a persistent JSONL reward worker before model load for RLVR or online DPO/SimPO (mutually exclusive with `--reward`/`--env`/`--env-cmd`). |
+| `--reward SPEC` | None | Load an in-process Python verifier (`module:fn` or `file.py:fn`) for rollout modes (exclusive with `--reward-cmd`, `--env`, `--env-cmd`). |
+| `--reward-cmd CMD` | None | Spawn a persistent JSONL reward worker before load for rollout modes (exclusive with `--reward`, `--env`, `--env-cmd`). |
 | `--reward-timeout SEC` | `30.0` | Timeout each `--reward-cmd` step batch after this many seconds. |
 | `--on-reward-error POLICY` | `abort` | Handle per-item verifier errors with `abort`, `mask`, or `zero`. |
-| `--env SPEC` | None | Load an in-process Python multi-turn RLVR env (`module:fn` or `file.py:fn`, refused on `dpo`/`simpo` and with `--reward`/`--reward-cmd`/`--env-cmd`). |
-| `--env-cmd CMD` | None | Spawn a persistent JSONL multi-turn RLVR env worker before model load (refused on `dpo`/`simpo` and with `--reward`/`--reward-cmd`/`--env`). |
+| `--env SPEC` | None | Load an in-process Python multi-turn env (`module:fn` or `file.py:fn`, RLVR and `es`, refused on `dpo`/`simpo` and with `--reward*`). |
+| `--env-cmd CMD` | None | Spawn a persistent JSONL multi-turn env worker before load (RLVR and `es`, refused on `dpo`/`simpo` and with `--reward*`/`--env`). |
 | `--env-timeout SEC` | `60.0` | Timeout each `--env-cmd` turn batch after this many seconds. |
 | `--on-env-error POLICY` | `abort` | Handle per-item environment errors with `abort`, `mask`, or `zero`. |
 | `--max-turns N` | `4` with env, `1` otherwise | Cap assistant turns per episode (must be at least `2` with `--env`/`--env-cmd`, `1` otherwise). |
 | `--max-obs-tokens N` | `512` | Cap tokens per appended environment observation turn including its chat-template wrapper. |
 | `--max-episode-tokens N` | Prompt + turn caps | Cap total tokens across prompt, assistant replies, and observations (requires `--env`/`--env-cmd` and must exceed the longest prompt). |
 | `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter (or control-vector GGUF with `--adapter-type cvec`) here. |
-| `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, or `simpo`. |
+| `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`, or `es`. |
+| `--stream-experts` | Off | Stream MoE routed experts and lookup tables from SSD during `--algo es` rollouts (refused on backprop algorithms, dense models, and with `--expert-lora`). |
+| `--es-sigma F` | `1e-3` | Noise scale (perturbation standard deviation above `0`) for `--algo es` (non-default refused on other algos). |
+| `--es-pop N` | `8` | Even number of candidate arms of at least `2` evaluated in `+/-` pairs for `--algo es` (non-default refused on other algos). |
 | `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps. |
 | `--prompts-per-step N` | `4` | Take this many prompt or pair slots per step, cycling sequentially through `--prompts` or `--dpo-data`. |
-| `--group-size N` | `8` | Generate this many rollout completions per prompt. |
+| `--group-size N` | `1` for `es`, `8` otherwise | Generate this many rollout completions per prompt. |
 | `--rollout-batch-size N` | Device default | Cap concurrent decode rows during rollouts (prefill stays 1 row). |
-| `--micro-batch N` | `1` | Accumulate this many right-padded trajectories (or pairs in DPO/SimPO) per chunk. |
-| `--mu-steps N` | `1` | Perform this many optimizer updates per rollout batch. |
+| `--micro-batch N` | `1` | Accumulate this many right-padded trajectories (or pairs in DPO/SimPO) per chunk (`> 1` refused on `es`). |
+| `--mu-steps N` | `1` | Perform this many optimizer updates per rollout batch (`> 1` refused on `es`). |
 | `--max-completion-tokens N` | `1024` | Cap generated tokens per completion (or per assistant turn in multi-turn). |
 | `--overlong POLICY` | `mask` | Handle overlong completions with `mask` (drop truncated), `soft_penalty` (keep truncated at full penalty and ramp near cap), or `keep`. |
 | `--overlong-buffer N` | `256` | Ramp `soft_penalty` linearly over this many tokens at the cap. |
 | `--overlong-max-penalty F` | `1.0` | Subtract at most this penalty under `soft_penalty`. |
-| `--norm-adv` / `--no-norm-adv` | Off for `dr_grpo`, on for `grpo`/`dapo` | Divide group advantages by group standard deviation. |
-| `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen reference (`0.0` skips the reference pass, refused on `dpo` and `simpo`). |
+| `--norm-adv` / `--no-norm-adv` | Off for `dr_grpo`, on for `grpo`/`dapo` | Divide group advantages by group standard deviation (refused on `es`). |
+| `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen reference (`0.0` skips the reference pass, refused on `dpo`, `simpo`, and `es`). |
 | `--dpo-beta F` | `0.1` for `dpo`, `2.0` for `simpo` | Set inverse temperature beta for DPO and SimPO. |
 | `--simpo-gamma F` | `0.5` | Set target reward margin gamma for SimPO. |
 | `--temperature F` | `1.0` | Rollout sampling (and RLVR policy logprob) temperature above `0` (offline DPO/SimPO requires `1.0`). |
-| `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables). |
-| `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)`. |
-| `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0`. |
-| `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss (refused on `dpo` and `simpo`). |
-| `--adapter-type NAME` | `lora` | Select `lora`, `vera`, `tinylora` (all export GGUF LoRA), or `cvec` (exports a llama.cpp control-vector GGUF). |
+| `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables, non-default refused on `es`). |
+| `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)` (non-default refused on `es`). |
+| `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0` (non-default refused on `es`). |
+| `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss (refused on `dpo`, `simpo`, and `es`). |
+| `--adapter-type NAME` | `tinylora` for `es`, `lora` otherwise | Select `lora`, `vera`, `tinylora` (all export GGUF LoRA), or `cvec` (exports a llama.cpp control-vector GGUF). |
 | `--cvec-layers SPEC` | `1..n_layer-1` | With `--adapter-type cvec`, 0-based block indices or ranges to train (for example `12-28` or `4,8,12-16`). |
 | `--vera-d-init F` | `0.1` | Set initial value for VeRA `lambda_d` vector (requires `--adapter-type vera`). |
 | `--tinylora-u N` | `1` | Set projection count `u` per TinyLoRA vector `v` (requires `--adapter-type tinylora`). |
@@ -1200,14 +1207,14 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--export-delta-only` | Off | With `--stack-init-adapter`, export only the trainable RL delta (required when `--init-adapter` has `token_embd` pairs). |
 | `--expert-lora` | Off | Also adapt supported MoE routed expert down-projection stacks (`ffn_down_exps`) with 3D LoRA. |
 | `--expert-rank N` | Match `--rank` | Set the 3D LoRA rank for `--expert-lora` expert stacks. |
-| `--learning-rate F` | `lora`: `3e-5`/`1e-5`, `vera`: `1e-2`/`1e-3`, `tinylora`: `3e-3`, `cvec`: `1e-5` | Set the base AdamW learning rate (RLVR / `dpo` and `simpo`). |
-| `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
+| `--learning-rate F` | Backprop: `lora` `3e-5`/`1e-5`, `vera` `1e-2`/`1e-3`, `tinylora` `3e-3`, `cvec` `1e-5`; `es`: `tinylora` `1e-2`, `vera` `1e-2`, `cvec` `5e-3`, `lora` `1e-3` | Set the base learning rate (RLVR / `dpo` and `simpo` for backprop, or update step size for `es`). |
+| `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+, refused on `es`). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
-| `--weight-decay F` | `0.0` | Set AdamW weight decay. |
-| `--grad-clip F` | `1.0` | Clip global L2 gradient norm at this value (`0` disables). |
+| `--weight-decay F` | `0.0` | Set AdamW weight decay (refused above `0` on `es`). |
+| `--grad-clip F` | `1.0` for backprop | Clip global L2 gradient norm at this value (`0` disables, explicitly refused on `es`). |
 | `--num-layers N` | All layers | Adapt only this many top decoder layers (refused for `cvec`, use `--cvec-layers`). |
 | `--keys LIST` | The 7 standard attention and MLP paths | Comma-separated layer-relative module paths to adapt, such as `self_attn.q_proj,mlp.down_proj` (head keys and `cvec` refused). |
-| `--grad-checkpoint` / `--no-grad-checkpoint` | On | Recompute layer activations during backward to reduce memory (unsupported architectures are still refused with `--no-grad-checkpoint`). |
+| `--grad-checkpoint` / `--no-grad-checkpoint` | On | Recompute layer activations during backward to reduce memory (`--no-grad-checkpoint` refused on `es`). |
 | `--kv-bits BITS` | None | Quantize rollout KV cache (`2`, `3`, `4`, `6`, or `8` bits, `head_dim % 64 == 0`, warns and falls back to fp16 on unsupported stacks, disallowed offline). |
 | `--system-prompt STR` | None | Prepend this system message before templated user prompts. |
 | `--thinking MODE` | Template default | Set thinking control to `on`, `off`, or `adaptive`. |

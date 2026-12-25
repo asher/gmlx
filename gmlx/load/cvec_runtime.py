@@ -545,6 +545,7 @@ def install_trainable_cvec(
     layer_indices: tuple[int, ...],
     param_factory,
     config: Any = None,
+    training: bool = True,
 ) -> CvecState:
     """Attach trainable ``layer.cvec`` residual parameters to ``model``.
 
@@ -554,7 +555,7 @@ def install_trainable_cvec(
     invalidation as inference control vectors.
     """
     if base_arch is not None:
-        refusal = cvec_arch_refusal(base_arch, training=True)
+        refusal = cvec_arch_refusal(base_arch, training=training)
         if refusal is not None:
             raise ValueError(refusal)
     trunk = _model_trunk(model)

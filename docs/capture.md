@@ -414,7 +414,7 @@ curl localhost:8080/v1/chat/completions -d '{
 }'
 ```
 
-To optimize control vectors directly with RLVR, DPO or SimPO instead of
+To optimize control vectors directly with RLVR, DPO, SimPO or ES instead of
 contrast captures, pass `--adapter-type cvec` to `gmlx rl` (see
 [Adapter types](rl-reference.md#adapter-types)).
 

@@ -312,7 +312,8 @@ describes.
 - An image model that borrows a chat model as its text encoder runs the
   encoder with every adapter off.
 - `--grad-checkpoint` is refused on Kimi K3, DeepSeek-V4.1, Inkling 2,
-  Hy4, Hy4-flash, and NemoChonk (`gmlx rl` refuses these architectures even
-  with `--no-grad-checkpoint`).
+  Hy4, Hy4-flash, and NemoChonk (backprop `gmlx rl` algorithms refuse
+  these architectures even with `--no-grad-checkpoint`, so use
+  `--algo es` for RL post-training).
 - The loader checks that the adapter is for the model's architecture, but
   not that the model is the one it was trained on.

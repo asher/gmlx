@@ -83,6 +83,7 @@ def prepare_cvec_student(
     base_arch: str | None = None,
     config: Any = None,
     cvec_layers: str | Sequence[int] | None = None,
+    training: bool = True,
 ) -> tuple[int, tuple[int, ...]]:
     """Freeze ``model`` and attach trainable ``layer.cvec`` parameters.
 
@@ -90,7 +91,7 @@ def prepare_cvec_student(
     satisfies ``1 <= k <= n_layer - 1``.
     """
     if base_arch is not None:
-        refusal = cvec_arch_refusal(base_arch, training=True)
+        refusal = cvec_arch_refusal(base_arch, training=training)
         if refusal is not None:
             raise ValueError(refusal)
 
@@ -128,6 +129,7 @@ def prepare_cvec_student(
         layer_indices=indices,
         param_factory=ControlVectorParam,
         config=config,
+        training=training,
     )
     return len(state.steered_indices), state.steered_indices
 

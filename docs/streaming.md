@@ -333,6 +333,7 @@ has a full procedure and the values that passed it on four models.
 | `stream` with `speculative` on a server entry | The model loads streamed, without speculation. |
 | A lossy setting with speculative decoding | Automatic speculation turns off. Chat refuses an explicit `--speculative`. |
 | `gmlx capture --sites` on streamed MoE | Works. Captures `ffn_down_exps` from the active stream. See [Activation capture](capture.md#routed-experts-on-moe-models). |
+| `gmlx rl --algo es --stream-experts` on streamed MoE | Works. Trains with forward-only Evolution Strategies and exports a GGUF adapter. See [Reinforcement learning](rl.md#evolution-strategies-and-over-ram-moe-rl). |
 
 ## Serving a streamed model
 

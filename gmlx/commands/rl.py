@@ -1,4 +1,4 @@
-"""``gmlx rl`` command line interface for RLVR, DPO, and SimPO post-training (LoRA, VeRA, TinyLoRA, and control vectors) on GGUF models."""
+"""``gmlx rl`` command line interface for RLVR, DPO, SimPO, and ES post-training (LoRA, VeRA, TinyLoRA, and control vectors) on GGUF models."""
 
 from __future__ import annotations
 
@@ -45,8 +45,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         prog=prog,
         description=(
             "Train a LoRA adapter or control vector with RLVR (Dr.GRPO, GRPO, "
-            "or DAPO) or preference optimization (DPO or SimPO) over a frozen "
-            "resident GGUF model and export a GGUF file."
+            "or DAPO), preference optimization (DPO or SimPO), or zeroth-order "
+            "Evolution Strategies (ES, resident or --stream-experts) over a "
+            "frozen GGUF model and export a GGUF file."
         ),
     )
     p.add_argument(
@@ -220,11 +221,40 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--algo",
-        choices=("dr_grpo", "grpo", "dapo", "dpo", "simpo"),
+        choices=("dr_grpo", "grpo", "dapo", "dpo", "simpo", "es"),
         default="dr_grpo",
         help=(
-            "Training algorithm: dr_grpo, grpo, dapo, dpo, or simpo "
+            "Training algorithm: dr_grpo, grpo, dapo, dpo, simpo, or es "
             "(default: dr_grpo)."
+        ),
+    )
+    p.add_argument(
+        "--stream-experts",
+        action="store_true",
+        default=False,
+        help=(
+            "Stream MoE routed experts from SSD during --algo es rollouts "
+            "(refused on backprop algorithms and dense models, default: off)."
+        ),
+    )
+    p.add_argument(
+        "--es-sigma",
+        type=float,
+        default=1e-3,
+        metavar="F",
+        help=(
+            "Finite perturbation standard deviation > 0 for --algo es "
+            "(default: 1e-3)."
+        ),
+    )
+    p.add_argument(
+        "--es-pop",
+        type=int,
+        default=8,
+        metavar="N",
+        help=(
+            "Even antithetic population size >= 2 for --algo es "
+            "(default: 8)."
         ),
     )
     p.add_argument(
@@ -250,9 +280,12 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--group-size",
         type=int,
-        default=8,
+        default=None,
         metavar="N",
-        help="Rollout completions generated per prompt (default: 8).",
+        help=(
+            "Rollout completions generated per prompt "
+            "(default: 1 for es, 8 otherwise)."
+        ),
     )
     p.add_argument(
         "--rollout-batch-size",
@@ -404,12 +437,13 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--adapter-type",
         choices=("lora", "vera", "tinylora", "cvec"),
-        default="lora",
+        default=None,
         help=(
             "Trainable parameterization: lora (standard), vera (shared frozen "
             "random bases + diagonal vectors), tinylora (frozen top-r SVD + "
             "tiny projected vector v), or cvec (per-layer residual control "
-            "vectors exported as a llama.cpp controlvector GGUF). Default: lora."
+            "vectors exported as a llama.cpp controlvector GGUF). "
+            "Default: tinylora for es, lora otherwise."
         ),
     )
     p.add_argument(
@@ -547,9 +581,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="F",
         help=(
-            "Base AdamW learning rate (default: lora 3e-5 RLVR / 1e-5 dpo and "
-            "simpo, vera 1e-2 RLVR / 1e-3 dpo and simpo, tinylora 3e-3, "
-            "cvec 1e-5)."
+            "Base learning rate (default for backprop: lora 3e-5 RLVR / 1e-5 "
+            "dpo and simpo, vera 1e-2 RLVR / 1e-3 dpo and simpo, tinylora "
+            "3e-3, cvec 1e-5; default for es: tinylora 1e-2, vera 1e-2, "
+            "cvec 5e-3, lora 1e-3)."
         ),
     )
     p.add_argument(
@@ -576,9 +611,12 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--grad-clip",
         type=float,
-        default=1.0,
+        default=None,
         metavar="F",
-        help="Global L2 gradient-norm clip. 0 disables clipping (default: 1.0).",
+        help=(
+            "Global L2 gradient-norm clip for backprop algorithms. 0 disables "
+            "clipping. Refused with --algo es (default: 1.0 for backprop)."
+        ),
     )
     p.add_argument(
         "--num-layers",
@@ -762,6 +800,9 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
 
         cfg = RLConfig(
             algo=a.algo,
+            stream_experts=bool(a.stream_experts),
+            es_sigma=a.es_sigma,
+            es_pop=a.es_pop,
             steps=a.steps,
             prompts_per_step=a.prompts_per_step,
             group_size=a.group_size,
@@ -878,11 +919,13 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             stop_requested = True
             if not has_active_workers():
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
+            stop_msg = (
+                b"\nstopping after current arm (press Ctrl-C again to abort)\n"
+                if cfg.algo == "es"
+                else b"\nstopping after current step (press Ctrl-C again to abort)\n"
+            )
             try:
-                os.write(
-                    2,
-                    b"\nstopping after current step (press Ctrl-C again to abort)\n",
-                )
+                os.write(2, stop_msg)
             except OSError:
                 pass
         else:

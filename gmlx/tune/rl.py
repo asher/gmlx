@@ -1,4 +1,4 @@
-"""RL post-training core (Dr.GRPO, GRPO, DAPO, DPO, and SimPO over frozen K-quant LoRA)."""
+"""RL post-training core (Dr.GRPO, GRPO, DAPO, DPO, SimPO, and ES over frozen K-quant LoRA)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sysconfig
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +97,15 @@ from gmlx.tune.rl_losses import (
     select_online_pairs,
     simpo_loss,
 )
+from gmlx.tune.rl_es import (
+    ES_LARGE_PARAM_WARN_THRESHOLD,
+    ESArmResult,
+    ESMasterState,
+    build_es_master_state,
+    run_es_step,
+    sync_es_master_from_dict,
+)
+from gmlx.tune.rl_preflight import resolve_base_bytes
 from gmlx.tune.rl_reward import (
     RewardItemError,
     RewardWorker,
@@ -108,7 +117,7 @@ from gmlx.tune.session import TrainingSession
 __all__ = ["RLConfig", "RolloutTrajectory", "train_rl", "train_rl_model", "validate_rl_config"]
 
 _FORBIDDEN_HEAD_KEYS = frozenset({"lm_head", "output.weight"})
-_SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo", "dpo", "simpo")
+_SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo", "dpo", "simpo", "es")
 _PREF_ALGOS = ("dpo", "simpo")
 _SUPPORTED_OVERLONG = ("mask", "soft_penalty", "keep")
 _SUPPORTED_ADAPTER_TYPES = ("lora", "vera", "tinylora", "cvec")
@@ -117,9 +126,12 @@ _SUPPORTED_ADAPTER_TYPES = ("lora", "vera", "tinylora", "cvec")
 @dataclass
 class RLConfig:
     algo: str = "dr_grpo"
+    stream_experts: bool = False
+    es_sigma: float = 1e-3
+    es_pop: int = 8
     steps: int | None = None
     prompts_per_step: int = 4
-    group_size: int = 8
+    group_size: int = field(default=None)  # type: ignore[assignment]
     rollout_batch_size: int | None = None
     micro_batch: int = 1
     mu_steps: int = 1
@@ -140,7 +152,7 @@ class RLConfig:
     lora_alpha: float | None = None
     scale: float | None = None
     rslora: bool = False
-    adapter_type: str = "lora"
+    adapter_type: str = field(default=None)  # type: ignore[assignment]
     vera_d_init: float = 0.1
     tinylora_u: int = 1
     tinylora_tie: int = 1
@@ -155,7 +167,7 @@ class RLConfig:
     lora_plus_ratio: float = 1.0
     warmup: float = 0.05
     weight_decay: float = 0.0
-    grad_clip: float = 1.0
+    grad_clip: float | None = None
     dropout: float = 0.0
     num_layers: int | None = None
     keys: tuple[str, ...] | None = LORA_KEYS
@@ -185,6 +197,14 @@ class RLConfig:
     chunk: int = 512
     strict_gap_guard: bool = False
     hf_source: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.adapter_type is None:
+            self.adapter_type = "tinylora" if self.algo == "es" else "lora"
+        if self.group_size is None:
+            self.group_size = 1 if self.algo == "es" else 8
+        if self.algo != "es" and self.grad_clip is None:
+            self.grad_clip = 1.0
 
 
 _effective_dpo_beta = effective_dpo_beta
@@ -237,6 +257,57 @@ def validate_rl_config(cfg: RLConfig) -> None:
         raise ValueError(
             f"unsupported algo {cfg.algo!r}; expected one of {_SUPPORTED_ALGOS}"
         )
+    if cfg.stream_experts and cfg.algo != "es":
+        raise ValueError(
+            f"--stream-experts is only supported with --algo es, got {cfg.algo!r}"
+        )
+    if cfg.stream_experts and cfg.expert_lora:
+        raise ValueError("--expert-lora cannot be combined with --stream-experts")
+    if not (math.isfinite(float(cfg.es_sigma)) and float(cfg.es_sigma) > 0.0):
+        raise ValueError(
+            f"--es-sigma must be finite and > 0, got {cfg.es_sigma}"
+        )
+    if (
+        isinstance(cfg.es_pop, bool)
+        or not isinstance(cfg.es_pop, int)
+        or cfg.es_pop < 2
+        or cfg.es_pop % 2 != 0
+    ):
+        raise ValueError(
+            f"--es-pop must be an even integer >= 2, got {cfg.es_pop}"
+        )
+    if cfg.algo != "es":
+        if float(cfg.es_sigma) != 1e-3 or int(cfg.es_pop) != 8:
+            raise ValueError("--es-sigma and --es-pop require --algo es")
+    else:
+        if float(cfg.kl_beta) > 0.0:
+            raise ValueError("--kl-beta > 0 is not supported with --algo es")
+        if int(cfg.mu_steps) > 1:
+            raise ValueError("--mu-steps > 1 is not supported with --algo es")
+        if cfg.tis_cap is None or float(cfg.tis_cap) != 2.0:
+            raise ValueError("--tis-cap is not supported with --algo es")
+        if float(cfg.clip_low) != 0.2 or float(cfg.clip_high) != 0.28:
+            raise ValueError(
+                "--clip-low and --clip-high are not supported with --algo es"
+            )
+        if float(cfg.entropy_coef) > 0.0:
+            raise ValueError("--entropy-coef > 0 is not supported with --algo es")
+        if cfg.grad_clip is not None:
+            raise ValueError("--grad-clip is not supported with --algo es")
+        if float(cfg.lora_plus_ratio) != 1.0:
+            raise ValueError(
+                "--lora-plus-ratio != 1.0 is not supported with --algo es"
+            )
+        if float(cfg.weight_decay) > 0.0:
+            raise ValueError("--weight-decay > 0 is not supported with --algo es")
+        if not cfg.grad_checkpoint:
+            raise ValueError("--no-grad-checkpoint is not supported with --algo es")
+        if cfg.norm_adv is not None:
+            raise ValueError(
+                "--norm-adv and --no-norm-adv are not supported with --algo es"
+            )
+        if int(cfg.micro_batch) > 1:
+            raise ValueError("--micro-batch > 1 is not supported with --algo es")
     if cfg.adapter_type not in _SUPPORTED_ADAPTER_TYPES:
         raise ValueError(
             f"unsupported --adapter-type {cfg.adapter_type!r}; expected one of "
@@ -511,7 +582,9 @@ def validate_rl_config(cfg: RLConfig) -> None:
         )
     if cfg.chunk < 1:
         raise ValueError(f"chunk must be >= 1, got {cfg.chunk}")
-    if not (math.isfinite(float(cfg.grad_clip)) and float(cfg.grad_clip) >= 0.0):
+    if cfg.grad_clip is not None and not (
+        math.isfinite(float(cfg.grad_clip)) and float(cfg.grad_clip) >= 0.0
+    ):
         raise ValueError(f"grad_clip must be >= 0, got {cfg.grad_clip}")
     if cfg.cache_limit_gb is not None and not (
         math.isfinite(float(cfg.cache_limit_gb)) and float(cfg.cache_limit_gb) >= 0.0
@@ -604,10 +677,11 @@ def _finalize_and_step_grads(
     opt: Any,
     model: Any,
     *,
-    grad_clip: float,
+    grad_clip: float | None,
     tie_groups: dict[int, list[str]],
 ) -> float:
     """Sync tied TinyLoRA gradients, clip global L2 norm, and step optimizer."""
+    clip_val = 0.0 if grad_clip is None else float(grad_clip)
     if tie_groups:
         acc_grads = sync_tied_tinylora_grads(acc_grads, tie_groups)
         flat_g = dict(tree_flatten(acc_grads))
@@ -621,11 +695,11 @@ def _finalize_and_step_grads(
             if k not in dup_paths
         )
         norm = math.sqrt(sq)
-        if grad_clip > 0.0 and norm > grad_clip:
-            factor = float(grad_clip) / norm
+        if clip_val > 0.0 and norm > clip_val:
+            factor = clip_val / norm
             acc_grads = tree_map(lambda g: g * factor, acc_grads)
-    elif grad_clip > 0.0:
-        acc_grads, gnorm = optim.clip_grad_norm(acc_grads, grad_clip)
+    elif clip_val > 0.0:
+        acc_grads, gnorm = optim.clip_grad_norm(acc_grads, clip_val)
         norm = float(gnorm.item())
     else:
         sq = sum(
@@ -1045,7 +1119,7 @@ def _validate_data_mode(
     if has_env:
         raise ValueError(
             f"multi-turn environment (--env/--env-cmd) is not supported with "
-            f"algo {cfg.algo!r}; use dr_grpo, grpo, or dapo"
+            f"algo {cfg.algo!r}; use dr_grpo, grpo, dapo, or es"
         )
     if float(cfg.kl_beta) > 0.0:
         raise ValueError(
@@ -1206,13 +1280,16 @@ def train_rl_model(
 
     from gmlx.tune.checkpoint import layer_list
 
-    for layer in layer_list(model):
-        why = getattr(type(layer), "_gmlx_checkpoint_refusal", None)
-        if why:
-            raise ValueError(
-                f"RL training cannot run {type(layer).__name__} "
-                f"(even with grad_checkpoint=False): {why}"
-            )
+    is_es = cfg.algo == "es"
+    forward_only = is_es
+    if not forward_only:
+        for layer in layer_list(model):
+            why = getattr(type(layer), "_gmlx_checkpoint_refusal", None)
+            if why:
+                raise ValueError(
+                    f"RL training cannot run {type(layer).__name__} "
+                    f"(even with grad_checkpoint=False): {why}"
+                )
 
     mx.random.seed(cfg.seed)
     ref_factors: dict[str, tuple[mx.array, mx.array, float]] | None = None
@@ -1259,7 +1336,7 @@ def train_rl_model(
                 "updates can destabilize training. Consider passing --scale 2 "
                 "--rescale-init-scale or lowering --learning-rate proportionally."
             )
-        ref_factors = None if cfg.algo == "simpo" else init_info.ref_factors
+        ref_factors = None if cfg.algo in ("simpo", "es") else init_info.ref_factors
         init_adapter_ident = {
             "size": init_info.adapter_identity["nbytes"],
             "sha256": init_info.adapter_identity["sha256"],
@@ -1272,6 +1349,7 @@ def train_rl_model(
             base_arch=base_arch,
             config=model_config,
             cvec_layers=cfg.cvec_layers,
+            training=not forward_only,
         )
         n_cv_params = sum(
             int(v.size) for _, v in tree_flatten(model.trainable_parameters())
@@ -1383,8 +1461,6 @@ def train_rl_model(
             )
 
     inner = getattr(model, "language_model", model)
-    head = head_spec_from_model(inner)
-
     n_trainable = sum(int(v.size) for _, v in tree_flatten(model.trainable_parameters()))
     ref_bytes = (
         sum(float(a.nbytes + b.nbytes) for a, b, _s in ref_factors.values())
@@ -1392,13 +1468,21 @@ def train_rl_model(
         else 0.0
     )
     aux_frozen_bytes = frozen_adapter_nbytes(model)
-    lora_opt_bytes = float(n_trainable) * 16.0 + ref_bytes + sft_bytes + aux_frozen_bytes
-    head_mod = head.module
-    head_w = getattr(head_mod, "weight", None) if head_mod is not None else None
-    if head_w is not None and head_w.dtype in (mx.float32, mx.bfloat16):
+    if forward_only:
+        head = None
+        lora_opt_bytes = float(n_trainable) * 4.0 + sft_bytes + aux_frozen_bytes
         head_cache_bytes = 0.0
     else:
-        head_cache_bytes = float(head.V) * float(h_dim(inner)) * 2.0
+        head = head_spec_from_model(inner)
+        lora_opt_bytes = (
+            float(n_trainable) * 16.0 + ref_bytes + sft_bytes + aux_frozen_bytes
+        )
+        head_mod = head.module
+        head_w = getattr(head_mod, "weight", None) if head_mod is not None else None
+        if head_w is not None and head_w.dtype in (mx.float32, mx.bfloat16):
+            head_cache_bytes = 0.0
+        else:
+            head_cache_bytes = float(head.V) * float(h_dim(inner)) * 2.0
 
     eval_prompts = list(cfg.eval_prompts or ())
     eval_dpo_items = list(cfg.eval_dpo_pairs or ())
@@ -1441,8 +1525,24 @@ def train_rl_model(
     n_dpo = len(dpo_pairs) if dpo_pairs is not None else None
     eff_steps = effective_steps(cfg, offline_pref=offline_pref, n_pairs=n_dpo)
     total_updates = max(1, eff_steps * int(cfg.mu_steps))
-    opt = _build_optimizer(cfg, total_updates)
     tie_groups = tinylora_tie_groups(model) if cfg.adapter_type == "tinylora" else {}
+    es_state: ESMasterState | None = None
+    es_lr_sched: Callable[[Any], mx.array] | None = None
+    if is_es:
+        opt = None
+        es_state = build_es_master_state(model, tie_groups=tie_groups)
+        es_lr_sched = _lr_schedule(
+            _effective_learning_rate(cfg), max(1, eff_steps), cfg.warmup
+        )
+        if es_state.effective_params > ES_LARGE_PARAM_WARN_THRESHOLD:
+            log(
+                f"[rl] warn: --algo es has {es_state.effective_params} trainable "
+                f"parameters with es_pop={cfg.es_pop}; zeroth-order RGE variance "
+                "grows with parameter count. Consider --adapter-type tinylora, "
+                "vera, or cvec."
+            )
+    else:
+        opt = _build_optimizer(cfg, total_updates)
 
     ident = model_identity if model_identity is not None else {"arch": base_arch}
     fingerprint = rl_fingerprint(
@@ -1467,8 +1567,9 @@ def train_rl_model(
     want_ent = float(cfg.entropy_coef) > 0.0
 
     def _ckpt_state(next_step: int) -> dict[str, Any]:
-        return {
+        st: dict[str, Any] = {
             "version": 1,
+            "algo": cfg.algo,
             "next_step": int(next_step),
             "seed": int(cfg.seed),
             "prompt_cursor": int(next_step * cfg.prompts_per_step),
@@ -1477,6 +1578,23 @@ def train_rl_model(
             "eval_metrics": eval_metrics,
             "fingerprint": fingerprint,
         }
+        if is_es:
+            st["es_rng"] = {
+                "seed": int(cfg.seed),
+                "next_step": int(next_step),
+                "scheme": "blake2b-v1",
+            }
+        return st
+
+    def _save_ckpt(next_step: int) -> None:
+        assert ckpt_path is not None
+        save_rl_checkpoint(
+            ckpt_path,
+            model,
+            opt,
+            _ckpt_state(next_step),
+            master_params=(es_state.master_f32 if es_state is not None else None),
+        )
 
     with contextlib.ExitStack() as stack:
         active_worker = reward_worker
@@ -1503,7 +1621,7 @@ def train_rl_model(
                 return
             aborted_saved = True
             if ckpt_path is not None and steps_done > 0:
-                save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(step_idx))
+                _save_ckpt(step_idx)
                 log(f"[rl] saved checkpoint at step {step_idx} before aborting")
             elif ckpt_path is not None:
                 target = "environment" if "environment" in label else "verifier"
@@ -1620,26 +1738,38 @@ def train_rl_model(
                 log_fn=log,
                 ref_factors=ref_factors,
                 stacked_init=stacked_init,
+                forward_only=forward_only,
+                stream_experts=cfg.stream_experts,
             )
         )
 
-        probe_ids = mx.arange(1, min(9, head.V), dtype=mx.int32)[None]
-        model.eval()
-        pgap = head_parity_gap(model, head, probe_ids)
-        if pgap > HEAD_PARITY_TOL:
-            raise ValueError(
-                f"head parity gap {pgap:.4f} exceeds tolerance {HEAD_PARITY_TOL}"
-            )
-        with sess.reference():
-            bgap = head_backward_gap(model, head, probe_ids)
-        if bgap > HEAD_PARITY_TOL:
-            raise ValueError(
-                f"head backward gap {bgap:.4f} exceeds tolerance {HEAD_PARITY_TOL}"
-            )
+        if not forward_only:
+            assert head is not None
+            probe_ids = mx.arange(1, min(9, head.V), dtype=mx.int32)[None]
+            model.eval()
+            pgap = head_parity_gap(model, head, probe_ids)
+            if pgap > HEAD_PARITY_TOL:
+                raise ValueError(
+                    f"head parity gap {pgap:.4f} exceeds tolerance {HEAD_PARITY_TOL}"
+                )
+            with sess.reference():
+                bgap = head_backward_gap(model, head, probe_ids)
+            if bgap > HEAD_PARITY_TOL:
+                raise ValueError(
+                    f"head backward gap {bgap:.4f} exceeds tolerance {HEAD_PARITY_TOL}"
+                )
 
         if cfg.resume:
             assert ckpt_path is not None
-            saved = load_rl_checkpoint(ckpt_path, model, opt, fingerprint)
+            if is_es:
+                assert es_state is not None
+                loaded_master: dict[str, Any] = {}
+                saved = load_rl_checkpoint(
+                    ckpt_path, model, None, fingerprint, master_out=loaded_master
+                )
+                sync_es_master_from_dict(model, es_state, loaded_master)
+            else:
+                saved = load_rl_checkpoint(ckpt_path, model, opt, fingerprint)
             start_step = int(saved["next_step"])
             steps_done = start_step
             metrics = list(saved.get("metrics") or [])
@@ -1866,7 +1996,7 @@ def train_rl_model(
                 and (step + 1) % cfg.save_every == 0
                 and (step + 1) < eff_steps
             ):
-                save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
+                _save_ckpt(steps_done)
                 last_saved_step = steps_done
             if should_stop is not None and should_stop():
                 stopped_early = True
@@ -1936,6 +2066,167 @@ def train_rl_model(
                 prompts[(step * cfg.prompts_per_step + j) % len(prompts)]
                 for j in range(cfg.prompts_per_step)
             ]
+
+            if is_es:
+                assert es_state is not None and es_lr_sched is not None
+                lr_step = float(es_lr_sched(step).item())
+
+                def _eval_es_arm(
+                    pair_idx: int, sign_label: str, rollout_seed: int
+                ) -> ESArmResult:
+                    if has_env:
+                        assert mt_formatter is not None
+                        ep_prefix = f"es:p{pair_idx}:{sign_label}:"
+                        try:
+                            with sess.rollout():
+                                (
+                                    arm_trajs,
+                                    arm_raw_r,
+                                    arm_valid,
+                                    arm_n_err,
+                                    arm_stats,
+                                    _arm_vs,
+                                ) = rollout_multiturn_batch(
+                                    model,
+                                    tokenizer,
+                                    model_config,
+                                    batch_prompts,
+                                    _env_step_batch,
+                                    mt_formatter,
+                                    group_size=cfg.group_size,
+                                    max_turns=eff_max_turns,
+                                    max_completion_tokens=cfg.max_completion_tokens,
+                                    max_episode_tokens=cfg.max_episode_tokens,
+                                    rollout_batch_size=rollout_bs,
+                                    kv_bits=sess.effective_kv_bits,
+                                    seed=rollout_seed,
+                                    step=step,
+                                    greedy=False,
+                                    system_prompt=cfg.system_prompt,
+                                    thinking=cfg.thinking,
+                                    apply_chat_template=cfg.apply_chat_template,
+                                    temperature=cfg.temperature,
+                                    on_env_error=cfg.on_env_error,
+                                    episode_id_prefix=ep_prefix,
+                                    log_fn=log,
+                                )
+                        except (EnvWorkerError, EnvItemError):
+                            _save_before_abort(step, "environment step")
+                            raise
+                        finally:
+                            _close_step_episodes(
+                                step,
+                                len(batch_prompts),
+                                cfg.group_size,
+                                prefix=ep_prefix,
+                            )
+                    else:
+                        with sess.rollout():
+                            arm_trajs, arm_stats = rollout_batch(
+                                model,
+                                tokenizer,
+                                model_config,
+                                batch_prompts,
+                                group_size=cfg.group_size,
+                                max_completion_tokens=cfg.max_completion_tokens,
+                                rollout_batch_size=rollout_bs,
+                                kv_bits=sess.effective_kv_bits,
+                                seed=rollout_seed,
+                                step=step,
+                                greedy=False,
+                                system_prompt=cfg.system_prompt,
+                                thinking=cfg.thinking,
+                                apply_chat_template=cfg.apply_chat_template,
+                                temperature=cfg.temperature,
+                            )
+                        arm_raw_r, arm_valid, arm_n_err = _score_batch(
+                            step, arm_trajs
+                        )
+
+                    arm_asst_lens = [
+                        sum(1 for m in t.loss_mask if m) for t in arm_trajs
+                    ]
+                    arm_adj_r, arm_kept, arm_trunc = apply_overlong_handling(
+                        arm_trajs,
+                        arm_raw_r,
+                        arm_valid,
+                        handling=cfg.overlong_handling,
+                        max_completion_tokens=cfg.max_completion_tokens,
+                        overlong_buffer=cfg.overlong_buffer,
+                        overlong_max_penalty=cfg.overlong_max_penalty,
+                    )
+                    mean_len = (
+                        sum(arm_asst_lens) / len(arm_asst_lens)
+                        if arm_asst_lens
+                        else 0.0
+                    )
+                    mean_turns = (
+                        sum(t.num_turns for t in arm_trajs) / len(arm_trajs)
+                        if arm_trajs
+                        else 1.0
+                    )
+                    return ESArmResult(
+                        adj_rewards=arm_adj_r,
+                        kept=arm_kept,
+                        n_truncated=arm_trunc,
+                        n_errors=arm_n_err,
+                        completion_tokens=int(arm_stats.completion_tokens),
+                        mean_completion_len=mean_len,
+                        mean_turns=mean_turns,
+                        prefill_s=float(arm_stats.prefill_s),
+                        decode_s=float(arm_stats.decode_s),
+                    )
+
+                es_res = run_es_step(
+                    model,
+                    es_state,
+                    step=step,
+                    run_seed=cfg.seed,
+                    es_pop=cfg.es_pop,
+                    es_sigma=cfg.es_sigma,
+                    lr_step=lr_step,
+                    eval_arm_fn=_eval_es_arm,
+                    should_stop=should_stop,
+                )
+                if es_res.stopped_early:
+                    stopped_early = True
+                    break
+                n_items = max(1, es_res.n_items)
+                rec = {
+                    "step": step,
+                    "reward_mean": es_res.reward_mean,
+                    "reward_std": es_res.reward_std,
+                    "valid_pairs": es_res.valid_pairs,
+                    "total_pairs": es_res.total_pairs,
+                    "skipped_pairs": es_res.skipped_pairs,
+                    "updated": es_res.updated,
+                    "update_norm": es_res.update_norm,
+                    "lr": lr_step,
+                    "mean_completion_len": es_res.mean_completion_len,
+                    "truncated_frac": float(es_res.n_truncated) / float(n_items),
+                    "reward_error_frac": float(es_res.n_errors) / float(n_items),
+                    "prefill_s": es_res.prefill_s,
+                    "decode_s": es_res.decode_s,
+                    "completion_tokens": es_res.completion_tokens,
+                    "mean_turns": es_res.mean_turns,
+                    "eta_s": 0.0,
+                }
+                turns_str = f"turns={rec['mean_turns']:.2f} " if has_env else ""
+                if _finish_step(
+                    step,
+                    ts0,
+                    rec,
+                    f"[rl] step {step}: reward={rec['reward_mean']:.3f} "
+                    f"std={rec['reward_std']:.3f} "
+                    f"pairs={rec['valid_pairs']}/{rec['total_pairs']} "
+                    f"{turns_str}len={rec['mean_completion_len']:.1f} "
+                    f"trunc={rec['truncated_frac']:.2f} "
+                    f"err={rec['reward_error_frac']:.2f} "
+                    f"dnorm={rec['update_norm']:.4f} eta={{eta_s:.0f}}s",
+                ):
+                    break
+                continue
+
             group_ids = [
                 p_idx
                 for p_idx in range(len(batch_prompts))
@@ -2464,7 +2755,7 @@ def train_rl_model(
             _dispatch_eval(steps_done)
 
         if ckpt_path is not None and steps_done > 0 and last_saved_step != steps_done:
-            save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
+            _save_ckpt(steps_done)
 
         memory_plan = sess.memory_plan
 
@@ -2567,7 +2858,7 @@ def train_rl(
         from gmlx.load.gguf_meta import read_int
         from gmlx.load.headerscan import scan_gguf
 
-        why = cvec_arch_refusal(base_arch, training=True)
+        why = cvec_arch_refusal(base_arch, training=(cfg.algo != "es"))
         if why is not None:
             raise ValueError(why)
         if cfg.cvec_layers is not None:
@@ -2617,22 +2908,96 @@ def train_rl(
                 EnvWorker(cfg.env_cmd, timeout=cfg.env_timeout)
             )
 
+        if cfg.stream_experts:
+            from gmlx.serve.capacity import streamed_expert_bytes
+
+            if os.path.isfile(resolved) and streamed_expert_bytes(resolved) == 0:
+                raise ValueError(
+                    "--stream-experts requires a MoE model with routed "
+                    "expert stacks; none were found in this GGUF"
+                )
+
         outside = mem_ceiling.note_outside_wired()
         unwired_pre = kernel_vm.unwired_bytes()
         base_names = base_tensor_names(resolved)
         shards = find_split_shards(resolved) if os.path.isfile(resolved) else []
-        base_bytes = (
+        raw_file_bytes = (
             float(sum(os.path.getsize(p) for p in shards))
             if shards
             else (
                 float(os.path.getsize(resolved)) if os.path.isfile(resolved) else 0.0
             )
         )
+        base_bytes = resolve_base_bytes(
+            resolved, raw_file_bytes, stream_experts=cfg.stream_experts
+        )
 
-        with loadlog.load_ui(False, resolved), expert_store.off("training"):
-            model, model_config, tokenizer = load_model(
-                resolved, hf_source=cfg.hf_source
+        if cfg.stream_experts:
+            from gmlx.load.loader import moe_streaming_active
+            from gmlx.memory import limits as mem_limits
+            from gmlx.serve import cb_phase
+            from gmlx.stream import installs as stream_installs
+            from gmlx.stream.expert_streaming import install_expert_streaming
+            from gmlx.stream.table_stream import (
+                force_table_stream,
+                table_install_follows,
             )
+
+            force_table_stream(True)
+            table_install_follows(resolved, True)
+            cb_phase.lift_load()
+            try:
+                with loadlog.load_ui(False, resolved), expert_store.off("training"):
+                    model, model_config, tokenizer = load_model(
+                        resolved, hf_source=cfg.hf_source
+                    )
+                if moe_streaming_active(model):
+                    raise RuntimeError(
+                        "load_model installed expert streaming unexpectedly "
+                        "before --stream-experts setup"
+                    )
+                n_streamed, _offloaded = install_expert_streaming(
+                    model, gguf_path=resolved, explicit=True
+                )
+                if n_streamed == 0:
+                    stream_installs.release(model)
+                    if (
+                        not stream_installs.live_arenas()
+                        and stream_installs.live_wired_bytes() == 0
+                    ):
+                        with mem_limits.LIMIT_LOCK:
+                            mem_limits.release_memory_limit("expert_streaming")
+                            mem_limits.release_cache_limit("expert_streaming")
+                    raise ValueError(
+                        "--stream-experts requires a MoE model with routed "
+                        "expert stacks; none were found on this model"
+                    )
+            except BaseException:
+                cb_phase.end_lift()
+                raise
+            finally:
+                table_install_follows(resolved, False)
+                force_table_stream(False)
+
+            def _teardown_stream(m=model) -> None:
+                dfeeder = getattr(m, "_kq_decode_feeder", None)
+                if dfeeder is not None:
+                    dfeeder.close(wait=True, report=False)
+                stream_installs.release(m)
+                if (
+                    not stream_installs.live_arenas()
+                    and stream_installs.live_wired_bytes() == 0
+                ):
+                    with mem_limits.LIMIT_LOCK:
+                        mem_limits.release_memory_limit("expert_streaming")
+                        mem_limits.release_cache_limit("expert_streaming")
+
+            stack.callback(_teardown_stream)
+        else:
+            with loadlog.load_ui(False, resolved), expert_store.off("training"):
+                model, model_config, tokenizer = load_model(
+                    resolved, hf_source=cfg.hf_source
+                )
         if should_stop is not None and should_stop():
             return out_path, 0
         if worker is not None:

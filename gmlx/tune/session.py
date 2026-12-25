@@ -391,9 +391,13 @@ class TrainingSession:
         model_name: str = "model",
         ref_factors: dict[str, tuple[mx.array, mx.array, float]] | None = None,
         stacked_init: bool = False,
+        forward_only: bool = False,
+        stream_experts: bool = False,
     ):
         self.model = model
-        self.grad_checkpoint = bool(grad_checkpoint)
+        self.forward_only = bool(forward_only)
+        self.stream_experts = bool(stream_experts)
+        self.grad_checkpoint = False if self.forward_only else bool(grad_checkpoint)
         self.kv_bits = kv_bits
         self.rollout_batch_size = int(rollout_batch_size)
         self.max_total_tokens = max_total_tokens
@@ -410,7 +414,7 @@ class TrainingSession:
         self.unwired_pre = unwired_pre
         self.base_bytes = float(base_bytes)
         self.lora_opt_bytes = float(lora_opt_bytes)
-        self.head_cache_bytes = float(head_cache_bytes)
+        self.head_cache_bytes = 0.0 if self.forward_only else float(head_cache_bytes)
         self.base_arch = base_arch
         self.force = bool(force)
         self._log_fn = log_fn
@@ -450,7 +454,8 @@ class TrainingSession:
             saved_cb = self._saved_cb
             self._saved_cb = None
             steps.append(lambda v=saved_cb: cb_phase.restore(v))
-        steps.append(lambda: set_checkpointing(self.model, False))
+        if not self.forward_only:
+            steps.append(lambda: set_checkpointing(self.model, False))
         if self._restore_attn is not None:
             restore_attn = self._restore_attn
             self._restore_attn = None
@@ -481,14 +486,15 @@ class TrainingSession:
         return float(wired_now) - own, float(unwired_now) + own
 
     def __enter__(self) -> "TrainingSession":
-        # Unconditional refusal check runs first, before installing any hook.
-        for layer in layer_list(self.model):
-            why = getattr(type(layer), "_gmlx_checkpoint_refusal", None)
-            if why:
-                raise ValueError(
-                    f"RL training cannot run {type(layer).__name__} "
-                    f"(even with grad_checkpoint=False): {why}"
-                )
+        # Unconditional refusal check runs first for backprop sessions.
+        if not self.forward_only:
+            for layer in layer_list(self.model):
+                why = getattr(type(layer), "_gmlx_checkpoint_refusal", None)
+                if why:
+                    raise ValueError(
+                        f"RL training cannot run {type(layer).__name__} "
+                        f"(even with grad_checkpoint=False): {why}"
+                    )
         check_no_lm_head_lora(self.model)
         if self.rollout_batch_size == 0:
             self.effective_kv_bits = None
@@ -504,13 +510,14 @@ class TrainingSession:
             )
 
         try:
-            self._restore_attn = install_training_attention(self.model)
-            install_training_gdn(self.model)
-            if self.grad_checkpoint:
-                checkpoint_layers(self.model)
-            # Always clear _gmlx_ckpt at entry so an uncheckpointed session
-            # following a checkpointed one in the same process never recomputes.
-            set_checkpointing(self.model, False)
+            if not self.forward_only:
+                self._restore_attn = install_training_attention(self.model)
+                install_training_gdn(self.model)
+                if self.grad_checkpoint:
+                    checkpoint_layers(self.model)
+                # Always clear _gmlx_ckpt at entry so an uncheckpointed session
+                # following a checkpointed one in the same process never recomputes.
+                set_checkpointing(self.model, False)
             self._saved_cb = cb_phase.snapshot()
             cb_phase.install_cb_phase_flips()
 
@@ -573,18 +580,19 @@ class TrainingSession:
                         n_layers, hidden_size, vocab_size, has_softcap = (
                             model_geometry(self.model)
                         )
-                        est_train_peak, plan_warnings = estimate_train_peak_bytes(
-                            family=family,
-                            calibrated=calibrated,
-                            n_layers=n_layers,
-                            hidden_size=hidden_size,
-                            vocab_size=vocab_size,
-                            max_total_tokens=self.max_total_tokens,
-                            micro_batch=self.micro_batch,
-                            grad_checkpoint=self.grad_checkpoint,
-                            chunk=self.chunk,
-                            has_softcap=has_softcap,
-                        )
+                        if not self.forward_only:
+                            est_train_peak, plan_warnings = estimate_train_peak_bytes(
+                                family=family,
+                                calibrated=calibrated,
+                                n_layers=n_layers,
+                                hidden_size=hidden_size,
+                                vocab_size=vocab_size,
+                                max_total_tokens=self.max_total_tokens,
+                                micro_batch=self.micro_batch,
+                                grad_checkpoint=self.grad_checkpoint,
+                                chunk=self.chunk,
+                                has_softcap=has_softcap,
+                            )
                     live_no_cache = (
                         self.base_bytes
                         + self.lora_opt_bytes
@@ -597,6 +605,10 @@ class TrainingSession:
                     )
                     if self.cache_limit_gb is not None:
                         cache_limit = min(cache_limit, self.cache_limit_gb * 1e9)
+                    if self.stream_experts:
+                        active_cache = _limits.cache_limit()
+                        if active_cache is not None:
+                            cache_limit = min(cache_limit, float(active_cache))
                     est_peak = live_no_cache + cache_limit
                     if self.max_total_tokens is not None:
                         exceeds = est_peak > working_budget
@@ -622,6 +634,8 @@ class TrainingSession:
                             est_peak_bytes=est_peak,
                             warnings=plan_warnings,
                             exceeds_budget=exceeds,
+                            forward_only=self.forward_only,
+                            stream_experts=self.stream_experts,
                         )
                         self.memory_plan = plan
                         for w in plan_warnings:
@@ -661,16 +675,21 @@ class TrainingSession:
                     _limits.hold_cache_limit(
                         self._cache_hold_key,
                         self.cache_limit_bytes,
-                        how="set",
+                        how="lower" if self.stream_experts else "set",
                         holder="rl_session",
                     )
                 elif self.cache_limit_gb is not None:
-                    self.cache_limit_bytes = int(self.cache_limit_gb * 1e9)
+                    req_cache = int(self.cache_limit_gb * 1e9)
+                    if self.stream_experts:
+                        active_cache = _limits.cache_limit()
+                        if active_cache is not None:
+                            req_cache = min(req_cache, int(active_cache))
+                    self.cache_limit_bytes = req_cache
                     self._cache_hold_key = object()
                     _limits.hold_cache_limit(
                         self._cache_hold_key,
                         self.cache_limit_bytes,
-                        how="set",
+                        how="lower" if self.stream_experts else "set",
                         holder="rl_session",
                     )
             return self
@@ -694,7 +713,8 @@ class TrainingSession:
         )
         check_stage(est, "rl.rollout")
         self.model.eval()
-        set_checkpointing(self.model, False)
+        if not self.forward_only:
+            set_checkpointing(self.model, False)
         try:
             yield
         finally:
@@ -706,6 +726,10 @@ class TrainingSession:
     def reference(self):
         """Training kernels on the frozen reference policy with ckpt disabled
         under FINE command-buffer caps."""
+        if self.forward_only:
+            raise RuntimeError(
+                "forward_only TrainingSession does not support reference backward passes"
+            )
         from gmlx.memory.policy import check_stage
 
         est = (
@@ -734,6 +758,10 @@ class TrainingSession:
     @contextlib.contextmanager
     def train_step(self):
         """Training kernels with index stop-gradient and switch-GEMM overrides."""
+        if self.forward_only:
+            raise RuntimeError(
+                "forward_only TrainingSession does not support train_step backward passes"
+            )
         from gmlx.memory.policy import check_stage
 
         est = (

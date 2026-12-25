@@ -87,6 +87,16 @@ SimPO skips the reference model and normalizes by reply length. See
 The small predictor that [speculative decoding](#speculative-decoding-and-mtp)
 uses: a [native head](#native-head) or a separate companion GGUF.
 
+## Evolution Strategies (ES)
+
+A forward-only RL algorithm (`gmlx rl --algo es`) that trains an adapter
+or control vector without backpropagation. Each step scores matched pairs
+of opposite-sign weight tweaks (`+noise` and `-noise`) on the same
+prompts and moves the weights toward the better-scoring tweaks. Because
+it skips the backward pass, it works with `--stream-experts` on MoE
+models larger than RAM. See
+[Evolution Strategies and over-RAM MoE RL](rl.md#evolution-strategies-and-over-ram-moe-rl).
+
 ## Expert and MoE
 
 A mixture-of-experts (MoE) model is built from many small sub-networks called

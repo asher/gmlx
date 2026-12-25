@@ -63,7 +63,10 @@ def expert_offset_map(
         for t in scan.tensors:
             m = _EXPS_RE.fullmatch(t.name)
             if m:
-                n_exp = int(t.shape[-1]) if len(t.shape) == 3 else 0
+                sh = t.shape
+                while len(sh) > 1 and sh[-1] == 1:
+                    sh = sh[:-1]
+                n_exp = int(sh[-1]) if len(sh) == 3 else 0
                 if n_exp and t.nbytes % n_exp:
                     n_exp = 0
                 out.setdefault(int(m.group(1)), []).append(
