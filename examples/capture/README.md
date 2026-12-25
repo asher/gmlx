@@ -13,18 +13,37 @@ downloads.
 
 ## Quick setup
 
-Pull a small chat model or point `GMLX_MODEL` at a local `.gguf` path (or a
-`gmlx.yaml` model id for `control-vectors.ipynb`):
+Jupyter starts each notebook in the notebook's own folder, so pull a model
+and export an absolute path (`$PWD/...`) for `GMLX_MODEL` before launching
+JupyterLab.
+
+For `control-vectors.ipynb` (defaults to `Qwen3-0.6B-Q8_0.gguf`, and also
+accepts a `gmlx.yaml` model id):
 
 ```sh
 gmlx pull hf:unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf --to .
-export GMLX_MODEL=Qwen3-0.6B-Q8_0.gguf
-export GMLX_WORK_DIR=./cvec-work
+export GMLX_MODEL="$PWD/Qwen3-0.6B-Q8_0.gguf"
+export GMLX_WORK_DIR="$PWD/cvec-work"
 ```
 
-`control-vectors.ipynb` defaults to `Qwen3-0.6B-Q8_0.gguf`.
-`concise-thinking-lora.ipynb` and `false-premise-probe.ipynb` default to
-`Qwen3-4B-Q8_0.gguf` and expect a local `.gguf` file path in `GMLX_MODEL`.
+For `concise-thinking-lora.ipynb` and `false-premise-probe.ipynb` (default to
+`Qwen3-4B-Q8_0.gguf`, require the 4B model, and expect a local `.gguf` file
+path rather than a `gmlx.yaml` model id):
+
+```sh
+gmlx pull hf:unsloth/Qwen3-4B-GGUF/Qwen3-4B-Q8_0.gguf --to .
+export GMLX_MODEL="$PWD/Qwen3-4B-Q8_0.gguf"
+export GMLX_WORK_DIR="$PWD/capture-4b-work"
+```
+
+Install JupyterLab if it is not already in your environment, then launch it
+from the same shell so it inherits `GMLX_MODEL` and `GMLX_WORK_DIR`:
+
+```sh
+pip install jupyterlab
+jupyter lab examples/capture
+```
+
 For the full guide and command reference, see
 [Activation capture and steering](../../docs/capture.md) and
 [RL notebooks](../rl/README.md).

@@ -373,8 +373,9 @@ gmlx cvec make capture.safetensors --pos pos --neg neg --method pca --layers 10-
 
 Positive and negative prompt files must align line by line and hold at least
 two prompts. The `pca` table prints `cos_mean`, the cosine similarity between
-each principal component and `pos.mean - neg.mean`. A low `cos_mean` on active
-layers is a sign that the two prompt files do not align line by line. Because
+each principal component and `pos.mean - neg.mean`. Check that both files
+align line by line before capturing. `cos_mean` only compares the `pca` and
+`mean` directions and can stay near 1.0 even when rows are mispaired. Because
 a principal component is unit-length by definition, `--method pca` refuses
 `--no-normalize`.
 
