@@ -303,13 +303,23 @@ def apply_gguf_adapter(raw_model, config, adapter_gguf: str,
                                 strength=strength)
 
 
-def install_gguf_adapter(raw_model, config, plan: LoraAdapter, *, slot: int = 0,
-                         strength: float = 1.0) -> int:
-    """Install an adapter plan that is already loaded, as
-    :func:`apply_gguf_adapter` does. Returns the number of modules
-    installed."""
-    from .modules import install_lora_adapter
+def _unwrap_text_model(model):
+    """Unwrap ``vlm_text_only.Model`` / ``LanguageModel`` to the raw text
+    model that ``install_gguf_adapter`` attached LoRA wrappers to."""
+    from gmlx.models.vlm_text_only import LanguageModel
 
+    lm = getattr(model, "language_model", None)
+    if isinstance(lm, LanguageModel):
+        return lm._model
+    if isinstance(model, LanguageModel):
+        return model._model
+    return model
+
+
+def _prepare_plan_for_model(raw_model, config, plan: LoraAdapter, *,
+                            strength: float = 1.0):
+    """Apply strength, extract head counts, locate text root, fold loop visits,
+    and split merged shared-input pairs."""
     if strength != 1.0:
         plan = dataclasses.replace(plan, modules={
             k: dataclasses.replace(m, scale=m.scale * float(strength))
@@ -321,10 +331,45 @@ def install_gguf_adapter(raw_model, config, plan: LoraAdapter, *, slot: int = 0,
     n_head = cfg.get("num_attention_heads", text_cfg.get("num_attention_heads"))
     n_head_kv = cfg.get("num_key_value_heads",
                         text_cfg.get("num_key_value_heads", n_head))
-    root = _text_root(raw_model, plan)
+    root = _text_root(_unwrap_text_model(raw_model), plan)
     plan = _split_merged(root, _fold_loop(plan, _visit_loop(cfg, text_cfg)))
+    return root, plan, n_head, n_head_kv, cfg
+
+
+def install_gguf_adapter(raw_model, config, plan: LoraAdapter, *, slot: int = 0,
+                         strength: float = 1.0) -> int:
+    """Install an adapter plan that is already loaded, as
+    :func:`apply_gguf_adapter` does. Returns the number of modules
+    installed."""
+    from .modules import install_lora_adapter
+
+    root, plan, n_head, n_head_kv, cfg = _prepare_plan_for_model(
+        raw_model, config, plan, strength=strength)
     return install_lora_adapter(root, plan, n_head=n_head,
                                 n_head_kv=n_head_kv, slot=slot, config=cfg)
+
+
+def prepare_gguf_adapter_slot(raw_model, config, plan: LoraAdapter, *,
+                              slot: int = 0, strength: float = 1.0):
+    """Run all install-time transforms and validate/evaluate replacement
+    tensors for an already-installed LoRA ``slot`` off-fence."""
+    from .modules import prepare_lora_slot
+
+    root, plan, n_head, n_head_kv, cfg = _prepare_plan_for_model(
+        raw_model, config, plan, strength=strength)
+    return prepare_lora_slot(root, plan, n_head=n_head,
+                             n_head_kv=n_head_kv, slot=slot, config=cfg)
+
+
+def replace_gguf_adapter_slot(raw_model, config, plan: LoraAdapter, *,
+                              slot: int = 0, strength: float = 1.0) -> int:
+    """Prepare and swap an already-installed LoRA ``slot`` in place. Returns
+    the number of modules updated."""
+    from .modules import apply_prepared_lora_slot
+
+    prepared = prepare_gguf_adapter_slot(
+        raw_model, config, plan, slot=slot, strength=strength)
+    return apply_prepared_lora_slot(prepared, invalidate=True)
 
 
 _LAYER_RE = re.compile(r"^(.*?\blayers\.)(\d+)(\..*)$")

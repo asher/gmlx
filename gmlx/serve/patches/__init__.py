@@ -121,6 +121,7 @@ from .request_flow import (
 )
 from .routes import (
     HFAccessDisabled,
+    install_adapters_reload_route,
     install_audio_speech_route,
     install_audio_transcription_route,
     install_audio_translation_route,
@@ -155,6 +156,7 @@ from .sampling import (
 __all__ = [
     "HFAccessDisabled",
     "disable_credentialed_cors",
+    "install_adapters_reload_route",
     "install_apc_lone_harvest",
     "install_retire_render_capture",
     "install_api_contract",
@@ -401,6 +403,7 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     install_role_normalization()
     install_keep_route()
     install_reload_route(reload_fn)
+    install_adapters_reload_route()
     from .session_sockets import install_session_sockets
     install_session_sockets(cfg)
     install_service_routes(cfg)

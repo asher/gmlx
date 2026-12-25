@@ -19,6 +19,7 @@ so generalizing architecture coverage never touches this file.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import functools
 import os
 import re
@@ -3041,6 +3042,29 @@ class LoRAKQuantLinear(nn.Module):
         mx.eval(a_c, b_c)
         self._kq_extra.append((a_c, b_c, float(scale), int(slot)))
 
+    def replace_slot(self, a: mx.array, b: mx.array, scale: float,
+                     slot: int, *, prebuilt: bool = False) -> None:
+        """Replace an already-installed adapter slot in place and drop cached
+        transposed tables."""
+        slot = int(slot)
+        if prebuilt:
+            a_c, b_c = a, b
+        else:
+            a_c, b_c = mx.contiguous(a), mx.contiguous(b)
+            mx.eval(a_c, b_c)
+        if slot == self.slot:
+            self.lora_a = a_c
+            self.lora_b = b_c
+            self.scale = float(scale)
+            self._kq_tables.clear()
+            return
+        for i, entry in enumerate(self._kq_extra):
+            if entry[3] == slot:
+                self._kq_extra[i] = (a_c, b_c, float(scale), slot)
+                self._kq_tables.clear()
+                return
+        raise ValueError(f"LoRA slot {slot} is not installed on this target")
+
     @property
     def slots(self) -> tuple:
         return (self.slot,) + tuple(e[3] for e in self._kq_extra)
@@ -3197,6 +3221,28 @@ class LoRAKQuantEmbedding(nn.Module):
         self._lora_bt[int(slot)] = t
         self._kq_extra.append((a_c, float(scale), int(slot)))
 
+    def replace_slot(self, a: mx.array, b: mx.array, scale: float,
+                     slot: int, *, prebuilt: bool = False) -> None:
+        """Replace an already-installed embedding LoRA slot in place and
+        rebuild ``_lora_bt[slot]``."""
+        slot = int(slot)
+        if prebuilt:
+            a_c, t = a, b
+        else:
+            a_c, t = _owned_f32(a), self._bt(b)
+            mx.eval(a_c, t)
+        if slot == self.slot:
+            self.lora_a = a_c
+            self.scale = float(scale)
+            self._lora_bt[slot] = t
+            return
+        for i, entry in enumerate(self._kq_extra):
+            if entry[2] == slot:
+                self._kq_extra[i] = (a_c, float(scale), slot)
+                self._lora_bt[slot] = t
+                return
+        raise ValueError(f"LoRA slot {slot} is not installed on this target")
+
     @property
     def slots(self) -> tuple:
         return (self.slot,) + tuple(e[2] for e in self._kq_extra)
@@ -3269,6 +3315,14 @@ class ExpertLoRA:
             mx.eval(t)
             self._tables[dtype] = t
         return t
+
+    def replace(self, a_t: mx.array, b_t: mx.array, scale: float) -> None:
+        """Replace expert LoRA tensors and scale in place, preserving slot and
+        streaming owner while clearing cached activation-dtype tables."""
+        self.a_t = a_t
+        self.b_t = b_t
+        self.scale = float(scale)
+        self._tables.clear()
 
     @property
     def nbytes(self) -> int:
@@ -3741,6 +3795,223 @@ def _embedding_refusal(module, lm, config) -> str | None:
 _EMBEDDING_LEAVES = (KQuantEmbedding, nn.Embedding, nn.QuantizedEmbedding)
 
 
+class AdapterTargetMismatchError(ValueError):
+    """A hot-reloaded LoRA adapter changed its set of target modules."""
+
+
+@dataclass
+class PreparedLoraSlot:
+    """Validated, transformed, and evaluated replacement tensors for one LoRA
+    slot, ready to apply under a request fence."""
+
+    slot: int
+    linear_updates: list[tuple[LoRAKQuantLinear, mx.array, mx.array, float]]
+    embedding_updates: list[tuple[LoRAKQuantEmbedding, mx.array, mx.array, float]]
+    expert_updates: list[tuple[ExpertLoRA, mx.array, mx.array, float]]
+    nbytes: int = 0
+
+
+def invalidate_recorded_graphs() -> None:
+    """Drop cached recorded and compiled decode/verify graphs without blocking
+    future recording."""
+    import sys
+
+    q4 = sys.modules.get("gmlx.models.qwen4_exp.model")
+    if q4 is not None:
+        # Recorded verify graphs were taken over the previous module weights.
+        q4.invalidate_verify_compile()
+    for name in ("gmlx.models.inkling2.records",
+                 "gmlx.models.hy_v4_flash.records",
+                 "gmlx.models.deepseek_v41.records",
+                 "gmlx.models.muse_glimmer.records"):
+        recs = sys.modules.get(name)
+        if recs is not None:
+            recs.invalidate()
+
+
+def _linear_slot_pair(wrap: LoRAKQuantLinear,
+                      slot: int) -> tuple[mx.array, mx.array]:
+    if slot == wrap.slot:
+        return wrap["lora_a"], wrap["lora_b"]
+    for a, b, _scale, s in wrap._kq_extra:
+        if s == slot:
+            return a, b
+    raise ValueError(f"LoRA slot {slot} is not installed on this target")
+
+
+def prepare_lora_slot(model: nn.Module, plan,
+                      *, n_head: int | None = None,
+                      n_head_kv: int | None = None,
+                      slot: int = 0,
+                      config: dict | None = None) -> PreparedLoraSlot:
+    """Validate, transform, and evaluate replacement weights for an existing
+    LoRA ``slot`` off-fence without mutating ``model``.
+
+    Matches installed wrappers by ``.slot`` across ``LoRAKQuantLinear``,
+    ``LoRAKQuantEmbedding``, and ``ExpertLoRA``. Allows weight, rank, and
+    alpha changes; raises :class:`AdapterTargetMismatchError` if target
+    modules were added or removed.
+    """
+    slot = int(slot)
+    installed_linear: dict[str, LoRAKQuantLinear] = {}
+    installed_embedding: dict[str, LoRAKQuantEmbedding] = {}
+    installed_expert: dict[str, ExpertLoRA] = {}
+
+    for path, mod in model.named_modules():
+        if isinstance(mod, LoRAKQuantLinear) and slot in mod.slots:
+            installed_linear[path] = mod
+        elif isinstance(mod, LoRAKQuantEmbedding) and slot in mod.slots:
+            installed_embedding[path] = mod
+        else:
+            first = getattr(mod, "_kq_lora", None)
+            if isinstance(first, ExpertLoRA):
+                for lo in (first, *(getattr(mod, "_kq_lora_extra", None) or ())):
+                    if lo.slot == slot:
+                        installed_expert[path] = lo
+                        break
+
+    installed_paths = (set(installed_linear) | set(installed_embedding)
+                       | set(installed_expert))
+    new_paths = set(plan.modules)
+    if new_paths != installed_paths:
+        added = sorted(new_paths - installed_paths)
+        removed = sorted(installed_paths - new_paths)
+        parts = []
+        if added:
+            sample = ", ".join(added[:3])
+            more = f" (+{len(added) - 3} more)" if len(added) > 3 else ""
+            parts.append(f"added {len(added)} target(s): {sample}{more}")
+        if removed:
+            sample = ", ".join(removed[:3])
+            more = f" (+{len(removed) - 3} more)" if len(removed) > 3 else ""
+            parts.append(f"removed {len(removed)} target(s): {sample}{more}")
+        detail = "; ".join(parts)
+        raise AdapterTargetMismatchError(
+            f"adapter target module set changed for slot {slot} ({detail}); "
+            "in-place reload requires the same target modules; use POST "
+            "/unload to reload the model")
+
+    linear_updates: list[tuple[LoRAKQuantLinear, mx.array, mx.array, float]] = []
+    embedding_updates: list[tuple[LoRAKQuantEmbedding, mx.array, mx.array, float]] = []
+    expert_updates: list[tuple[ExpertLoRA, mx.array, mx.array, float]] = []
+    to_eval: list[mx.array] = []
+
+    for path, lm in sorted(plan.modules.items()):
+        if path in installed_linear:
+            if lm.experts or lm.embedding:
+                raise ValueError(
+                    f"LoRA target {path!r} kind changed from linear")
+            wrap = installed_linear[path]
+            old_a, old_b = _linear_slot_pair(wrap, slot)
+            if lm.transform == "qk_permute":
+                nh = n_head_kv if path.endswith("k_proj") else n_head
+                if nh is None:
+                    raise ValueError(
+                        f"LoRA target {path!r} needs a qk_permute but the base "
+                        f"head counts (n_head / n_head_kv) were not provided")
+                b = qk_permute_wire(lm.b, nh)
+            elif lm.transform == "passthrough":
+                b = lm.b
+            else:
+                raise NotImplementedError(
+                    f"LoRA target {path!r} has unsupported transform "
+                    f"{lm.transform!r}")
+            if (lm.a.ndim != 2 or b.ndim != 2
+                    or lm.a.shape[1] != old_a.shape[1]
+                    or b.shape[0] != old_b.shape[0]
+                    or lm.a.shape[0] != b.shape[1]):
+                raise ValueError(
+                    f"LoRA target {path!r}: replacement shapes "
+                    f"lora_a {tuple(lm.a.shape)} / lora_b {tuple(b.shape)} "
+                    f"do not fit base dims ({old_b.shape[0]}, {old_a.shape[1]})")
+            a_c, b_c = mx.contiguous(lm.a), mx.contiguous(b)
+            linear_updates.append((wrap, a_c, b_c, float(lm.scale)))
+            to_eval.extend((a_c, b_c))
+        elif path in installed_embedding:
+            if not lm.embedding:
+                raise ValueError(
+                    f"LoRA target {path!r} kind changed from embedding")
+            wrap = installed_embedding[path]
+            why = _embedding_refusal(wrap.base, lm, config)
+            if why is not None:
+                raise ValueError(why)
+            if lm.a.shape[1] != lm.b.shape[1]:
+                raise ValueError(
+                    f"LoRA target {path!r}: embedding pair lora_a "
+                    f"{tuple(lm.a.shape)} and lora_b {tuple(lm.b.shape)} "
+                    "have mismatched ranks")
+            a_c = _owned_f32(lm.a)
+            bt = wrap._bt(lm.b)
+            embedding_updates.append((wrap, a_c, bt, float(lm.scale)))
+            to_eval.extend((a_c, bt))
+        else:
+            if not lm.experts:
+                raise ValueError(
+                    f"LoRA target {path!r} kind changed from expert")
+            if lm.transform != "passthrough":
+                raise NotImplementedError(
+                    f"expert LoRA target {path!r} has unsupported transform "
+                    f"{lm.transform!r}")
+            lo = installed_expert[path]
+            if lm.a.ndim != 3 or lm.b.ndim != 3:
+                raise ValueError(
+                    f"expert LoRA target {path!r}: expected 3D tensors, got "
+                    f"lora_a {tuple(lm.a.shape)} / lora_b {tuple(lm.b.shape)}")
+            a_t = mx.contiguous(mx.swapaxes(lm.a, 1, 2))
+            b_t = mx.contiguous(mx.swapaxes(lm.b, 1, 2))
+            if (a_t.shape[0] != lo.a_t.shape[0]
+                    or a_t.shape[1] != lo.a_t.shape[1]
+                    or b_t.shape[0] != lo.b_t.shape[0]
+                    or b_t.shape[2] != lo.b_t.shape[2]
+                    or a_t.shape[2] != b_t.shape[1]):
+                raise ValueError(
+                    f"expert LoRA target {path!r}: replacement shapes "
+                    f"a_t {tuple(a_t.shape)} / b_t {tuple(b_t.shape)} do not "
+                    f"fit existing expert dims "
+                    f"({lo.a_t.shape[0]}, {lo.a_t.shape[1]}, {lo.b_t.shape[2]})")
+            expert_updates.append((lo, a_t, b_t, float(lm.scale)))
+            to_eval.extend((a_t, b_t))
+
+    if to_eval:
+        mx.eval(*to_eval)
+    return PreparedLoraSlot(
+        slot=slot,
+        linear_updates=linear_updates,
+        embedding_updates=embedding_updates,
+        expert_updates=expert_updates,
+        nbytes=int(getattr(plan, "nbytes", 0) or 0),
+    )
+
+
+def apply_prepared_lora_slot(prepared: PreparedLoraSlot, *,
+                             invalidate: bool = True) -> int:
+    """Swap a prepared LoRA slot's tensors into its target wrappers in place."""
+    slot = prepared.slot
+    for wrap, a_c, b_c, scale in prepared.linear_updates:
+        wrap.replace_slot(a_c, b_c, scale, slot, prebuilt=True)
+    for wrap, a_c, bt, scale in prepared.embedding_updates:
+        wrap.replace_slot(a_c, bt, scale, slot, prebuilt=True)
+    for lo, a_t, b_t, scale in prepared.expert_updates:
+        lo.replace(a_t, b_t, scale)
+    if invalidate:
+        invalidate_recorded_graphs()
+    return (len(prepared.linear_updates) + len(prepared.embedding_updates)
+            + len(prepared.expert_updates))
+
+
+def replace_lora_slot(model: nn.Module, plan,
+                      *, n_head: int | None = None,
+                      n_head_kv: int | None = None,
+                      slot: int = 0,
+                      config: dict | None = None) -> int:
+    """Validate, transform, and swap an already-installed LoRA ``slot`` in
+    place. Returns the number of target modules updated."""
+    prepared = prepare_lora_slot(
+        model, plan, n_head=n_head, n_head_kv=n_head_kv, slot=slot,
+        config=config)
+    return apply_prepared_lora_slot(prepared, invalidate=True)
+
+
 def install_lora_adapter(model: nn.Module, plan,
                          *, n_head: int | None = None,
                          n_head_kv: int | None = None,
@@ -3765,19 +4036,7 @@ def install_lora_adapter(model: nn.Module, plan,
     subtly wrong model): a target that names an unwrappable module and a
     target with no matching module at all.
     """
-    import sys
-
-    q4 = sys.modules.get("gmlx.models.qwen4_exp.model")
-    if q4 is not None:
-        # Recorded verify graphs were taken over the unwrapped modules.
-        q4.invalidate_verify_compile()
-    for name in ("gmlx.models.inkling2.records",
-                 "gmlx.models.hy_v4_flash.records",
-                 "gmlx.models.deepseek_v41.records",
-                 "gmlx.models.muse_glimmer.records"):
-        recs = sys.modules.get(name)
-        if recs is not None:
-            recs.invalidate()
+    invalidate_recorded_graphs()
 
     targets = dict(plan.modules)   # module_path -> LoraModule
     wrapped: set[str] = set()

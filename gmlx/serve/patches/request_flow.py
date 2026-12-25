@@ -142,8 +142,10 @@ async def _warm_resident(model_id, adapter):
     """The warm's hold on ``model_id``, loaded off the event loop. A warm
     that meets a draining entry, or holds one marked draining by the time
     it returns, lets its hold go, waits for the teardown and acquires
-    fresh, so its request adds no rows to a draining split."""
-    from ..residency_types import _Drained, drained_raises
+    fresh, so its request adds no rows to a draining split. A warm that
+    meets an in-place adapter reload releases its threadpool worker at once
+    and awaits reload completion on the event loop."""
+    from ..residency_types import _Drained, _Reloading, drained_raises
 
     while True:
         if getattr(_routes._get_pool(), "_splits_closed", False):
@@ -153,18 +155,23 @@ async def _warm_resident(model_id, adapter):
             hold = await asyncio.to_thread(_routes._load_resident, model_id,
                                            adapter)
         except _Drained as d:
-            gone = d.gone
+            wait_ev = d.gone
+        except _Reloading as r:
+            wait_ev = r.done
         else:
             entry = getattr(hold, "_entry", None)
             if entry is None or not entry.draining:
                 return hold
-            gone = entry.gone
+            wait_ev = entry.gone
             hold.release()
         finally:
             drained_raises.reset(token)
         if getattr(_routes._get_pool(), "_splits_closed", False):
             raise LoadDeferred("server is shutting down; retry shortly")
-        await _wait_gone(gone)
+        if hasattr(wait_ev, "wait_async"):
+            await wait_ev.wait_async()
+        else:
+            await _wait_gone(wait_ev)
 
 
 def install_chat_load_offload() -> None:

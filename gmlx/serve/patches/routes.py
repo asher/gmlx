@@ -1228,6 +1228,161 @@ def install_reload_route(reload_fn) -> None:
                       include_in_schema=False)
 
 
+def install_adapters_reload_route() -> None:
+    """Add ``POST /v1/adapters/reload`` for fenced in-place hot-reload of LoRA
+    adapters and control vectors on a resident model. Inherits the server's
+    API-key auth middleware like ``POST /v1/reload`` and ``POST /unload``."""
+    import asyncio
+    import math
+    import struct
+
+    from fastapi.responses import JSONResponse
+
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+
+    _MAX_TIMEOUT_S = 3600.0
+    _ALLOWED_FIELDS = frozenset({
+        "model", "adapter_id", "cvec_id", "wait", "timeout_s",
+    })
+
+    def _err(status: int, err_type: str, message: str, **extra):
+        return JSONResponse(
+            status_code=status,
+            content=_error_content("/v1/adapters/reload", status, err_type,
+                                   message, **extra),
+        )
+
+    async def adapters_reload_endpoint(request: Request):
+        body, err = await _aux_json_body(request)
+        if err is not None:
+            return err
+        unknown = sorted(set(body) - _ALLOWED_FIELDS)
+        if unknown:
+            return _err(
+                400, "invalid_request_error",
+                f"unknown field(s): {', '.join(unknown)}; expected model, "
+                "adapter_id, cvec_id, wait, timeout_s")
+        model_id = body.get("model")
+        if not isinstance(model_id, str) or not model_id.strip():
+            return _err(400, "invalid_request_error",
+                        "'model' must be a non-empty string")
+        model_id = model_id.strip()
+
+        adapter_id = body.get("adapter_id")
+        if adapter_id is not None:
+            if not isinstance(adapter_id, str) or not adapter_id.strip():
+                return _err(400, "invalid_request_error",
+                            "'adapter_id' must be a non-empty string or null")
+            adapter_id = adapter_id.strip()
+
+        cvec_id = body.get("cvec_id")
+        if cvec_id is not None:
+            if not isinstance(cvec_id, str) or not cvec_id.strip():
+                return _err(400, "invalid_request_error",
+                            "'cvec_id' must be a non-empty string or null")
+            cvec_id = cvec_id.strip()
+
+        wait = body.get("wait", True)
+        if not isinstance(wait, bool):
+            return _err(400, "invalid_request_error",
+                        "'wait' must be true or false")
+
+        timeout_s = body.get("timeout_s", 30.0)
+        if (isinstance(timeout_s, bool)
+                or not isinstance(timeout_s, (int, float))
+                or not math.isfinite(float(timeout_s))
+                or float(timeout_s) < 0.0
+                or float(timeout_s) > _MAX_TIMEOUT_S):
+            return _err(
+                400, "invalid_request_error",
+                f"'timeout_s' must be a finite number from 0 to "
+                f"{int(_MAX_TIMEOUT_S)}")
+        timeout_s = float(timeout_s)
+
+        pool = _get_pool()
+        if pool is None:
+            return _err(503, "server_error", "no residency pool")
+
+        from gmlx.load.modules import AdapterTargetMismatchError
+        from ..adapter_reload import reload_model_adapters
+        from ..lora_request import AdapterRequestError
+        from ..residency_types import (
+            ClusterSplitReloadError,
+            ModelBusyError,
+            ReloadTimeoutError,
+        )
+
+        try:
+            result = await asyncio.to_thread(
+                reload_model_adapters,
+                pool,
+                model_id,
+                adapter_id=adapter_id,
+                cvec_id=cvec_id,
+                wait=wait,
+                timeout_s=timeout_s,
+            )
+        except serving.ModelNotFound as exc:
+            return _err(404, "model_not_found", str(exc),
+                        available_models=exc.available)
+        except serving.ModelFileMissing as exc:
+            return _err(404, "model_file_missing", str(exc))
+        except serving.UnknownProfile as exc:
+            return _err(400, "unknown_profile", str(exc),
+                        available_profiles=exc.available)
+        except serving.WrongModelKind as exc:
+            return _err(400, "wrong_model_kind", str(exc),
+                        available_models=exc.available)
+        except serving.NoModelSpecified as exc:
+            return _err(400, "no_model_specified", str(exc),
+                        available_models=exc.available)
+        except AdapterRequestError as exc:
+            return _err(400, "invalid_request_error", str(exc))
+        except FileNotFoundError as exc:
+            fname = os.path.basename(str(exc.filename)) if exc.filename else "file"
+            return _err(404, "adapter_file_missing",
+                        f"configured adapter or control-vector file is missing on disk: {fname}")
+        except AdapterTargetMismatchError as exc:
+            return _err(409, "adapter_target_mismatch", str(exc))
+        except ClusterSplitReloadError as exc:
+            return _err(409, "cluster_split_unsupported", str(exc))
+        except ReloadTimeoutError as exc:
+            msg = (
+                f"model {model_id!r}: {exc.reason}"
+                if exc.reason else
+                f"model {model_id!r} still has {exc.in_flight} in-flight "
+                f"request(s) after {exc.timeout_s:g}s"
+            )
+            return _err(409, "reload_timeout", msg, in_flight=exc.in_flight)
+        except ModelBusyError as exc:
+            return _err(
+                409, "model_busy",
+                f"model {model_id!r} has {exc.in_flight} in-flight "
+                "request(s); retry or set wait=true",
+                in_flight=exc.in_flight)
+        except (ValueError, struct.error, IndexError,
+                NotImplementedError) as exc:
+            return _err(400, "invalid_adapter", str(exc))
+        except OSError as exc:
+            fname = os.path.basename(str(exc.filename)) if exc.filename else None
+            reason = exc.strerror or type(exc).__name__
+            detail = f"{fname}: {reason}" if fname else reason
+            return _err(
+                400, "invalid_adapter",
+                f"failed to read adapter or control-vector file: {detail}")
+        except Exception as exc:
+            _log.warning("POST /v1/adapters/reload failed for %s", model_id,
+                         exc_info=True)
+            return _err(
+                500, "server_error",
+                f"adapter reload failed ({type(exc).__name__}); see the server log")
+        return JSONResponse(status_code=200, content=result)
+
+    _remove_routes(app, "/v1/adapters/reload")
+    app.add_api_route("/v1/adapters/reload", adapters_reload_endpoint,
+                      methods=["POST"], include_in_schema=False)
+
+
 # Sentinel: warm with the model's inherited (resident) adapter - the common path.
 _WARM_DEFAULT = object()
 

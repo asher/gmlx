@@ -32,6 +32,7 @@ import itertools
 import logging
 import queue
 import threading
+import time
 from typing import Any, Callable, Optional
 
 import mlx.core as mx
@@ -42,8 +43,11 @@ from gmlx.upstream.patching import wrapped_with
 
 _JOB_KEY = "_kq_engine_job"
 _STEP_JOB_KEY = "_kq_engine_step_job"
+_IDLE_JOB_KEY = "_kq_engine_idle_job"
 _INSTALLED_FLAG = "_kq_engine_jobs"
 _JOBS_ATTR = "_kq_step_jobs"
+_IDLE_JOBS_ATTR = "_kq_idle_jobs"
+_IDLE_POLL_SLICE_S = 0.25
 _DIFFUSION_ATTR = "_kq_engine_is_diffusion"
 _ROPE_STATE = ("_position_ids", "_rope_deltas")
 _job_ids = itertools.count(1)
@@ -71,6 +75,183 @@ class _JobError:
 
     def __init__(self, exc: BaseException):
         self.exc = exc
+
+
+class _IdleJob:
+    """One-shot callback executed on the engine thread only when active is
+    empty and no step jobs are running."""
+
+    __slots__ = ("fn", "rqueue", "lock", "cancelled", "started")
+
+    def __init__(self, fn: Callable[[], Any], rqueue: queue.Queue):
+        self.fn = fn
+        self.rqueue = rqueue
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.started = False
+
+
+def has_live_engine(rg) -> bool:
+    """True when ``rg`` has a running engine worker thread with a request
+    queue."""
+    if rg is None:
+        return False
+    thread = getattr(rg, "_thread", None)
+    reqs = getattr(rg, "requests", None)
+    if (thread is None or reqs is None
+            or not callable(getattr(thread, "is_alive", None))):
+        return False
+    return bool(thread.is_alive()) and not bool(getattr(rg, "_stop", False))
+
+
+def _is_idle_job(item) -> bool:
+    raw = getattr(item, "raw_inputs", None)
+    return isinstance(raw, dict) and _IDLE_JOB_KEY in raw
+
+
+def _take_queued_idle(rg) -> list:
+    """Pop idle-barrier jobs from ``rg.requests`` without waiting for batch
+    capacity."""
+    q = rg.requests
+    with q.mutex:
+        found = [x for x in q.queue if _is_idle_job(x)]
+        for x in found:
+            q.queue.remove(x)
+    return found
+
+
+def _run_idle_jobs(idle_jobs: list) -> None:
+    """Run queued idle-barrier jobs on the engine thread when quiescent."""
+    while idle_jobs:
+        req = idle_jobs.pop(0)
+        ij: _IdleJob = req.raw_inputs[_IDLE_JOB_KEY]
+        with ij.lock:
+            if ij.cancelled:
+                continue
+            ij.started = True
+        try:
+            value = ij.fn()
+        except BaseException as exc:  # noqa: BLE001 - forwarded to caller
+            ij.rqueue.put(_JobError(exc))
+        else:
+            ij.rqueue.put(_JobResult(value))
+
+
+def _fail_idle_jobs(idle_jobs: list, exc: BaseException) -> None:
+    while idle_jobs:
+        req = idle_jobs.pop(0)
+        ij: _IdleJob = req.raw_inputs[_IDLE_JOB_KEY]
+        with ij.lock:
+            if ij.cancelled:
+                continue
+        ij.rqueue.put(_JobError(exc))
+
+
+def _unwrap_idle_item(item, what: str) -> tuple[bool, Any]:
+    """Unwrap one queue item from ``run_when_idle``. Returns ``(False, None)``
+    for ``GenerationContext`` handshakes (e.g. ``_run_diffusion``) so the
+    caller keeps reading until the job result arrives."""
+    if isinstance(item, _generation.GenerationContext):
+        return False, None
+    if isinstance(item, _JobError):
+        raise item.exc
+    if isinstance(item, BaseException):
+        raise item
+    if isinstance(item, _JobResult):
+        return True, item.value
+    raise RuntimeError(f"{what} ended without a result")
+
+
+def _drain_idle_queue_nowait(rqueue: queue.Queue, what: str) -> tuple[bool, Any]:
+    while True:
+        try:
+            item = rqueue.get_nowait()
+        except queue.Empty:
+            return False, None
+        done, val = _unwrap_idle_item(item, what)
+        if done:
+            return True, val
+
+
+def run_when_idle(rg, fn: Callable[[], Any], *, timeout_s: float,
+                  what: str = "adapter reload") -> Any:
+    """Run ``fn()`` on ``rg``'s engine thread between steps once zero active
+    rows and zero step jobs remain, bounded by ``timeout_s``.
+
+    Raises :class:`JobTimeout` if the engine does not become idle before the
+    deadline, guaranteeing that ``fn`` will never run after timeout, or
+    :class:`RuntimeError` promptly if the engine thread stops before completing
+    the job.
+    """
+    thread = getattr(rg, "_thread", None)
+    if threading.current_thread() is thread:
+        return fn()
+    if isinstance(rg, _generation.ResponseGenerator):
+        install_engine_jobs()
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    ready = getattr(rg, "_ready", None)
+    if ready is not None and not ready.is_set():
+        while not ready.is_set():
+            left = deadline - time.monotonic()
+            if thread is not None and not thread.is_alive():
+                raise RuntimeError("the model engine stopped")
+            if left <= 0.0:
+                raise JobTimeout(f"{what} did not finish within {timeout_s:g} s")
+            ready.wait(timeout=min(left, _IDLE_POLL_SLICE_S))
+        load_err = getattr(rg, "_load_error", None)
+        if load_err is not None:
+            raise load_err
+    rqueue: queue.Queue = queue.Queue()
+    ij = _IdleJob(fn, rqueue)
+    request = _generation.QueuedGenerationRequest(
+        rqueue=rqueue,
+        raw_inputs={_IDLE_JOB_KEY: ij},
+        prompt_tokens=0,
+        args=_generation.GenerationArguments(max_tokens=1),
+        request_id=f"idle-job-{next(_job_ids)}",
+    )
+    rg.requests.put(request)
+    while True:
+        left = deadline - time.monotonic()
+        wait_s = min(max(0.0, left), _IDLE_POLL_SLICE_S)
+        try:
+            item = rqueue.get(timeout=wait_s)
+        except queue.Empty:
+            if thread is not None and not thread.is_alive():
+                done, val = _drain_idle_queue_nowait(rqueue, what)
+                if done:
+                    return val
+                with ij.lock:
+                    if not ij.started:
+                        ij.cancelled = True
+                raise RuntimeError("the model engine stopped") from None
+            if time.monotonic() >= deadline:
+                with ij.lock:
+                    if not ij.started:
+                        ij.cancelled = True
+                        raise JobTimeout(
+                            f"{what} did not finish within {timeout_s:g} s"
+                        ) from None
+                # The callback already started on the engine thread; wait for it
+                # to finish so locks and fences are not dropped mid-swap.
+                while True:
+                    try:
+                        item = rqueue.get(timeout=_IDLE_POLL_SLICE_S)
+                    except queue.Empty:
+                        if thread is not None and not thread.is_alive():
+                            done, val = _drain_idle_queue_nowait(rqueue, what)
+                            if done:
+                                return val
+                            raise RuntimeError(
+                                "the model engine stopped") from None
+                        continue
+                    done, val = _unwrap_idle_item(item, what)
+                    if done:
+                        return val
+            continue
+        done, val = _unwrap_idle_item(item, what)
+        if done:
+            return val
 
 
 def run_on_engine(rg, job: Callable[[Any, Callable[[], bool]], Any], *,
@@ -127,6 +308,19 @@ def _install_diffusion_jobs() -> None:
 
     def _generate_diffusion(self, uid, rqueue, raw_inputs, args, cancelled,
                             log_state=None, apc_semantic_hash=None):
+        if isinstance(raw_inputs, dict) and _IDLE_JOB_KEY in raw_inputs:
+            ij: _IdleJob = raw_inputs[_IDLE_JOB_KEY]
+            with ij.lock:
+                if ij.cancelled:
+                    return None
+                ij.started = True
+            try:
+                value = ij.fn()
+            except BaseException as e:  # noqa: BLE001 - forwarded to caller
+                ij.rqueue.put(_JobError(e))
+            else:
+                ij.rqueue.put(_JobResult(value))
+            return None
         entry = raw_inputs.get(_JOB_KEY) if isinstance(raw_inputs, dict) else None
         if entry is None:
             return original(self, uid, rqueue, raw_inputs, args, cancelled,
@@ -301,25 +495,37 @@ def _install_step_jobs() -> None:
             return original(self, active=active, capacity=capacity,
                             idle_timeout=idle_timeout, coalesce_s=coalesce_s)
         jobs: list = self.__dict__.setdefault(_JOBS_ATTR, [])
+        idle_jobs: list = self.__dict__.setdefault(_IDLE_JOBS_ATTR, [])
         arrived = _take_queued(self)
+        idle_jobs.extend(_take_queued_idle(self))
+        idle_jobs[:] = [req for req in idle_jobs
+                        if not req.raw_inputs[_IDLE_JOB_KEY].cancelled]
         if jobs:
             run = jobs.pop(0)
             if not _advance(self, run):
                 jobs.append(run)
         pending, should_stop = original(
-            self, active=active or bool(jobs) or bool(arrived),
+            self, active=active or bool(jobs) or bool(arrived) or bool(idle_jobs),
             capacity=capacity, idle_timeout=idle_timeout, coalesce_s=coalesce_s)
         arrived += [x for x in pending if _is_step_job(x)]
-        pending = [x for x in pending if not _is_step_job(x)]
+        idle_jobs.extend(x for x in pending if _is_idle_job(x))
+        pending = [x for x in pending
+                   if not _is_step_job(x) and not _is_idle_job(x)]
         for request in arrived:
             run = _start(self, request)
             if run is not None:
                 jobs.append(run)
-        if self._stop and jobs:
-            for run in jobs:
-                run.step.close()
-                run.rqueue.put(_JobError(RuntimeError("the model engine stopped")))
-            jobs.clear()
+        if self._stop:
+            if jobs:
+                for run in jobs:
+                    run.step.close()
+                    run.rqueue.put(_JobError(RuntimeError("the model engine stopped")))
+                jobs.clear()
+            idle_jobs.extend(_take_queued_idle(self))
+            if idle_jobs:
+                _fail_idle_jobs(idle_jobs, RuntimeError("the model engine stopped"))
+        elif idle_jobs and not active and not jobs and not pending:
+            _run_idle_jobs(idle_jobs)
         return pending, should_stop
 
     _collect_pending_requests.__dict__[_INSTALLED_FLAG] = True
