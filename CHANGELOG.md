@@ -35,6 +35,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   frozen SFT continuation (`--stack-init-adapter`, `--export-delta-only`), and
   VeRA and TinyLoRA (`--adapter-type vera` and `tinylora`), exporting standard
   GGUF LoRA files.
+- `gmlx rl` supports multi-turn RLVR environments (`--env`, `--env-cmd`,
+  `--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`) with append-only
+  observation formatting, masked environment tokens, and multi-turn greedy eval.
 - Tree-DFlash2 best-first candidate tree verification speeds up NemoChonk
   DFlash 2 drafting on supporting GPUs, including wide residual readout taps
   for Flash-422B drafters.

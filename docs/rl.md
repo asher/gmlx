@@ -10,6 +10,7 @@ over rejected ones.
 - [Key terms](#key-terms)
 - [A ten-minute smoke run](#a-ten-minute-smoke-run)
 - [Designing a good reward](#designing-a-good-reward)
+- [Multi-turn RLVR](#multi-turn-rlvr)
 - [Time and memory](#time-and-memory)
 - [Reading the log and when to stop](#reading-the-log-and-when-to-stop)
 - [Troubleshooting](#troubleshooting)
@@ -21,7 +22,7 @@ over rejected ones.
 |---|---|---|
 | [`gmlx train`](lora.md) | Imitating a style, format, or target answers you already have. | Conversations, prompt-completion pairs, or plain text. |
 | [`gmlx distill`](distill.md) | Teaching a smaller student model from a larger teacher model. | A document, prompts, and a teacher GGUF. |
-| `gmlx rl` | Verifiable tasks (math, code tests, strict formats) or preference tuning. | Prompts plus a checker, or chosen/rejected reply pairs. |
+| `gmlx rl` | Verifiable tasks (math, code tests, tool loops) or preference tuning. | Prompts plus a checker or environment, or chosen/rejected pairs. |
 
 If you already trained a starter adapter with `gmlx train`, pass it to
 `gmlx rl` with `--init-adapter` as described in
@@ -35,7 +36,10 @@ Short definitions also live in the [glossary](glossary.md):
   each prompt several times, a checker scores each try, and training
   pushes future replies toward higher scores.
 - Verifier: the checker function (`--reward`) or external worker program
-  (`--reward-cmd`) that scores each reply.
+  (`--reward-cmd`) that scores a single-turn reply.
+- Environment: an interactive step function (`--env`) or persistent worker
+  (`--env-cmd`) that returns observations, per-turn rewards, and a `done`
+  flag over multi-turn RLVR episodes.
 - SFT: supervised fine-tuning, training on target answers directly with
   `gmlx train`.
 - Dr.GRPO, GRPO, and DAPO: group-based RL algorithms that compare several
@@ -154,11 +158,51 @@ uses a higher rate so that four steps show a change, and the default is
 steadier over longer runs. Eval runs automatically at step 0, every
 `--eval-every` steps (default `25`), and at completion.
 
+## Multi-turn RLVR
+
+Use single-turn `--reward` or `--reward-cmd` when one reply is enough to
+grade the task. Switch to multi-turn `--env` (in-process Python) or
+`--env-cmd` (persistent JSONL worker) when the model acts across turns
+and reacts to feedback, such as running code tests, calling tools, or
+refining an answer after hints. Multi-turn supports RLVR (`dr_grpo`,
+`grpo`, `dapo`) and is refused on `dpo` and `simpo`.
+
+```sh
+gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
+    --env-cmd "python3 env_worker.py" --adapter-out multiturn-rl.gguf \
+    --algo dr_grpo --max-turns 4 --max-completion-tokens 192 \
+    --max-obs-tokens 128 --max-episode-tokens 1024 --thinking off
+```
+
+How to size a multi-turn run:
+
+- `--max-turns` (default `4` with an environment): keep it as small as
+  the task allows. Each additional turn re-prefills the accumulated
+  episode history.
+- `--max-obs-tokens` (default `512`): caps each observation plus its
+  chat-template wrapper. Keep it large enough for the model's turn
+  wrapper (often `10` to `20` tokens) plus useful feedback.
+- `--max-episode-tokens`: caps total tokens across prompt, assistant
+  replies, and observations. Setting it explicitly keeps memory
+  preflight tight instead of sizing for the full default
+  `prompt + max_turns * max_completion_tokens + (max_turns - 1) * max_obs_tokens`.
+- `--thinking` and `--overlong`: turning thinking off (or raising
+  `--max-completion-tokens`) avoids cutting turn 0 short before the
+  environment replies. Running out of turns (`max_turns`) stays in
+  training with its cumulative reward, while hitting
+  `--max-completion-tokens` or `--max-episode-tokens` follows
+  `--overlong`.
+
+See [Multi-turn environments](rl-reference.md#multi-turn-environments)
+for the Python and JSONL protocols, a copy-pasteable `env_worker.py`,
+and episode-ending rules.
+
 ## Time and memory
 
 `gmlx rl` keeps base weights resident in memory (no over-RAM expert
 streaming) and refuses to start if estimated peak memory exceeds free GPU
-working memory. Runs are text-only and single-turn. See
+working memory. Runs are text-only, covering single-turn verifiers and
+multi-turn RLVR environments. See
 [Memory preflight and tuning knobs](rl-reference.md#memory-preflight-and-tuning-knobs)
 and [Limitations](rl-reference.md#limitations) for supported architectures
 and memory knobs.
@@ -189,11 +233,12 @@ lines look like:
 
 | Field | Meaning |
 |---|---|
-| `reward` | Mean checker score across valid replies (RLVR and online DPO/SimPO). |
-| `len` | Mean reply length in tokens (RLVR and online DPO/SimPO). |
-| `trunc` | Share of replies cut at `--max-completion-tokens`. |
+| `reward` | Mean score across valid replies or episodes (cumulative across turns in multi-turn). |
+| `turns` | Mean assistant turns per episode (shown when `--env` or `--env-cmd` is active). |
+| `len` | Mean assistant tokens per reply or episode (excluding masked environment observations). |
+| `trunc` | Share of replies or episodes cut at `--max-completion-tokens` or `--max-episode-tokens`. |
 | `novar` | Share of prompt groups whose kept replies all got the same score. |
-| `err` | Share of replies where the checker failed. |
+| `err` | Share of replies or episodes where the verifier or environment failed. |
 | `loss` | Policy update loss (or preference loss on DPO and SimPO). |
 | `kl` | Mean KL divergence from the reference model (always `0.0000` unless `--kl-beta` is above `0`). |
 | `gap` | Largest rollout-vs-learner log-probability difference in the step. |
@@ -202,7 +247,11 @@ lines look like:
 In RLVR, `loss` is a policy-gradient surrogate that stays near `0` and
 can be positive or negative even on healthy updates. Judge progress by
 `reward` and held-out `eval` reward rather than expecting `loss` to fall
-(unlike `gmlx train`, DPO, or SimPO).
+(unlike `gmlx train`, DPO, or SimPO). On multi-turn runs, watch `turns`
+alongside `reward` and `trunc`: `turns` near `1.00` with high `trunc`
+means turn 0 is hitting `--max-completion-tokens` before the environment
+can respond, while `turns` pinned at `--max-turns` with low `reward`
+means episodes are running out of turns before finishing.
 
 Values of `gap` around `0.2` to `0.5` are normal on quantized runs because
 KV-cached rollout decode and full-sequence training forwards round
@@ -218,8 +267,10 @@ at least one step finished), and exits with code `130`.
 | Symptom | Likely cause | What to do |
 |---|---|---|
 | `novar=1.00` and `loss=0.0000` | Every kept reply in each group got the same score (or high `trunc` left fewer than 2 kept replies). | Use harder or more varied prompts, add partial credit, raise `--group-size`, or fix truncation. |
-| High `trunc`, or `all_truncated_step=1` | Replies hit `--max-completion-tokens` (common when thinking is on). | Pass `--thinking off` or raise `--max-completion-tokens`. |
-| Verifier abort, or `err` above `0.00` | Your verifier raised an error or returned invalid output (`abort` is default, while `mask` and `zero` log `err`). | Fix the error shown (traceback or `file:line` for `--reward`, stderr for `--reward-cmd`). |
+| High `trunc`, or `all_truncated_step=1` | Replies hit `--max-completion-tokens` (common when thinking is on) or episodes hit `--max-episode-tokens`. | Pass `--thinking off`, raise `--max-completion-tokens`, or raise `--max-episode-tokens` and trim `--max-obs-tokens`. |
+| Verifier or env abort, or `err` above `0.00` | Your verifier or environment raised an error or returned invalid output (`abort` is default, while `mask` and `zero` log `err`). | Fix the error shown (traceback or `file:line` for `--reward`/`--env`, stderr for `--reward-cmd`/`--env-cmd`). |
+| Multi-turn `turns` near `1.00` with high `trunc` | Turn 0 hits `--max-completion-tokens` and ends the episode before turn 1 runs. | Pass `--thinking off` or raise `--max-completion-tokens`. |
+| Multi-turn chat-template probe refused before step 0 | Turn wrapper exceeds `--max-obs-tokens`, or the model's template is not append-only. | Raise `--max-obs-tokens`, or pass `--no-chat-template` and format turns yourself. |
 | Preference `loss` below `0.01`, `acc=1.000`, rising `margin` | Offline DPO or SimPO is overfitting the pair set. | Stop immediately and read replies with `gmlx run`. Lower `--steps` or `--learning-rate`. |
 | Eval drops while train score rises | Overfitting to a small prompt or pair set. | Add more training rows, stop earlier, or lower `--learning-rate`. |
 | Replies turn repetitive or `gmlx kld` climbs too far | Updates moved too far from the starting model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
@@ -236,9 +287,10 @@ at least one step finished), and exits with code `130`.
   and serving exported control-vector GGUFs across `gmlx run`, `gmlx
   chat`, `gmlx serve`, and `gmlx kld`.
 - [RL reference](rl-reference.md): JSONL schemas, `--reward` and
-  `--reward-cmd` protocols, algorithm choices, MoE `--expert-lora`,
-  VeRA, TinyLoRA, and control vectors (`cvec`), memory knobs,
-  checkpoints, Python API, and limitations.
+  `--reward-cmd` protocols, multi-turn `--env` and `--env-cmd`
+  environments, algorithm choices, MoE `--expert-lora`, VeRA, TinyLoRA,
+  and control vectors (`cvec`), memory knobs, checkpoints, Python API,
+  and limitations.
 - [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
 - [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
   end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.

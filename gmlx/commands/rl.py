@@ -16,6 +16,11 @@ from gmlx.tune.rl import (
     validate_rl_inputs,
 )
 from gmlx.tune.rl_ckpt import check_ckpt_dir_ready
+from gmlx.tune.rl_env import (
+    EnvItemError,
+    EnvWorkerError,
+    load_env_callable,
+)
 from gmlx.tune.rl_preflight import RLMemoryRefused
 from gmlx.tune.rl_reward import (
     RewardItemError,
@@ -104,7 +109,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="SPEC",
         help=(
             "In-process Python verifier callable formatted as 'module:fn' or "
-            "'file.py:fn' (no kill timeout, default: None)."
+            "'file.py:fn' (mutually exclusive with --reward-cmd, --env, and "
+            "--env-cmd, no kill timeout, default: None)."
         ),
     )
     reward_grp.add_argument(
@@ -113,8 +119,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="CMD",
         help=(
             "Command string for a persistent JSONL reward worker subprocess "
-            "(parsed like a shell command, run directly without a shell, "
-            "started before model load, default: None)."
+            "(mutually exclusive with --reward, --env, and --env-cmd, parsed "
+            "like a shell command, run directly without a shell, started "
+            "before model load, default: None)."
         ),
     )
     p.add_argument(
@@ -131,6 +138,74 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         help=(
             "Per-item verifier error policy: abort, mask, or zero "
             "(default: abort). Worker crashes and timeouts always abort."
+        ),
+    )
+    env_grp = p.add_mutually_exclusive_group(required=False)
+    env_grp.add_argument(
+        "--env",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "In-process Python multi-turn environment step callable formatted "
+            "as 'module:fn' or 'file.py:fn' (mutually exclusive with "
+            "--reward/--reward-cmd, default: None)."
+        ),
+    )
+    env_grp.add_argument(
+        "--env-cmd",
+        default=None,
+        metavar="CMD",
+        help=(
+            "Command string for a persistent JSONL multi-turn environment "
+            "worker subprocess (run directly without a shell, started before "
+            "model load, default: None)."
+        ),
+    )
+    p.add_argument(
+        "--env-timeout",
+        type=float,
+        default=60.0,
+        metavar="SEC",
+        help="Per-turn batch timeout in seconds for --env-cmd (default: 60.0).",
+    )
+    p.add_argument(
+        "--on-env-error",
+        choices=("abort", "mask", "zero"),
+        default="abort",
+        help=(
+            "Per-item environment error policy: abort, mask, or zero "
+            "(default: abort). Worker crashes and timeouts always abort."
+        ),
+    )
+    p.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Maximum assistant turns per episode (default: 4 when --env or "
+            "--env-cmd is set, 1 otherwise)."
+        ),
+    )
+    p.add_argument(
+        "--max-obs-tokens",
+        type=int,
+        default=512,
+        metavar="N",
+        help=(
+            "Maximum tokens per appended environment observation turn "
+            "(including chat-template wrapper tokens, default: 512)."
+        ),
+    )
+    p.add_argument(
+        "--max-episode-tokens",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Total token cap across prompt, assistant replies, and "
+            "observations in a multi-turn episode (default: longest prompt + "
+            "max_turns * max_completion_tokens + (max_turns - 1) * max_obs_tokens)."
         ),
     )
     p.add_argument(
@@ -211,7 +286,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=1024,
         metavar="N",
-        help="Maximum generated tokens per completion (default: 1024).",
+        help=(
+            "Maximum generated tokens per completion, or per assistant turn "
+            "in multi-turn RLVR (default: 1024)."
+        ),
     )
     p.add_argument(
         "--overlong",
@@ -741,6 +819,12 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             reward_cmd=a.reward_cmd,
             reward_timeout=a.reward_timeout,
             on_reward_error=a.on_reward_error,
+            env_cmd=a.env_cmd,
+            env_timeout=a.env_timeout,
+            on_env_error=a.on_env_error,
+            max_turns=a.max_turns,
+            max_obs_tokens=a.max_obs_tokens,
+            max_episode_tokens=a.max_episode_tokens,
             ckpt_dir=ckpt_dir,
             save_every=a.save_every,
             resume=a.resume,
@@ -756,6 +840,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             prompts=train_prompts,
             dpo_pairs=train_dpo_pairs,
             has_reward=(a.reward is not None or a.reward_cmd is not None),
+            has_env=(a.env is not None or a.env_cmd is not None),
         )
         _check_adapter_out_paths(adapter_out, init_adapter=cfg.init_adapter)
         err = probe_writable(adapter_out)
@@ -764,6 +849,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         if ckpt_dir is not None:
             check_ckpt_dir_ready(Path(ckpt_dir).expanduser(), resume=cfg.resume)
         reward_fn = load_reward_callable(a.reward) if a.reward is not None else None
+        env_step_fn = load_env_callable(a.env) if a.env is not None else None
     except (ValueError, OSError, ImportError) as e:
         print(f"error: {e}", file=sys.stderr, flush=True)
         return 2
@@ -819,6 +905,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             prompts=train_prompts,
             dpo_pairs=train_dpo_pairs,
             reward_fn=reward_fn,
+            env_step_fn=env_step_fn,
             out_path=adapter_out,
             config=cfg,
             should_stop=lambda: stop_requested,
@@ -827,7 +914,13 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
     except (RLMemoryRefused, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr, flush=True)
         return 2
-    except (RewardWorkerError, RewardItemError, RuntimeError) as e:
+    except (
+        RewardWorkerError,
+        RewardItemError,
+        EnvWorkerError,
+        EnvItemError,
+        RuntimeError,
+    ) as e:
         print(f"error: {e}", file=sys.stderr, flush=True)
         return 1
     finally:

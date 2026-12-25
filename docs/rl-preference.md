@@ -92,7 +92,8 @@ diverse prose file, and stop as soon as `loss` collapses near zero.
 
 Pass `--prompts` with `--reward` or `--reward-cmd` and `--group-size` of
 at least `2` (reusing `prompts.jsonl` and `verifier.py` from
-[Reinforcement learning](rl.md)):
+[Reinforcement learning](rl.md)). Multi-turn environments (`--env` and
+`--env-cmd`) are RLVR-only and not supported for online DPO or SimPO:
 
 ```sh
 gmlx rl model.gguf --algo dpo --prompts prompts.jsonl \
@@ -251,9 +252,9 @@ or rerun with fewer `--steps`.
 
 ## Where to go next
 
-- [RL reference](rl-reference.md): JSONL schemas, verifier protocols,
-  adapter types (`lora`, `vera`, `tinylora`, `cvec`), memory preflight,
-  checkpoints, and the Python API.
+- [RL reference](rl-reference.md): JSONL schemas, verifier and multi-turn
+  environment protocols, adapter types (`lora`, `vera`, `tinylora`,
+  `cvec`), memory preflight, checkpoints, and the Python API.
 - [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
   GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
 - [Control vectors](capture.md#control-vectors): applying, inspecting,

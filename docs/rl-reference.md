@@ -8,6 +8,7 @@ full CLI flag table, see [CLI reference](cli.md#gmlx-rl).
 
 - [Prompt and pair schemas](#prompt-and-pair-schemas)
 - [Verifier protocols](#verifier-protocols)
+- [Multi-turn environments](#multi-turn-environments)
 - [Algorithms and training settings](#algorithms-and-training-settings)
 - [Memory preflight and tuning knobs](#memory-preflight-and-tuning-knobs)
 - [Checkpoints, resume and Ctrl-C](#checkpoints-resume-and-ctrl-c)
@@ -142,11 +143,193 @@ Exceptions, booleans, non-numeric or non-finite scores, and non-null
 non-empty entries in `errors` (even beside a finite score) all count as
 per-item errors.
 
+## Multi-turn environments
+
+Use `--env` (in-process Python) or `--env-cmd` (persistent JSONL worker)
+to train RLVR (`dr_grpo`, `grpo`, or `dapo`) over multi-turn episodes
+such as tool use, interactive code testing, or multi-step reasoning with
+feedback. Environment flags are mutually exclusive with `--reward` and
+`--reward-cmd`, and are refused on `dpo` and `simpo`.
+
+Each episode alternates assistant turns (`loss_mask = 1`, including turn
+stop tokens) and appended environment observations (`loss_mask = 0`).
+Observations enter causal context for later turns without contributing to
+policy loss, KL, or entropy. Turn `0` uses the same per-row seed as
+single-turn RLVR, while turns `1` and up derive distinct deterministic
+per-turn seeds.
+
+### Turn budgets and episode endings
+
+- `--max-turns` defaults to `4` when `--env` or `--env-cmd` is set (must
+  be at least `2` with an environment, and `1` without one).
+- `--max-obs-tokens` (default `512`) caps each appended observation turn
+  including its chat-template wrapper. Oversized observation text is
+  shortened before encoding so the end-of-turn token and assistant header
+  stay intact.
+- `--max-episode-tokens` caps total tokens across the initial prompt, all
+  assistant replies, and all appended observations (default: longest
+  rendered prompt plus `max_turns * max_completion_tokens` plus
+  `(max_turns - 1) * max_obs_tokens`).
+- Reaching `done: true` ends the episode as `env_done` (kept in training).
+- Reaching `--max-turns` without `done: true` ends the episode as
+  `max_turns` without another environment call. `max_turns` is not
+  treated as overlong and stays in training with its cumulative reward so
+  the policy learns from running out of turns.
+- Hitting `--max-completion-tokens` (or the remaining `--max-episode-tokens`
+  budget) during an assistant turn still calls the environment for that
+  turn with `finish_reason: "length"` so it can assign a terminal reward,
+  then ignores `done` and `observation` and ends the episode as `length`
+  (or `episode_length` if the episode cap was reached). If appending the
+  formatted observation after a normal `"stop"` turn would reach
+  `--max-episode-tokens`, the observation is skipped and the episode ends
+  right away as `episode_length` without another environment call. Both
+  `length` and `episode_length` follow `--overlong`. Under `--overlong
+  soft_penalty`, the ramp uses the longest single assistant reply in the
+  episode, and `length` or `episode_length` receives the full penalty.
+- Before training starts, `gmlx rl` probes the model's chat template on a
+  synthetic two-turn conversation for the default `"user"` role to verify
+  append-only observation wrapping and that the empty wrapper fits
+  `--max-obs-tokens`. Other roles returned via `role` or `roles` (such as
+  `"tool"`) are probed lazily on first use with the same checks. If a
+  model's template rejects a non-default role (for example `"tool"` on
+  Gemma 4, Gemma 3n, or GPT-OSS), that item is treated as an environment
+  error following `--on-env-error` (return `role: "user"` instead). If
+  the template trims observation messages, observations are trimmed
+  automatically. Templates that cannot be wrapped append-only are refused
+  (pass `--no-chat-template` to format turns yourself, in which case no
+  wrapper tokens are added and `role` is unused).
+- Held-out eval (`"split": "eval"` or `--eval-prompts`) runs greedy
+  multi-turn episodes (`group_size=1`) through the same `--env` or
+  `--env-cmd`, logs `turns=...`, prefixes `episode_id` with `"eval:"`,
+  and sends `close_episodes` after each eval batch.
+- History mismatch on thinking models and dual stop markers: multi-turn
+  training keeps earlier `<think>` blocks in context verbatim so token
+  ids stay append-only, whereas chat templates typically strip earlier
+  thinking blocks when serving multi-turn history. Models whose chat
+  template uses a different end-of-turn marker in history than their stop
+  token (such as GPT-OSS emitting `<|return|>` before `<|end|>`) keep
+  both tokens across turns so sequences stay append-only.
+
+### In-process Python (`--env`)
+
+Pass `module:fn` or `path/to/file.py:fn`. Import the input and output
+dataclasses from `gmlx.tune.rl_env` (`from gmlx.tune.rl_env import
+EnvStepInput, EnvStepOutput`). The callable receives a batch sequence of
+`EnvStepInput` items (`episode_id`, `prompt_id`, `prompt_idx`,
+`sample_idx`, `turn`, `prompt_text`, `text`, `thinking_text`,
+`answer_text`, `finish_reason`, `meta`) and returns a matching sequence
+of `EnvStepOutput` objects (or dicts with `observation`, `done`,
+`reward`, optional `role`, and optional `error`). NumPy scalar rewards
+and `np.bool_` `done` values are accepted, and `observation` may be `""`
+or `None` when `done` is `True`. Assistant `text`, `thinking_text`, and
+`answer_text` exclude the turn stop token. Episode reward is the sum of
+per-turn rewards.
+
+```python
+from gmlx.tune.rl_env import EnvStepInput, EnvStepOutput
+
+def step_env(items: list[EnvStepInput]) -> list[EnvStepOutput]:
+    outputs = []
+    for item in items:
+        target = str(item.meta["target"])
+        if item.answer_text.strip() == target:
+            outputs.append(EnvStepOutput(observation="", done=True, reward=1.0))
+        else:
+            outputs.append(
+                EnvStepOutput(observation="Incorrect, try again.", done=False, reward=0.0)
+            )
+    return outputs
+```
+
+Returning a non-sequence or a sequence whose length does not match the
+input batch always aborts regardless of `--on-env-error`. In-process
+`--env` callables do not receive `close_episodes` notifications, and an
+episode can also end without another call when the next observation does
+not fit `--max-episode-tokens` or when an error occurs. Clean up
+per-`episode_id` state on `done=True`, `finish_reason == "length"`, or
+`turn == max_turns - 1`, and drop any leftover state from earlier steps
+when a new step starts (based on the `step:` prefix of `episode_id`).
+
+### Subprocess worker (`--env-cmd`)
+
+The worker spawns once before model load with the same isolated process
+group and stderr behavior as `--reward-cmd`. Each turn writes one JSON
+line to stdin and waits up to `--env-timeout` seconds (default `60.0`)
+for one JSON line on stdout. Wire items omit `prompt_text`, forward
+`"meta"` on every turn, and fall back to `"<prompt_idx>:<sample_idx>"`
+for `prompt_id` (0-based within the current step batch) when a prompt row
+omits `"id"`:
+
+```json
+{"type": "step", "step": 0, "turn": 0, "items": [{"episode_id": "0:0:0", "prompt_id": "p1", "turn": 0, "text": "...", "answer_text": "...", "thinking_text": "...", "finish_reason": "stop", "meta": {"target": 42}}]}
+```
+
+Reply with a JSON object containing `observations` (strings, or `null`
+when `dones[i]` is `true`), `dones` (JSON booleans), `rewards`
+(finite numbers, not booleans), and optional `roles` (default `"user"`)
+and `errors`, all matching the item count:
+
+```json
+{"observations": ["Try a larger number."], "dones": [false], "rewards": [0.0], "errors": [null]}
+```
+
+After each rollout step (and each held-out eval batch, which prefixes
+`episode_id` with `"eval:"`), `gmlx rl` sends a no-response
+`close_episodes` notification so stateful workers can clean up sandboxes
+or shells. Do not write anything to stdout for `close_episodes`, or the
+next turn's response will desynchronize:
+
+```json
+{"type": "close_episodes", "episode_ids": ["0:0:0", "0:0:1"]}
+```
+
+Minimal starting environment worker (`--env-cmd "python3 env_worker.py"`):
+
+```python
+import json
+import sys
+
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("type") != "step":
+        continue
+    obs, dones, rewards, errors = [], [], [], []
+    for item in req["items"]:
+        target = str(item["meta"]["target"])
+        if item["answer_text"].strip() == target:
+            obs.append("")
+            dones.append(True)
+            rewards.append(1.0)
+        else:
+            obs.append("Incorrect, try again.")
+            dones.append(False)
+            rewards.append(0.0)
+        errors.append(None)
+    sys.stdout.write(
+        json.dumps(
+            {
+                "observations": obs,
+                "dones": dones,
+                "rewards": rewards,
+                "errors": errors,
+            }
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+```
+
+Per-item errors follow `--on-env-error`: `abort` (default) stops the run
+cleanly, `mask` immediately ends that episode and drops it from group
+stats and loss, and `zero` ends that episode with `0.0` for the failed
+turn while keeping earlier turns' cumulative reward in training. Worker
+crashes, timeouts, and malformed responses always abort cleanly.
+
 ## Algorithms and training settings
 
 | Algo | Objective | Default `norm_adv` |
 |---|---|---|
-| `dr_grpo` (default) | Group-centered rewards normalized by kept count times `--max-completion-tokens`. | Off |
+| `dr_grpo` (default) | Group-centered rewards normalized by kept count times `--max-completion-tokens` (multi-turn uses `max_turns * cap`, capped at `--max-episode-tokens`). | Off |
 | `grpo` | Group advantages divided by reward std, averaged per completion. | On |
 | `dapo` | Per-token average across all kept completions in the step batch. | On |
 | `dpo` | Reference-anchored preference loss (`--dpo-beta`, default `0.1`). | Unused |
@@ -316,7 +499,10 @@ If preflight refuses to start, try these knobs in order:
    `--rollout-batch-size` or pass `--kv-bits 8`. Offline `--dpo-data` has
    no rollout KV cache and disallows `--kv-bits`.
 2. On rollout runs, lower `--max-completion-tokens` (and add
-   `--thinking off` if appropriate).
+   `--thinking off` if appropriate). On multi-turn runs, also set a
+   tighter `--max-episode-tokens`, `--max-turns`, or `--max-obs-tokens`,
+   since default preflight sizes for `max_turns * max_completion_tokens`
+   plus `(max_turns - 1) * max_obs_tokens`.
 3. Keep `--micro-batch 1` and `--grad-checkpoint` enabled. In `dpo` and
    `simpo`, each pair packs two rows (`2 x --micro-batch`).
 4. Lower `--chunk` to reduce temporary output-head logit memory.
@@ -330,9 +516,10 @@ If preflight refuses to start, try these knobs in order:
 
 The CLI writes atomic checkpoints to `<ckpt-dir>/last` (`./rl-ckpt` by
 default, disabled by `--no-ckpt`) every `--save-every` steps, at
-completion, on graceful stops, and on mid-run reward errors. If a reward
-error happens at step 0, no checkpoint is written so you can fix the
-verifier and rerun without `--resume`.
+completion, on graceful stops, and on mid-run reward or environment
+errors. If a reward or environment error happens at step 0, no checkpoint
+is written so you can fix the verifier or environment and rerun without
+`--resume`.
 
 A fresh run refuses a checkpoint directory that already contains
 checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
@@ -340,14 +527,16 @@ checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
 `--init-adapter`, `--stack-init-adapter`, `--adapter-type`,
 `--vera-d-init`, `--tinylora-u`, `--tinylora-tie`, `--cvec-layers`,
 `--expert-lora`, `--expert-rank`, training prompts or pairs,
-`--reward-cmd`, `--steps`,
+`--reward-cmd`, `--on-reward-error`, `--env-cmd`, `--on-env-error`,
+`--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`, `--steps`,
 `--temperature`, `--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core
 training and optimizer settings). A finished run cannot be extended by
 raising `--steps` on `--resume` (for `--adapter-type lora`, start a new
 run with `--init-adapter` pointing at the exported adapter. `vera`,
-`tinylora`, and `cvec` do not support `--init-adapter`). Eval files, `--reward`, `--eval-every`,
-`--save-every`, `--grad-checkpoint`, `--chunk`, `--cache-limit-gb`,
-`--force`, `--strict-gap-guard`, `--reward-timeout`, `--adapter-out`, and
+`tinylora`, and `cvec` do not support `--init-adapter`). Eval files,
+`--reward`, `--env`, `--eval-every`, `--save-every`, `--grad-checkpoint`,
+`--chunk`, `--cache-limit-gb`, `--force`, `--strict-gap-guard`,
+`--reward-timeout`, `--env-timeout`, `--adapter-out`, and
 `--export-delta-only` are not fingerprinted.
 
 `--adapter-out` is refused if it matches `--init-adapter` or any base
@@ -356,11 +545,11 @@ Ctrl-C once finishes the current step, saves a checkpoint if enabled and
 at least one step finished, exports the adapter, and exits with code
 `130`. If Ctrl-C arrives before step 0 starts (during model load, startup
 checks, or step-0 eval), no checkpoint and no adapter are written.
-Pressing Ctrl-C a second time aborts the run. When no `--reward-cmd`
-worker is running, the default signal handler takes over on the first
-press so the second Ctrl-C stops right away. With a worker running, the
-second press waits for the current GPU call to return, kills the worker
-process group, and exits.
+Pressing Ctrl-C a second time aborts the run. When no `--reward-cmd` or
+`--env-cmd` worker is running, the default signal handler takes over on
+the first press so the second Ctrl-C stops right away. With a worker
+running, the second press waits for the current GPU call to return, kills
+the worker process group, and exits.
 
 ## Python API
 
@@ -398,15 +587,22 @@ out_path, n_modules = train_rl(
 )
 ```
 
-In the Python API, `RLConfig.ckpt_dir` defaults to `None` (no checkpoints
-unless set), `RLConfig.steps` defaults to `None` (`100` for rollouts, `1`
-epoch offline), `RLConfig.rank` defaults to `None` (`8` for `lora` or stacked
-`init_adapter`, `64` for `vera`, `2` for `tinylora`, must stay `None` for
-`cvec`, or inherited from in-place `init_adapter`), `RLConfig.dpo_beta`
-defaults to `None` (`0.1` for `dpo`, `2.0` for `simpo`), and
-`RLConfig.learning_rate` defaults to `None` (`3e-5` for `lora` RLVR,
-`1e-5` for `lora` `dpo`/`simpo`, `1e-2` for `vera` RLVR, `1e-3` for
-`vera` `dpo`/`simpo`, `3e-3` for `tinylora`, and `1e-5` for `cvec`).
+In the Python API, these `RLConfig` fields default to `None` and resolve
+automatically:
+
+- `ckpt_dir`: `None` (no checkpoints unless set).
+- `steps`: `100` for rollouts, `1` epoch offline.
+- `rank`: `8` for `lora` or stacked `init_adapter`, `64` for `vera`, `2`
+  for `tinylora`, `None` for `cvec` (refused if set), or inherited from
+  in-place `init_adapter`.
+- `dpo_beta`: `0.1` for `dpo`, `2.0` for `simpo`.
+- `learning_rate`: `3e-5` for `lora` RLVR, `1e-5` for `lora` `dpo`/`simpo`,
+  `1e-2` for `vera` RLVR, `1e-3` for `vera` `dpo`/`simpo`, `3e-3` for
+  `tinylora`, and `1e-5` for `cvec`.
+- `max_turns`: `4` with `env_step_fn` or `env_cmd`, `1` without.
+- `max_episode_tokens`: derived from the longest rendered prompt plus
+  turn and observation caps.
+
 `RLConfig.cvec_layers` takes the same string spec as `--cvec-layers`
 (such as `"10-27"`). `RLConfig` fields that differ from CLI flags are
 `overlong_handling` (`--overlong`), `apply_chat_template=False`
@@ -417,25 +613,28 @@ defaults to `None` (`0.1` for `dpo`, `2.0` for `simpo`), and
 file paths.
 
 `train_rl()` requires `out_path` and accepts `prompts`, `dpo_pairs`,
-`reward_fn`, `config`, `should_stop`, and `log_fn` as keyword arguments,
-returning `(out_path, n_modules)` (for `adapter_type="cvec"`, `n_modules`
-is the number of exported steered layers). Pass `log_fn=print` to stream step
-logs (the default is silent). Use `train_rl_model(model, tokenizer,
-model_config, ...)` when you already hold a loaded model from
-`load_model()`. Note that `load_model()` returns
-`(model, config, tokenizer)`, while `train_rl_model()` takes `tokenizer`
-second and `model_config` third, and returns a summary `dict`.
+`reward_fn`, `env_step_fn` (using `EnvStepInput` and `EnvStepOutput`
+from `gmlx.tune.rl_env`), `config`, `should_stop`, and `log_fn` as
+keyword arguments, returning `(out_path, n_modules)` (for
+`adapter_type="cvec"`, `n_modules` is the number of exported steered
+layers). Pass `log_fn=print` to stream step logs (the default is silent).
+Use `train_rl_model(model, tokenizer, model_config, ...)` when you
+already hold a loaded model from `load_model()`. Note that `load_model()`
+returns `(model, config, tokenizer)`, while `train_rl_model()` takes
+`tokenizer` second and `model_config` third, and returns a summary `dict`.
 
 ## Limitations
 
 - Base weights must stay resident in memory (no over-RAM expert
   streaming).
-- Single-turn text-only prompts only (no VLM `--mmproj` image or audio
-  inputs, and no multi-turn environment loops).
+- Text-only prompts only (no VLM `--mmproj` image or audio inputs).
+  Multi-turn environments (`--env` / `--env-cmd`) support RLVR (`dr_grpo`,
+  `grpo`, `dapo`) only, not `dpo` or `simpo`.
 - Rollouts sample from the full vocabulary at `--temperature` only (no
   `--top-p`, `--top-k`, `--min-p`, or `--thinking-budget`).
 - Group rollouts do not share prompt KV prefixes. Each completion prefills
-  its prompt separately.
+  its prompt separately, and multi-turn rollouts re-prefill the growing
+  episode history on each turn.
 - Routed MoE expert-stack LoRA (`--expert-lora`) adapts gated-MLP MoE
   expert down-projections (`ffn_down_exps`) only. Expert gate/up
   projections, dense models, NemoChonk, and Nemotron-H expert blocks are

@@ -9,7 +9,7 @@ import shlex
 import sysconfig
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,13 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map
 
-from gmlx.gen.rollout import RolloutTrajectory, render_prompt, rollout_batch
+from gmlx.gen.rollout import (
+    RolloutTrajectory,
+    build_multiturn_formatter,
+    render_prompt,
+    rollout_batch,
+    rollout_multiturn_batch,
+)
 from gmlx.serve.decode_batch import decode_batch
 from gmlx.tune.head import (
     HEAD_PARITY_TOL,
@@ -61,12 +67,21 @@ from gmlx.tune.rl_ckpt import (
     check_ckpt_fingerprint,
     effective_dpo_beta,
     effective_learning_rate,
+    effective_max_turns,
     effective_steps,
     load_rl_checkpoint,
     model_file_identity,
     prompts_digest,
     rl_fingerprint,
     save_rl_checkpoint,
+)
+from gmlx.tune.rl_env import (
+    EnvItemError,
+    EnvStepInput,
+    EnvStepOutput,
+    EnvWorker,
+    EnvWorkerError,
+    coerce_env_outputs,
 )
 from gmlx.tune.rl_losses import (
     PairMicroBatch,
@@ -155,6 +170,12 @@ class RLConfig:
     reward_cmd: str | Sequence[str] | None = None
     reward_timeout: float = 30.0
     on_reward_error: str = "abort"
+    env_cmd: str | Sequence[str] | None = None
+    env_timeout: float = 60.0
+    on_env_error: str = "abort"
+    max_turns: int | None = None
+    max_obs_tokens: int = 512
+    max_episode_tokens: int | None = None
     ckpt_dir: str | None = None
     save_every: int = 25
     resume: bool = False
@@ -405,6 +426,37 @@ def validate_rl_config(cfg: RLConfig) -> None:
     ):
         raise ValueError(
             f"reward_timeout must be finite and > 0, got {cfg.reward_timeout}"
+        )
+    if cfg.on_env_error not in ("abort", "mask", "zero"):
+        raise ValueError(
+            f"on_env_error must be 'abort', 'mask', or 'zero', "
+            f"got {cfg.on_env_error!r}"
+        )
+    if cfg.env_cmd is not None:
+        if isinstance(cfg.env_cmd, str):
+            try:
+                env_argv = shlex.split(cfg.env_cmd)
+            except ValueError as e:
+                raise ValueError(f"invalid env_cmd syntax: {e}") from e
+        else:
+            env_argv = [str(x) for x in cfg.env_cmd]
+        if not env_argv:
+            raise ValueError("env_cmd must not be empty")
+    if not (
+        math.isfinite(float(cfg.env_timeout)) and float(cfg.env_timeout) > 0.0
+    ):
+        raise ValueError(
+            f"env_timeout must be finite and > 0, got {cfg.env_timeout}"
+        )
+    if cfg.max_turns is not None and int(cfg.max_turns) < 1:
+        raise ValueError(f"max_turns must be >= 1, got {cfg.max_turns}")
+    if int(cfg.max_obs_tokens) < 1:
+        raise ValueError(
+            f"max_obs_tokens must be >= 1, got {cfg.max_obs_tokens}"
+        )
+    if cfg.max_episode_tokens is not None and int(cfg.max_episode_tokens) < 1:
+        raise ValueError(
+            f"max_episode_tokens must be >= 1, got {cfg.max_episode_tokens}"
         )
     if cfg.save_every < 1:
         raise ValueError(f"save_every must be >= 1, got {cfg.save_every}")
@@ -694,7 +746,11 @@ def _gather_by_traj(
 
 
 def _max_total_tokens(
-    prompts: Sequence[dict[str, Any]], tokenizer: Any, cfg: RLConfig
+    prompts: Sequence[dict[str, Any]],
+    tokenizer: Any,
+    cfg: RLConfig,
+    *,
+    has_env: bool = False,
 ) -> int:
     max_p = 0
     for item in prompts:
@@ -707,7 +763,22 @@ def _max_total_tokens(
         )
         if len(ids) > max_p:
             max_p = len(ids)
-    return max_p + int(cfg.max_completion_tokens)
+    eff_turns = effective_max_turns(cfg, has_env=has_env)
+    if not has_env:
+        return max_p + int(cfg.max_completion_tokens)
+    if cfg.max_episode_tokens is not None:
+        budget = int(cfg.max_episode_tokens)
+        if budget <= max_p:
+            raise ValueError(
+                f"--max-episode-tokens ({budget}) must exceed the longest "
+                f"rendered prompt ({max_p} tokens)"
+            )
+        return budget
+    return (
+        max_p
+        + eff_turns * int(cfg.max_completion_tokens)
+        + max(0, eff_turns - 1) * int(cfg.max_obs_tokens)
+    )
 
 
 def _encode_completion(tokenizer: Any, text: str) -> list[int]:
@@ -930,10 +1001,29 @@ def _validate_data_mode(
     prompts: Sequence[dict[str, Any]] | None,
     dpo_pairs: Sequence[dict[str, Any]] | None,
     has_reward: bool,
+    has_env: bool = False,
 ) -> bool:
-    """Validate prompt/pair/reward combinations. Returns ``True`` for offline preference mode."""
+    """Validate prompt/pair/reward/env combinations. Returns ``True`` for offline preference mode."""
     is_pref = cfg.algo in _PREF_ALGOS
     has_prompts = prompts is not None and len(prompts) > 0
+    eff_turns = effective_max_turns(cfg, has_env=has_env)
+    if has_env and has_reward:
+        raise ValueError(
+            "provide at most one of reward (--reward/--reward-cmd) and "
+            "multi-turn environment (--env/--env-cmd)"
+        )
+    if has_env and eff_turns < 2:
+        raise ValueError(
+            f"--max-turns must be >= 2 when --env or --env-cmd is set, got {eff_turns}"
+        )
+    if not has_env and eff_turns > 1:
+        raise ValueError(
+            f"--max-turns > 1 requires --env or --env-cmd, got {eff_turns}"
+        )
+    if not has_env and cfg.max_episode_tokens is not None:
+        raise ValueError(
+            "--max-episode-tokens requires --env or --env-cmd"
+        )
     if not is_pref:
         if dpo_pairs is not None:
             raise ValueError(
@@ -946,11 +1036,17 @@ def _validate_data_mode(
             )
         if not has_prompts:
             raise ValueError("prompts must be non-empty")
-        if not has_reward:
+        if not has_reward and not has_env:
             raise ValueError(
-                "provide exactly one of reward_fn and config.reward_cmd"
+                "provide exactly one of reward_fn, config.reward_cmd, "
+                "env_step_fn, or config.env_cmd"
             )
         return False
+    if has_env:
+        raise ValueError(
+            f"multi-turn environment (--env/--env-cmd) is not supported with "
+            f"algo {cfg.algo!r}; use dr_grpo, grpo, or dapo"
+        )
     if float(cfg.kl_beta) > 0.0:
         raise ValueError(
             f"kl_beta is unused for {cfg.algo!r}; use dpo_beta for DPO/SimPO"
@@ -1010,6 +1106,7 @@ def validate_rl_inputs(
     prompts: Sequence[dict[str, Any]] | None = None,
     dpo_pairs: Sequence[dict[str, Any]] | None = None,
     has_reward: bool = False,
+    has_env: bool = False,
 ) -> bool:
     """Validate config, data mode, and prompt/pair schemas before model load."""
     validate_rl_config(cfg)
@@ -1018,6 +1115,7 @@ def validate_rl_inputs(
         prompts=prompts,
         dpo_pairs=dpo_pairs,
         has_reward=has_reward,
+        has_env=has_env,
     )
     if prompts is not None:
         validate_prompt_items(
@@ -1059,6 +1157,11 @@ def train_rl_model(
     dpo_pairs: Sequence[dict[str, Any]] | None = None,
     reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
     reward_worker: RewardWorker | None = None,
+    env_step_fn: Callable[
+        [Sequence[EnvStepInput]], Sequence[EnvStepOutput | Mapping[str, Any]]
+    ]
+    | None = None,
+    env_worker: EnvWorker | None = None,
     config: RLConfig | None = None,
     out_path: str | None = None,
     base_arch: str | None = None,
@@ -1077,11 +1180,17 @@ def train_rl_model(
     has_cmd = reward_worker is not None or cfg.reward_cmd is not None
     if reward_fn is not None and has_cmd:
         raise ValueError("provide at most one of reward_fn and reward_cmd/reward_worker")
+    has_env_cmd = env_worker is not None or cfg.env_cmd is not None
+    if env_step_fn is not None and has_env_cmd:
+        raise ValueError("provide at most one of env_step_fn and env_cmd/env_worker")
+    has_env = env_step_fn is not None or has_env_cmd
+    eff_max_turns = effective_max_turns(cfg, has_env=has_env)
     offline_pref = validate_rl_inputs(
         cfg,
         prompts=prompts,
         dpo_pairs=dpo_pairs,
         has_reward=(reward_fn is not None or has_cmd),
+        has_env=has_env,
     )
     log = log_fn or (lambda _msg: None)
 
@@ -1305,9 +1414,12 @@ def train_rl_model(
         max_total = _max_total_tokens_pairs([*encoded_pairs, *encoded_eval_pairs])
         rollout_bs = 0
         sess_mb = 2 * int(cfg.micro_batch)
+        mt_formatter = None
     else:
         assert prompts is not None
-        max_total = _max_total_tokens([*prompts, *eval_prompts], tokenizer, cfg)
+        max_total = _max_total_tokens(
+            [*prompts, *eval_prompts], tokenizer, cfg, has_env=has_env
+        )
         rollout_bs = (
             decode_batch()
             if cfg.rollout_batch_size is None
@@ -1315,6 +1427,16 @@ def train_rl_model(
         )
         sess_mb = (
             2 * int(cfg.micro_batch) if cfg.algo in _PREF_ALGOS else int(cfg.micro_batch)
+        )
+        mt_formatter = (
+            build_multiturn_formatter(
+                tokenizer,
+                thinking=cfg.thinking,
+                apply_chat_template=cfg.apply_chat_template,
+                max_obs_tokens=cfg.max_obs_tokens,
+            )
+            if has_env
+            else None
         )
     n_dpo = len(dpo_pairs) if dpo_pairs is not None else None
     eff_steps = effective_steps(cfg, offline_pref=offline_pref, n_pairs=n_dpo)
@@ -1332,6 +1454,7 @@ def train_rl_model(
         init_adapter_ident=init_adapter_ident,
         dpo_pairs_hash=prompts_digest(dpo_pairs) if dpo_pairs is not None else None,
         n_dpo_pairs=n_dpo,
+        has_env=has_env,
     )
 
     metrics: list[dict[str, Any]] = []
@@ -1364,6 +1487,36 @@ def train_rl_model(
         elif active_worker is not None:
             active_worker.check_alive()
 
+        active_env_worker = env_worker
+        if active_env_worker is None and cfg.env_cmd is not None:
+            active_env_worker = stack.enter_context(
+                EnvWorker(cfg.env_cmd, timeout=cfg.env_timeout)
+            )
+        elif active_env_worker is not None:
+            active_env_worker.check_alive()
+
+        aborted_saved = False
+
+        def _save_before_abort(step_idx: int, label: str) -> None:
+            nonlocal aborted_saved
+            if aborted_saved:
+                return
+            aborted_saved = True
+            if ckpt_path is not None and steps_done > 0:
+                save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(step_idx))
+                log(f"[rl] saved checkpoint at step {step_idx} before aborting")
+            elif ckpt_path is not None:
+                target = "environment" if "environment" in label else "verifier"
+                log(
+                    f"[rl] error during {label} at step 0; no checkpoint "
+                    f"written so you can fix the {target} and rerun without --resume"
+                )
+            else:
+                log(
+                    f"[rl] error during {label}; no checkpoint "
+                    "directory configured, so no checkpoint was written"
+                )
+
         def _score_batch(
             step_idx: int, trajs: Sequence[RolloutTrajectory]
         ) -> tuple[list[float], list[bool], int]:
@@ -1377,19 +1530,74 @@ def train_rl_model(
                     trajs, reward_fn, cfg.on_reward_error, log_fn=log
                 )
             except Exception:
-                if ckpt_path is not None and steps_done > 0:
-                    save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(step_idx))
-                    log(f"[rl] saved checkpoint at step {step_idx} before aborting")
-                elif ckpt_path is not None:
-                    log(
-                        "[rl] error during reward scoring at step 0; no checkpoint "
-                        "written so you can fix the verifier and rerun without --resume"
+                _save_before_abort(step_idx, "reward scoring")
+                raise
+
+        logged_env_fn_err_step: int | None = None
+
+        def _env_step_batch(
+            step_idx: int,
+            turn_idx: int,
+            items: Sequence[EnvStepInput],
+        ) -> tuple[list[EnvStepOutput], list[bool], int]:
+            nonlocal logged_env_fn_err_step
+            try:
+                if active_env_worker is not None:
+                    return active_env_worker.step_batch(
+                        step_idx, turn_idx, items, on_env_error=cfg.on_env_error
                     )
-                else:
-                    log(
-                        "[rl] error during reward scoring; no checkpoint "
-                        "directory configured, so no checkpoint was written"
+                assert env_step_fn is not None
+                try:
+                    raw = env_step_fn(items)
+                except Exception as exc:
+                    if cfg.on_env_error == "abort":
+                        if isinstance(exc, EnvItemError):
+                            raise
+                        tb = traceback.format_exc().rstrip()
+                        raise EnvItemError(
+                            f"env_step_fn failed: {type(exc).__name__}: {exc}\n{tb}"
+                        ) from exc
+                    if logged_env_fn_err_step != step_idx:
+                        loc = _user_error_location(exc, env_step_fn)
+                        log(
+                            f"[rl] warn: env_step_fn failed ({type(exc).__name__}: "
+                            f"{exc} at {loc}); applying on_env_error={cfg.on_env_error}"
+                        )
+                        logged_env_fn_err_step = step_idx
+                    return (
+                        [
+                            EnvStepOutput(
+                                observation="",
+                                done=True,
+                                reward=0.0,
+                                error=f"{type(exc).__name__}: {exc}",
+                            )
+                            for _ in items
+                        ],
+                        [cfg.on_env_error != "mask"] * len(items),
+                        len(items),
                     )
+                return coerce_env_outputs(
+                    raw, len(items), on_env_error=cfg.on_env_error
+                )
+            except Exception:
+                _save_before_abort(step_idx, "environment step")
+                raise
+
+        def _close_step_episodes(
+            step_idx: int, n_prompts: int, g_size: int, prefix: str = ""
+        ) -> None:
+            if active_env_worker is None:
+                return
+            ids = [
+                f"{prefix}{step_idx}:{p}:{s}"
+                for p in range(n_prompts)
+                for s in range(g_size)
+            ]
+            try:
+                active_env_worker.close_episodes(ids)
+            except EnvWorkerError:
+                _save_before_abort(step_idx, "environment close")
                 raise
 
         sess = stack.enter_context(
@@ -1441,39 +1649,75 @@ def train_rl_model(
 
         def _run_eval(step_label: int) -> dict[str, Any]:
             te0 = time.perf_counter()
-            with sess.rollout():
-                etrajs, _estats = rollout_batch(
-                    model,
-                    tokenizer,
-                    model_config,
-                    eval_prompts,
-                    group_size=1,
-                    max_completion_tokens=cfg.max_completion_tokens,
-                    rollout_batch_size=rollout_bs,
-                    kv_bits=sess.effective_kv_bits,
-                    seed=cfg.seed,
-                    step=step_label,
-                    greedy=True,
-                    system_prompt=cfg.system_prompt,
-                    thinking=cfg.thinking,
-                    apply_chat_template=cfg.apply_chat_template,
-                )
-            er, ev, n_err = _score_batch(step_label, etrajs)
+            if has_env:
+                assert mt_formatter is not None
+                try:
+                    with sess.rollout():
+                        etrajs, er, ev, n_err, _estats, _evs = rollout_multiturn_batch(
+                            model,
+                            tokenizer,
+                            model_config,
+                            eval_prompts,
+                            _env_step_batch,
+                            mt_formatter,
+                            group_size=1,
+                            max_turns=eff_max_turns,
+                            max_completion_tokens=cfg.max_completion_tokens,
+                            max_episode_tokens=cfg.max_episode_tokens,
+                            rollout_batch_size=rollout_bs,
+                            kv_bits=sess.effective_kv_bits,
+                            seed=cfg.seed,
+                            step=step_label,
+                            greedy=True,
+                            system_prompt=cfg.system_prompt,
+                            thinking=cfg.thinking,
+                            apply_chat_template=cfg.apply_chat_template,
+                            on_env_error=cfg.on_env_error,
+                            episode_id_prefix="eval:",
+                            log_fn=log,
+                        )
+                except (EnvWorkerError, EnvItemError):
+                    _save_before_abort(step_label, "environment step")
+                    raise
+                finally:
+                    _close_step_episodes(
+                        step_label, len(eval_prompts), 1, prefix="eval:"
+                    )
+            else:
+                with sess.rollout():
+                    etrajs, _estats = rollout_batch(
+                        model,
+                        tokenizer,
+                        model_config,
+                        eval_prompts,
+                        group_size=1,
+                        max_completion_tokens=cfg.max_completion_tokens,
+                        rollout_batch_size=rollout_bs,
+                        kv_bits=sess.effective_kv_bits,
+                        seed=cfg.seed,
+                        step=step_label,
+                        greedy=True,
+                        system_prompt=cfg.system_prompt,
+                        thinking=cfg.thinking,
+                        apply_chat_template=cfg.apply_chat_template,
+                    )
+                er, ev, n_err = _score_batch(step_label, etrajs)
             valid_r = [r for r, ok in zip(er, ev) if ok]
             mean_r = sum(valid_r) / len(valid_r) if valid_r else 0.0
             mean_len = (
-                sum(len(t.completion_ids) for t in etrajs) / len(etrajs)
+                sum(sum(1 for m in t.loss_mask if m) for t in etrajs) / len(etrajs)
                 if etrajs
                 else 0.0
             )
             trunc_frac = (
-                sum(1 for t in etrajs if t.finish_reason == "length") / len(etrajs)
+                sum(1 for t in etrajs if t.finish_reason in ("length", "episode_length"))
+                / len(etrajs)
                 if etrajs
                 else 0.0
             )
             err_frac = float(n_err) / len(etrajs) if etrajs else 0.0
             eval_s = time.perf_counter() - te0
-            erec = {
+            erec: dict[str, Any] = {
                 "step": step_label,
                 "eval_reward_mean": mean_r,
                 "eval_mean_len": mean_len,
@@ -1481,12 +1725,24 @@ def train_rl_model(
                 "eval_error_frac": err_frac,
                 "eval_s": eval_s,
             }
-            eval_metrics.append(erec)
-            log(
-                f"[rl] eval step {step_label}: reward={mean_r:.4f} "
-                f"len={mean_len:.1f} trunc={trunc_frac:.2f} "
-                f"err={err_frac:.2f} ({eval_s:.1f}s)"
-            )
+            if has_env:
+                mean_turns = (
+                    sum(t.num_turns for t in etrajs) / len(etrajs) if etrajs else 0.0
+                )
+                erec["eval_mean_turns"] = mean_turns
+                eval_metrics.append(erec)
+                log(
+                    f"[rl] eval step {step_label}: reward={mean_r:.4f} "
+                    f"turns={mean_turns:.2f} len={mean_len:.1f} "
+                    f"trunc={trunc_frac:.2f} err={err_frac:.2f} ({eval_s:.1f}s)"
+                )
+            else:
+                eval_metrics.append(erec)
+                log(
+                    f"[rl] eval step {step_label}: reward={mean_r:.4f} "
+                    f"len={mean_len:.1f} trunc={trunc_frac:.2f} "
+                    f"err={err_frac:.2f} ({eval_s:.1f}s)"
+                )
             return erec
 
         def _run_dpo_eval(step_label: int) -> dict[str, Any]:
@@ -1686,29 +1942,70 @@ def train_rl_model(
                 for _ in range(cfg.group_size)
             ]
 
-            with sess.rollout():
-                trajs, rstats = rollout_batch(
-                    model,
-                    tokenizer,
-                    model_config,
-                    batch_prompts,
-                    group_size=cfg.group_size,
-                    max_completion_tokens=cfg.max_completion_tokens,
-                    rollout_batch_size=rollout_bs,
-                    kv_bits=sess.effective_kv_bits,
-                    seed=cfg.seed,
-                    step=step,
-                    greedy=False,
-                    system_prompt=cfg.system_prompt,
-                    thinking=cfg.thinking,
-                    apply_chat_template=cfg.apply_chat_template,
-                    temperature=cfg.temperature,
-                )
+            if has_env:
+                assert mt_formatter is not None
+                try:
+                    with sess.rollout():
+                        (
+                            trajs,
+                            raw_rewards,
+                            reward_valid,
+                            n_err,
+                            rstats,
+                            verify_s,
+                        ) = rollout_multiturn_batch(
+                            model,
+                            tokenizer,
+                            model_config,
+                            batch_prompts,
+                            _env_step_batch,
+                            mt_formatter,
+                            group_size=cfg.group_size,
+                            max_turns=eff_max_turns,
+                            max_completion_tokens=cfg.max_completion_tokens,
+                            max_episode_tokens=cfg.max_episode_tokens,
+                            rollout_batch_size=rollout_bs,
+                            kv_bits=sess.effective_kv_bits,
+                            seed=cfg.seed,
+                            step=step,
+                            greedy=False,
+                            system_prompt=cfg.system_prompt,
+                            thinking=cfg.thinking,
+                            apply_chat_template=cfg.apply_chat_template,
+                            temperature=cfg.temperature,
+                            on_env_error=cfg.on_env_error,
+                            log_fn=log,
+                        )
+                except (EnvWorkerError, EnvItemError):
+                    _save_before_abort(step, "environment step")
+                    raise
+                finally:
+                    _close_step_episodes(step, len(batch_prompts), cfg.group_size)
+            else:
+                with sess.rollout():
+                    trajs, rstats = rollout_batch(
+                        model,
+                        tokenizer,
+                        model_config,
+                        batch_prompts,
+                        group_size=cfg.group_size,
+                        max_completion_tokens=cfg.max_completion_tokens,
+                        rollout_batch_size=rollout_bs,
+                        kv_bits=sess.effective_kv_bits,
+                        seed=cfg.seed,
+                        step=step,
+                        greedy=False,
+                        system_prompt=cfg.system_prompt,
+                        thinking=cfg.thinking,
+                        apply_chat_template=cfg.apply_chat_template,
+                        temperature=cfg.temperature,
+                    )
 
-            tv0 = time.perf_counter()
-            raw_rewards, reward_valid, n_err = _score_batch(step, trajs)
-            verify_s = time.perf_counter() - tv0
+                tv0 = time.perf_counter()
+                raw_rewards, reward_valid, n_err = _score_batch(step, trajs)
+                verify_s = time.perf_counter() - tv0
 
+            asst_lens = [sum(1 for m in t.loss_mask if m) for t in trajs]
             adj_rewards, kept, truncated = apply_overlong_handling(
                 trajs,
                 raw_rewards,
@@ -1820,8 +2117,9 @@ def train_rl_model(
                 skip_zero_adv=skip_zero,
             )
 
-            mean_len = (
-                sum(len(t.completion_ids) for t in trajs) / len(trajs) if trajs else 0.0
+            mean_len = sum(asst_lens) / len(trajs) if trajs else 0.0
+            mean_turns = (
+                sum(t.num_turns for t in trajs) / len(trajs) if trajs else 0.0
             )
             trunc_frac = float(truncated) / len(trajs) if trajs else 0.0
             err_frac = float(n_err) / len(trajs) if trajs else 0.0
@@ -1831,6 +2129,18 @@ def train_rl_model(
                 sum((r - r_mean) ** 2 for r in valid_raw) / len(valid_raw)
                 if valid_raw
                 else 0.0
+            )
+            dr_grpo_cap = (
+                eff_max_turns * int(cfg.max_completion_tokens)
+                if (has_env and cfg.max_episode_tokens is None)
+                else (
+                    min(
+                        eff_max_turns * int(cfg.max_completion_tokens),
+                        int(cfg.max_episode_tokens),
+                    )
+                    if (has_env and cfg.max_episode_tokens is not None)
+                    else int(cfg.max_completion_tokens)
+                )
             )
             rec: dict[str, Any] = {
                 "step": step,
@@ -1856,19 +2166,27 @@ def train_rl_model(
                 "eta_s": 0.0,
                 "all_truncated_step": int(n_kept == 0),
             }
+            if has_env:
+                rec["mean_turns"] = mean_turns
 
             if not mbs:
                 _advance_skipped_step(opt, model, cfg.mu_steps)
                 if n_kept == 0:
                     if truncated == len(trajs) and trajs:
+                        cap_hint = (
+                            "max_completion_tokens or max_episode_tokens"
+                            if has_env
+                            else "max_completion_tokens"
+                        )
                         log(
                             f"[rl] step {step}: all_truncated_step=1; "
-                            "raise max_completion_tokens"
+                            f"raise {cap_hint}"
                         )
                     else:
+                        err_label = "env_errors" if has_env else "reward_errors"
                         log(
                             f"[rl] step {step}: no kept trajectories "
-                            f"(truncated={truncated}, reward_errors={n_err})"
+                            f"(truncated={truncated}, {err_label}={n_err})"
                         )
             else:
                 ref_logp_by_traj: dict[int, mx.array] = {}
@@ -1961,7 +2279,7 @@ def train_rl_model(
                                         rollout_logp=_rlp,
                                         algo=cfg.algo,
                                         n_kept=n_kept,
-                                        max_completion_tokens=cfg.max_completion_tokens,
+                                        max_completion_tokens=dr_grpo_cap,
                                         total_kept_tokens=total_kept_tokens,
                                         token_inv_lengths=_inv,
                                         tis_cap=cfg.tis_cap,
@@ -1994,7 +2312,7 @@ def train_rl_model(
                                         rollout_logp=_rlp,
                                         algo=cfg.algo,
                                         n_kept=n_kept,
-                                        max_completion_tokens=cfg.max_completion_tokens,
+                                        max_completion_tokens=dr_grpo_cap,
                                         total_kept_tokens=total_kept_tokens,
                                         token_inv_lengths=_inv,
                                         tis_cap=cfg.tis_cap,
@@ -2026,7 +2344,7 @@ def train_rl_model(
                                 rollout_logp=mb.token_rollout_logprobs,
                                 algo=cfg.algo,
                                 n_kept=n_kept,
-                                max_completion_tokens=cfg.max_completion_tokens,
+                                max_completion_tokens=dr_grpo_cap,
                                 total_kept_tokens=total_kept_tokens,
                                 token_inv_lengths=mb.token_inv_lengths,
                                 tis_cap=cfg.tis_cap,
@@ -2123,12 +2441,13 @@ def train_rl_model(
                         raise RuntimeError(msg)
                     log(f"[rl] warn: {msg}")
 
+            turns_str = f"turns={rec['mean_turns']:.2f} " if has_env else ""
             if _finish_step(
                 step,
                 ts0,
                 rec,
                 f"[rl] step {step}: reward={rec['reward_mean']:.3f} "
-                f"len={rec['mean_completion_len']:.1f} "
+                f"{turns_str}len={rec['mean_completion_len']:.1f} "
                 f"trunc={rec['truncated_frac']:.2f} "
                 f"novar={rec['zero_var_group_frac']:.2f} "
                 f"err={rec['reward_error_frac']:.2f} "
@@ -2198,6 +2517,10 @@ def train_rl(
     prompts: Sequence[dict[str, Any]] | None = None,
     dpo_pairs: Sequence[dict[str, Any]] | None = None,
     reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
+    env_step_fn: Callable[
+        [Sequence[EnvStepInput]], Sequence[EnvStepOutput | Mapping[str, Any]]
+    ]
+    | None = None,
     out_path: str,
     config: RLConfig | None = None,
     should_stop: Callable[[], bool] | None = None,
@@ -2207,11 +2530,15 @@ def train_rl(
     cfg = config or RLConfig()
     if reward_fn is not None and cfg.reward_cmd is not None:
         raise ValueError("provide at most one of reward_fn and config.reward_cmd")
+    if env_step_fn is not None and cfg.env_cmd is not None:
+        raise ValueError("provide at most one of env_step_fn and config.env_cmd")
+    has_env = env_step_fn is not None or cfg.env_cmd is not None
     offline_pref = validate_rl_inputs(
         cfg,
         prompts=prompts,
         dpo_pairs=dpo_pairs,
         has_reward=(reward_fn is not None or cfg.reward_cmd is not None),
+        has_env=has_env,
     )
     _check_adapter_out_paths(out_path, base_path=model_path, init_adapter=cfg.init_adapter)
     err = probe_writable(out_path)
@@ -2270,6 +2597,7 @@ def train_rl(
             init_adapter_ident=adapter_file_identity(cfg.init_adapter),
             dpo_pairs_hash=prompts_digest(dpo_pairs) if dpo_pairs is not None else None,
             n_dpo_pairs=len(dpo_pairs) if dpo_pairs is not None else None,
+            has_env=has_env,
         )
         check_ckpt_fingerprint(ckpt_path, expected_fp)
 
@@ -2280,6 +2608,13 @@ def train_rl(
                 return out_path, 0
             worker = stack.enter_context(
                 RewardWorker(cfg.reward_cmd, timeout=cfg.reward_timeout)
+            )
+        env_w: EnvWorker | None = None
+        if cfg.env_cmd is not None:
+            if should_stop is not None and should_stop():
+                return out_path, 0
+            env_w = stack.enter_context(
+                EnvWorker(cfg.env_cmd, timeout=cfg.env_timeout)
             )
 
         outside = capacity.note_outside_wired()
@@ -2302,6 +2637,8 @@ def train_rl(
             return out_path, 0
         if worker is not None:
             worker.check_alive()
+        if env_w is not None:
+            env_w.check_alive()
 
         summary = train_rl_model(
             model,
@@ -2311,6 +2648,8 @@ def train_rl(
             dpo_pairs=dpo_pairs,
             reward_fn=reward_fn,
             reward_worker=worker,
+            env_step_fn=env_step_fn,
+            env_worker=env_w,
             config=cfg,
             out_path=out_path,
             base_arch=base_arch,

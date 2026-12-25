@@ -106,8 +106,8 @@ These pages are the starting points:
 - [LoRA adapters](lora.md): Training an adapter, serving several on one
   base model and mixing them per request.
 - [Reinforcement learning](rl.md): Training a LoRA adapter or control
-  vector with a verifier (Dr.GRPO, GRPO, DAPO), with a smoke run and
-  troubleshooting guide.
+  vector with a verifier or multi-turn environment (Dr.GRPO, GRPO, DAPO),
+  with a smoke run and troubleshooting guide.
 - [Preference optimization and SFT continuation](rl-preference.md):
   Offline and online DPO and SimPO, and continuing from a `gmlx train`
   adapter with `--init-adapter`.
@@ -161,8 +161,9 @@ These pages are the starting points:
   `gmlx image` and `gmlx video`.
 - [Distillation reference](distill-reference.md): The flags of every
   `gmlx distill` action.
-- [RL reference](rl-reference.md): Prompt and pair schemas, verifier
-  protocols, algorithms, checkpoints, and the Python API for `gmlx rl`.
+- [RL reference](rl-reference.md): Prompt and pair schemas, verifier and
+  multi-turn environment protocols, algorithms, adapter types,
+  checkpoints, and the Python API for `gmlx rl`.
 - [ComfyUI reference](comfyui-reference.md): ComfyUI launch options, how
   the gmlx nodes find the server and what they refuse.
 - [Structured decisions reference](decisions-reference.md): Every field of a
