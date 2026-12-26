@@ -1738,6 +1738,10 @@ def _cache_snapshot(prompt_cache) -> list | None:
     memo: dict = {}
     try:
         for c in _cache_objects(prompt_cache):
+            snap_cursor = getattr(c, "snapshot_cursor", None)
+            if callable(snap_cursor):
+                snap.append((c, ("_cursor", snap_cursor())))
+                continue
             # A container's member tuple is not forward state; its members
             # are snapshotted on their own.
             snap.append((c, {k: (v if k == "caches" else _snap_value(v, memo))
@@ -1749,6 +1753,9 @@ def _cache_snapshot(prompt_cache) -> list | None:
 
 def _cache_restore(snap: list) -> None:
     for c, state in snap:
+        if isinstance(state, tuple) and len(state) == 2 and state[0] == "_cursor":
+            c.restore_cursor(state[1])
+            continue
         d = vars(c)
         d.clear()
         d.update(state)
@@ -2235,16 +2242,20 @@ def _owned_decode_rounds_body(
                         _width = len(_t_copied) + 1
 
                         def _t_commit(n_keep: int, _vh=_vh, _sink=_sink, _acc=_acc, _width=_width, _t_toks=_t_toks) -> None:
+                            from gmlx.cache.paged_kv import commit_prompt_cache
+
                             _nk = max(0, min(int(n_keep), len(_t_toks)))
                             if _nk <= 0:
                                 if callable(_t_rollback) and _width > 0:
                                     _t_rollback(prompt_cache, _sink, -1, _width)
+                                    commit_prompt_cache(prompt_cache, stream=generation_stream)
                                 return
                             _k = min(_nk, _acc)
                             _bonus_del = _nk > _acc
                             _keep = _k if _bonus_del else max(_k - 1, 0)
                             if callable(_t_rollback) and _keep < _width - 1:
                                 _t_rollback(prompt_cache, _sink, _keep, _width)
+                                commit_prompt_cache(prompt_cache, stream=generation_stream)
                             drafter.append_context(drafter._captures(_vh[:, :_nk]))
                             if hasattr(drafter, "note_bonus"):
                                 drafter.note_bonus(_t_toks[:_nk])
@@ -2430,8 +2441,11 @@ def _owned_decode_rounds_body(
         keep = k if bonus_delivered else max(k - 1, 0)
         width = bs if width is None else width
         if _has_rollback and keep < width - 1:
+            from gmlx.cache.paged_kv import commit_prompt_cache
+
             with mx.stream(generation_stream):
                 _rollback_fn(prompt_cache, verify.gdn_states, keep, width)
+            commit_prompt_cache(prompt_cache, stream=generation_stream)
         if _has_accept and delivered > 0:
             _accept_fn(verify.hidden, draft_tokens, k,
                        new_tokens[:delivered] if bonus_delivered else [],
@@ -2561,11 +2575,14 @@ def _owned_decode_rounds_body(
     def _drop_prebuilt() -> None:
         held = pre_verify[0]
         if held is not None:
+            from gmlx.cache.paged_kv import commit_prompt_cache
+
             pre_verify[0] = None
             _cache_restore(held[0])
             if held[3] is not None:
                 with mx.stream(generation_stream):
                     _rollback_fn(prompt_cache, *held[3])
+                commit_prompt_cache(prompt_cache, stream=generation_stream)
             _assume_stats["prebuilt_miss"] += 1
 
     if _SESSION_SEED >= 0 and round_keys is None:
@@ -2594,7 +2611,21 @@ def _owned_decode_rounds_body(
     try:
         if round_keys is not None:
             round_keys.resume()
+        from gmlx.cache.paged_kv import (
+            commit_prompt_cache as _commit_paged,
+            has_paged_layers as _has_paged_layers,
+            paged_no_grow as _paged_no_grow,
+            prepare_paged_capacity as _prepare_paged_capacity,
+        )
+        _is_paged_target = _has_paged_layers(prompt_cache)
         while emitted < max_tokens:
+            if _is_paged_target:
+                _prep_mult = 2 if _VERIFY_PREBUILT else 1
+                _prepare_paged_capacity(
+                    prompt_cache,
+                    _prep_mult * max(block_total, 2),
+                    stream=generation_stream,
+                )
             _t0 = time.perf_counter()
             _spans.clear()
             _gap = (_t0 - _prev_end) * 1e3 if _prev_end else 0.0
@@ -2791,10 +2822,15 @@ def _owned_decode_rounds_body(
                         with _row_keep_cm(row_keep):
                             verify = _build_verify(draft_tokens)
                     else:
-                        verify = _build_verify(
-                            draft_tokens,
-                            now=cut_snap is None and snap is None,
-                            verify_input=head_input)
+                        with (
+                            _paged_no_grow(prompt_cache)
+                            if (_is_paged_target and (cut_snap is not None or snap is not None))
+                            else contextlib.nullcontext()
+                        ):
+                            verify = _build_verify(
+                                draft_tokens,
+                                now=cut_snap is None and snap is None,
+                                verify_input=head_input)
                         head_input = None
                     if cut_snap is not None:
                         n_cut = drafter.pending_row_cut()     # waits for the draft
@@ -2985,6 +3021,12 @@ def _owned_decode_rounds_body(
                         n_pre = _ahead_rows(int(pre.shape[1]))
                         pre_cut = (pre if n_pre >= int(pre.shape[1])
                                    else _cut_drafts(pre, n_pre))
+                        if _is_paged_target:
+                            _prepare_paged_capacity(
+                                prompt_cache,
+                                max(int(pre_cut.shape[1]) + 1, 2),
+                                stream=generation_stream,
+                            )
                         base = (_cache_snapshot(prompt_cache)
                                 if whole or _ahead >= 2 else None)
                         if base is not None:
@@ -2999,30 +3041,43 @@ def _owned_decode_rounds_body(
                                 # held table at the step boundary between.
                                 _keep_built(True)
                             try:
-                                for c in (_prebuilt_counts(bs, _VERIFY_PREBUILT)
-                                          if counted else [bs - 1]):
-                                    if c < bs - 1:
-                                        with mx.stream(generation_stream):
-                                            _rollback_fn(prompt_cache,
-                                                         verify.gdn_states, c, bs)
-                                        _span(f"rb{c}")
-                                    if _hold_rows is not None and (
-                                            c < bs - 1 or _PREBUILT_LATE_ROWS >= 2):
-                                        _hold_rows(True)
-                                        try:
+                                _pb_counts = (
+                                    [bs - 1]
+                                    if _is_paged_target and _VERIFY_PREBUILT >= 2
+                                    else (
+                                        _prebuilt_counts(bs, _VERIFY_PREBUILT)
+                                        if counted
+                                        else [bs - 1]
+                                    )
+                                )
+                                with (
+                                    _paged_no_grow(prompt_cache)
+                                    if _is_paged_target
+                                    else contextlib.nullcontext()
+                                ):
+                                    for c in _pb_counts:
+                                        if c < bs - 1:
+                                            with mx.stream(generation_stream):
+                                                _rollback_fn(prompt_cache,
+                                                             verify.gdn_states, c, bs)
+                                            _span(f"rb{c}")
+                                        if _hold_rows is not None and (
+                                                c < bs - 1 or _PREBUILT_LATE_ROWS >= 2):
+                                            _hold_rows(True)
+                                            try:
+                                                v_next = _build_verify(pre_cut, first)
+                                            finally:
+                                                _hold_rows(False)
+                                        else:
                                             v_next = _build_verify(pre_cut, first)
-                                        finally:
-                                            _hold_rows(False)
-                                    else:
-                                        v_next = _build_verify(pre_cut, first)
-                                    _span(f"pv{c}")
-                                    built[c] = (_cache_snapshot(prompt_cache),
-                                                v_next)
-                                    # A restore hands the snapshot's own
-                                    # containers to the caches: taken again
-                                    # for the next one.
-                                    _cache_restore(base)
-                                    base = _cache_snapshot(prompt_cache)
+                                        _span(f"pv{c}")
+                                        built[c] = (_cache_snapshot(prompt_cache),
+                                                    v_next)
+                                        # A restore hands the snapshot's own
+                                        # containers to the caches: taken again
+                                        # for the next one.
+                                        _cache_restore(base)
+                                        base = _cache_snapshot(prompt_cache)
                             finally:
                                 if _keep_built is not None:
                                     _keep_built(False)
@@ -3085,6 +3140,8 @@ def _owned_decode_rounds_body(
                                         _rollback_fn(prompt_cache,
                                                      verify.gdn_states,
                                                      accepted, bs)
+                                        _commit_paged(prompt_cache,
+                                                      stream=generation_stream)
                         if hit and not drafter.note_bonus(new_tokens):
                             # The commit stands; the block is drafted again
                             # from the known bonus.
@@ -3226,6 +3283,8 @@ def _owned_decode_rounds_body(
                         if accepted < bs - 1:
                             _rollback_fn(prompt_cache, verify.gdn_states,
                                          accepted, bs)
+                            _commit_paged(prompt_cache,
+                                          stream=generation_stream)
                     b = new_tokens[-1]
                     kv_offset += accepted + 1
                     due = (emitted + n_new - _last_clear >= _CLEAR_TOKENS
@@ -3289,6 +3348,7 @@ def _owned_decode_rounds_body(
                         with mx.stream(generation_stream):
                             _rollback_fn(prompt_cache, verify.gdn_states,
                                          accepted, bs)
+                        _commit_paged(prompt_cache, stream=generation_stream)
                     slot = getattr(model, "_kq_preempt_handoff", None)
                     keeps_row = ((_mtp_width_cap(drafter, lm) == 1
                                   and _mixed_policy(drafter, lm, 1))
@@ -3404,6 +3464,8 @@ def _owned_decode_rounds_body(
             if accepted < bs - 1 and _has_rollback:
                 with mx.stream(generation_stream):
                     _rollback_fn(prompt_cache, verify.gdn_states, accepted, bs)
+                if not _needs_shared_kv:
+                    _commit_paged(prompt_cache, stream=generation_stream)
             if _needs_shared_kv:
                 rejected = bs - (accepted + 1)
                 kv_offset += accepted + 1
@@ -3415,6 +3477,7 @@ def _owned_decode_rounds_body(
                         next_shared_kv = _slice_shared_kv_after_reject(
                             verify.shared_kv_states, rejected)
                     verify.shared_kv_states = {}
+                    _commit_paged(prompt_cache, stream=generation_stream)
                 else:
                     next_shared_kv = verify.shared_kv_states
                 drafter.set_shared_kv(next_shared_kv, kv_offset,
@@ -4262,6 +4325,10 @@ def _drop_held_stores(fraction: float) -> int:
     """The governor's release: drop held stores, oldest first, until
     ``fraction`` of their bytes is freed. A dropped store stores nothing."""
     from gmlx.cache.kv_cache import release_prompt_cache
+    from gmlx.cache.paged_kv import (
+        has_paged_layers,
+        queue_release_prompt_cache,
+    )
 
     freed = 0
     dropped = []
@@ -4273,7 +4340,10 @@ def _drop_held_stores(fraction: float) -> int:
             dropped.append(h)
     for h in dropped:
         _set_deferred_retire(h.prompt_cache, False)
-        release_prompt_cache(h.prompt_cache)
+        if has_paged_layers(h.prompt_cache):
+            queue_release_prompt_cache(h.prompt_cache)
+        else:
+            release_prompt_cache(h.prompt_cache)
     if freed:
         _log.info("held prompt cache stores dropped for memory: %.1f MB",
                   freed / 1e6)
@@ -6720,6 +6790,7 @@ def _owned_decode_rounds_batch_body(
                 b[orig] = new_tokens_list[j][-1]
             positions[orig] = positions[orig] + accepted_list[j] + 1
 
+        did_rollback = False
         if any(a < bs - 1 for a in accepted_list) and _has_rollback:
             with mx.stream(generation_stream):
                 # A lone row passes its int, a batch the per-row list.
@@ -6727,6 +6798,7 @@ def _owned_decode_rounds_batch_body(
                 # uniform accepts (_uniform_batch_accept).
                 acc = accepted_list[0] if n_active == 1 else accepted_list
                 _rollback_fn(prompt_cache, verify.gdn_states, acc, bs)
+            did_rollback = True
 
         if _needs_shared_kv and not gated:
             rejected_global = bs - (max_a + 1)
@@ -6749,6 +6821,11 @@ def _owned_decode_rounds_batch_body(
             shared_kv = next_shared_kv
         else:
             next_shared_kv = shared_kv
+
+        if did_rollback and n_active == 1:
+            from gmlx.cache.paged_kv import commit_prompt_cache
+
+            commit_prompt_cache(prompt_cache, stream=generation_stream)
 
         # Retire finished rows into the shared APC while their KV is still in
         # the batch cache (the filter below drops it). Runs after this

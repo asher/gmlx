@@ -237,8 +237,9 @@ class _Teardown:
         # them) - a later reload of this model warm-restores from them.
         # Best-effort: teardown runs every closer to completion; one failing
         # close must not leak the others' fds/arenas.
-        for owner in (entry.apc_manager, _prefetcher, _feeder, _decode_feeder,
-                      _weights_pin):
+        _kv_pool = getattr(entry.response_generator, "kv_pool", None)
+        for owner in (entry.apc_manager, _kv_pool, _prefetcher, _feeder,
+                      _decode_feeder, _weights_pin):
             close = getattr(owner, "close", None)
             if not callable(close):
                 continue

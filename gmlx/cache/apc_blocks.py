@@ -50,6 +50,49 @@ def join_blocks(blocks) -> list[tuple[mx.array, mx.array]]:
 
     handles = [b.kv_handle() for b in blocks]
     first = handles[0]
+    any_paged = any(getattr(h, "is_paged", False) for h in handles)
+    if any_paged:
+        if all(
+            getattr(h, "is_paged", False)
+            and h.pool is first.pool
+            and h.layer_indices == first.layer_indices
+            for h in handles
+        ):
+            pool = first.pool
+            return [
+                pool.gather_blocks_layer(li, handles)
+                for li in first.layer_indices
+            ]
+        # Mixed paged + dense (or cross-pool paged) blocks: gather each block
+        # into per-layer (K, V) slices and concatenate along the sequence axis.
+        n_layers = first.n_layers
+        if any(h.n_layers != n_layers for h in handles[1:]):
+            raise ValueError("join_blocks: blocks of different layer counts")
+        per_layer_k: list[list[mx.array]] = [[] for _ in range(n_layers)]
+        per_layer_v: list[list[mx.array]] = [[] for _ in range(n_layers)]
+        for h in handles:
+            if getattr(h, "is_paged", False):
+                for j, li in enumerate(h.layer_indices):
+                    bk, bv = h.pool.gather_blocks_layer(li, [h])
+                    per_layer_k[j].append(bk)
+                    per_layer_v[j].append(bv)
+            else:
+                for j in range(n_layers):
+                    ck, rk = h.index[j]
+                    cv, rv = h.index[n_layers + j]
+                    per_layer_k[j].append(h.parts[ck][rk])
+                    per_layer_v[j].append(h.parts[cv][rv])
+        return [
+            (
+                mx.concatenate(per_layer_k[j], axis=-2)
+                if len(per_layer_k[j]) > 1
+                else per_layer_k[j][0],
+                mx.concatenate(per_layer_v[j], axis=-2)
+                if len(per_layer_v[j]) > 1
+                else per_layer_v[j][0],
+            )
+            for j in range(n_layers)
+        ]
     layout = [p.shape[:-2] + p.shape[-1:] for p in first.parts]
     for h in handles[1:]:
         if h.index != first.index or [

@@ -204,6 +204,10 @@ def rollback_speculative_cache(
     else:
         # Compatibility for model adapters that still return legacy state.
         _trim_append_caches(iter_leaf_caches(caches), retained, block_size)
+    # gmlx: authorize in-place overwrite on paged target caches after rollback.
+    from gmlx.cache.paged_kv import commit_prompt_cache
+
+    commit_prompt_cache(caches)
     return max(accepted_values)
 
 
@@ -225,6 +229,10 @@ def commit_speculative_round(model, caches, state, accepted, block_size):
         state.commit([value + 1 for value in values])
     elif any(value < block_size - 1 for value in values):
         model.rollback_speculative_cache(caches, state, accepted, block_size)
+    # gmlx: authorize in-place overwrite on paged target caches after rollback.
+    from gmlx.cache.paged_kv import commit_prompt_cache
+
+    commit_prompt_cache(caches)
 
 
 def _trim_append_caches(caches, retained, block_size, transaction=None):

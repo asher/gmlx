@@ -3992,12 +3992,30 @@ class BatchGenerator:
         None. The lookup handed out a clone, so the batch owns it."""
         if len(picks) != 1 or picks[0] is None:
             return None
+        if (self.kv_bits is not None
+                or getattr(self, "draft_model", None) is not None):
+            return None
+        # gmlx: lone block-tier warm hit on a paged pool restores directly as
+        # PagedKVCache (zero copy until first touch) instead of dense BatchKVCache.
+        kv_pool = getattr(self, "kv_pool", None)
+        matched_blocks = picks[0].get("matched_blocks")
+        if matched_blocks:
+            handles = [b.kv_handle() for b in matched_blocks]
+            if (
+                kv_pool is not None
+                and handles
+                and all(
+                    getattr(h, "is_paged", False)
+                    and h.pool is kv_pool
+                    and h.layer_indices == handles[0].layer_indices
+                    for h in handles
+                )
+            ):
+                return _apc.make_warm_kv_cache(matched_blocks, kv_pool=kv_pool)
+            return None
         warm = picks[0].get("warm_cache")
-        if (warm is None or picks[0].get("matched_blocks")
-                or self.kv_bits is not None
-                or getattr(self, "draft_model", None) is not None
-                or (not hasattr(self.model, "make_cache")
-                    and getattr(self, "kv_pool", None) is None)
+        if (warm is None
+                or (not hasattr(self.model, "make_cache") and kv_pool is None)
                 or _apc._prompt_cache_is_batch_shaped(warm)):
             return None
         return list(warm)

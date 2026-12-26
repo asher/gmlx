@@ -875,6 +875,9 @@ def tree_dflash2_round(
                     return
                 keep_path = path[:nk]
                 target_model.commit_tree_verify(sink, keep_path)
+                from gmlx.cache.paged_kv import commit_prompt_cache
+
+                commit_prompt_cache(prompt_cache)
                 path_h = mx.take(vh, mx.array(keep_path, dtype=mx.int32), axis=1)
                 drafter.append_context(drafter._captures(path_h))
                 if hasattr(drafter, "note_bonus"):
@@ -947,6 +950,9 @@ def tree_dflash2_round(
             return
         keep_path = path[:nk]
         target_model.commit_tree_verify(sink, keep_path)
+        from gmlx.cache.paged_kv import commit_prompt_cache
+
+        commit_prompt_cache(prompt_cache)
         path_h = mx.take(vh, mx.array(keep_path, dtype=mx.int32), axis=1)
         drafter.append_context(drafter._captures(path_h))
         if hasattr(drafter, "note_bonus"):

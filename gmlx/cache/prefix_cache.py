@@ -330,6 +330,53 @@ def _span_nbytes(snaps: list[Any], seen: set[int] | None = None) -> int:
     return total
 
 
+def _pin_snaps(snaps: list[Any], seen: set[int] | None = None) -> bool:
+    if seen is None:
+        seen = set()
+    pinned: list[Any] = []
+    for snap in snaps:
+        if isinstance(snap, tuple) and len(snap) >= 2:
+            if snap[0] == _SPAN_TAG:
+                span = snap[1]
+                sid = id(span)
+                if sid not in seen:
+                    seen.add(sid)
+                    pin = getattr(span, "pin", None)
+                    if callable(pin):
+                        if not pin():
+                            for prev in pinned:
+                                unpin = getattr(prev, "unpin", None)
+                                if callable(unpin):
+                                    unpin()
+                            return False
+                        pinned.append(span)
+            elif snap[0] == _CACHELIST_TAG:
+                if not _pin_snaps(snap[1], seen):
+                    for prev in pinned:
+                        unpin = getattr(prev, "unpin", None)
+                        if callable(unpin):
+                            unpin()
+                    return False
+    return True
+
+
+def _unpin_snaps(snaps: list[Any], seen: set[int] | None = None) -> None:
+    if seen is None:
+        seen = set()
+    for snap in snaps:
+        if isinstance(snap, tuple) and len(snap) >= 2:
+            if snap[0] == _SPAN_TAG:
+                span = snap[1]
+                sid = id(span)
+                if sid not in seen:
+                    seen.add(sid)
+                    unpin = getattr(span, "unpin", None)
+                    if callable(unpin):
+                        unpin()
+            elif snap[0] == _CACHELIST_TAG:
+                _unpin_snaps(snap[1], seen)
+
+
 def _release_snaps(snaps: list[Any], seen: set[int] | None = None) -> None:
     if seen is None:
         seen = set()
@@ -403,6 +450,12 @@ class _PrefixEntry:
     def key(self) -> tuple[Any, tuple[int, ...]]:
         return (self.salt, self.token_ids)
 
+    def pin(self) -> bool:
+        return _pin_snaps(self.kv_snaps)
+
+    def unpin(self) -> None:
+        _unpin_snaps(self.kv_snaps)
+
     def release(self) -> None:
         _release_snaps(self.kv_snaps)
 
@@ -457,6 +510,8 @@ class SpecPrefixCache:
         self, token_ids: mx.array, salt: Any = 0,
         accept: Callable[[int], bool] | None = None,
         whole: bool = False,
+        *,
+        pin: bool = False,
     ) -> tuple[int, _PrefixEntry] | None:
         """Find the longest cached prefix matching token_ids under ``salt``.
 
@@ -466,6 +521,9 @@ class SpecPrefixCache:
         With ``whole``, an entry as long as the query also matches when it
         holds the first token's logits: the caller forwards nothing.
         ``accept`` refuses a prefix length, as the APC media guard does.
+        With ``pin=True``, pins any PageSpans on the matched entry under the
+        lock so concurrent eviction between lookup and restore cannot release
+        them; caller must call ``entry.unpin()`` in a finally block.
         Moves the matched entry to the head of the LRU on access.
         """
         ids = _ids_tuple(token_ids)
@@ -487,6 +545,8 @@ class SpecPrefixCache:
                     best_len = n
 
             if best is not None and best_len >= self._min_prefix:
+                if pin and not best[1].pin():
+                    return None
                 self._entries.move_to_end(best[1].key)
                 global _HITS, _HIT_TOKENS
                 _HITS += 1
@@ -618,32 +678,39 @@ class SpecPrefixCache:
 
     def governor_bytes(self) -> int:
         """Bytes the entries pin, snapshots and hiddens together; the
-        governor samples this. Attribute math only, no device sync."""
+        governor samples this. Attribute math only, no device sync. Paged
+        PageSpans are accounted by PagePool.governor_bytes() to avoid double
+        counting."""
         with self._lock:
-            return int(self._total_bytes)
+            span_b = sum(_span_nbytes(e.kv_snaps) for e in self._entries.values())
+            return max(0, int(self._total_bytes) - int(span_b))
 
     def evict_bytes(self, want: int) -> int:
         """Evict entries least recently used first until ``want`` bytes are
-        freed, and return the bytes freed. An entry goes whole, so the last
-        one can free more than what was left to free."""
+        freed or unpinned, and return actual non-paged OS bytes freed (paged
+        LayerPageSpans are accounted by PagePool). An entry goes whole, so the
+        last one can free more than what was left to free."""
         want = int(want)
         if want <= 0:
             return 0
-        freed = n = 0
+        os_freed = unpinned = n = 0
         victims: list[_PrefixEntry] = []
         with self._lock:
-            while self._entries and freed < want:
+            while self._entries and (os_freed + unpinned) < want:
                 _, evicted = self._entries.popitem(last=False)
                 self._total_bytes -= evicted.nbytes
                 victims.append(evicted)
-                freed += evicted.nbytes
+                span_b = int(_span_nbytes(evicted.kv_snaps))
+                os_b = max(0, int(evicted.nbytes) - span_b)
+                os_freed += os_b
+                unpinned += span_b
                 n += 1
         for victim in victims:
             victim.release()
         if n:
             _log.info("APC prefix layer: evicted %d entries, %.2f GB, for "
-                      "memory", n, freed / 1e9)
-        return freed
+                      "memory", n, (os_freed + unpinned) / 1e9)
+        return os_freed
 
     def governor_evict(self, fraction: float) -> int:
         """Evict ``fraction`` of the bytes held, least recently used first,
