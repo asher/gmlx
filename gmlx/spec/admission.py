@@ -284,7 +284,7 @@ def install_continuous_batch_admission() -> None:
         if replaced:
             from gmlx.cache.kv_cache import release_prompt_cache
 
-            release_prompt_cache(replaced)
+            release_prompt_cache(replaced, exclude=new_caches)
         for c in self.prompt_cache:
             c.filter(idx)
         for name in ("hidden", "prompt_tokens", "first_tokens",
@@ -465,7 +465,7 @@ def install_continuous_batch_admission() -> None:
         if replaced:
             from gmlx.cache.kv_cache import release_prompt_cache
 
-            release_prompt_cache(replaced)
+            release_prompt_cache(replaced, exclude=new_caches)
         self.first_tokens = mx.array([int(last)], dtype=self.token_dtype)
         self.hidden = None
         self.shared_kv_states = None

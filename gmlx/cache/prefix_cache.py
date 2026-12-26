@@ -187,6 +187,27 @@ def _snapshot_entry(c: Any) -> Any:
     return (state[0], state[1], int(offset), int(_idx))
 
 
+def _restore_dense_kv(
+    c: Any,
+    keys: mx.array,
+    values: mx.array,
+    offset: int,
+    _idx: int | None = None,
+) -> None:
+    """Restore dense K/V tensors into one cache layer, routing through
+    ``restore_dense_kv`` when the target cache manages its own storage."""
+    restore_dense = getattr(c, "restore_dense_kv", None)
+    if callable(restore_dense):
+        restore_dense(keys, values, int(offset))
+        return
+    from .kv_append import release_ring
+    release_ring(c)
+    c.keys, c.values = _owned_pair(keys, values)
+    c.offset = int(offset)
+    if _idx is not None and hasattr(c, "_idx"):
+        c._idx = _idx
+
+
 def _restore_entry(c: Any, snap: Any) -> None:
     """Restore one prompt_cache entry from a snapshot."""
     if isinstance(snap, tuple) and snap[0] == _SPAN_TAG:
@@ -198,10 +219,7 @@ def _restore_entry(c: Any, snap: Any) -> None:
         materialize = getattr(span, "materialize", None)
         if callable(materialize):
             keys, values, offset = materialize()
-            from .kv_append import release_ring
-            release_ring(c)
-            c.keys, c.values = _owned_pair(keys, values)
-            c.offset = int(offset)
+            _restore_dense_kv(c, keys, values, int(offset))
             return
         raise TypeError(
             f"cannot restore L0 span {type(span).__name__} into "
@@ -252,12 +270,7 @@ def _restore_entry(c: Any, snap: Any) -> None:
         c.state = tuple(mx.contiguous(a) for a in state)
         return
     keys, values, offset, _idx = snap
-    from .kv_append import release_ring
-    release_ring(c)
-    c.keys, c.values = _owned_pair(keys, values)
-    c.offset = offset
-    if hasattr(c, "_idx"):
-        c._idx = _idx
+    _restore_dense_kv(c, keys, values, int(offset), _idx=_idx)
 
 
 def _eval_snapshot(snaps: list[Any]) -> None:

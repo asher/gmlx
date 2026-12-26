@@ -127,6 +127,13 @@ class _StrictPagedStub(KVCache):
     def restore_l0_span(self, span) -> None:
         self.restored_spans.append(span)
 
+    def restore_dense_kv(
+        self, keys: mx.array, values: mx.array, offset: int
+    ) -> None:
+        object.__setattr__(self, "_keys", mx.contiguous(keys))
+        object.__setattr__(self, "_values", mx.contiguous(values))
+        object.__setattr__(self, "_offset", int(offset))
+
 
 class _FakeSpan:
     def __init__(self, nbytes: int = 512, tag: int = 0):
@@ -1091,6 +1098,41 @@ class TestDiskWriterPagedGuard:
             )
             assert lk_nc[0][..., :12, :].tolist() == want_k.tolist()
             assert lv_nc[0][..., :12, :].tolist() == want_v.tolist()
+
+            # Dense disk-tier write + restore round-trip (paged=False): verifies
+            # bit-exact K/V restoration on dense layers with zero extra copies.
+            k_dense = mx.arange(1 * 2 * 8 * 4, dtype=mx.float16).reshape(1, 2, 8, 4)
+            v_dense = (
+                mx.arange(1 * 2 * 8 * 4, dtype=mx.float16).reshape(1, 2, 8, 4) + 100.0
+            )
+            mx.eval(k_dense, v_dense)
+            dense_blocks = [
+                _apc._DiskLayerMajorBlock(
+                    block_hash=4001,
+                    parent_hash=0,
+                    extra_hash=0,
+                    token_ids=(1, 2, 3, 4),
+                    source_block_idx=0,
+                ),
+                _apc._DiskLayerMajorBlock(
+                    block_hash=4002,
+                    parent_hash=4001,
+                    extra_hash=0,
+                    token_ids=(5, 6, 7, 8),
+                    source_block_idx=1,
+                ),
+            ]
+            disk.save_layer_major_blocks(
+                dense_blocks, [k_dense], [v_dense], block_size=4, paged=False
+            )
+            disk.flush()
+            loaded_dense = disk.load_layer_major_prefix(
+                [4001, 4002], preserve_capacity=False
+            )
+            assert loaded_dense is not None
+            lk_d, lv_d, _ = loaded_dense
+            assert lk_d[0][..., :8, :].tolist() == k_dense.tolist()
+            assert lv_d[0][..., :8, :].tolist() == v_dense.tolist()
         finally:
             gate.set()
             disk.close()
@@ -1436,6 +1478,115 @@ class TestL0SpecPrefixCacheSpanSeam:
         except RuntimeError:
             pass
         assert len(captured) == 1 and captured[0].releases == 1
+
+    def test_dense_l0_and_span_materialize_restore_into_strict_paged_stub(self):
+        """Restoring either a dense L0 entry (from capture_l0_span() -> None)
+        or a span via span.materialize() into a strict paged stub routes
+        through restore_dense_kv() instead of forbidden direct attribute
+        assignments."""
+        cache = SpecPrefixCache(
+            max_entries=4, min_prefix=4, max_bytes=16 * 1024 * 1024
+        )
+        ids_dense = mx.array([[10, 11, 12, 13]], dtype=mx.int32)
+        ids_dense_q = mx.array([[10, 11, 12, 13, 14]], dtype=mx.int32)
+        ids_span = mx.array([[20, 21, 22, 23]], dtype=mx.int32)
+        ids_span_q = mx.array([[20, 21, 22, 23, 24]], dtype=mx.int32)
+        hid = mx.zeros((1, 4, 8), dtype=mx.float16)
+        k_src, v_src = _kv_tensors(4, 3.5)
+        mx.eval(ids_dense, ids_dense_q, ids_span, ids_span_q, hid, k_src, v_src)
+
+        class _NoneSpanStub(_StrictPagedStub):
+            def capture_l0_span(self):
+                return None
+
+        src_none = _NoneSpanStub(k_src, v_src)
+        cache.store(ids_dense, [src_none], hid)
+
+        # Restore dense L0 entry into strict paged stub (forbids .keys=/.values=/.offset=)
+        dst_paged = _StrictPagedStub()
+        hit = cache.lookup(ids_dense_q)
+        assert hit is not None
+        cache.restore(hit[1], [dst_paged])
+        assert dst_paged.offset == 4
+        assert dst_paged.keys.tolist() == k_src.tolist()
+        assert dst_paged.values.tolist() == v_src.tolist()
+
+        # Restore _SPAN_TAG via span.materialize() into a strict paged stub
+        # without restore_l0_span (e.g. cross-pool or fallback restore).
+        class _MatSpan(_FakeSpan):
+            def materialize(self):
+                return k_src, v_src, 4
+
+        class _MatSrcStub(_StrictPagedStub):
+            def capture_l0_span(self):
+                return _MatSpan(nbytes=256)
+
+        class _DenseOnlyPagedStub(_StrictPagedStub):
+            restore_l0_span = None  # type: ignore[assignment]
+
+        cache.store(ids_span, [_MatSrcStub(k_src, v_src)], hid)
+        dst_mat = _DenseOnlyPagedStub()
+        hit2 = cache.lookup(ids_span_q)
+        assert hit2 is not None
+        cache.restore(hit2[1], [dst_mat])
+        assert dst_mat.offset == 4
+        assert dst_mat.keys.tolist() == k_src.tolist()
+        assert dst_mat.values.tolist() == v_src.tolist()
+
+    def test_row_batch_extend_and_join_preserve_owned_rows(self):
+        """RowBatchCache.merge/extend move single-row caches into self.rows;
+        _extend_cache and _join_injected_caches must exclude rows still owned
+        by the merged cache, and release them when the merged cache drops."""
+        from gmlx.cache.row_batch import RowBatchCache
+        from gmlx.spec.speculative import _join_injected_caches
+
+        class _Row(_StrictPagedStub):
+            @classmethod
+            def merge(cls, caches):
+                return RowBatchCache.merge(caches)
+
+        r1, r2 = _Row(), _Row()
+        merged = _ar._extend_cache([r1], [r2])
+        assert isinstance(merged[0], RowBatchCache)
+        assert merged[0].rows == [r1, r2]
+        assert r1.releases == 0 and r2.releases == 0
+        release_prompt_cache(merged)
+        assert r1.releases == 1 and r2.releases == 1
+
+        # Same for _join_injected_caches with RowBatchCache
+        r3, r4 = _Row(), _Row()
+        live = [RowBatchCache([r3])]
+        _join_injected_caches(live, [r4])
+        assert live[0].rows == [r3, r4]
+        assert r3.releases == 0 and r4.releases == 0
+        release_prompt_cache(live)
+        assert r3.releases == 1 and r4.releases == 1
+
+        # Cycle safety in release_prompt_cache
+        cyc: list = []
+        r5 = _Row()
+        cyc.append(r5)
+        cyc.append(cyc)
+        release_prompt_cache(cyc)
+        assert r5.releases == 1
+
+    def test_muse_glimmer_plan_layer_skips_paged_without_reading_keys(self):
+        """_plan_layer checks _kv_own before reading .keys/.values so a paged
+        cache does not materialize dense tensors just to be rejected."""
+        from gmlx.models.muse_glimmer.records import _plan_layer
+
+        class _NoReadPagedStub(_StrictPagedStub):
+            @property
+            def keys(self):
+                raise AssertionError("keys property should not be read")
+
+            @property
+            def values(self):
+                raise AssertionError("values property should not be read")
+
+        layer = types.SimpleNamespace(use_sliding=False)
+        stub = _NoReadPagedStub()
+        assert _plan_layer(layer, stub, 1, 1, mx.float16, {}) is None
 
 
 class TestPlainKVHelpersAndAuditedSetters:

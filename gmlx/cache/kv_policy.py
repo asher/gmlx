@@ -889,6 +889,6 @@ def quantize_stack(stack, policy: KvQuantPolicy) -> tuple:
             new_c, k = quantize_kv_members(old, policy)
             stack[i] = new_c
             if new_c is not old:
-                release_prompt_cache(old, exclude=new_c)
+                release_prompt_cache(old, exclude=stack)
             n += k
     return armed, n

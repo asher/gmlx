@@ -149,16 +149,23 @@ def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
         return
     if callable(getattr(obj, "release", None)):
         seen.add(oid)
+        for attr in ("caches", "rows"):
+            nested = getattr(obj, attr, None)
+            if isinstance(nested, (list, tuple)):
+                for item in nested:
+                    _collect_cache_ids(item, seen)
         return
-    inner = (
-        obj
-        if isinstance(obj, (list, tuple))
-        else getattr(obj, "caches", None)
-    )
-    if isinstance(inner, (list, tuple)):
+    if isinstance(obj, (list, tuple)):
         seen.add(oid)
-        for item in inner:
+        for item in obj:
             _collect_cache_ids(item, seen)
+        return
+    for attr in ("caches", "rows"):
+        inner = getattr(obj, attr, None)
+        if isinstance(inner, (list, tuple)):
+            seen.add(oid)
+            for item in inner:
+                _collect_cache_ids(item, seen)
 
 
 def release_prompt_cache(
@@ -182,13 +189,27 @@ def release_prompt_cache(
             rel()
         return
     if not isinstance(caches, (list, tuple)):
-        inner = getattr(caches, "caches", None)
-        if isinstance(inner, (list, tuple)):
-            caches = inner
-        else:
+        if seen is not None and id(caches) in seen:
             return
+        containers = [
+            inner
+            for attr in ("caches", "rows")
+            if isinstance(inner := getattr(caches, attr, None), (list, tuple))
+        ]
+        if not containers:
+            return
+        if seen is None:
+            seen = set()
+        seen.add(id(caches))
+        for inner in containers:
+            release_prompt_cache(inner, _seen=seen)
+        return
     if not caches:
         return
+    if seen is not None:
+        if id(caches) in seen:
+            return
+        seen.add(id(caches))
     for c in caches:
         if c is None:
             continue
@@ -200,12 +221,25 @@ def release_prompt_cache(
             if cid not in seen:
                 seen.add(cid)
                 c_rel()
+        elif isinstance(c, (list, tuple)):
+            if seen is None:
+                seen = set()
+                seen.add(id(caches))
+            release_prompt_cache(c, _seen=seen)
         else:
-            inner = c if isinstance(c, (list, tuple)) else getattr(c, "caches", None)
-            if isinstance(inner, (tuple, list)):
+            containers = [
+                inner
+                for attr in ("caches", "rows")
+                if isinstance(inner := getattr(c, attr, None), (list, tuple))
+            ]
+            if containers:
                 if seen is None:
                     seen = set()
-                release_prompt_cache(inner, _seen=seen)
+                    seen.add(id(caches))
+                if id(c) not in seen:
+                    seen.add(id(c))
+                    for inner in containers:
+                        release_prompt_cache(inner, _seen=seen)
 
 
 def make_prompt_cache(

@@ -685,7 +685,7 @@ def install_batched_cachelist_admission() -> None:
         if batched_eval:
             mx.eval(batched_eval)
         if replaced:
-            release_prompt_cache(replaced)
+            release_prompt_cache(replaced, exclude=extended)
         return extended
 
     _extend_cache.__dict__["_kq_batched_cachelist"] = True

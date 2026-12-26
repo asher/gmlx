@@ -1133,7 +1133,7 @@ def _extend_cache(cache_a, cache_b):
     if pooled_eval:
         mx.eval(pooled_eval)
     if replaced:
-        cache.release_prompt_cache(replaced)
+        cache.release_prompt_cache(replaced, exclude=extended)
     return extended
 
 

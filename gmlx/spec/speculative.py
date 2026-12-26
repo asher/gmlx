@@ -4878,7 +4878,7 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
         if not ok:
             replaced.extend(inj_cache[done_idx:])
         if replaced:
-            release_prompt_cache(replaced)
+            release_prompt_cache(replaced, exclude=prompt_cache)
 
 
 _width_cap_memo: tuple[str, int | None] = ("", None)
@@ -6139,16 +6139,33 @@ def _owned_decode_rounds_batch_body(
                                  "width; plain decode")
             for inj in gen_inj:
                 B_new = len(inj["uids"])
-                inj_offset = _mtp_cache_offset_max(inj["prompt_cache"])
+                inj_cache = inj["prompt_cache"]
+                inj_offset = _mtp_cache_offset_max(inj_cache)
+                # Read left padding and pop sidecar stashes before joining
+                # releases inj_cache.
+                inj_lp = _batch_left_padding(inj_cache) if B_new > 1 else None
+                want_seed_kv = (
+                    (mixed and not need_arm and B_new == 1)
+                    or (
+                        not gated
+                        and hidden is not None
+                        and not mixed
+                        and B_new == 1
+                        and callable(getattr(drafter, "inject_rows", None))
+                        and getattr(drafter, "keeps_rows_apart", False)
+                    )
+                )
+                seed_kv = _streamed_seed_kv(inj_cache) if want_seed_kv else None
+                inj_ctx = _pop_retire_ctx(inj_cache) if B_new == 1 else None
+                _pop_drafter_warm(inj_cache)
+                inj_hook = _pop_thinking_hook(inj_cache)
                 row_deltas = _join_deltas(
                     row_deltas, len(active_idx),
                     _row_deltas(inj.get("rope_deltas"), B_new), B_new)
-                _join_injected_caches(prompt_cache, inj["prompt_cache"])
+                _join_injected_caches(prompt_cache, inj_cache)
                 if ring is not None and ring.cap is not None:
                     # A row joining a parked batch: its prompt's trailing
                     # positions start its ring.
-                    inj_lp = (_batch_left_padding(inj["prompt_cache"])
-                              if B_new > 1 else None)
                     for row in range(B_new):
                         toks = hid = None
                         if (inj.get("hidden") is not None
@@ -6163,15 +6180,12 @@ def _owned_decode_rounds_batch_body(
                 # the drafter holds no state to inject into, and the capture
                 # round will build hidden/shared-KV for every row at once.
                 if mixed and not need_arm:
-                    seed_kv = (_streamed_seed_kv(inj["prompt_cache"])
-                               if B_new == 1 else None)
-                    inj_lp = _batch_left_padding(inj["prompt_cache"])
                     for row in range(B_new):
                         toks, hid = None, None
                         if inj.get("hidden") is not None:
                             toks, hid = _strip_row(
                                 inj.get("prompt_tokens"), inj["hidden"],
-                                inj_lp if B_new > 1 else None, row)
+                                inj_lp, row)
                         _mixed_admit(
                             B_orig + row, toks, hid,
                             mx.array([int(inj["first_tokens_list"][row])],
@@ -6183,10 +6197,6 @@ def _owned_decode_rounds_batch_body(
                         # A drafter that keeps rows apart starts the row
                         # from the head KV its prefill streamed; the
                         # capture then holds only the unstreamed tail.
-                        seed_kv = (_streamed_seed_kv(inj["prompt_cache"])
-                                   if B_new == 1 and getattr(
-                                       drafter, "keeps_rows_apart", False)
-                                   else None)
                         inject_fn(
                             inj["prompt_tokens"], inj["hidden"],
                             inj["first_tokens"], draft_sampler,
@@ -6199,19 +6209,8 @@ def _owned_decode_rounds_batch_body(
                     inj_hidden = _mtp_draft_hidden(lm, inj_hidden)
                     hidden = mx.concatenate([hidden, inj_hidden], axis=0)
 
-                # A single-request injection carries its APC retirement
-                # context on its (un-merged) cache's first entry; pop it
-                # before the injected cache object is discarded. Multi-row
-                # injections were prefilled batched, where APC is off.
-                # The drafter-KV sidecar stash is popped and dropped: the
-                # batched drafter's KV is shared across lanes, so a per-row
-                # warm restore needs extend machinery this loop doesn't have.
-                inj_ctx = (_pop_retire_ctx(inj["prompt_cache"])
-                           if B_new == 1 else None)
-                _pop_drafter_warm(inj["prompt_cache"])
                 # A solo-prefilled injected cache may carry a thinking-budget
-                # stash; batched rows cannot honor it, so pop and drop.
-                inj_hook = _pop_thinking_hook(inj["prompt_cache"])
+                # stash; batched rows cannot honor it, so warn and drop.
                 if inj_hook is not None and getattr(
                         inj_hook, "budget", None) is not None:
                     print("[thinking-budget] dropped: request joined a "
