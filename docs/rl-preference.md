@@ -2,8 +2,9 @@
 
 This guide covers training from `(chosen, rejected)` preference pairs with
 `--algo dpo` or `--algo simpo`, and continuing RL or preference training
-from an existing LoRA adapter with `--init-adapter`. Start with
-[Reinforcement learning](rl.md) for the quickstart and basic terms.
+from an existing supervised fine-tuning (SFT, `gmlx train`) LoRA adapter
+with `--init-adapter`. Start with [Reinforcement learning](rl.md) for the
+quickstart and basic terms.
 
 - [Choose offline DPO, SimPO, or online pairs](#choose-offline-dpo-simpo-or-online-pairs)
 - [Offline DPO and SimPO](#offline-dpo-and-simpo)
@@ -130,7 +131,9 @@ gmlx rl model.gguf --algo dpo --dpo-data pairs.jsonl \
     --thinking off --ckpt-dir ./ckpt-dpo-cont --adapter-out dpo-cont.gguf
 ```
 
-Important behavior when starting from `gmlx train`:
+Important behavior when starting from `gmlx train` (see
+[Adapter and LoRA](glossary.md#adapter-and-lora) for how `rank`, `alpha`,
+and `scale` shape each layer update):
 
 - `gmlx train` defaults to LoRA scale `20.0`, while a fresh `gmlx rl` run
   defaults to scale `2.0`. By default, `--init-adapter` inherits scale
@@ -230,10 +233,11 @@ Online preference example (eval uses the same format as RLVR):
 
 At step 0 on DPO, the policy matches the frozen reference model, so the
 margin is `0.0000`, `acc` is `0.0000` (not strictly positive), and `loss`
-is `ln(2) = 0.6931`. SimPO skips the reference pass and scores the base
-model directly, so step-0 `acc` and `margin` can be non-zero (equal chosen
-and rejected scores give neutral loss near `0.974` at default
-`--simpo-gamma 0.5`).
+is `ln(2) = 0.6931`. A healthy finished DPO run typically settles with
+`loss` around `0.15` to `0.50` and positive held-out `margin` (above
+`0.0`). SimPO skips the reference pass and scores the base model directly,
+so step-0 `acc` and `margin` can be non-zero (equal chosen and rejected
+scores give neutral loss near `0.974` at default `--simpo-gamma 0.5`).
 
 Watch out for saturation: the first time offline `loss` drops below `0.01`,
 `gmlx rl` prints a warning. A run can log `loss=0.0000 acc=1.000` while
@@ -273,5 +277,4 @@ or rerun with fewer `--steps`.
 - [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb):
   train three offline DPO decision-steering LoRA adapters for
   `POST /v1/systemone` option-letter prompts (`autonomy`, `router`, `triage`)
-  with single-load `gmlx.lora_rows` evaluation and strength dialing, plus
-  `gmlx kld`.
+  with single-load evaluation, runtime strength sweeps, and `gmlx kld`.

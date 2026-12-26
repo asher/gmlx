@@ -18,6 +18,9 @@ These pages are the starting points:
   [Video generation](video.md) and [ComfyUI](comfyui.md).
 - To run an agent in a container, read [Container mode](launch-container.md)
   and [Custom agents](launch-agents.md).
+- To adapt or steer a model, read [LoRA adapters](lora.md),
+  [Activation capture and steering](capture.md) and
+  [Reinforcement learning](rl.md).
 - To look up a flag, a key or an endpoint, use the
   [CLI reference](cli.md), [Configuration](config.md) or the
   [HTTP API](api.md).
@@ -106,15 +109,14 @@ These pages are the starting points:
 - [LoRA adapters](lora.md): Training an adapter, serving several on one
   base model and mixing them per request.
 - [Reinforcement learning](rl.md): Training a LoRA adapter or control
-  vector with a verifier or multi-turn environment (Dr.GRPO, GRPO, DAPO,
-  or forward-only ES including `--stream-experts` MoE), with a smoke run
-  and troubleshooting guide.
+  vector from a checker, interactive environment or streamed MoE model,
+  with a smoke run and troubleshooting guide.
 - [Preference optimization and SFT continuation](rl-preference.md):
-  Offline and online DPO and SimPO, and continuing from a `gmlx train`
-  adapter with `--init-adapter`.
-- [Activation capture and steering](capture.md): Residual probing,
-  llama.cpp-compatible control vectors (`gmlx cvec`), closed-form LoRA
-  editing on dense and MoE models, and KLD drift checks.
+  Training from chosen and rejected reply pairs (DPO and SimPO), and
+  continuing from a `gmlx train` adapter with `--init-adapter`.
+- [Activation capture and steering](capture.md): Recording internal layer
+  activations, building steering vectors (`gmlx cvec`), fitting LoRA edits
+  without backpropagation, and checking drift with `gmlx kld`.
 - [Granite Switch](granite-switch.md): IBM's chat model with built-in
   safety and decision adapters, and audio through its speech companion.
 - [LFM3](lfm3.md): Liquid AI's small models that hear, see and speak, for

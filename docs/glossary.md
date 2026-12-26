@@ -5,8 +5,11 @@ and that these docs use. Each entry links to the page that covers it.
 
 ## Adapter and LoRA
 
-A small file of weight changes that adjusts a base model for a task. One
-base in memory can serve several. See [LoRA adapters](lora.md).
+A small file of weight changes that adjusts a base model for a task. Each
+adapted weight matrix adds the product of two thin matrices (`lora_a` and
+`lora_b`) of width `rank`, multiplied by `alpha / rank` (called `scale`),
+so `rank` controls capacity and `scale` controls update strength. One base
+in memory can serve several adapters. See [LoRA adapters](lora.md).
 
 ## APC
 
@@ -24,6 +27,15 @@ log prints its size as `[stream] memory budget:`. See
 The memory that a server lets its models use, set by
 [`server.budget_gb`](config.md#serverbudget_gb). To fit a new model, the
 server unloads the least recently used models that are not pinned or busy.
+
+## Calibration and Brier score
+
+A model is calibrated when its reported probabilities match how often
+answers are actually right (for example, answers given `0.70` are right
+about 70% of the time). The multi-class Brier score sums the squared error
+between predicted probabilities and the true one-hot answer across all
+options: `0` is best, `2` is worst, and uniform 3-way guessing (`1/3`,
+`1/3`, `1/3`) scores `0.667`. See [Structured decisions](decisions.md).
 
 ## Canvas
 
@@ -95,6 +107,14 @@ SimPO skips the reference model and normalizes by reply length. See
 The small predictor that [speculative decoding](#speculative-decoding-and-mtp)
 uses: a [native head](#native-head) or a separate companion GGUF.
 
+## Epoch, step and micro-batch
+
+One epoch is one full pass over a training dataset. One step is one
+optimizer update over `--prompts-per-step` prompts or pairs. A micro-batch
+is the smaller chunk of prompts or pairs run on the GPU at once before
+accumulating gradients to fit in memory. See
+[Reinforcement learning](rl.md).
+
 ## Evolution Strategies (ES)
 
 A forward-only RL algorithm (`gmlx rl --algo es`) that trains an adapter
@@ -108,8 +128,10 @@ models larger than RAM. See
 ## Expert and MoE
 
 A mixture-of-experts (MoE) model is built from many small sub-networks called
-experts, and each token uses only a few. `35B-A3B` means 3B active
-parameters. A MoE model larger than memory can [stream](#stream) its experts.
+experts, and each token uses only a few routed experts. Many MoE models also
+include a shared expert that runs on every token alongside the routed ones.
+`35B-A3B` means 3B active parameters. A MoE model larger than memory can
+[stream](#stream) its experts.
 
 ## Family defaults
 
@@ -215,17 +237,25 @@ low bit widths. gmlx picks it for recurrent and sliding-window models, and
 `--kv-quant-scheme kvarn` names it for any model. See
 [KV cache quantization](kv-quantization.md).
 
-## Lookup table
-
-A large per-layer or token-indexed embedding table (such as an engram table
-in DeepSeek-V4.1 or Hy4-flash) that can stay in memory or stream from the
-GGUF on disk. See [`models.*.tables`](config.md#modelstables).
-
 ## Letter readout
 
 How [`/v1/systemone`](decisions.md) answers on models other than
 DiffusionGemma: each option gets a letter, and the model's probability for
 each letter is the answer. The diagnostics show `"readout": "letters"`.
+
+## Logit, log-probability and nats
+
+A logit is a model's raw unnormalized score for a candidate next token
+before softmax converts logits into probabilities. A log-probability is
+the natural logarithm of that probability. Nats are base-`e` information
+units used to report cross-entropy loss and
+[KL divergence](#kl-divergence) (`0` means zero difference).
+
+## Lookup table
+
+A large per-layer or token-indexed embedding table (such as an engram table
+in DeepSeek-V4.1 or Hy4-flash) that can stay in memory or stream from the
+GGUF on disk. See [`models.*.tables`](config.md#modelstables).
 
 ## MCP
 
@@ -253,6 +283,11 @@ speculative decoding. The `[load]` line shows `drafter native-head`.
 Neural Accelerators, the matrix-multiply units in Apple M5 and newer GPUs.
 gmlx uses NAX kernels automatically on M5+ chips for quantized weights and
 int8 diffusion steps.
+
+## Noul
+
+A yes-or-no question in [`POST /v1/systemone`](decisions.md#reading-the-answers)
+whose returned value is the probability of yes.
 
 ## Prefill and decode
 
@@ -308,6 +343,14 @@ A compressed version of a model. The GGUF name suffix, such as `Q4_K_M`,
 `IQ2_M`, `Q8_0` or `MXFP4`, gives the type. Fewer bits per weight make a
 smaller file that loses more quality.
 
+## Reference model and margin
+
+In DPO and KL-penalized RLVR, the reference model is the frozen starting
+model used to keep updates from drifting too far. The margin is the
+beta-scaled chosen-minus-rejected reward gap on preference pairs (positive
+means the chosen answer outscores the rejected one). See
+[Preference optimization and SFT continuation](rl-preference.md).
+
 ## Re-home
 
 Reloading a temporarily split model whole on one Mac after it sits idle
@@ -319,12 +362,28 @@ and fits in memory again. See [Clusters](cluster.md#when-a-model-splits).
 Loaded and ready to answer. Several models can be resident within the
 [budget](#budget), and `gmlx ps` lists them.
 
+## Residual stream and hyper-connections
+
+In a standard transformer, the residual stream is the single activation
+vector per token passed from one layer to the next. Hyper-connection
+architectures (such as Qwen4, DeepSeek-V4/V4.1, Hy4, Hy4-flash, and
+NemoChonk) pass multiple parallel streams between layers instead, so a
+single-vector-per-layer [control vector](#control-vector) cannot steer
+them. See [Activation capture and steering](capture.md).
+
 ## RLVR
 
 Reinforcement learning with verifiable rewards. The model tries each
 prompt several times, a [verifier](#verifier) or multi-turn environment
 scores each try, and `gmlx rl` updates a LoRA adapter or control vector
 toward higher-scoring replies. See [Reinforcement learning](rl.md).
+
+## Rollout and group size
+
+A rollout is a live completion (or multi-turn episode) sampled from the
+model during RLVR or online preference training. `--group-size` sets how
+many replies are generated per prompt and compared against each other in
+that prompt's group. See [Reinforcement learning](rl.md).
 
 ## RoPE and YaRN
 
@@ -334,9 +393,11 @@ length. See [Long context](long-context.md).
 
 ## Sampler
 
-The rule that takes the [DiT](#dit)'s prediction at one [step](#steps) and
-makes the next, less noisy image from it. gmlx has `euler`, the default,
-and `uni_pc_bh2`.
+For image and video generation, the rule that takes the [DiT](#dit)'s
+prediction at one [step](#steps) and makes the next, less noisy image from
+it (`euler` by default, or `uni_pc_bh2`). For text generation, sampling
+chooses the next token from logits using greedy decoding (`--temp 0`) or
+randomness controls such as temperature, top-p, top-k, and min-p.
 
 ## SFT
 
@@ -357,9 +418,11 @@ one pass, with the same output. gmlx's flags and logs call this MTP. See
 
 ## Steps
 
-The number of times an image or video model runs the [DiT](#dit) to make
-one output. Turbo models take 4 to 8 steps and full models take 20 to 40.
-Each step takes about the same time, so more steps take longer.
+In image and video generation, the number of times the [DiT](#dit) runs to
+make one output (turbo models take 4 to 8 steps, full models take 20 to
+40). In `gmlx rl` and `gmlx train`, a step is one optimizer update over a
+batch of prompts, pairs, or conversations (see
+[Epoch, step and micro-batch](#epoch-step-and-micro-batch)).
 
 ## Stream
 
@@ -400,6 +463,16 @@ wake phrase or key press.
 The part of an image or video model that turns the [DiT](#dit)'s result, a
 small grid of numbers called latents, into pixels or audio. It also turns
 an input image or frame into latents for editing.
+
+## VeRA and TinyLoRA
+
+Compact low-rank adapter variants supported by `gmlx rl --adapter-type`.
+VeRA freezes large shared random matrices and trains tiny per-layer
+diagonal scaling vectors (cutting optimizer memory while exporting a
+standard LoRA file). TinyLoRA projects updates onto the top singular
+directions of each frozen weight matrix and trains a small number of
+scalars, making it the default for `--algo es`. See
+[Adapter types](rl-reference.md#adapter-types).
 
 ## Verifier
 

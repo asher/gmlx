@@ -35,7 +35,8 @@ learns the model's kind only after it reads the body.
 ## One question
 
 Each question becomes the only user message of a chat prompt, rendered
-with the model's template, thinking off and the generation prompt on:
+with the model's template, thinking off and the generation prompt on. General
+chat and MoE models use the default plain-letter form (`PLAIN`):
 
 ```text
 State:
@@ -43,11 +44,15 @@ State:
 
 Question: {instructions}
 Options:
-[A] {name}: {description}
-[B] {name}: {description}
+A) {name}: {description}
+B) {name}: {description}
 
 Answer with the letter of the best option only.
 ```
+
+A model whose file name or id contains `OpenJev` uses the bracket form
+(`BRACKET`) it was trained on instead, with `[A] {name}: {description}` and
+`[B] {name}: {description}`.
 
 An object state is its JSON with the characters kept, and a list or number
 is its Python string. Instructions that are not a string also take their

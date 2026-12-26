@@ -61,7 +61,10 @@ gmlx serve --config decisions.yaml
 ```
 
 On a general chat model other than the dedicated decision models above,
-the answers are the model's own picks and hold up on clear questions. The
+`/v1/systemone` sends each question as an option-letter prompt (`A)`, `B)`,
+`C)`, as [Fields by model](decisions-reference.md#fields-by-model) describes)
+and reads the probability of each letter at the first reply token. The
+answers are the model's own picks and hold up on clear questions. The
 `confidence` does not: a stock model reports 0.99 or more on nearly every
 answer, the ones it gets wrong included, because its readout has not been
 calibrated as OpenJev's and DiffusionGemma's have. Use its confidence to
@@ -71,10 +74,16 @@ rank answers, not as a probability.
 its own decision prompt and its `decision` adapter, which IBM trained to
 pick among options. One served model then handles both chat and decisions.
 
-To train policy-specific LoRA adapters for `POST /v1/systemone` option-letter
-prompts on a general chat or MoE model, see
-[`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb).
-Select a trained adapter per request with `"adapters"`.
+After tightening `criteria` descriptions (see
+[When answers go wrong](#when-answers-go-wrong)), train a policy-specific
+DPO LoRA adapter when base priors still override house policy, when few-shot
+examples would bloat every request, or when one loaded server model must
+switch policies per request. See
+[`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb)
+and select a trained adapter per request with `"adapters"`. This `A)`
+letter-prompt LoRA workflow targets general chat and MoE models, not `d1`
+(which rejects `"adapters"` with HTTP 400), DiffusionGemma, Granite Switch,
+or OpenJev (`[A]` bracket readout).
 
 [`server.systemone.model`](config.md#serversystemonemodel) answers a request
 whose `model` is absent or unknown, such as a Jev client's `jev-latest`. A

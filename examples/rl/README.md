@@ -13,7 +13,7 @@ smaller local GGUF via `GMLX_MODEL`). None require external dataset downloads.
 | `rlvr-and-dpo.ipynb` | Teach a checkable `ANSWER:` format on arithmetic and concise replies (`dr_grpo`, `init_adapter`, stacked DPO, `simpo`, `kld`). |
 | `multiturn-env-rlvr.ipynb` | Teach a 4-turn binary-search game from interactive feedback (Python env, JSONL `--env-cmd`, `kld`). |
 | `adapter-types-and-cvec-rl.ipynb` | Compare size, drift, and steering across `lora`, `vera`, `tinylora`, and `cvec` (DPO, `kld`, RLVR). |
-| `decision-steering-lora.ipynb` | Train `/v1/systemone` DPO decision adapters (`autonomy`, `router`, `triage`) with `lora_rows` dialing and `kld`. |
+| `decision-steering-lora.ipynb` | Train `/v1/systemone` DPO decision adapters (`autonomy`, `router`, `triage`), sweep runtime strength, and check drift with `kld`. |
 
 ## Quick setup
 
@@ -38,9 +38,12 @@ jupyter lab examples/rl
 ### Decision-steering setup (`decision-steering-lora.ipynb`)
 
 `decision-steering-lora.ipynb` defaults to `Qwen4-35B-A3B-Q8_0` (`55.9 GiB`,
-2 shards) and trains all three packs (`autonomy`, `router`, `triage`).
+2 shards) and trains all three packs (`autonomy`, `router`, `triage`). If you
+ran Quick setup above in this shell (`export GMLX_MODEL="$PWD/Qwen3-0.6B-Q8_0.gguf"`),
+override `GMLX_MODEL` before launching Jupyter. `Qwen3-0.6B-Q8_0` only
+exercises the workflow and can lose accuracy on these policies.
 
-#### 128 GB Mac
+#### 128 GB Mac (all three packs, about 20-35 min)
 
 ```sh
 gmlx pull qwen4-35b-a3b --quant Q8_0 --no-vision --no-drafter
@@ -48,7 +51,10 @@ export GMLX_MODEL="qwen4-35b-a3b"
 jupyter lab examples/rl/decision-steering-lora.ipynb
 ```
 
-#### Smaller Mac
+#### Smaller Mac (16 GB+ RAM, `triage` pack, about 4-6 min)
+
+Running only `triage` saves about two-thirds of the runtime compared with all
+three packs on `Qwen3.5-9B-Q4_K_M`:
 
 ```sh
 gmlx pull qwen3.5-9b --quant Q4_K_M --no-vision
