@@ -90,6 +90,31 @@ def _store_helpers():
     return _HELPERS
 
 
+def _release_exact_entry(entry) -> None:
+    """Release any PageSpan / LayerPageSpan held by an exact-tier entry."""
+    if entry is None:
+        return
+    pc = getattr(entry, "prompt_cache", None)
+    if not pc:
+        return
+    for item in pc:
+        rel = getattr(item, "release", None)
+        if callable(rel):
+            try:
+                rel()
+            except Exception:
+                _log.debug("exact entry span release failed", exc_info=True)
+
+
+def _exact_entry_is_paged(entry) -> bool:
+    pc = getattr(entry, "prompt_cache", None)
+    if not pc:
+        return False
+    from .page_pool import LayerPageSpan
+
+    return any(isinstance(item, LayerPageSpan) for item in pc)
+
+
 class GmlxAPCManager(_apc.APCManager):
     """APCManager with the per-block store eval batched into chunks.
 
@@ -200,7 +225,18 @@ class GmlxAPCManager(_apc.APCManager):
             return 1
         if kind == "exact":
             disk.append(key)
-            return int(self._exact_cache.pop(key, None) is not None)
+            popped = self._exact_cache.pop(key, None)
+            _release_exact_entry(popped)
+            return int(popped is not None)
+        if kind == "ckpt":
+            from .snapshot import _ckpt_records, _release_record
+
+            idx = _ckpt_records(self)
+            rec = idx.pop(key, None)
+            if rec is not None:
+                _release_record(self, rec)
+                return 1
+            return 0
         if kind == "sidecar":
             idx = getattr(self, "_kq_sidecar_cache", None)
             return int(idx is not None and idx.pop(key, None) is not None)
@@ -412,6 +448,9 @@ class GmlxAPCManager(_apc.APCManager):
             total = 0
             seen = set()
             for c in _leaf_caches(e.prompt_cache):
+                if getattr(c, "span", None) is not None and hasattr(c, "layer_idx"):
+                    total += int(getattr(c, "nbytes", 0) or 0)
+                    continue
                 for v in vars(c).values():
                     for a in _arrays(v):
                         # One count per array (the append's ``_kv_own``
@@ -425,7 +464,8 @@ class GmlxAPCManager(_apc.APCManager):
             sizes = {k: entry_bytes(e) for k, e in self._exact_cache.items()}
             total = sum(sizes.values())
             while total > budget and len(self._exact_cache) > 1:
-                k, _ = self._exact_cache.popitem(last=False)
+                k, evicted = self._exact_cache.popitem(last=False)
+                _release_exact_entry(evicted)
                 total -= sizes.pop(k, 0)
             # Mirror of pool_bytes for the exact tier: lets harnesses
             # separate budgeted, evictable retention from real residue.
@@ -488,6 +528,8 @@ class GmlxAPCManager(_apc.APCManager):
                 b.prev = b.next = None
                 self._free_push(b)
             self.hash_table.clear()
+            for e in self._exact_cache.values():
+                _release_exact_entry(e)
             self._exact_cache.clear()
             self.stats = _apc.APCStats()
             self._kq_stores = []
@@ -498,16 +540,31 @@ class GmlxAPCManager(_apc.APCManager):
     def governor_bytes(self) -> int:
         """Resident GPU bytes this manager holds: committed pool blocks
         plus exact-prefix clones. Attribute math only, no device sync;
-        the governor samples this on a slow cadence."""
+        the governor samples this on a slow cadence. Paged handles and
+        spans are accounted by PagePool.governor_bytes() to avoid double
+        counting."""
+        from .page_pool import LayerPageSpan
+
         with self.lock:
-            total = self._pool_bytes.bytes
+            has_pool = getattr(self, "kv_pool", None) is not None
+            total = 0 if has_pool else self._pool_bytes.bytes
+            if has_pool:
+                for b in self.pool:
+                    h = b.kv_handle()
+                    if h is not None and not getattr(h, "is_paged", False):
+                        total += b.resident_bytes()
             for e in self._exact_cache.values():
                 for c in e.prompt_cache:
+                    if has_pool and isinstance(c, LayerPageSpan):
+                        continue
                     nb = getattr(c, "nbytes", 0)
                     total += int(nb) if isinstance(nb, int) else 0
             idx = getattr(self, "_kq_ckpt_records", None)
             for rec in (idx or {}).values():
-                total += int(getattr(rec, "nbytes", 0) or 0)
+                nb = int(getattr(rec, "nbytes", 0) or 0)
+                if has_pool and getattr(rec, "kv_span", None) is not None:
+                    nb = max(0, nb - int(getattr(rec.kv_span, "nbytes", 0) or 0))
+                total += nb
         return total
 
     def governor_evict(self, fraction: float) -> int:
@@ -533,6 +590,7 @@ class GmlxAPCManager(_apc.APCManager):
                 for c in e.prompt_cache:
                     nb = getattr(c, "nbytes", 0)
                     freed += int(nb) if isinstance(nb, int) else 0
+                _release_exact_entry(e)
             committed = sum(
                 1 for b in self.pool
                 if b.kv_handle() is not None and b.ref_cnt == 0)
@@ -622,6 +680,7 @@ class GmlxAPCManager(_apc.APCManager):
             while freed < want and self._exact_cache:
                 _, e = self._exact_cache.popitem(last=False)
                 freed += int(_apc._cache_nbytes(e.prompt_cache))
+                _release_exact_entry(e)
                 self.stats.memory_evictions += 1
         if freed:
             _invalidate_free_ram()
@@ -666,6 +725,7 @@ class GmlxAPCManager(_apc.APCManager):
             while freed < want and self._exact_cache:
                 _, e = self._exact_cache.popitem(last=False)
                 freed += int(_apc._cache_nbytes(e.prompt_cache))
+                _release_exact_entry(e)
                 self.stats.memory_evictions += 1
             while freed < want:
                 own = ckpt_release_coldest(self)
@@ -700,15 +760,118 @@ class GmlxAPCManager(_apc.APCManager):
         extra = extra_hash ^ self._exact_extra_salt
         for salt, lo, hi in salt_windows(extra, min_prefix_tokens,
                                          max_prefix_tokens):
+            paged_hit = self._lookup_exact_paged(
+                token_ids, salt, max_prefix_tokens=hi, min_prefix_tokens=lo
+            )
+            if paged_hit[0] is not None:
+                return paged_hit
             got = super().lookup_exact_cache(
                 token_ids, salt, max_prefix_tokens=hi, min_prefix_tokens=lo)
             if got[0] is not None:
                 return got
         return None, 0
 
+    def _lookup_exact_paged(self, token_ids, extra_hash: int,
+                            *, max_prefix_tokens=None, min_prefix_tokens=0):
+        """Zero-copy exact-tier lookup for entries backed by LayerPageSpan."""
+        from .page_pool import LayerPageSpan
+        from .paged_kv import PagedKVCache
+
+        token_tuple = tuple(int(t) for t in token_ids)
+        max_len = len(token_tuple) - 1
+        if max_prefix_tokens is not None and max_prefix_tokens > 0:
+            max_len = min(max_len, int(max_prefix_tokens))
+        if max_len <= min_prefix_tokens:
+            return None, 0
+
+        best_key = None
+        best_entry = None
+        prefix_len = 0
+        pinned_spans: list = []
+        with self.lock:
+            for key, entry in self._exact_cache.items():
+                if entry.extra_hash != extra_hash or not _exact_entry_is_paged(entry):
+                    continue
+                trimmable = all(
+                    isinstance(c, LayerPageSpan) for c in entry.prompt_cache
+                )
+                cand_len = _apc._checkpoint_match_len(
+                    token_tuple,
+                    entry.token_ids,
+                    max_len,
+                    self.block_size,
+                    trimmable,
+                )
+                if cand_len <= max(min_prefix_tokens, prefix_len):
+                    continue
+                best_key = key
+                best_entry = entry
+                prefix_len = cand_len
+            if best_entry is None or best_key is None:
+                return None, 0
+            seen_s: set[int] = set()
+            for item in best_entry.prompt_cache:
+                if isinstance(item, LayerPageSpan) and id(item.span) not in seen_s:
+                    seen_s.add(id(item.span))
+                    if not item.span.pin():
+                        for prev in pinned_spans:
+                            prev.unpin()
+                        return None, 0
+                    pinned_spans.append(item.span)
+            self._exact_cache.move_to_end(best_key)
+            stored_items = list(best_entry.prompt_cache)
+
+        warm: list = []
+        pending_clones: list = []
+        ok = False
+        try:
+            first_span = next(
+                item.span for item in stored_items if isinstance(item, LayerPageSpan)
+            )
+            pool = first_span.pool
+            lease = pool.create_lease()
+            for item in stored_items:
+                if isinstance(item, LayerPageSpan):
+                    pc = PagedKVCache.create(pool, lease, item.layer_idx)
+                    pc.set_pending_span(item.span, prefix_len)
+                    warm.append(pc)
+                else:
+                    cloned = _apc._clone_cache_entry_for_apc(
+                        item, min_capacity_tokens=None, eval_targets=pending_clones
+                    )
+                    if cloned is None:
+                        return None, 0
+                    warm.append(cloned)
+            if pending_clones:
+                import mlx.core as mx
+
+                mx.eval(*pending_clones)
+            ok = True
+        finally:
+            if not ok and warm:
+                from .kv_cache import release_prompt_cache
+
+                release_prompt_cache(warm)
+            for sp in pinned_spans:
+                sp.unpin()
+
+        with self.lock:
+            self.stats.exact_hits += 1
+            self.stats.hits += 1
+            self.stats.matched_tokens += prefix_len
+        return warm, prefix_len
+
     def store_exact_cache(self, token_ids, prompt_cache, *, extra_hash=0,
-                          materialize=None):
+                          materialize=None, retire: bool = False):
         salt = salt_at(extra_hash, len(token_ids)) ^ self._exact_extra_salt
+        if materialize is None and any(
+            getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
+            for c in prompt_cache
+        ):
+            return self._store_exact_paged(
+                token_ids, prompt_cache, extra_hash=extra_hash, salt=salt,
+                retire=retire,
+            )
         has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
         if has_remote:
             if materialize is not None and any(
@@ -743,6 +906,246 @@ class GmlxAPCManager(_apc.APCManager):
         self._trim_exact_to_budget()
         return out
 
+    def _store_exact_paged(
+        self, token_ids, prompt_cache, *, extra_hash, salt: int, retire: bool = False
+    ) -> bool:
+        """Zero-copy exact-tier store holding a PageSpan for paged layers and
+        cloning remaining non-paged layers (such as SwitchRouterCache)."""
+        from .page_pool import LayerPageSpan
+
+        if len(token_ids) < self.exact_cache_min_tokens:
+            return False
+        if (self._exact_cache_max <= 0 and self.disk is None) or not token_ids:
+            return False
+        paged = [
+            c for c in prompt_cache
+            if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
+        ]
+        if not paged or len({id(c.pool) for c in paged}) != 1 or len({id(c.lease) for c in paged}) != 1:
+            return False
+        pool = paged[0].pool
+        lease = paged[0].lease
+        token_tuple = tuple(int(t) for t in token_ids)
+        page_sz = int(pool.page_size)
+        n_full_pages = len(token_tuple) // page_sz
+        salted_hashes = (
+            tuple(h for _, h in block_chain(token_tuple, extra_hash, n_full_pages, page_sz))
+            if n_full_pages > 0
+            else None
+        )
+        # Start with holder_refs=1 (this scope's local ref); each LayerPageSpan
+        # adds its own ref so partial failure never leaks any ref.
+        span = pool.capture_span(
+            lease,
+            len(token_tuple),
+            retire=bool(retire),
+            salted_page_hashes=salted_hashes,
+            holder_refs=1,
+        )
+        if span is None:
+            return False
+        stored_items: list = []
+        pending_clones: list = []
+        stored_mem = False
+        stored_disk = False
+        key = _apc._sequence_hash(token_tuple, salt, self.block_size)
+        try:
+            for c in prompt_cache:
+                if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+                    span.add_holder_ref()
+                    stored_items.append(LayerPageSpan(span, c.layer_idx))
+                else:
+                    cloned = _apc._clone_cache_entry_for_apc(
+                        c, min_capacity_tokens=None, eval_targets=pending_clones
+                    )
+                    if cloned is None:
+                        return False
+                    stored_items.append(cloned)
+            if pending_clones:
+                import mlx.core as mx
+
+                mx.eval(*pending_clones)
+            if self._exact_cache_max > 0:
+                with self.lock:
+                    old = self._exact_cache.pop(key, None)
+                    if old is not None:
+                        _release_exact_entry(old)
+                    self._exact_cache[key] = _apc.APCExactCacheEntry(
+                        token_ids=token_tuple,
+                        extra_hash=int(salt),
+                        prompt_cache=stored_items,
+                    )
+                    self._exact_cache.move_to_end(key)
+                    while len(self._exact_cache) > self._exact_cache_max:
+                        _, evicted = self._exact_cache.popitem(last=False)
+                        _release_exact_entry(evicted)
+                    self.stats.exact_stores += 1
+                    self.kq_record("exact", key)
+                    stored_mem = True
+            if self.disk is not None:
+                try:
+                    from .kv_cache import KVCache
+
+                    disk_cache = []
+                    for item in stored_items:
+                        if isinstance(item, LayerPageSpan):
+                            k, v, off = item.materialize()
+                            kc = KVCache()
+                            kc.keys = k
+                            kc.values = v
+                            kc.offset = off
+                            disk_cache.append(kc)
+                        else:
+                            disk_cache.append(item)
+                    if self.disk.save_exact_cache(key, token_tuple, salt, disk_cache):
+                        stored_disk = True
+                        if not stored_mem:
+                            with self.lock:
+                                self.stats.exact_stores += 1
+                except Exception as e:
+                    _apc.logger.warning("APC paged exact disk save failed: %s", e)
+        finally:
+            if not stored_mem:
+                for item in stored_items:
+                    if isinstance(item, LayerPageSpan):
+                        item.release()
+            # Drop this scope's local placeholder ref.
+            span.release()
+        if stored_mem:
+            pool.enforce_idle_budget()
+            self._trim_exact_to_budget()
+        return stored_mem or stored_disk
+
+    def store_paged_kv_blocks(
+        self,
+        token_ids,
+        paged_caches,
+        *,
+        extra_hash=0,
+        skip_first_n_tokens: int = 0,
+        _ckpt_disk=None,
+    ):
+        """Zero-copy block-tier store backed by PagedBlockHandle.
+
+        Lifts _MAX_POOL_TENSORS for paged layers (PagedBlockHandle allocates
+        zero extra Metal buffers) and schedules PageSpan-pinned disk writes.
+        """
+        h = _store_helpers()
+        if h is None or not paged_caches:
+            return []
+        pool = paged_caches[0].pool
+        lease = paged_caches[0].lease
+        if not lease.admitted:
+            return []
+        layer_indices = [int(c.layer_idx) for c in paged_caches]
+        bs = int(self.block_size)
+        page_sz = int(pool.page_size)
+        if bs > page_sz or page_sz % bs != 0:
+            lk = [c.keys for c in paged_caches]
+            lv = [c.values for c in paged_caches]
+            return self.store_kv_blocks(
+                token_ids, lk, lv, extra_hash=extra_hash,
+                skip_first_n_tokens=skip_first_n_tokens,
+                _ckpt_disk=_ckpt_disk, paged=True,
+            )
+
+        _seed_parent = h["seed_parent"]
+        _hash_tokens = h["hash_tokens"]
+        _disk_block_cls = h["disk_block_cls"]
+        allow_disk = self.disk is not None and (_ckpt_disk is None or _ckpt_disk)
+        n_full = min(len(token_ids), lease.offset) // bs
+        skip_full = skip_first_n_tokens // bs
+        new_blocks = []
+        disk_blocks = []
+
+        from .page_pool import PagedBlockHandle
+
+        with self.lock:
+            parent = _seed_parent
+            for i in range(skip_full):
+                chunk = tuple(int(t) for t in token_ids[i * bs:(i + 1) * bs])
+                parent = _hash_tokens(parent, chunk, salt_at(extra_hash, (i + 1) * bs))
+
+            for i in range(skip_full, n_full):
+                chunk = tuple(int(t) for t in token_ids[i * bs:(i + 1) * bs])
+                block_salt = salt_at(extra_hash, (i + 1) * bs)
+                h2 = _hash_tokens(parent, chunk, block_salt)
+                if allow_disk and not self.disk.has(h2):
+                    self.kq_record("disk", int(h2))
+                    disk_blocks.append(
+                        _disk_block_cls(
+                            block_hash=int(h2),
+                            parent_hash=int(parent),
+                            extra_hash=int(block_salt),
+                            token_ids=chunk,
+                            source_block_idx=i,
+                        )
+                    )
+                existing = self.hash_table.get(h2)
+                if existing is not None and existing.token_ids == chunk:
+                    new_blocks.append(self._acquire_existing(existing))
+                    parent = h2
+                    continue
+                if self._kernel_floor_hit():
+                    self.stats.record_reject("kernel_floor", block=i, n_full=n_full)
+                    if not allow_disk:
+                        break
+                    parent = h2
+                    continue
+                b = self._evict_lru()
+                if b is None:
+                    if not allow_disk:
+                        break
+                    parent = h2
+                    continue
+                tok_start = i * bs
+                page_idx = tok_start // page_sz
+                row_off = tok_start % page_sz
+                if page_idx >= len(lease.pages):
+                    self._free_push(b)
+                    break
+                pid = lease.pages[page_idx]
+                handle = PagedBlockHandle(pool, pid, row_off, bs, layer_indices)
+                pool._add_holder(pid, handle, row_off + bs)
+                b.set_kv_handle(handle)
+                b.block_hash = h2
+                b.token_ids = chunk
+                b.ref_cnt = 1
+                self.hash_table[h2] = b
+                self.kq_record("block", h2, b)
+                new_blocks.append(b)
+                self.stats.stores += 1
+                self.stats.stored_tokens += bs
+                parent = h2
+
+            if allow_disk and disk_blocks:
+                span = pool.capture_span(lease, n_full * bs, retire=False)
+                if span is not None:
+                    try:
+                        self.disk.save_layer_major_blocks(
+                            disk_blocks,
+                            [],
+                            [],
+                            bs,
+                            paged=True,
+                            page_span=span,
+                            layer_indices=layer_indices,
+                        )
+                    except Exception as e:
+                        _apc.logger.warning(
+                            "APC paged disk save scheduling failed: %s", e
+                        )
+                    finally:
+                        span.release()
+
+            self.stats.pool_used = sum(
+                1 for x in self.pool if x.block_hash is not None
+            )
+            self.stats.pool_bytes = int(pool.pool_bytes())  # pyright: ignore[reportAttributeAccessIssue]
+
+        pool.enforce_idle_budget()
+        return new_blocks
+
     def lookup_prefix(self, token_ids, extra_hash=0):
         """The stock walk. A prompt with images walks ``block_chain``."""
         if not isinstance(extra_hash, MediaSalt):
@@ -770,7 +1173,7 @@ class GmlxAPCManager(_apc.APCManager):
         """The stock disk restore. A prompt with images walks
         ``block_chain`` and checks each shard block's salt against the
         salt at its end."""
-        if not isinstance(extra_hash, MediaSalt):
+        if not isinstance(extra_hash, MediaSalt) and getattr(self, "kv_pool", None) is None:
             from gmlx.memory.peaks import gpu_work_scope
 
             with gpu_work_scope(self, "apc"):
@@ -836,7 +1239,9 @@ class GmlxAPCManager(_apc.APCManager):
                     or stored_extra != int(salt_at(extra_hash,
                                                    (i + 1) * bs))):
                 return None, 0
-        warm = _apc.make_warm_kv_cache_from_layers(keys, values, matched)
+        warm = _apc.make_warm_kv_cache_from_layers(
+            keys, values, matched, kv_pool=getattr(self, "kv_pool", None)
+        )
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             warm, matched)
         with self.lock:
@@ -1036,7 +1441,8 @@ class GmlxAPCManager(_apc.APCManager):
                     )
                     self._exact_cache.move_to_end(key)
                     while len(self._exact_cache) > self._exact_cache_max:
-                        self._exact_cache.popitem(last=False)
+                        _, evicted = self._exact_cache.popitem(last=False)
+                        _release_exact_entry(evicted)
                     self.stats.exact_stores += 1
                     self.kq_record("exact", key)
                     layer_major_stored = True
@@ -1179,7 +1585,7 @@ class GmlxAPCManager(_apc.APCManager):
                                site="apc-disk-save", owner="owned")
                     self.disk.save_layer_major_blocks(
                         disk_blocks, layer_keys, layer_values, self.block_size,
-                        **({"paged": True} if paged else {}),
+                        paged=bool(paged),
                     )
                 except Exception as e:
                     _apc.logger.warning(

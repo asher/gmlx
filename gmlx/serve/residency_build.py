@@ -760,6 +760,32 @@ class _ChatBuild:
                 except Exception:
                     _log.warning("APC pool autosize skipped", exc_info=True)
             _stamp_boot_kv_costs(rg, str(model_path))
+            if rg is not None and getattr(rg, "model", None) is not None:
+                kv_quant_on = bool(
+                    getattr(rg, "kv_bits", None) is not None
+                    or getattr(rg, "kv_key_bits", None) is not None
+                    or getattr(rg, "kv_value_bits", None) is not None
+                    or getattr(rg, "kv_quant_scheme", None) == "kvarn"
+                )
+                try:
+                    from gmlx.cache.paged_kv import build_page_pool_for_model
+                    from gmlx.stream.installs import wrapper_chain
+
+                    kv_pool = build_page_pool_for_model(
+                        rg.model,
+                        apc_manager=manager,
+                        env=env,
+                        kv_quant_active=kv_quant_on,
+                    )
+                    if kv_pool is not None:
+                        rg.kv_pool = kv_pool
+                        for target in wrapper_chain(rg.model):
+                            try:
+                                object.__setattr__(target, "_kq_kv_pool", kv_pool)
+                            except Exception:  # noqa: S110 - stamp only
+                                pass
+                except Exception:
+                    _log.warning("paged KV pool build skipped", exc_info=True)
             # The install decided on the loaded model; price what it
             # really streamed if the header prediction differed.
             repriced = priced_up = False

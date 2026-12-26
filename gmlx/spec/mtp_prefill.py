@@ -338,41 +338,49 @@ def _mtp_prefill_init(batch) -> None:
     spec_cache = _get_spec_prefix_cache(batch.model)
     if spec_cache is not None and batch._mtp_l0_salt is not None:
         # The media guard the L1 tiers apply: a turn that adds an image
-        # finds the last turn's entry under its per-prefix salt.
+        # finds the last turn's entry under its per-prefix salt. Pin any
+        # PageSpans from lookup through restore so eviction in between cannot
+        # release them before restore_l0_span claims them.
         hit = spec_cache.lookup(
             batch._input_ids, salt=batch._mtp_l0_salt,
             accept=_media_safe(batch, batch._input_ids[0].tolist()),
-            whole=batch._kq_last_in)
-        if hit is not None and _APC_LONGER and hit[0] < total:
-            # A next turn that resends the reply as it was written finds
-            # prompt plus reply in the shared cache; this level holds the
-            # last prompt less one token.
-            deeper = _l1_deeper(batch, hit[0])
-            if deeper:
-                _log.info(
-                    "APC first level passed over: prefix=%d, the shared "
-                    "cache holds %d", hit[0], deeper)
-                hit = None
-        if hit is not None:
-            restored, entry = hit
-            spec_cache.restore(entry, batch.prompt_cache)
-            if restored == total:
-                # The entry holds this prompt whole, with its first token's
-                # logits: nothing is forwarded. The last column stays in
-                # the batch for generate(), which reads the logits here,
-                # so the rest of the request sees a hit one token short.
-                rows = int(entry.hidden.shape[1])
-                batch._mtp_chunk_hiddens = (
-                    [entry.hidden[:, :-1]] if rows > 1 else [])
-                batch._kq_last_out = _last_out(
-                    entry.first_logits, entry.hidden[:, -1:])
-                batch._kq_l0_whole = True
-                restored = total - 1
-                _log.info("APC hit: the whole prompt, %d tokens", total)
-            else:
-                batch._mtp_chunk_hiddens = [entry.hidden]
-                _log.info("APC hit: prefix=%d suffix=%d", restored,
-                          total - restored)
+            whole=batch._kq_last_in,
+            pin=True)
+        pinned_entry = hit[1] if hit is not None else None
+        try:
+            if hit is not None and _APC_LONGER and hit[0] < total:
+                # A next turn that resends the reply as it was written finds
+                # prompt plus reply in the shared cache; this level holds the
+                # last prompt less one token.
+                deeper = _l1_deeper(batch, hit[0])
+                if deeper:
+                    _log.info(
+                        "APC first level passed over: prefix=%d, the shared "
+                        "cache holds %d", hit[0], deeper)
+                    hit = None
+            if hit is not None:
+                restored, entry = hit
+                spec_cache.restore(entry, batch.prompt_cache)
+                if restored == total:
+                    # The entry holds this prompt whole, with its first token's
+                    # logits: nothing is forwarded. The last column stays in
+                    # the batch for generate(), which reads the logits here,
+                    # so the rest of the request sees a hit one token short.
+                    rows = int(entry.hidden.shape[1])
+                    batch._mtp_chunk_hiddens = (
+                        [entry.hidden[:, :-1]] if rows > 1 else [])
+                    batch._kq_last_out = _last_out(
+                        entry.first_logits, entry.hidden[:, -1:])
+                    batch._kq_l0_whole = True
+                    restored = total - 1
+                    _log.info("APC hit: the whole prompt, %d tokens", total)
+                else:
+                    batch._mtp_chunk_hiddens = [entry.hidden]
+                    _log.info("APC hit: prefix=%d suffix=%d", restored,
+                              total - restored)
+        finally:
+            if pinned_entry is not None:
+                pinned_entry.unpin()
 
     manager, mode = _resolve_l1(batch.model)
     if manager is not None:

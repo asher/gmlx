@@ -78,6 +78,12 @@ def _get_spec_prefix_cache(model):
         cache = SpecPrefixCache(max_entries=max_entries, max_bytes=budget_mb << 20)
         model._spec_prefix_cache = cache
         register_spec_prefix(cache)
+        kv_pool = getattr(model, "_kq_kv_pool", None)
+        if kv_pool is None and getattr(model, "language_model", None) is not None:
+            kv_pool = getattr(model.language_model, "_kq_kv_pool", None)
+        reg_evict = getattr(kv_pool, "register_evict_callback", None)
+        if callable(reg_evict):
+            reg_evict(lambda want, sc=cache: int(sc.evict_bytes(want) or 0))
     return cache
 
 
@@ -629,9 +635,16 @@ def install_owned_b1_spec_cache() -> None:
     if wrapped_with(_orig, _OWNED_B1_CACHE_FLAG):
         return
 
+    _LONE_PAGED_DRAFT_KINDS = frozenset(
+        ("mtp", "dflash", "dflash2", "gemma4_assistant")
+    )
+
     def _owned_spec_cache(lm, *, draft_kind, batch_size, left_padding,
                           make_cache, kv_pool=None):
-        if draft_kind == "mtp" and batch_size == 1:
+        if batch_size == 1 and (
+            draft_kind == "mtp"
+            or (kv_pool is not None and draft_kind in _LONE_PAGED_DRAFT_KINDS)
+        ):
             return kv_cache.make_prompt_cache(lm, kv_pool=kv_pool)
         return _orig(lm, draft_kind=draft_kind, batch_size=batch_size,
                      left_padding=left_padding, make_cache=make_cache,

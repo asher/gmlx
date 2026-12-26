@@ -50,6 +50,19 @@ def join_blocks(blocks) -> list[tuple[mx.array, mx.array]]:
 
     handles = [b.kv_handle() for b in blocks]
     first = handles[0]
+    if getattr(first, "is_paged", False):
+        pool = first.pool
+        layer_indices = first.layer_indices
+        if not all(
+            getattr(h, "is_paged", False)
+            and h.pool is pool
+            and h.layer_indices == layer_indices
+            for h in handles[1:]
+        ):
+            raise ValueError("join_blocks: mixed paged and dense blocks")
+        return [
+            pool.gather_blocks_layer(li, handles) for li in layer_indices
+        ]
     layout = [p.shape[:-2] + p.shape[-1:] for p in first.parts]
     for h in handles[1:]:
         if h.index != first.index or [

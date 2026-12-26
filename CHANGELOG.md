@@ -6,6 +6,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in dense paged KV cache (`GMLX_KV_PAGED=dense`, plus
+  `GMLX_KV_PAGED_AUDIT=1` NaN-fill audit) for serve prompt batches with
+  zero-copy single-run slab views, span-backed APC tiers and L0 prefix
+  spans, salted-hash prefix deduplication, and disk-tier span pinning.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

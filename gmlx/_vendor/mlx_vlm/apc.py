@@ -698,6 +698,7 @@ class _DiskLayerMajorSnapshot:
     store_id: str
     segment_index: int
     segment_count: int
+    release_callback: Optional[Callable[[], None]] = None  # gmlx: PageSpan release
 
 
 @dataclass(frozen=True)
@@ -706,6 +707,7 @@ class _DiskExactCacheSnapshot:
     token_ids: Tuple[int, ...]
     extra_hash: int
     prompt_cache: List[Any]
+    release_callback: Optional[Callable[[], None]] = None  # gmlx: PageSpan release
 
 
 @dataclass
@@ -2699,21 +2701,102 @@ class DiskBlockStore:
         block_size: int,
         *,
         paged: bool = False,
+        page_span: Optional[Any] = None,  # gmlx: PageSpan-pinned chunked write
+        layer_indices: Optional[Sequence[int]] = None,  # gmlx: paged layer indices
     ) -> None:
         """Schedule a layer-major shard write directly from a KV cache.
 
         This avoids building thousands of per-block MLX tensors when the
         caller only needs durable disk persistence for future warm restores.
         """
-        if not blocks or not layer_keys or not layer_values:
+        if not blocks:
             return
-        shared_layer_keys = list(layer_keys)
-        shared_layer_values = list(layer_values)
+        if page_span is None and (not layer_keys or not layer_values):
+            return
         all_block_hashes = [b.block_hash for b in blocks]
         store_id = self._shard_id_for(all_block_hashes)
         segment_count = (
             len(blocks) + self._shard_max_blocks - 1
         ) // self._shard_max_blocks
+        # gmlx: PageSpan-pinned chunked write (M2). Keeps one chunk transient at
+        # a time, pins the physical pages while queued/writing, and posts
+        # pool.queue_release(span) in the writer thread's finally block.
+        if page_span is not None:
+            bs = int(block_size)
+            pool = page_span.pool
+            l_idxs = (
+                list(layer_indices)
+                if layer_indices is not None
+                else list(range(pool.num_layers))
+            )
+            for start in range(0, len(blocks), self._shard_max_blocks):
+                chunk = list(blocks[start : start + self._shard_max_blocks])
+                block_hashes = [b.block_hash for b in chunk]
+                ranges = self._contiguous_ranges(
+                    [b.source_block_idx for b in chunk]
+                )
+                chunk_keys: List[mx.array] = []
+                chunk_values: List[mx.array] = []
+                for li in l_idxs:
+                    k_parts = []
+                    v_parts = []
+                    for r0, r1 in ranges:
+                        gk, gv = pool.gather_pages_layer(
+                            li, page_span.pages, r0 * bs, (r1 - r0) * bs
+                        )
+                        k_parts.append(gk)
+                        v_parts.append(gv)
+                    k_cat = (
+                        k_parts[0]
+                        if len(k_parts) == 1
+                        else mx.concatenate(k_parts, axis=2)
+                    )
+                    v_cat = (
+                        v_parts[0]
+                        if len(v_parts) == 1
+                        else mx.concatenate(v_parts, axis=2)
+                    )
+                    chunk_keys.append(_copy_mlx_array(k_cat))
+                    chunk_values.append(_copy_mlx_array(v_cat))
+                mx.eval(chunk_keys + chunk_values)
+                reindexed = [
+                    _DiskLayerMajorBlock(
+                        block_hash=b.block_hash,
+                        parent_hash=b.parent_hash,
+                        extra_hash=b.extra_hash,
+                        token_ids=b.token_ids,
+                        source_block_idx=idx,
+                    )
+                    for idx, b in enumerate(chunk)
+                ]
+                page_span.add_holder_ref()
+                rel_done = [False]
+
+                def _rel(s=page_span, p=pool, done=rel_done) -> None:
+                    if not done[0]:
+                        done[0] = True
+                        p.queue_release(s)
+
+                try:
+                    snapshot = _DiskLayerMajorSnapshot(
+                        blocks=reindexed,
+                        layer_keys=chunk_keys,
+                        layer_values=chunk_values,
+                        block_size=bs,
+                        store_id=store_id,
+                        segment_index=start // self._shard_max_blocks,
+                        segment_count=segment_count,
+                        release_callback=_rel,
+                    )
+                    self._enqueue_shard(
+                        self._shard_id_for(block_hashes), block_hashes, snapshot
+                    )
+                except BaseException:
+                    _rel()
+                    raise
+            return
+        shared_layer_keys = list(layer_keys)
+        shared_layer_values = list(layer_values)
         # gmlx: paged slabs can be recycled once the caller releases its lease;
         # materialize detached chunk copies on the producer thread only when
         # layers are paged, leaving dense writes unchanged with zero copies.
@@ -2808,6 +2891,7 @@ class DiskBlockStore:
         *,
         synchronous: bool = False,
     ) -> bool:
+        rel_cb = getattr(payload, "release_callback", None)
         path = self._shard_path(shard_id)
         # Already on disk? Just dedup.
         if path.exists():
@@ -2828,11 +2912,15 @@ class DiskBlockStore:
                 else:
                     for idx, block_hash in enumerate(block_hashes):
                         self._index.setdefault(int(block_hash), (path, idx))
+            if callable(rel_cb):
+                rel_cb()
             return True
 
         ev = threading.Event()
         with self._in_flight_lock:
             if all(int(h) in self._in_flight for h in block_hashes):
+                if callable(rel_cb):
+                    rel_cb()
                 return True
             for block_hash in block_hashes:
                 self._in_flight[int(block_hash)] = ev
@@ -2859,6 +2947,8 @@ class DiskBlockStore:
         try:
             return self._write_payload(shard_id, block_hashes, payload)
         finally:
+            if callable(rel_cb):
+                rel_cb()
             self._finish_write(block_hashes, ev)
 
     def _finish_write(self, block_hashes: Sequence[int], ev: threading.Event) -> None:
@@ -3348,6 +3438,14 @@ class DiskBlockStore:
             try:
                 self._write_payload(shard_id, block_hashes, payload)
             finally:
+                # gmlx: release any PageSpan pinned for this disk write via
+                # thread-safe pool.queue_release(span).
+                rel_cb = getattr(payload, "release_callback", None)
+                if callable(rel_cb):
+                    try:
+                        rel_cb()
+                    except Exception:  # noqa: S110 - writer thread cleanup
+                        pass
                 # Layer-major segment payloads share references to the full
                 # source KV cache. Drop the last processed payload promptly
                 # instead of retaining it in this thread's frame until the
@@ -4466,6 +4564,8 @@ def make_warm_kv_cache(
     matched_blocks: List[APCBlock],
     min_capacity_tokens: Optional[int] = None,
     kv_quant_config: Optional[dict] = None,
+    *,
+    kv_pool: Optional[Any] = None,  # gmlx: zero-copy paged restore
 ) -> List[Any]:
     """Stitch matched blocks into per-layer cache instances pre-filled
     with the cached prefix's K/V state. Used by the single-stream
@@ -4482,6 +4582,34 @@ def make_warm_kv_cache(
 
     if not matched_blocks:
         return []
+    # gmlx: zero-copy paged block restore when matched blocks hold PagedBlockHandles.
+    first_h = matched_blocks[0].kv_handle()
+    if (
+        kv_quant_config is None
+        and getattr(first_h, "is_paged", False)
+        and (kv_pool is None or kv_pool is first_h.pool)
+    ):
+        from gmlx.cache.page_pool import PagedBlockHandle
+        from gmlx.cache.paged_kv import PagedKVCache
+
+        pool = first_h.pool
+        handles = [b.kv_handle() for b in matched_blocks]
+        prefix_len = sum(h.tokens for h in handles)
+        lease = pool.create_lease()
+        out = [
+            PagedKVCache.create(pool, lease, li) for li in first_h.layer_indices
+        ]
+        # Independent pin handles so pending_blocks release never mutates APCBlock handles.
+        pinned: List[Any] = []
+        for h in handles:
+            ph = PagedBlockHandle(
+                pool, h.page_id, h.row_offset, h.length, h.layer_indices
+            )
+            pool._add_holder(ph.page_id, ph, ph.row_offset + ph.length)
+            pinned.append(ph)
+        for c in out:
+            c.set_pending_blocks(pinned, prefix_len)
+        return out
     # gmlx: the written join (gmlx.cache.apc_blocks).
     joined = join_blocks(matched_blocks)
     num_layers = len(joined)
@@ -4520,12 +4648,22 @@ def make_warm_kv_cache_from_layers(
     layer_values: List[mx.array],
     prefix_len: int,
     kv_quant_config: Optional[dict] = None,
+    *,
+    kv_pool: Optional[Any] = None,  # gmlx: chunked scatter restore into PagePool
 ) -> List[Any]:
     """Build cache objects from already-concatenated disk-restored K/V.
 
     When *kv_quant_config* is provided, quantizes layers per
     ``should_quantize_kv_layer`` (last layer float when n > 2).
     """
+    if kv_pool is not None and kv_quant_config is None:
+        from gmlx.cache.paged_kv import restore_disk_layers_to_paged
+
+        out = restore_disk_layers_to_paged(
+            kv_pool, list(layer_keys), list(layer_values), int(prefix_len)
+        )
+        mx.clear_cache()
+        return out
     from .models.cache import should_quantize_kv_layer
 
     num_layers = len(layer_keys)
@@ -4973,6 +5111,27 @@ def harvest_blocks_from_batch_cache(
     (continuous-batching prefill). With ``batch_idx`` unset, harvests a
     single-request cache. Either way, adds the new prefix to APC.
     """
+    # gmlx: zero-copy paged block harvest directly into PagedBlockHandles.
+    if (
+        batch_idx is None
+        and batch_caches
+        and all(
+            getattr(c, "is_paged", False)
+            and not getattr(c, "_dense_fallback", False)
+            and hasattr(c, "pool")
+            and hasattr(c, "lease")
+            for c in batch_caches
+        )
+        and len({id(c.pool) for c in batch_caches}) == 1
+        and len({id(c.lease) for c in batch_caches}) == 1
+        and hasattr(apc_manager, "store_paged_kv_blocks")
+    ):
+        return apc_manager.store_paged_kv_blocks(
+            full_token_ids,
+            batch_caches,
+            extra_hash=extra_hash,
+            skip_first_n_tokens=skip_first_n_tokens,
+        )
     layer_keys: List[mx.array] = []
     layer_values: List[mx.array] = []
     for c in batch_caches:

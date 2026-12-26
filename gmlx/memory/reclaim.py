@@ -1289,6 +1289,10 @@ def run_step_d(want_bytes: int) -> tuple[int, int]:
         pending += p
     if _rem() > 0:
         freed += _evict_apc_tier("evict_ckpt_bytes", _rem())
+    if _rem() > 0:
+        f, p = _evict_kinds(("kvpool",), _rem())
+        freed += f
+        pending += p
     if freed > 0:
         _clear_mlx_cache_measured()
     with _REG_LOCK:
