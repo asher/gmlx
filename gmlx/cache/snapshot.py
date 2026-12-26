@@ -1493,19 +1493,35 @@ def ckpt_governor_release(manager, fraction: float) -> int:
     return freed
 
 
-def ckpt_release_coldest(manager) -> int | None:
-    """Release the least recently used ckpt record and return its own
-    bytes, or None when no record is left. The blocks it pinned go to the
-    tail of the free queue for the caller to evict."""
+def ckpt_release_coldest_split(manager) -> tuple[int, int] | None:
+    """Release the least recently used ckpt record and return
+    ``(non_paged_own_bytes, paged_span_bytes)``, or None when no record is left.
+    When ``kv_pool`` is not attached, all record bytes are returned in the
+    first element."""
     idx = _ckpt_records(manager)
+    has_pool = getattr(manager, "kv_pool", None) is not None
     with manager.lock:
         if not idx:
             return None
         _, rec = idx.popitem(last=False)
         own = int(getattr(rec, "nbytes", 0) or 0)
+        paged_nb = 0
+        if has_pool and getattr(rec, "kv_span", None) is not None:
+            paged_nb = int(getattr(rec.kv_span, "nbytes", 0) or 0)
+            own = max(0, own - paged_nb)
         _release_record(manager, rec)
     _ckpt_bump(manager, "ckpt_governor_released", 1)
-    return own
+    return own, paged_nb
+
+
+def ckpt_release_coldest(manager) -> int | None:
+    """Release the least recently used ckpt record and return its own
+    bytes, or None when no record is left. The blocks it pinned go to the
+    tail of the free queue for the caller to evict."""
+    res = ckpt_release_coldest_split(manager)
+    if res is None:
+        return None
+    return res[0] + res[1]
 
 
 def _fatchain_victim(idx, bs: int):

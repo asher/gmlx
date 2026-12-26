@@ -1875,13 +1875,20 @@ class TestReviewRegressionFixes:
         finally:
             pool.close()
 
-    def test_served_block_tier_batch_generator_with_lone_harvest_patch(self):
+    def test_served_block_tier_batch_generator_with_lone_harvest_patch(self, monkeypatch):
         """Regression: BatchGenerator (batch_idx=0) with install_apc_lone_harvest()
         stores zero-copy PagedBlockHandles instead of dense copies, and restores
         them cleanly through _kq_lone_warm_cache."""
         from gmlx._vendor.mlx_vlm.generate.ar import BatchGenerator
         from gmlx.serve.patches.apc import install_apc_lone_harvest
 
+        # Preserve module globals so other tests in the same xdist worker see stock apc.
+        monkeypatch.setattr(
+            _apc, "harvest_blocks_from_batch_cache", _apc.harvest_blocks_from_batch_cache
+        )
+        monkeypatch.setattr(
+            _apc, "_kq_lone_harvest", getattr(_apc, "_kq_lone_harvest", False), raising=False
+        )
         install_apc_lone_harvest()
 
         pool = _make_pool(n_layers=2, page_size=128, budget_pages=16, heads=2, dim=16)
@@ -2178,44 +2185,169 @@ class TestReviewRegressionFixes:
         finally:
             small.close()
 
-    def test_zero_headroom_one_page_floor_and_runtime_error_on_exhaustion(self):
-        """Regression: headroom < bytes_per_page still succeeds via 1-page fit
-        floor (matching dense KVCache), and true exhaustion raises RuntimeError
-        (not MemoryError) so tick_guard catches it."""
+    def test_zero_headroom_long_prompt_dense_fallback_and_tick_guard_mark(self):
+        """Regression: under zero estimated headroom, prompts longer than 16
+        pages allocate a right-sized extent (not 16 1-page extents), a second
+        chat works after headroom recovers, genuine 16-extent exhaustion raises
+        PagePoolOutOfMemoryError recognized by tick_guard.is_memory_error, and
+        PagedKVCache falls back cleanly to dense KVCache without refusing layers."""
+        from gmlx.cache.page_pool import PagePoolOutOfMemoryError
+        from gmlx.serve.tick_guard import is_allocator_refusal, is_memory_error
+
+        # 1. 2,560-token prompt (20 pages at P=128 > 16 extents) with zero headroom,
+        #    continued decode, then second chat after headroom recovers!
+        headroom_box = [0]
         pool = _make_pool(
-            n_layers=1, page_size=128, budget_pages=4, headroom_fn=lambda: 0
+            n_layers=2,
+            page_size=128,
+            context_length=8192,
+            budget_pages=32,
+            headroom_fn=lambda: headroom_box[0],
         )
         try:
-            c = _wrap_stack(pool, 1)
-            c[0].set_admission_hint(128, 0)
-            k, v = _rand_kv(128, seed=4401)
-            rk, rv = c[0].update_and_fetch(k, v)
-            mx.eval(rk, rv)
-            assert mx.array_equal(rk, k)
-            assert mx.array_equal(rv, v)
-            release_prompt_cache(c)
+            c1 = _wrap_stack(pool, 2)
+            c1[0].set_admission_hint(2560, 256)
+            k1, v1 = _rand_kv(2560, seed=4401)
+            for li in range(2):
+                rk, rv = c1[li].update_and_fetch(k1, v1)
+                mx.eval(rk, rv)
+                assert mx.array_equal(rk, k1)
+                assert mx.array_equal(rv, v1)
+            # Continued decode past 2,560 tokens still works under zero headroom.
+            k_dec, v_dec = _rand_kv(128, seed=4402)
+            for li in range(2):
+                rk, rv = c1[li].update_and_fetch(k_dec, v_dec)
+                mx.eval(rk, rv)
+                assert rk.shape[2] == 2688
+
+            # Headroom recovers while first chat is still open -> second chat works!
+            headroom_box[0] = 32 * pool.bytes_per_page
+            c2 = _wrap_stack(pool, 2)
+            c2[0].set_admission_hint(256, 0)
+            k2, v2 = _rand_kv(256, seed=4403)
+            for li in range(2):
+                rk2, rv2 = c2[li].update_and_fetch(k2, v2)
+                mx.eval(rk2, rv2)
+                assert mx.array_equal(rk2, k2)
+            release_prompt_cache(c2)
+            release_prompt_cache(c1)
         finally:
             pool.close()
 
-        # Exhaust all 16 1-page extents with live leases -> next admission raises RuntimeError.
+        # 2. Genuine 16-extent exhaustion: direct admit_lease raises
+        #    PagePoolOutOfMemoryError (recognized by tick_guard.is_memory_error),
+        #    while PagedKVCache falls back cleanly to dense KVCache for the 17th
+        #    chat AND for a mid-growth row without permanently refusing layers!
+        bpp = 2 * 2 * 2 * 128 * 16 * 2
         pool2 = _make_pool(
-            n_layers=1, page_size=128, budget_pages=4, headroom_fn=lambda: 0
+            n_layers=2,
+            page_size=128,
+            context_length=4096,
+            budget_pages=32,
+            headroom_fn=lambda: bpp,
         )
         held = []
         try:
-            # Each cold 128-token lease takes 1 prompt + 2 soft-tail = 3 1-page extents
-            # (5 leases = 15 extents); the 6th lease exhausts the 16-extent cap and
-            # raises RuntimeError (not MemoryError) so tick_guard catches it.
-            for _ in range(5):
-                ci = _wrap_stack(pool2, 1)
-                ci[0].set_admission_hint(128, 0)
-                pool2.admit_lease(ci[0].lease, 128)
+            # Fill all 16 extent slots with 16 live 1-page extents.
+            for idx in range(16):
+                ext = pool2._allocate_extent(1, allow_floor=False)
+                assert ext is not None
+                ci = _wrap_stack(pool2, 2)
+                # Bind lease directly to that 1-page extent so all 16 slots are live.
+                pids = pool2._claim_run(ext.extent_id, 0, 1)
+                pool2._bind_lease_pages(ci[0].lease, pids, True, offset=0, committed=0)
+                ks, vs = _rand_kv(64, seed=4410 + idx)
+                for li in range(2):
+                    ci[li].update_and_fetch(ks, vs)
+                mx.eval(*(a for x in ci for a in x.pool_eval_arrays()))
                 held.append(ci)
-            extra = _wrap_stack(pool2, 1)
-            extra[0].set_admission_hint(128, 0)
-            with pytest.raises(RuntimeError, match="PagePool out of memory"):
-                pool2.admit_lease(extra[0].lease, 128)
-            release_prompt_cache(extra)
+
+            # Direct admit_lease raises PagePoolOutOfMemoryError recognized by tick_guard.
+            extra_direct = _wrap_stack(pool2, 2)
+            with pytest.raises(PagePoolOutOfMemoryError) as exc_info:
+                pool2.admit_lease(extra_direct[0].lease, 128)
+            assert is_memory_error(exc_info.value) is True
+            assert is_allocator_refusal(exc_info.value) is True
+            release_prompt_cache(extra_direct)
+
+            # 17th chat through PagedKVCache falls back cleanly to dense KVCache!
+            c17 = _wrap_stack(pool2, 2)
+            k17, v17 = _rand_kv(64, seed=4490)
+            for li in range(2):
+                rk, rv = c17[li].update_and_fetch(k17, v17)
+                mx.eval(rk, rv)
+                assert mx.array_equal(rk, k17)
+                assert mx.array_equal(rv, v17)
+                assert c17[li]._dense_fallback is True
+            # Layer was NOT permanently refused on the pool!
+            assert not pool2.is_layer_refused(0)
+            assert not pool2.is_layer_refused(1)
+            release_prompt_cache(c17)
+
+            # Existing live row growing past 1 page while all 16 extents are full
+            # also falls back cleanly to dense KVCache preserving its [0, 64) rows!
+            grow_c = held[0]
+            k_orig0 = mx.contiguous(grow_c[0].keys)
+            v_orig0 = mx.contiguous(grow_c[0].values)
+            mx.eval(k_orig0, v_orig0)
+            k_more, v_more = _rand_kv(128, seed=4491)
+            for li in range(2):
+                rk, rv = grow_c[li].update_and_fetch(k_more, v_more)
+                mx.eval(rk, rv)
+                assert rk.shape[2] == 192
+                assert grow_c[li]._dense_fallback is True
+            assert mx.array_equal(grow_c[0].keys[..., :64, :], k_orig0)
+            assert mx.array_equal(grow_c[0].values[..., :64, :], v_orig0)
+            assert mx.array_equal(grow_c[0].keys[..., 64:192, :], k_more)
+
+            # Re-fill freed slot 0 so all 16 extents are full again, then verify
+            # prepare_paged_capacity() and _read_kv_pair() on a pending span both
+            # fall back cleanly to dense KVCache instead of raising!
+            pool2.drain()
+            pool2.drop_empty_extents()
+            ext_refill = pool2._allocate_extent(1, allow_floor=False)
+            assert ext_refill is not None
+            refill_c = _wrap_stack(pool2, 2)
+            rpids = pool2._claim_run(ext_refill.extent_id, 0, 1)
+            pool2._bind_lease_pages(refill_c[0].lease, rpids, True, offset=0, committed=0)
+            for li in range(2):
+                refill_c[li].update_and_fetch(k17, v17)
+            mx.eval(*(a for x in refill_c for a in x.pool_eval_arrays()))
+            held.append(refill_c)
+
+            # prepare_paged_capacity on held[1] (offset=64, cap=128) needing +128 rows.
+            prep_c = held[1]
+            prepare_paged_capacity(prep_c, 128)
+            assert prep_c[0]._dense_fallback is True
+            assert prep_c[0].offset == 64
+
+            # Re-fill slot 1 again, then test _read_kv_pair on a pending span hit.
+            pool2.drain()
+            pool2.drop_empty_extents()
+            ext_refill2 = pool2._allocate_extent(1, allow_floor=False)
+            assert ext_refill2 is not None
+            refill_c2 = _wrap_stack(pool2, 2)
+            rpids2 = pool2._claim_run(ext_refill2.extent_id, 0, 1)
+            pool2._bind_lease_pages(refill_c2[0].lease, rpids2, True, offset=0, committed=0)
+            for li in range(2):
+                refill_c2[li].update_and_fetch(k17, v17)
+            mx.eval(*(a for x in refill_c2 for a in x.pool_eval_arrays()))
+            held.append(refill_c2)
+
+            sp_warm = pool2.capture_span(refill_c2[0].lease, 64, retire=False)
+            assert sp_warm is not None
+            warm_read = _wrap_stack(pool2, 2)
+            for li in range(2):
+                warm_read[li].set_pending_span(sp_warm, 64)
+            # All 16 extents are full and refill_c2 still owns its page (can't adopt),
+            # so reading warm_read[0].keys triggers dense fallback cleanly!
+            wk = warm_read[0].keys
+            assert wk is not None and wk.shape[2] == 64
+            assert warm_read[0]._dense_fallback is True
+            mx.eval(wk)
+            assert mx.array_equal(wk, k17)
+            release_prompt_cache(warm_read)
+            sp_warm.release()
         finally:
             for ci in held:
                 release_prompt_cache(ci)
@@ -2691,5 +2823,250 @@ class TestReviewRegressionFixes:
             release_prompt_cache(stack)
         finally:
             disk.close()
+            mgr.clear()
+            pool.close()
+
+    def test_idle_engine_cross_thread_run_step_d_pending_and_flush(self):
+        """Regression: run_step_d from another thread (busy model B) against an
+        idle model A's PagePool reports pending bytes > 0, and model A's idle
+        engine thread flushes and drops the emptied extents back to the OS."""
+        from gmlx.memory import reclaim as _reclaim
+
+        pool = _make_pool(n_layers=1, page_size=128, budget_pages=16)
+        mgr = GmlxAPCManager(num_blocks=16, block_size=128)
+        mgr.kv_pool = pool
+        pool.register_evict_callback(lambda want: mgr.evict_bytes(want))
+        pool.register_governor()
+        apc_reg = f"apc:{id(mgr)}"
+        _reclaim._register_weak(_reclaim._APC_REFS, apc_reg, mgr)
+
+        ready = threading.Event()
+        evicted_event = threading.Event()
+        flushed_event = threading.Event()
+        stop_engine = threading.Event()
+        engine_errs: list[BaseException] = []
+        before_slabs_box = [0]
+
+        def _idle_engine_thread():
+            """Simulates model A's engine thread: stores two separate extents
+            across two APC tiers (block in ext0, ckpt in ext1), then sits in
+            its idle wakeup loop flushing pending evicts."""
+            try:
+                ext0 = pool._allocate_extent(2)
+                ext1 = pool._allocate_extent(3)
+                assert ext0 is not None and ext1 is not None
+                c_blk = _wrap_stack(pool, 1)
+                bp = pool._claim_run(ext0.extent_id, 0, 1)
+                pool._bind_lease_pages(c_blk[0].lease, bp, True, offset=0, committed=0)
+                k0, v0 = _rand_kv(128, seed=4950)
+                c_blk[0].update_and_fetch(k0, v0)
+                mx.eval(*c_blk[0].pool_eval_arrays())
+                blks = mgr.store_paged_kv_blocks(list(range(1, 129)), c_blk)
+                assert len(blks) == 1
+                mgr.release(blks)
+                release_prompt_cache(c_blk)
+
+                c_ck = _wrap_stack(pool, 1)
+                cp = pool._claim_run(ext1.extent_id, 0, 1)
+                pool._bind_lease_pages(c_ck[0].lease, cp, True, offset=0, committed=0)
+                k1, v1 = _rand_kv(128, seed=4951)
+                c_ck[0].update_and_fetch(k1, v1)
+                mx.eval(*c_ck[0].pool_eval_arrays())
+                arr = ArraysCache(size=1)
+                arr.cache[0] = mx.zeros((1, 4), dtype=mx.float16)
+                mx.eval(arr.cache[0])
+                assert ckpt_store(mgr, list(range(500, 628)), [c_ck[0], arr], skeleton_disk=False) == 128
+                release_prompt_cache(c_ck)
+
+                pool.drain()
+                before_slabs_box[0] = pool.slab_bytes()
+                ready.set()
+                # Idle wakeup loop mirroring ResponseGenerator._run_engine.
+                while not stop_engine.is_set():
+                    evicted_event.wait(timeout=0.05)
+                    if pool.has_pending_evict():
+                        pool.flush_pending_evict()
+                        flushed_event.set()
+                        break
+            except BaseException as exc:  # pragma: no cover
+                engine_errs.append(exc)
+                ready.set()
+
+        t = threading.Thread(target=_idle_engine_thread)
+        t.start()
+        try:
+            assert ready.wait(timeout=5.0)
+            assert not engine_errs
+            before_slabs = before_slabs_box[0]
+            assert before_slabs == 5 * pool.bytes_per_page
+
+            # Model B's thread runs run_step_d(ext0 + ext1): must NOT double-count
+            # ext0 across inter-tier flushes, must reach ckpt tier to unpin ext1 too,
+            # and must report pending == before_slabs (exact sum of both extents)!
+            freed, pending = _reclaim.run_step_d(before_slabs)
+            assert freed == 8  # arr.cache[0] non-paged bytes (4 * float16)
+            assert pending == before_slabs
+            assert len(mgr._kq_ckpt_records) == 0
+            assert pool.has_pending_evict() is True
+
+            # Signal idle engine wakeup and verify slabs drop all the way to 0!
+            evicted_event.set()
+            assert flushed_event.wait(timeout=5.0)
+            assert pool.slab_bytes() == 0
+            assert pool.has_pending_evict() is False
+        finally:
+            stop_engine.set()
+            evicted_event.set()
+            t.join(timeout=5.0)
+            _reclaim.unregister_cache(apc_reg)
+            _reclaim._APC_REFS.pop(apc_reg, None)
+            mgr.clear()
+            pool.close()
+        assert not engine_errs
+
+    def test_apc_evict_excludes_paged_bytes_so_step_d_reaches_droppable_extent(self):
+        """Regression: GmlxAPCManager.evict_* returns only non-paged OS bytes
+        when kv_pool is attached, so run_step_d and PagePool.evict_bytes do not
+        stop early on trapped paged entries in a live extent and actually drop
+        idle extents."""
+        from gmlx.memory import reclaim as _reclaim
+
+        bpp = 1 * 2 * 2 * 128 * 16 * 2
+        pool = _make_pool(
+            n_layers=1, page_size=128, budget_pages=16, headroom_fn=lambda: 4 * bpp
+        )
+        mgr = GmlxAPCManager(num_blocks=16, block_size=128)
+        mgr.kv_pool = pool
+        pool.register_evict_callback(lambda want: mgr.evict_bytes(want))
+        pool.register_governor()
+        apc_reg = f"apc:{id(mgr)}"
+        _reclaim._register_weak(_reclaim._APC_REFS, apc_reg, mgr)
+        try:
+            # Extent 0 (4 pages): 1 live row + 1 idle paged exact entry (trapped!).
+            ext0 = pool._allocate_extent(4)
+            assert ext0 is not None
+            live = _wrap_stack(pool, 1)
+            live[0].set_admission_hint(128, 0)
+            k0, v0 = _rand_kv(128, seed=4960)
+            live[0].update_and_fetch(k0, v0)
+            mx.eval(*live[0].pool_eval_arrays())
+
+            trapped = _wrap_stack(pool, 1)
+            trapped[0].set_admission_hint(128, 0)
+            # Pin trapped in extent 0 slot 3 (same live extent as live row).
+            tpids = pool._claim_run(ext0.extent_id, 3, 1)
+            pool._bind_lease_pages(trapped[0].lease, tpids, True, offset=0, committed=0)
+            k1, v1 = _rand_kv(128, seed=4961)
+            trapped[0].update_and_fetch(k1, v1)
+            mx.eval(*trapped[0].pool_eval_arrays())
+            assert mgr.store_exact_cache(list(range(1, 129)), trapped)
+            release_prompt_cache(trapped)
+
+            # Extent 1 (2 pages): idle paged exact entry (no live rows -> droppable!).
+            ext1 = pool._allocate_extent(2)
+            assert ext1 is not None and ext1.extent_id != ext0.extent_id
+            idle2 = _wrap_stack(pool, 1)
+            ipids = pool._claim_run(ext1.extent_id, 0, 1)
+            pool._bind_lease_pages(idle2[0].lease, ipids, True, offset=0, committed=0)
+            k2, v2 = _rand_kv(128, seed=4962)
+            idle2[0].update_and_fetch(k2, v2)
+            mx.eval(*idle2[0].pool_eval_arrays())
+            assert mgr.store_exact_cache(list(range(500, 628)), idle2)
+            release_prompt_cache(idle2)
+            pool.drain()
+
+            # Evicting trapped exact entry returns 0 non-paged OS bytes, so
+            # run_step_d does NOT stop early and reaches kvpool to drop ext1!
+            ext1_bytes = ext1.total_bytes
+            freed, pending = _reclaim.run_step_d(ext1_bytes)
+            assert freed == ext1_bytes
+            assert pending == 0
+            assert pool._extents[ext1.extent_id] is None
+            assert pool._extents[ext0.extent_id] is not None
+
+            # Verify coldest-first order: evicting idle paged blocks in ext2
+            # flushes & drops ext2 WITHOUT evicting a warmer exact entry in ext0!
+            assert mgr.store_exact_cache(list(range(700, 828)), live)
+            ext2 = pool._allocate_extent(2)
+            assert ext2 is not None
+            blk_src = _wrap_stack(pool, 1)
+            bpids = pool._claim_run(ext2.extent_id, 0, 1)
+            pool._bind_lease_pages(blk_src[0].lease, bpids, True, offset=0, committed=0)
+            k3, v3 = _rand_kv(128, seed=4963)
+            blk_src[0].update_and_fetch(k3, v3)
+            mx.eval(*blk_src[0].pool_eval_arrays())
+            stored_blks = mgr.store_paged_kv_blocks(list(range(900, 1028)), blk_src)
+            assert len(stored_blks) == 1
+            mgr.release(stored_blks)
+            release_prompt_cache(blk_src)
+            pool.drain()
+
+            freed2, _ = _reclaim.run_step_d(ext2.total_bytes)
+            assert freed2 == ext2.total_bytes
+            assert pool._extents[ext2.extent_id] is None
+            # Warmer exact entry was SPARED because flushing after block tier met want!
+            assert len(mgr._exact_cache) == 1
+
+            # Verify SpecPrefixCache.evict_bytes returns ONLY non-paged hidden bytes
+            # (excluding paged LayerPageSpan bytes).
+            spec_c = SpecPrefixCache(max_entries=4)
+            hid = mx.zeros((1, 4), dtype=mx.float16)
+            mx.eval(hid)
+            spec_c.store(mx.array(list(range(1, 129)), dtype=mx.int32), [live[0]], hid)
+            assert spec_c.evict_bytes(bpp) == hid.nbytes
+
+            # Verify _estimate_pending_drop_bytes_locked is strictly downward-only:
+            # non-live ext0 (1 live idle page) + higher live ext1 (free slots) -> 0!
+            pool_dn = _make_pool(n_layers=1, page_size=128, budget_pages=16, headroom_fn=lambda: 4 * bpp)
+            try:
+                e_low = pool_dn._allocate_extent(2)
+                e_hi = pool_dn._allocate_extent(4)
+                assert e_low is not None and e_hi is not None
+                c_low = _wrap_stack(pool_dn, 1)
+                lp = pool_dn._claim_run(e_low.extent_id, 0, 1)
+                pool_dn._bind_lease_pages(c_low[0].lease, lp, True, offset=0, committed=0)
+                c_low[0].update_and_fetch(k0, v0)
+                mx.eval(*c_low[0].pool_eval_arrays())
+                sp_low = pool_dn.capture_span(c_low[0].lease, 128, retire=False)
+                assert sp_low is not None
+                release_prompt_cache(c_low)
+                c_hi = _wrap_stack(pool_dn, 1)
+                hp = pool_dn._claim_run(e_hi.extent_id, 0, 1)
+                pool_dn._bind_lease_pages(c_hi[0].lease, hp, True, offset=0, committed=0)
+                c_hi[0].update_and_fetch(k0, v0)
+                mx.eval(*c_hi[0].pool_eval_arrays())
+                pool_dn.drain()
+                # e_low has 1 live idle page and no lower extent -> cannot move UP to e_hi!
+                with pool_dn._lock:
+                    assert pool_dn._estimate_pending_drop_bytes_locked() == 0
+                sp_low.release()
+                release_prompt_cache(c_hi)
+                pool_dn.drain()
+                pool_dn.drop_empty_extents()
+
+                # Larger empty lower extent (4 pages) + smaller higher non-live extent
+                # (2 pages, 1 live idle): compact_idle moves higher page DOWN into
+                # lower 4-page extent and drops the 2-page upper extent (NOT 4 pages!).
+                e_big_low = pool_dn._allocate_extent(4)
+                e_small_hi = pool_dn._allocate_extent(2)
+                assert e_big_low is not None and e_small_hi is not None
+                c_sm = _wrap_stack(pool_dn, 1)
+                smp = pool_dn._claim_run(e_small_hi.extent_id, 0, 1)
+                pool_dn._bind_lease_pages(c_sm[0].lease, smp, True, offset=0, committed=0)
+                c_sm[0].update_and_fetch(k0, v0)
+                mx.eval(*c_sm[0].pool_eval_arrays())
+                sp_sm = pool_dn.capture_span(c_sm[0].lease, 128, retire=False)
+                assert sp_sm is not None
+                release_prompt_cache(c_sm)
+                pool_dn.drain()
+                with pool_dn._lock:
+                    assert pool_dn._estimate_pending_drop_bytes_locked() == e_small_hi.total_bytes
+                sp_sm.release()
+            finally:
+                pool_dn.close()
+            release_prompt_cache(live)
+        finally:
+            _reclaim.unregister_cache(apc_reg)
+            _reclaim._APC_REFS.pop(apc_reg, None)
             mgr.clear()
             pool.close()

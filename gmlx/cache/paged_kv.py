@@ -18,6 +18,7 @@ from gmlx.cache.kv_cache import BatchKVCache, KVCache, QuantizedKVCache
 from gmlx.cache.page_pool import (
     LayerPageSpan,
     PagePool,
+    PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
     choose_page_size,
@@ -133,6 +134,48 @@ class PagedKVCache(KVCache):
             self._pool.refuse_layer(self.layer_idx)
         return self._dense
 
+    def _switch_lease_to_dense(self) -> KVCache:
+        """Per-request capacity fallback when PagePool has no extent slots left:
+        materialize every sibling layer on this RowLease into a dense KVCache
+        without refusing the layer permanently on the pool, then release the lease."""
+        lease: RowLease = self._lease
+        pool: PagePool = self._pool
+        pending_span = lease.pending_span
+        pending_blocks = lease.pending_blocks
+        pending_len = int(lease.pending_len)
+        siblings = [ref() for ref in list(lease._layers)]
+        for sib in siblings:
+            if sib is None or sib._dense_fallback:
+                continue
+            if lease.admitted and int(sib._offset) > 0:
+                dense = sib._detached_dense_copy()
+            elif pending_span is not None and pending_len > 0:
+                dk, dv = pool.gather_pages_layer(
+                    sib.layer_idx, pending_span.pages, 0, pending_len
+                )
+                mx.async_eval(dk, dv)
+                dense = KVCache()
+                dense.keys = dk
+                dense.values = dv
+                dense.offset = pending_len
+            elif pending_blocks is not None and pending_len > 0:
+                dk, dv = pool.gather_blocks_layer(
+                    sib.layer_idx, pending_blocks, pending_len
+                )
+                mx.async_eval(dk, dv)
+                dense = KVCache()
+                dense.keys = dk
+                dense.values = dv
+                dense.offset = pending_len
+            else:
+                dense = KVCache()
+            object.__setattr__(sib, "_dense", dense)
+            object.__setattr__(sib, "_dense_fallback", True)
+            object.__setattr__(sib, "is_paged", False)
+            sib._invalidate_run_view()
+        lease.release()
+        return self._dense
+
     def _bind_if_needed(self, keys: mx.array, values: mx.array) -> bool:
         """Bind layer stream specs on first touch. Returns False on MLA refusal."""
         pool: PagePool = self._pool
@@ -165,30 +208,36 @@ class PagedKVCache(KVCache):
         new_off = prev + n
         cur_stream = mx.default_stream(mx.default_device())
 
-        if not lease.admitted:
-            pool.admit_lease(lease, new_off, stream=cur_stream)
-            # If pending hit had fewer tokens than expected, sync offset.
-            if lease.offset != prev and prev == 0:
-                prev = lease.offset
-                new_off = prev + n
+        try:
+            if not lease.admitted:
+                pool.admit_lease(lease, new_off, stream=cur_stream)
+                # If pending hit had fewer tokens than expected, sync offset.
+                if lease.offset != prev and prev == 0:
+                    prev = lease.offset
+                    new_off = prev + n
 
-        # Conservative move-copy if caller appended after trim() without commit(),
-        # or if appending [prev, new_off) would overwrite rows below shared_bound
-        # on a page pinned by an APC/L0 holder. Only missed-commit rollbacks
-        # increment pool_rollback_moves; committed shared CoW uses force_move.
-        is_rollback = bool(lease.trimmed and prev < lease.max_written)
-        is_shared_cow = pool.would_overwrite_shared(lease, prev, new_off)
-        if is_rollback or is_shared_cow:
-            pool.ensure_capacity(
-                lease,
-                new_off,
-                stream=cur_stream,
-                for_rollback=is_rollback,
-                force_move=True,
+            # Conservative move-copy if caller appended after trim() without commit(),
+            # or if appending [prev, new_off) would overwrite rows below shared_bound
+            # on a page pinned by an APC/L0 holder. Only missed-commit rollbacks
+            # increment pool_rollback_moves; committed shared CoW uses force_move.
+            is_rollback = bool(lease.trimmed and prev < lease.max_written)
+            is_shared_cow = pool.would_overwrite_shared(lease, prev, new_off)
+            if is_rollback or is_shared_cow:
+                pool.ensure_capacity(
+                    lease,
+                    new_off,
+                    stream=cur_stream,
+                    for_rollback=is_rollback,
+                    force_move=True,
+                )
+
+            if new_off > lease.capacity_rows:
+                pool.ensure_capacity(lease, new_off, stream=cur_stream)
+        except PagePoolOutOfMemoryError:
+            _log.warning(
+                "[paged-kv] PagePool exhausted; falling back to dense KVCache for this request"
             )
-
-        if new_off > lease.capacity_rows:
-            pool.ensure_capacity(lease, new_off, stream=cur_stream)
+            return self._switch_lease_to_dense().update_and_fetch(keys, values)
 
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None
@@ -247,7 +296,14 @@ class PagedKVCache(KVCache):
         if not lease.admitted:
             if lease.pending_span is None and lease.pending_blocks is None:
                 return None, None
-            self._pool.admit_lease(lease, max(off, lease.pending_len))
+            try:
+                self._pool.admit_lease(lease, max(off, lease.pending_len))
+            except PagePoolOutOfMemoryError:
+                _log.warning(
+                    "[paged-kv] PagePool exhausted on warm read; falling back to dense KVCache"
+                )
+                dense = self._switch_lease_to_dense()
+                return dense.keys, dense.values
             off = int(object.__getattribute__(self, "_offset"))
         if off <= 0:
             return None, None
@@ -739,7 +795,18 @@ def prepare_paged_capacity(
         if lease.admitted:
             need = lease.offset + extra
             if need > lease.capacity_rows:
-                lease.pool.ensure_capacity(lease, need, stream=stream)
+                try:
+                    lease.pool.ensure_capacity(lease, need, stream=stream)
+                except PagePoolOutOfMemoryError:
+                    _log.warning(
+                        "[paged-kv] PagePool exhausted during prepare_paged_capacity; "
+                        "falling back to dense KVCache"
+                    )
+                    for ref in list(lease._layers):
+                        sib = ref()
+                        if sib is not None and not sib._dense_fallback:
+                            sib._switch_lease_to_dense()
+                            break
 
 
 @contextlib.contextmanager

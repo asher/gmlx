@@ -687,26 +687,30 @@ class SpecPrefixCache:
 
     def evict_bytes(self, want: int) -> int:
         """Evict entries least recently used first until ``want`` bytes are
-        freed, and return the bytes freed. An entry goes whole, so the last
-        one can free more than what was left to free."""
+        freed or unpinned, and return actual non-paged OS bytes freed (paged
+        LayerPageSpans are accounted by PagePool). An entry goes whole, so the
+        last one can free more than what was left to free."""
         want = int(want)
         if want <= 0:
             return 0
-        freed = n = 0
+        os_freed = unpinned = n = 0
         victims: list[_PrefixEntry] = []
         with self._lock:
-            while self._entries and freed < want:
+            while self._entries and (os_freed + unpinned) < want:
                 _, evicted = self._entries.popitem(last=False)
                 self._total_bytes -= evicted.nbytes
                 victims.append(evicted)
-                freed += evicted.nbytes
+                span_b = int(_span_nbytes(evicted.kv_snaps))
+                os_b = max(0, int(evicted.nbytes) - span_b)
+                os_freed += os_b
+                unpinned += span_b
                 n += 1
         for victim in victims:
             victim.release()
         if n:
             _log.info("APC prefix layer: evicted %d entries, %.2f GB, for "
-                      "memory", n, freed / 1e9)
-        return freed
+                      "memory", n, (os_freed + unpinned) / 1e9)
+        return os_freed
 
     def governor_evict(self, fraction: float) -> int:
         """Evict ``fraction`` of the bytes held, least recently used first,

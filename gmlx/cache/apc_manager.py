@@ -654,16 +654,21 @@ class GmlxAPCManager(_apc.APCManager):
                     total += int(nb) if isinstance(nb, int) else 0
         return total
 
-    def _evict_idle_blocks(self, want: int) -> int:
-        """Evict idle blocks from the head of the free queue, the least
-        recently released first, until ``want`` bytes are freed."""
-        freed = 0
+    def _evict_idle_blocks_split(self, want: int) -> tuple[int, int]:
+        """Evict idle blocks from the head of the free queue until
+        ``os_freed + paged_unpinned >= want``. Returns ``(os_freed, paged_unpinned)``
+        where ``os_freed`` counts only non-paged blocks when ``kv_pool`` is attached."""
+        has_pool = getattr(self, "kv_pool", None) is not None
+        os_freed = 0
+        unpinned = 0
         guard = len(self.pool)
-        while freed < want and guard > 0:
+        while (os_freed + unpinned) < want and guard > 0:
             guard -= 1
             head = self._free_head
             if head is None:
                 break
+            h = head.kv_handle()
+            is_paged = has_pool and h is not None and getattr(h, "is_paged", False)
             nb = head.resident_bytes()
             b = self._evict_lru()
             if b is None:
@@ -672,87 +677,127 @@ class GmlxAPCManager(_apc.APCManager):
             self._free_push(b)
             if nb > 0:
                 self.stats.memory_evictions += 1
-            freed += nb
-        return freed
+            if is_paged:
+                unpinned += nb
+            else:
+                os_freed += nb
+        return os_freed, unpinned
+
+    def _evict_idle_blocks(self, want: int) -> int:
+        """Evict idle blocks up to ``want`` bytes; return non-paged OS bytes freed."""
+        return self._evict_idle_blocks_split(want)[0]
+
+    def _exact_entry_bytes_split(self, prompt_cache, has_pool: bool) -> tuple[int, int]:
+        from .page_pool import LayerPageSpan
+
+        os_b = 0
+        paged_b = 0
+        for c in prompt_cache:
+            nb = getattr(c, "nbytes", 0)
+            nb_i = int(nb) if isinstance(nb, int) else 0
+            if has_pool and isinstance(c, LayerPageSpan):
+                paged_b += nb_i
+            else:
+                os_b += nb_i
+        return os_b, paged_b
 
     def evict_idle_blocks_bytes(self, want: int) -> int:
-        """Evict coldest idle pool blocks up to ``want`` bytes."""
+        """Evict coldest idle pool blocks up to ``want`` bytes. Returns actual
+        non-paged OS bytes freed (paged handles are accounted by PagePool)."""
         want = int(want)
         if want <= 0:
             return 0
         with self.lock:
-            freed = self._evict_idle_blocks(want)
+            freed, _ = self._evict_idle_blocks_split(want)
         if freed:
             _invalidate_free_ram()
         return freed
 
     def evict_exact_bytes(self, want: int) -> int:
-        """Evict oldest exact-prefix clones up to ``want`` bytes."""
+        """Evict oldest exact-prefix entries up to ``want`` bytes. Returns
+        actual non-paged OS bytes freed (LayerPageSpans are accounted by PagePool)."""
         want = int(want)
         if want <= 0:
             return 0
-        freed = 0
+        has_pool = getattr(self, "kv_pool", None) is not None
+        os_freed = 0
+        unpinned = 0
         with self.lock:
-            while freed < want and self._exact_cache:
+            while (os_freed + unpinned) < want and self._exact_cache:
                 _, e = self._exact_cache.popitem(last=False)
-                freed += int(_apc._cache_nbytes(e.prompt_cache))
+                eb_os, eb_paged = self._exact_entry_bytes_split(e.prompt_cache, has_pool)
+                os_freed += eb_os
+                unpinned += eb_paged
                 _release_exact_entry(e)
                 self.stats.memory_evictions += 1
-        if freed:
+        if os_freed:
             _invalidate_free_ram()
-        return freed
+        return os_freed
 
     def evict_ckpt_bytes(self, want: int) -> int:
-        """Evict coldest ckpt records (and blocks they unpin) up to ``want`` bytes."""
+        """Evict coldest ckpt records (and blocks they unpin) up to ``want``
+        bytes. Returns actual non-paged OS bytes freed."""
         want = int(want)
         if want <= 0:
             return 0
-        from .snapshot import ckpt_release_coldest
+        from .snapshot import ckpt_release_coldest_split
 
-        freed = 0
+        os_freed = 0
+        unpinned = 0
         with self.lock:
-            while freed < want:
-                own = ckpt_release_coldest(self)
-                if own is None:
+            while (os_freed + unpinned) < want:
+                res = ckpt_release_coldest_split(self)
+                if res is None:
                     break
-                freed += own
+                own_os, span_paged = res
+                os_freed += own_os
+                unpinned += span_paged
                 self.stats.memory_evictions += 1
-                freed += self._evict_idle_blocks(want - freed)
-        if freed:
+                rem = max(0, want - (os_freed + unpinned))
+                if rem > 0:
+                    bf_os, bf_paged = self._evict_idle_blocks_split(rem)
+                    os_freed += bf_os
+                    unpinned += bf_paged
+        if os_freed:
             _invalidate_free_ram()
-        return freed
+        return os_freed
 
     def evict_bytes(self, want: int) -> int:
-        """Evict at least ``want`` bytes, the coldest first, and return the
-        bytes freed. Idle pool blocks go first, from the head of the free
-        queue, since they come one block at a time and the eviction can
-        stop at the figure asked. Exact-prefix clones follow, oldest first,
-        and ckpt records last, least recently used first, each with the
-        blocks it pinned. A clone or a record is evicted whole, so the last
-        one can free more than what was left to free. Rows in flight never
-        lose blocks."""
+        """Evict at least ``want`` bytes, the coldest first, and return actual
+        non-paged OS bytes freed (paged handles and spans are unpinned for
+        PagePool to reclaim/drop). Idle pool blocks go first, exact-prefix
+        clones follow, and ckpt records last. Rows in flight never lose blocks."""
         want = int(want)
         if want <= 0:
             return 0
-        from .snapshot import ckpt_release_coldest
+        from .snapshot import ckpt_release_coldest_split
 
+        has_pool = getattr(self, "kv_pool", None) is not None
         with self.lock:
-            freed = self._evict_idle_blocks(want)
-            while freed < want and self._exact_cache:
+            os_freed, unpinned = self._evict_idle_blocks_split(want)
+            while (os_freed + unpinned) < want and self._exact_cache:
                 _, e = self._exact_cache.popitem(last=False)
-                freed += int(_apc._cache_nbytes(e.prompt_cache))
+                eb_os, eb_paged = self._exact_entry_bytes_split(e.prompt_cache, has_pool)
+                os_freed += eb_os
+                unpinned += eb_paged
                 _release_exact_entry(e)
                 self.stats.memory_evictions += 1
-            while freed < want:
-                own = ckpt_release_coldest(self)
-                if own is None:
+            while (os_freed + unpinned) < want:
+                res = ckpt_release_coldest_split(self)
+                if res is None:
                     break
-                freed += own
+                own_os, span_paged = res
+                os_freed += own_os
+                unpinned += span_paged
                 self.stats.memory_evictions += 1
-                freed += self._evict_idle_blocks(want - freed)
-        if freed:
+                rem = max(0, want - (os_freed + unpinned))
+                if rem > 0:
+                    bf_os, bf_paged = self._evict_idle_blocks_split(rem)
+                    os_freed += bf_os
+                    unpinned += bf_paged
+        if os_freed:
             _invalidate_free_ram()
-        return freed
+        return os_freed
 
     # Exact-tier entry salt: nonzero only for kvarn boots, where it keys
     # entries to the wire config (scheme/widths/tail/layout version) so a

@@ -55,6 +55,12 @@ SOFT_TAIL_MAX_PAGES = 32
 SMALL_ADMIT_FRAC = 0.25
 
 
+class PagePoolOutOfMemoryError(RuntimeError):
+    """Raised when PagePool cannot allocate pages (all 16 extents full or
+    Metal allocation refused). Recognized by tick_guard.is_memory_error and
+    triggers per-request dense fallback in PagedKVCache."""
+
+
 def paged_kv_modes(env: dict[str, Any] | None = None) -> frozenset[str]:
     """Return the set of enabled GMLX_KV_PAGED modes (empty when off)."""
     raw = env_value("GMLX_KV_PAGED", env)
@@ -1096,10 +1102,16 @@ class PagePool:
                 headroom = self._headroom_bytes()
             if target * bpp > headroom:
                 fit = headroom // bpp
-                if fit < 1:
-                    if not allow_floor:
-                        return None
-                    target = 1
+                if allow_floor:
+                    # Last-resort step (after soft tails, dedup, and idle
+                    # eviction have all run): ask for what the row needs
+                    # (clamped to ceiling) so a single extent holds long
+                    # prompts instead of burning all 16 slots on 1-page
+                    # extents; the allocation loop below halves down to 1
+                    # page on a real Metal allocation failure.
+                    target = min(ceil_p, max(1, int(need_pages), int(fit)))
+                elif fit < 1:
+                    return None
                 else:
                     target = max(1, min(target, int(fit)))
 
@@ -1250,71 +1262,149 @@ class PagePool:
             and threading.get_ident() != self._owner_thread_id
         )
 
-    def _flush_pending_evict_if_owner(self) -> None:
-        """Execute deferred off-thread eviction drain/compact on engine thread."""
-        if (
-            self._pending_evict_bytes <= 0
-            or self._flushing_pending_evict
-            or self._is_off_owner_thread()
-        ):
-            return
-        self._flushing_pending_evict = True
-        try:
+    def has_pending_evict(self) -> bool:
+        with self._lock:
+            return self._pending_evict_bytes > 0
+
+    def has_flushable_work(self) -> bool:
+        with self._lock:
+            return bool(
+                self._quarantine_pages
+                or self._release_deque
+                or self._pending_evict_bytes > 0
+            )
+
+    def _estimate_pending_drop_bytes_locked(self) -> int:
+        """Exact OS bytes expected to drop when the engine thread runs
+        drain() + compact_idle() + drop_empty_extents(), mirroring
+        compact_idle's two-pointer strictly downward packing (dst < src)."""
+        free_slots = [0] * MAX_EXTENTS
+        idle_pages = [0] * MAX_EXTENTS
+        moved_in = [0] * MAX_EXTENTS
+        live_row = [False] * MAX_EXTENTS
+        for eid, ext in enumerate(self._extents):
+            if ext is None:
+                continue
+            live_row[eid] = ext.has_live_rows()
+            free_slots[eid] = sum(
+                1 for s in range(ext.num_pages) if ext.state[s] != PAGE_LIVE
+            )
+            if not live_row[eid]:
+                idle_pages[eid] = sum(
+                    1
+                    for s in range(ext.num_pages)
+                    if ext.state[s] == PAGE_LIVE and ext.refcount[s] > 0
+                )
+        lo = 0
+        hi = MAX_EXTENTS - 1
+        while lo < hi:
+            if free_slots[lo] <= 0:
+                lo += 1
+                continue
+            if idle_pages[hi] <= 0:
+                hi -= 1
+                continue
+            m = min(free_slots[lo], idle_pages[hi])
+            free_slots[lo] -= m
+            moved_in[lo] += m
+            idle_pages[hi] -= m
+        return sum(
+            ext.total_bytes
+            for eid, ext in enumerate(self._extents)
+            if ext is not None
+            and not live_row[eid]
+            and idle_pages[eid] == 0
+            and moved_in[eid] == 0
+        )
+
+    def flush_pending_evict(self) -> int:
+        """Execute deferred off-thread eviction drain/compact on the engine
+        thread (called from the engine idle loop and engine entry points).
+        Returns exact slab bytes freed."""
+        with self._lock:
+            if (
+                self._pending_evict_bytes <= 0
+                or self._flushing_pending_evict
+                or self._is_off_owner_thread()
+            ):
+                return 0
+            self._flushing_pending_evict = True
             self._pending_evict_bytes = 0
+        before = self.slab_bytes()
+        try:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
         finally:
-            self._flushing_pending_evict = False
+            with self._lock:
+                self._flushing_pending_evict = False
+        return max(0, before - self.slab_bytes())
 
-    def flush_reclaimed_extents(self) -> int:
+    def _flush_pending_evict_if_owner(self) -> None:
+        """Execute deferred off-thread eviction drain/compact on engine thread."""
+        self.flush_pending_evict()
+
+    def flush_reclaimed_extents_result(self) -> tuple[int, int]:
         """Non-evicting flush after APC/L0 eviction: drain quarantine, compact
-        idle pages, and drop empty extents (or defer when off engine thread)."""
+        idle pages, and drop empty extents (or defer when off engine thread).
+        Returns ``(freed_now, pending_bytes)``."""
         before = self.slab_bytes()
         if self._is_off_owner_thread():
             self._drain_release_queue()
             with self._lock:
-                self._pending_evict_bytes = max(
-                    self._pending_evict_bytes, self.bytes_per_page
-                )
-            return 0
+                pending = self._estimate_pending_drop_bytes_locked()
+                if pending > 0 or self._quarantine_pages or self._release_deque:
+                    self._pending_evict_bytes = max(
+                        self._pending_evict_bytes, max(pending, self.bytes_per_page)
+                    )
+            return 0, pending
         self.drain()
         self.compact_idle()
         self.drop_empty_extents()
-        return max(0, before - self.slab_bytes())
+        return max(0, before - self.slab_bytes()), 0
 
-    def reclaim_non_evicting_bytes(self, want_bytes: int) -> int:
+    def flush_reclaimed_extents(self) -> int:
+        """Non-evicting flush after APC/L0 eviction. Returns slab bytes freed."""
+        return self.flush_reclaimed_extents_result()[0]
+
+    def reclaim_non_evicting_result(self, want_bytes: int) -> tuple[int, int]:
         """Reclaim retired soft tails, Q14(a) dedup idle entries, and empty
-        extents without evicting any APC/L0 entry. Safe from any thread."""
+        extents without evicting any APC/L0 entry. Returns ``(freed_now, pending)``."""
         want = max(0, int(want_bytes))
         if want <= 0:
-            return 0
+            return 0, 0
         before = self.slab_bytes()
-        off_thread = self._is_off_owner_thread()
-        if off_thread:
+        if self._is_off_owner_thread():
             self._drain_release_queue()
             self.reclaim_retired_soft_tails()
             self.dedup_idle_entries()
             with self._lock:
-                self._pending_evict_bytes = max(
-                    self._pending_evict_bytes, want
-                )
-            return 0
+                pending = self._estimate_pending_drop_bytes_locked()
+                if pending > 0 or self._quarantine_pages:
+                    self._pending_evict_bytes = max(
+                        self._pending_evict_bytes, max(pending, want)
+                    )
+            return 0, min(want, pending) if pending > 0 else 0
 
         self.drain()
         if self.drop_empty_extents() >= want:
-            return max(0, before - self.slab_bytes())
+            return max(0, before - self.slab_bytes()), 0
         if self.reclaim_retired_soft_tails() > 0:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
         if before - self.slab_bytes() >= want:
-            return max(0, before - self.slab_bytes())
+            return max(0, before - self.slab_bytes()), 0
         if self.dedup_idle_entries() > 0:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-        return max(0, before - self.slab_bytes())
+        return max(0, before - self.slab_bytes()), 0
+
+    def reclaim_non_evicting_bytes(self, want_bytes: int) -> int:
+        """Reclaim retired soft tails, Q14(a) dedup idle entries, and empty
+        extents without evicting any APC/L0 entry. Safe from any thread."""
+        return self.reclaim_non_evicting_result(want_bytes)[0]
 
     def _count_deduplicable_pages(self) -> int:
         seen_keys: set[tuple[int, tuple[Any, ...]]] = set()
@@ -1352,14 +1442,14 @@ class PagePool:
         self.evict_bytes(target_bytes)
         return max(0, before - self.slab_bytes())
 
-    def evict_bytes(self, want_bytes: int) -> int:
+    def evict_bytes_result(self, want_bytes: int) -> tuple[int, int]:
         """Reclaim at least ``want_bytes`` of slab memory if possible.
-        Returns exact slab bytes freed. Safe to call from non-engine threads:
-        off-thread callers skip Metal drain/compaction and queue it for the
-        engine thread."""
+        Returns ``(freed_now, pending_bytes)``. Safe from non-engine threads:
+        off-thread callers skip Metal drain/compaction, queue flush for the
+        engine idle loop, and report expected droppable bytes as ``pending``."""
         want = max(0, int(want_bytes))
         if want <= 0:
-            return 0
+            return 0, 0
         before = self.slab_bytes()
         off_thread = self._is_off_owner_thread()
 
@@ -1367,54 +1457,73 @@ class PagePool:
             self._drain_release_queue()
             self.reclaim_retired_soft_tails()
             self.dedup_idle_entries()
-            rem = want
-            for cb in list(self._evict_callbacks):
-                if rem <= 0:
-                    break
-                try:
-                    got = int(cb(rem) or 0)
-                    rem = max(0, rem - got)
-                except Exception:
-                    _log.debug("[paged-kv] evict callback failed", exc_info=True)
-            self._drain_release_queue()
+            # Measure actual pending drop progress across eviction callbacks
+            # rather than relying on callbacks' logical return values.
             with self._lock:
-                self._pending_evict_bytes = max(
-                    self._pending_evict_bytes, want
-                )
-            return 0
+                pending = self._estimate_pending_drop_bytes_locked()
+            cbs = list(self._evict_callbacks)
+            while pending < want and cbs:
+                prev_live = self.live_page_count()
+                prev_pending = pending
+                rem = max(self.bytes_per_page, want - pending)
+                for cb in cbs:
+                    try:
+                        cb(rem)
+                    except Exception:
+                        _log.debug("[paged-kv] evict callback failed", exc_info=True)
+                self._drain_release_queue()
+                with self._lock:
+                    pending = self._estimate_pending_drop_bytes_locked()
+                if pending <= prev_pending and self.live_page_count() >= prev_live:
+                    break
+            with self._lock:
+                if pending > 0 or self._quarantine_pages or self._release_deque:
+                    self._pending_evict_bytes = max(
+                        self._pending_evict_bytes, max(pending, want)
+                    )
+            return 0, pending
 
         self.drain()
-        freed = self.drop_empty_extents()
-        if freed >= want:
-            return max(0, before - self.slab_bytes())
-        # Step 1: reclaim retired soft tails.
+        self.drop_empty_extents()
+        if before - self.slab_bytes() >= want:
+            return max(0, before - self.slab_bytes()), 0
+        # Step 1: reclaim retired soft tails + compact.
         if self.reclaim_retired_soft_tails() > 0:
             self.drain()
-            freed = before - self.slab_bytes()
-            if freed < want:
-                self.drop_empty_extents()
+            self.compact_idle()
+            self.drop_empty_extents()
         if before - self.slab_bytes() >= want:
-            return max(0, before - self.slab_bytes())
+            return max(0, before - self.slab_bytes()), 0
         # Step 2: dedup idle entries before evicting any entry.
         if self.dedup_idle_entries() > 0:
             self.drain()
+            self.compact_idle()
             self.drop_empty_extents()
         if before - self.slab_bytes() >= want:
-            return max(0, before - self.slab_bytes())
-        # Step 3: evict idle APC and L0 entries oldest-first (pool._lock NOT held).
-        rem = want - (before - self.slab_bytes())
-        for cb in list(self._evict_callbacks):
-            if rem <= 0:
+            return max(0, before - self.slab_bytes()), 0
+        # Step 3: evict idle APC and L0 entries oldest-first (pool._lock NOT
+        # held), tracking progress strictly against actual slab_bytes() dropped.
+        cbs = list(self._evict_callbacks)
+        while before - self.slab_bytes() < want and cbs:
+            prev_slabs = self.slab_bytes()
+            prev_live = self.live_page_count()
+            rem = max(self.bytes_per_page, want - (before - prev_slabs))
+            for cb in cbs:
+                try:
+                    cb(rem)
+                except Exception:
+                    _log.debug("[paged-kv] evict callback failed", exc_info=True)
+            self.drain()
+            self.compact_idle()
+            self.drop_empty_extents()
+            if self.slab_bytes() >= prev_slabs and self.live_page_count() >= prev_live:
                 break
-            try:
-                got = int(cb(rem) or 0)
-                rem = max(0, rem - got)
-            except Exception:
-                _log.debug("[paged-kv] evict callback failed", exc_info=True)
-        self.drain()
-        self.compact_idle()
-        self.drop_empty_extents()
-        return max(0, before - self.slab_bytes())
+        return max(0, before - self.slab_bytes()), 0
+
+    def evict_bytes(self, want_bytes: int) -> int:
+        """Reclaim at least ``want_bytes`` of slab memory if possible.
+        Returns exact slab bytes freed synchronously."""
+        return self.evict_bytes_result(want_bytes)[0]
 
     def enforce_idle_budget(self) -> int:
         """Enforce Q4 0.65 free-RAM idle budget (soft tails -> dedup -> evict)."""
@@ -2158,7 +2267,7 @@ class PagePool:
                     # Roll back partial split allocation cleanly.
                     for pid in picked:
                         self._quarantine_page(pid)
-                    raise RuntimeError(
+                    raise PagePoolOutOfMemoryError(
                         f"PagePool out of memory: cannot allocate {need} pages "
                         f"(only {len(picked)} available)"
                     )
@@ -2196,28 +2305,28 @@ class PagePool:
         )
         p = self.page_size
 
-        # Pending warm hit path (span or block handles).
+        # Pending warm hit path (span or block handles): keep pending_span /
+        # pending_blocks attached until admission succeeds so dense fallback on
+        # PagePoolOutOfMemoryError can still materialize the cached prefix.
         if lease.pending_span is not None:
             span = lease.pending_span
             match_len = lease.pending_len
+            self._admit_from_span(lease, span, match_len, need_rows, cur_stream)
             lease.pending_span = None
             lease.pending_len = 0
-            try:
-                self._admit_from_span(lease, span, match_len, need_rows, cur_stream)
-            finally:
-                span.unpin()
+            lease._sync_leak_box()
+            span.unpin()
             return
 
         if lease.pending_blocks is not None:
             blks = lease.pending_blocks
             match_len = lease.pending_len
+            self._admit_from_blocks(lease, blks, match_len, need_rows, cur_stream)
             lease.pending_blocks = None
             lease.pending_len = 0
-            try:
-                self._admit_from_blocks(lease, blks, match_len, need_rows, cur_stream)
-            finally:
-                for b in blks:
-                    b.release()
+            lease._sync_leak_box()
+            for b in blks:
+                b.release()
             return
 
         # Cold admission: Rule 1 prompt_pages + soft_tail_pages.
@@ -2251,8 +2360,9 @@ class PagePool:
         offset: int,
         committed: int,
         already_owned_refs: set[int] | None = None,
+        prealloc_row: int | None = None,
     ) -> None:
-        row = self._alloc_table_row()
+        row = self._alloc_table_row() if prealloc_row is None else int(prealloc_row)
         lease.table_row = row
         lease.pages = list(pages)
         lease.offset = int(offset)
@@ -2376,6 +2486,9 @@ class PagePool:
 
                 total_cand = len(adopted) + len(cand_soft_tail) + len(cand_free_slots)
                 if total_cand * p >= total_need:
+                    # Allocate table row BEFORE mutating span.soft_tail or ext.state
+                    # so table-row exhaustion leaves pool state untouched.
+                    pre_row = self._alloc_table_row()
                     # Cross-stream adoption guard: check ALL adopted pages (a deduped
                     # earlier page may have been written on a different stream).
                     if any(
@@ -2412,6 +2525,7 @@ class PagePool:
                         offset=match_len,
                         committed=match_len,
                         already_owned_refs=adopted_set,
+                        prealloc_row=pre_row,
                     )
                     return
 
@@ -2511,6 +2625,7 @@ class PagePool:
                         cand_free_slots.append(cur_slot)
                         cur_slot += 1
                     if (len(adopted) + len(cand_free_slots)) * p >= total_need:
+                        pre_row = self._alloc_table_row()
                         if any(
                             self._ext_slot(apid)[0].last_stream[self._ext_slot(apid)[1]] is not None
                             and self._ext_slot(apid)[0].last_stream[self._ext_slot(apid)[1]] != cur_stream
@@ -2533,6 +2648,7 @@ class PagePool:
                             offset=match_len,
                             committed=match_len,
                             already_owned_refs=set(adopted),
+                            prealloc_row=pre_row,
                         )
                         return
 

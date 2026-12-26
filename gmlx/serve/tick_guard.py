@@ -64,7 +64,8 @@ _INSTALLED_FLAG = "_kq_gguf_tick_guard"
 # with a re-prefill throws away a request and files the bug under capacity.
 _MEM_MARKS = ("metal::malloc", "Insufficient Memory",
               "Attempting to allocate",
-              "kIOGPUCommandBufferCallbackErrorOutOfMemory")
+              "kIOGPUCommandBufferCallbackErrorOutOfMemory",
+              "PagePool out of memory")
 
 _GPU_MARKS = ("Command buffer execution failed", "kIOGPUCommand")
 
