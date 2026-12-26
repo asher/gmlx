@@ -142,7 +142,20 @@ CASES = [
 
 
 @pytest.mark.parametrize("name,body,orderings", CASES, ids=[c[0] for c in CASES])
-def test_answers_match_the_helper(helper, name, body, orderings):
+def test_answers_match_the_helper(helper, monkeypatch, name, body, orderings):
+    if orderings > 1:
+        # Keep parity checks against the vendored helper's original RNG loop.
+        import random
+
+        def _legacy_orders(n: int, count: int) -> list[list[int]]:
+            out = []
+            for j in range(count):
+                order = list(range(n))
+                random.Random(j).shuffle(order)
+                out.append(order)
+            return out
+
+        monkeypatch.setattr(letters, "_orders", _legacy_orders)
     body = dict(body, samples=orderings)
     want, want_tokens = _helper_body(helper, body, orderings)
     got, texts, _ = _gmlx_body(body)
@@ -150,6 +163,64 @@ def test_answers_match_the_helper(helper, name, body, orderings):
     assert sum(len(t) for t in texts) == want_tokens
     for qid in want:
         _close(got[qid], want[qid])
+
+
+def test_orders_are_distinct_and_position_balanced():
+    import math
+    from collections import Counter
+
+    assert letters._orders(3, 1) == [[0, 1, 2]]
+    assert letters._orders(1, 3) == [[0], [0], [0]]
+    assert letters._orders(2, 2) == [[0, 1], [1, 0]]
+
+    for n, count in ((3, 3), (3, 6), (4, 4), (4, 8), (4, 24), (5, 5), (5, 10), (5, 32)):
+        orders = letters._orders(n, count)
+        assert len(orders) == count
+        assert len({tuple(o) for o in orders}) == min(count, math.factorial(n))
+        for o in orders:
+            assert sorted(o) == list(range(n))
+        if count % n == 0 and count <= 2 * n:
+            for pos in range(n):
+                assert Counter(o[pos] for o in orders) == {i: count // n for i in range(n)}
+
+    orders_2_3 = letters._orders(2, 3)
+    assert orders_2_3 == [[0, 1], [1, 0], [0, 1]]
+    orders_2_3[0][0] = 99
+    assert orders_2_3[2] == [0, 1]
+
+    orders_3_8 = letters._orders(3, 8)
+    counts_3_8 = Counter(tuple(o) for o in orders_3_8)
+    assert len(counts_3_8) == 6
+    assert max(counts_3_8.values()) - min(counts_3_8.values()) <= 1
+    orders_3_8[0][0] = 99
+    assert orders_3_8[6] != orders_3_8[0]
+
+    for n, count in ((6, 6), (52, 8)):
+        orders = letters._orders(n, count)
+        assert len(orders) == count
+        assert len({tuple(o) for o in orders}) == count
+        assert all(sorted(o) == list(range(n)) for o in orders)
+
+
+def test_samples_3_sends_distinct_balanced_prompts_for_three_options():
+    from collections import Counter
+
+    body = {"state": TICKET, "questions": {"route": SERVE_EXAMPLE["route"]}, "samples": 3}
+    schema = letters.parse(body, Limits(max_samples=8))
+    texts = letters.pass_texts(schema, letters.state_text(body), letters.PLAIN)
+    assert len(texts) == 3
+    assert len(set(texts)) == 3
+    keys = list(SERVE_EXAMPLE["route"]["criteria"].keys())
+    pos_counts = {pos: Counter() for pos in ("A", "B", "C")}
+    for text in texts:
+        opts = text.split("Options:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        assert len(opts) == 3
+        for line in opts:
+            letter = line[0]
+            key = line.split(") ", 1)[1].split(":", 1)[0]
+            pos_counts[letter][key] += 1
+    for letter in ("A", "B", "C"):
+        assert pos_counts[letter] == {k: 1 for k in keys}
 
 
 def test_a_dict_state_keeps_its_characters():

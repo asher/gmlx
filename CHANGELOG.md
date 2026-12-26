@@ -15,6 +15,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx rl` and `gmlx.tune.rl.train_rl` accept `--reasoning-effort`
   (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
 
+### Fixed
+
+- `POST /v1/systemone` letter and template readouts with `samples > 1` now
+  emit distinct option orderings (position-balanced cyclic shifts for up to 5
+  options, distinct shuffles above 5) instead of repeating seeded shuffles.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

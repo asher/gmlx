@@ -24,6 +24,7 @@ passes of many questions into one forward. ``ar_reader`` runs the passes."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import random
@@ -260,16 +261,37 @@ def _probs(scores: list[float]) -> list[float]:
 
 
 def _orders(n: int, orderings: int) -> list[list[int]]:
-    """Each lettering of ``n`` options as indices: the given order alone, or
-    ``orderings`` shuffles seeded 0, 1 and so on."""
+    """Each lettering of ``n`` options as indices: the given order alone,
+    distinct cyclic and reversed-cyclic orders (position-balanced on each
+    ``n`` and ``2 * n`` prefix) for ``n <= 5`` with remaining permutations
+    shuffled deterministically when needed, or distinct seeded shuffles for
+    ``n > 5``."""
     if orderings <= 1:
         return [list(range(n))]
-    out = []
-    for j in range(orderings):
+    if n <= 1:
+        return [list(range(n)) for _ in range(orderings)]
+    if n <= 5:
+        pool = [[(i + s) % n for i in range(n)] for s in range(n)]
+        if n >= 3:
+            pool.extend([[(n - 1 - i + s) % n for i in range(n)] for s in range(n)])
+        if len(pool) < orderings and len(pool) < math.factorial(n):
+            used = {tuple(order) for order in pool}
+            rest = [list(p) for p in itertools.permutations(range(n)) if p not in used]
+            random.Random(0).shuffle(rest)
+            pool.extend(rest)
+        return [list(pool[j % len(pool)]) for j in range(orderings)]
+    limit = min(orderings, math.factorial(n))
+    rng = random.Random(0)
+    seen: set[tuple[int, ...]] = set()
+    out: list[list[int]] = []
+    while len(out) < limit:
         order = list(range(n))
-        random.Random(j).shuffle(order)
-        out.append(order)
-    return out
+        rng.shuffle(order)
+        key = tuple(order)
+        if key not in seen:
+            seen.add(key)
+            out.append(order)
+    return [list(out[j % len(out)]) for j in range(orderings)]
 
 
 def _chunks(options, most: int = 52) -> list:
