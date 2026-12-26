@@ -78,8 +78,9 @@ After tightening `criteria` descriptions (see
 [When answers go wrong](#when-answers-go-wrong)), train a policy-specific
 DPO LoRA adapter when base priors still override house policy, when few-shot
 examples would bloat every request, or when one loaded server model must
-switch policies per request. A decision adapter shifts judgment and decision
-thresholds rather than teaching new facts. See
+switch policies per request. Single-pass option-letter readout does not
+perform multi-step reasoning, so an adapter shifts decision boundaries
+without turning a one-token read into a reasoning check. See
 [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb)
 and select a trained adapter per request with `"adapters"`. This `A)`
 letter-prompt LoRA workflow targets general chat and MoE models, not `d1`

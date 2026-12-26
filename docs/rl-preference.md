@@ -235,11 +235,13 @@ Online preference example (eval uses the same format as RLVR):
 
 At step 0 on DPO, the policy matches the frozen reference model, so the
 margin is `0.0000`, `acc` is `0.0000` (not strictly positive), and `loss`
-is `ln(2) = 0.6931`. A healthy finished DPO run typically settles with
-`loss` around `0.15` to `0.50` and positive held-out `margin` (above
-`0.0`). SimPO skips the reference pass and scores the base model directly,
-so step-0 `acc` and `margin` can be non-zero (equal chosen and rejected
-scores give neutral loss near `0.974` at default `--simpo-gamma 0.5`).
+is `ln(2) = 0.6931`. A healthy finished DPO run drops well below `0.6931`
+with positive held-out `margin` while stopping before training `loss`
+collapses below `0.01`. Judge readiness by held-out task checks and
+`gmlx kld` rather than a single loss band. SimPO skips the reference pass
+and scores the base model directly, so step-0 `acc` and `margin` can be
+non-zero (equal chosen and rejected scores give neutral loss near `0.974`
+at default `--simpo-gamma 0.5`).
 
 Watch out for saturation: the first time offline `loss` drops below `0.01`,
 `gmlx rl` prints a warning. A run can log `loss=0.0000 acc=1.000` while
