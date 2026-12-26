@@ -1235,6 +1235,20 @@ def _evict_apc_tier(method: str, want: int) -> int:
         fn = getattr(mgr, method, None)
         if fn is None:
             continue
+        # Skip paged-only APC managers when every paged entry is trapped in
+        # live extents (os_evictable_bytes == 0 and no dense reclaimable bytes)
+        # so OS pressure reclaim never wipes cached chats for 0 freed bytes.
+        kv_pool = getattr(mgr, "kv_pool", None)
+        if kv_pool is not None:
+            rec_fn = getattr(mgr, "reclaimable_bytes", None)
+            os_ev_fn = getattr(kv_pool, "os_evictable_bytes", None)
+            if (
+                callable(rec_fn)
+                and callable(os_ev_fn)
+                and int(rec_fn() or 0) == 0
+                and int(os_ev_fn() or 0) == 0
+            ):
+                continue
         try:
             got = int(fn(rem) or 0)
         except Exception:

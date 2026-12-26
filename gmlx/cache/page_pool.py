@@ -1462,7 +1462,7 @@ class PagePool:
             with self._lock:
                 pending = self._estimate_pending_drop_bytes_locked()
             cbs = list(self._evict_callbacks)
-            while pending < want and cbs:
+            while pending < want and pending < self.os_evictable_bytes() and cbs:
                 prev_live = self.live_page_count()
                 prev_pending = pending
                 rem = max(self.bytes_per_page, want - pending)
@@ -1502,9 +1502,14 @@ class PagePool:
         if before - self.slab_bytes() >= want:
             return max(0, before - self.slab_bytes()), 0
         # Step 3: evict idle APC and L0 entries oldest-first (pool._lock NOT
-        # held), tracking progress strictly against actual slab_bytes() dropped.
+        # held), stopping immediately if os_evictable_bytes() == 0 so cached
+        # pages trapped inside live extents are never wiped for 0 OS bytes.
         cbs = list(self._evict_callbacks)
-        while before - self.slab_bytes() < want and cbs:
+        while (
+            before - self.slab_bytes() < want
+            and self.os_evictable_bytes() > 0
+            and cbs
+        ):
             prev_slabs = self.slab_bytes()
             prev_live = self.live_page_count()
             rem = max(self.bytes_per_page, want - (before - prev_slabs))
@@ -3450,7 +3455,7 @@ class PagePool:
                         free_pids.append(encode_page_id(eid, slot))
             for eid in range(MAX_EXTENTS - 1, -1, -1):
                 ext = self._extents[eid]
-                if ext is None:
+                if ext is None or ext.has_live_rows():
                     continue
                 for slot in range(ext.num_pages):
                     if (

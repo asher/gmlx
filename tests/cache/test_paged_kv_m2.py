@@ -3070,3 +3070,111 @@ class TestReviewRegressionFixes:
             _reclaim._APC_REFS.pop(apc_reg, None)
             mgr.clear()
             pool.close()
+
+    def test_live_extent_trapped_cache_untouched_by_evict_bytes_and_step_d(self):
+        """Regression: when one live row and several cached chats share the same
+        extent (os_evictable_bytes == 0), a 1-page evict_bytes or run_step_d
+        request leaves every cached block untouched and frees 0 bytes; and
+        compact_idle never moves cached pages out of a live extent into an
+        empty lower extent about to be dropped."""
+        from gmlx.memory import reclaim as _reclaim
+
+        bpp = 1 * 2 * 2 * 128 * 16 * 2
+        pool = _make_pool(
+            n_layers=1, page_size=128, budget_pages=32, headroom_fn=lambda: 16 * bpp
+        )
+        mgr = GmlxAPCManager(num_blocks=32, block_size=128)
+        mgr.kv_pool = pool
+        pool.register_evict_callback(lambda want: mgr.evict_bytes(want))
+        pool.register_governor()
+        apc_reg = f"apc:{id(mgr)}"
+        _reclaim._register_weak(_reclaim._APC_REFS, apc_reg, mgr)
+        try:
+            ext0 = pool._allocate_extent(12)
+            assert ext0 is not None
+            # Slot 0: one live chat still generating.
+            live = _wrap_stack(pool, 1)
+            lpids = pool._claim_run(ext0.extent_id, 0, 1)
+            pool._bind_lease_pages(live[0].lease, lpids, True, offset=0, committed=0)
+            kl, vl = _rand_kv(128, seed=4970)
+            live[0].update_and_fetch(kl, vl)
+            mx.eval(*live[0].pool_eval_arrays())
+
+            # Slots 1..10: 10 cached chats stored as paged blocks in SAME live extent.
+            for idx in range(1, 11):
+                ci = _wrap_stack(pool, 1)
+                cpids = pool._claim_run(ext0.extent_id, idx, 1)
+                pool._bind_lease_pages(ci[0].lease, cpids, True, offset=0, committed=0)
+                ki, vi = _rand_kv(128, seed=4970 + idx)
+                ci[0].update_and_fetch(ki, vi)
+                mx.eval(*ci[0].pool_eval_arrays())
+                blks = mgr.store_paged_kv_blocks(
+                    list(range(idx * 200, idx * 200 + 128)), ci
+                )
+                assert len(blks) == 1
+                mgr.release(blks)
+                release_prompt_cache(ci)
+            pool.drain()
+            assert len(mgr.hash_table) == 10
+            assert pool.os_evictable_bytes() == 0
+
+            # 1-page request via evict_bytes and run_step_d (both on-thread and
+            # off-thread) MUST leave all 10 cached blocks untouched!
+            assert pool.evict_bytes(bpp) == 0
+            assert len(mgr.hash_table) == 10
+            freed, pending = _reclaim.run_step_d(bpp)
+            assert freed == 0 and pending == 0
+            assert len(mgr.hash_table) == 10
+
+            off_res: list[tuple[int, int]] = []
+
+            def _off_worker():
+                off_res.append(pool.evict_bytes_result(bpp))
+                off_res.append(_reclaim.run_step_d(bpp))
+
+            t = threading.Thread(target=_off_worker)
+            t.start()
+            t.join()
+            assert off_res == [(0, 0), (0, 0)]
+            assert len(mgr.hash_table) == 10
+
+            # compact_idle must NOT move cached pages out of a live upper extent
+            # into an empty lower extent about to be dropped!
+            pool2 = _make_pool(
+                n_layers=1, page_size=128, budget_pages=16, headroom_fn=lambda: 8 * bpp
+            )
+            try:
+                e_empty = pool2._allocate_extent(2)
+                e_live = pool2._allocate_extent(4)
+                assert e_empty is not None and e_live is not None
+                c_l = _wrap_stack(pool2, 1)
+                lp2 = pool2._claim_run(e_live.extent_id, 0, 1)
+                pool2._bind_lease_pages(c_l[0].lease, lp2, True, offset=0, committed=0)
+                c_l[0].update_and_fetch(kl, vl)
+                mx.eval(*c_l[0].pool_eval_arrays())
+                c_idle = _wrap_stack(pool2, 1)
+                ip2 = pool2._claim_run(e_live.extent_id, 1, 1)
+                pool2._bind_lease_pages(c_idle[0].lease, ip2, True, offset=0, committed=0)
+                c_idle[0].update_and_fetch(kl, vl)
+                mx.eval(*c_idle[0].pool_eval_arrays())
+                sp_trapped = pool2.capture_span(c_idle[0].lease, 128, retire=False)
+                assert sp_trapped is not None
+                release_prompt_cache(c_idle)
+                pool2.drain()
+
+                with pool2._lock:
+                    est = pool2._estimate_pending_drop_bytes_locked()
+                assert est == e_empty.total_bytes
+                assert pool2.compact_idle() == 0
+                assert pool2.drop_empty_extents() == e_empty.total_bytes
+                assert pool2._extents[e_empty.extent_id] is None
+                sp_trapped.release()
+                release_prompt_cache(c_l)
+            finally:
+                pool2.close()
+            release_prompt_cache(live)
+        finally:
+            _reclaim.unregister_cache(apc_reg)
+            _reclaim._APC_REFS.pop(apc_reg, None)
+            mgr.clear()
+            pool.close()
