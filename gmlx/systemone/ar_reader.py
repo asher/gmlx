@@ -198,11 +198,11 @@ class _StateView:
 def _view_kinds(cache) -> Optional[list[str]]:
     """``"kv"`` or ``"arr"`` per layer when broadcast views can stand in for
     every layer, else None."""
-    from gmlx.cache.kv_cache import ArraysCache, KVCache
+    from gmlx.cache.kv_cache import ArraysCache, is_plain_kv_cache
 
     kinds = []
     for c in cache:
-        if type(c) is KVCache or getattr(c, "plain_kv", False):
+        if is_plain_kv_cache(c) or getattr(c, "plain_kv", False):
             kinds.append("kv")
         elif type(c) is ArraysCache:
             kinds.append("arr")

@@ -135,9 +135,84 @@ def create_causal_mask(
     return mask
 
 
+def is_plain_kv_cache(c: Any) -> bool:
+    """Whether ``c`` is a plain single-row KV cache (``KVCache`` or a
+    subclass opting in via ``is_plain_kv``)."""
+    return type(c) is KVCache or bool(getattr(c, "is_plain_kv", False))
+
+
+def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
+    if obj is None:
+        return
+    oid = id(obj)
+    if oid in seen:
+        return
+    if callable(getattr(obj, "release", None)):
+        seen.add(oid)
+        return
+    inner = (
+        obj
+        if isinstance(obj, (list, tuple))
+        else getattr(obj, "caches", None)
+    )
+    if isinstance(inner, (list, tuple)):
+        seen.add(oid)
+        for item in inner:
+            _collect_cache_ids(item, seen)
+
+
+def release_prompt_cache(
+    caches: Any, *, exclude: Any = None, _seen: set[int] | None = None
+) -> None:
+    """Release any pool leases held by ``caches``. Idempotent and a fast
+    no-op on dense caches. Objects reachable from ``exclude`` are skipped."""
+    if caches is None or caches is exclude:
+        return
+    seen = _seen
+    if exclude is not None:
+        if seen is None:
+            seen = set()
+        _collect_cache_ids(exclude, seen)
+    rel = getattr(caches, "release", None)
+    if callable(rel):
+        cid = id(caches)
+        if seen is None or cid not in seen:
+            if seen is not None:
+                seen.add(cid)
+            rel()
+        return
+    if not isinstance(caches, (list, tuple)):
+        inner = getattr(caches, "caches", None)
+        if isinstance(inner, (list, tuple)):
+            caches = inner
+        else:
+            return
+    if not caches:
+        return
+    for c in caches:
+        if c is None:
+            continue
+        c_rel = getattr(c, "release", None)
+        if callable(c_rel):
+            if seen is None:
+                seen = set()
+            cid = id(c)
+            if cid not in seen:
+                seen.add(cid)
+                c_rel()
+        else:
+            inner = c if isinstance(c, (list, tuple)) else getattr(c, "caches", None)
+            if isinstance(inner, (tuple, list)):
+                if seen is None:
+                    seen = set()
+                release_prompt_cache(inner, _seen=seen)
+
+
 def make_prompt_cache(
     model: nn.Module,
     max_kv_size: Optional[int] = None,
+    *,
+    kv_pool: Any = None,
 ) -> List[Any]:
     """
     Construct the model's cache for use in generation.
@@ -150,17 +225,25 @@ def make_prompt_cache(
         max_kv_size (Optional[int]): If provided and the model does not have a
             ``make_cache`` method, a ``RotatingKVCache`` is used with a maximum
             size of ``max_kv_size``
+        kv_pool (Any): Optional page pool for paged KV layers. None keeps the
+            dense caches as built.
     """
     if hasattr(model, "make_cache"):
-        return model.make_cache()
-
-    num_layers = len(model.layers)
-    if max_kv_size is not None:
-        return [
-            RotatingKVCache(max_size=max_kv_size, keep=4) for _ in range(num_layers)
-        ]
+        caches = model.make_cache()
     else:
-        return [KVCache() for _ in range(num_layers)]
+        num_layers = len(model.layers)
+        if max_kv_size is not None:
+            caches = [
+                RotatingKVCache(max_size=max_kv_size, keep=4)
+                for _ in range(num_layers)
+            ]
+        else:
+            caches = [KVCache() for _ in range(num_layers)]
+    if kv_pool is not None:
+        wrap = getattr(kv_pool, "wrap_prompt_cache", None)
+        if callable(wrap):
+            return wrap(caches)
+    return caches
 
 
 def create_attention_mask(
@@ -603,7 +686,11 @@ class QuantizedKVCache(_BaseCache):
             return None
 
         def is_cold_empty(row):
-            return type(row) is KVCache and row.keys is None and row.values is None
+            return (
+                is_plain_kv_cache(row)
+                and row.keys is None
+                and row.values is None
+            )
 
         for row in rows:
             if isinstance(row, QuantizedKVCache):
@@ -773,7 +860,7 @@ class KVCache(_BaseCache):
         return BatchKVCache.merge(caches)
 
     def prefix_cache_merge(self, rows, prefix_lens):
-        if all(type(c) is KVCache for c in rows):
+        if all(is_plain_kv_cache(c) for c in rows):
             return self.merge(rows)
         return None
 

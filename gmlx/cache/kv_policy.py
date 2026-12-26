@@ -835,11 +835,19 @@ def quantize_kv_members(c, policy: KvQuantPolicy):
             return c, 0
         return _convert_leaf(c, kind, policy), 1
     subs, n = [], 0
+    replaced_subs = []
     for s in inner:
         sub, k = quantize_kv_members(s, policy)
         subs.append(sub)
+        if sub is not s:
+            replaced_subs.append((s, sub))
         n += k
     c.caches = tuple(subs)
+    if replaced_subs:
+        from gmlx.cache.kv_cache import release_prompt_cache
+
+        for old_sub, new_sub in replaced_subs:
+            release_prompt_cache(old_sub, exclude=new_sub)
     return c, n
 
 
@@ -871,10 +879,16 @@ def quantize_stack(stack, policy: KvQuantPolicy) -> tuple:
     converter use arm_stack with holds instead."""
     if policy.verdict not in ("full", "partial"):
         return 0, 0
+    from gmlx.cache.kv_cache import release_prompt_cache
+
     armed = arm_stack(stack, policy, hold=False)
     n = 0
     for i, plan in enumerate(policy.per_layer):
         if plan.quantize:
-            stack[i], k = quantize_kv_members(stack[i], policy)
+            old = stack[i]
+            new_c, k = quantize_kv_members(old, policy)
+            stack[i] = new_c
+            if new_c is not old:
+                release_prompt_cache(old, exclude=new_c)
             n += k
     return armed, n

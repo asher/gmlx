@@ -117,13 +117,29 @@ def install_continuous_batch_admission() -> None:
             except Exception:
                 _log.warning("spec batch release: rounds close failed", exc_info=True)
         self._rounds_iter = None
+        old_cache = self.prompt_cache
         self.prompt_cache = []
+        if old_cache and not any(
+            getattr(c, "_kq_deferred_retire", False) for c in old_cache
+        ):
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(old_cache)
         self.hidden = None
         self.shared_kv_states = None
         self.prompt_tokens = None
         self.first_tokens = None
+        drafter = getattr(self, "draft_model", None)
+        rel_shared = getattr(drafter, "release_shared_kv", None)
+        if callable(rel_shared):
+            try:
+                rel_shared()
+            except Exception:
+                _log.warning(
+                    "spec batch release: drafter release_shared_kv failed",
+                    exc_info=True,
+                )
         if getattr(self, "draft_kind", None) == "mtp":
-            drafter = getattr(self, "draft_model", None)
             model = getattr(self, "model", None)
             if drafter is not None and model is not None:
                 try:
@@ -206,6 +222,8 @@ def install_continuous_batch_admission() -> None:
     def _buffered_extend(self, other):
         active = sum(not d for d in self._finished)
         if active == 0:
+            if other is not self:
+                _release_heavy_state(self)
             pending = getattr(self, "_pending_injections", [])
             self.__dict__.pop("_kq_attr_rows", None)
             self.__dict__.update(other.__dict__)
@@ -235,6 +253,7 @@ def install_continuous_batch_admission() -> None:
         if active == 0:
             pending = getattr(self, "_pending_injections", None)
             if pending:
+                _release_heavy_state(self)
                 other = pending.pop(0)
                 remaining = pending[:]
                 self.__dict__.pop("_kq_attr_rows", None)
@@ -258,7 +277,14 @@ def install_continuous_batch_admission() -> None:
         them finished and waiting for a generator that has no round
         boundary yet."""
         idx = mx.array(keep, dtype=mx.int32)
-        self.prompt_cache = [_lift_host_cache(c) for c in self.prompt_cache]
+        old_caches = self.prompt_cache
+        new_caches = [_lift_host_cache(c) for c in old_caches]
+        self.prompt_cache = new_caches
+        replaced = [o for o, n in zip(old_caches, new_caches) if n is not o]
+        if replaced:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(replaced)
         for c in self.prompt_cache:
             c.filter(idx)
         for name in ("hidden", "prompt_tokens", "first_tokens",
@@ -399,6 +425,11 @@ def install_continuous_batch_admission() -> None:
                         del self.model._kq_preempt_handoff
                     except AttributeError:
                         pass
+        rel_shared = getattr(
+            getattr(self, "draft_model", None), "release_shared_kv", None
+        )
+        if callable(rel_shared):
+            rel_shared()
         responses = []
         uid = self._all_uids[0]
         for n, tok in enumerate(captured):
@@ -417,15 +448,24 @@ def install_continuous_batch_admission() -> None:
             last = tok
         self._kq_preempt_responses = responses
         if self._finished[0]:
-            # The captured tail finished the row; nothing to rebuild. The
-            # pending injections promote through __len__ once drained.
+            # The captured tail finished the row; nothing to rebuild. Release
+            # the finished scalar row's state before pending injections
+            # promote through __len__.
             try:
                 del self.model._kq_preempt_handoff
             except AttributeError:
                 pass
             self._refresh_uids()
+            _release_heavy_state(self)
             return False
-        self.prompt_cache = [_lift_host_cache(c) for c in self.prompt_cache]
+        old_caches = self.prompt_cache
+        new_caches = [_lift_host_cache(c) for c in old_caches]
+        self.prompt_cache = new_caches
+        replaced = [o for o, n in zip(old_caches, new_caches) if n is not o]
+        if replaced:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(replaced)
         self.first_tokens = mx.array([int(last)], dtype=self.token_dtype)
         self.hidden = None
         self.shared_kv_states = None

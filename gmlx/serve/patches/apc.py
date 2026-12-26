@@ -103,9 +103,11 @@ def install_apc_lone_harvest() -> None:
                 lp = 0
             layer_keys.append(keys[row:row + 1, :, lp:idx, :])
             layer_values.append(values[row:row + 1, :, lp:idx, :])
+        paged = any(getattr(c, "is_paged", False) for c in batch_caches)
         return apc_manager.store_kv_blocks(
             full_token_ids, layer_keys, layer_values,
-            extra_hash=extra_hash, skip_first_n_tokens=skip_first_n_tokens)
+            extra_hash=extra_hash, skip_first_n_tokens=skip_first_n_tokens,
+            **({"paged": True} if paged else {}))
 
     apc.harvest_blocks_from_batch_cache = harvest_blocks_from_batch_cache
     apc._kq_lone_harvest = True

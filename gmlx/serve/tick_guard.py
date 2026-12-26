@@ -1206,6 +1206,8 @@ def _rebuild_group(gen, st: _TickState, uids, err: str) -> list:
 def _drop_prompt_batch(gen, e: BaseException) -> None:
     """Take the prompt batch out of the engine and give back the prefix
     blocks it held, as its own error path does."""
+    from gmlx.cache.kv_cache import release_prompt_cache
+
     pb = getattr(gen, "_prompt_batch", None)
     if pb is not None:
         pb._apc_harvest_enabled = False
@@ -1215,6 +1217,8 @@ def _drop_prompt_batch(gen, e: BaseException) -> None:
             _log.warning("[tick-guard] prompt batch APC release failed",
                          exc_info=True)
         pb._apc_meta = []
+        release_prompt_cache(getattr(pb, "prompt_cache", None))
+        pb.prompt_cache = []
         gen._prompt_batch = None
     meta = getattr(e, "_kq_prefill_meta", None) or []
     apc = getattr(gen, "apc_manager", None)
@@ -1470,15 +1474,21 @@ def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
 def _drop_decode_batch(gen) -> list:
     """Take the decode batch out of the engine without evaluating or
     filtering it. Returns the uids it served that had not finished."""
+    from gmlx.cache.kv_cache import release_prompt_cache
+
     gb = gen._generation_batch
     if hasattr(gb, "_finished") and hasattr(gb, "_all_uids"):
         uids = [u for u, done in zip(gb._all_uids, gb._finished) if not done]
         for other in getattr(gb, "_pending_injections", None) or ():
             uids += list(getattr(other, "_all_uids", ()))
+            release_prompt_cache(getattr(other, "prompt_cache", None))
         gb._pending_injections = []
         injections = getattr(getattr(gb, "model", None),
                              "_generator_injections", None)
         if injections:
+            for inj in injections:
+                if isinstance(inj, dict):
+                    release_prompt_cache(inj.get("prompt_cache"))
             injections.clear()
         gb._finished = [True] * len(gb._finished)
         gb._refresh_uids()
@@ -1493,8 +1503,10 @@ def _drop_decode_batch(gen) -> list:
                 except Exception:
                     _log.warning("[tick-guard] rounds close failed",
                                  exc_info=True)
+            release_prompt_cache(getattr(gb, "prompt_cache", None))
     else:
         uids = list(getattr(gb, "uids", ()))
+        release_prompt_cache(getattr(gb, "prompt_cache", None))
     gen._kq_empty_generation_batch()
     return uids
 
@@ -1527,6 +1539,13 @@ def _drop_engine(gen, st: _TickState, e: BaseException, leave=(),
         except Exception:
             _log.warning("[tick-guard] APC window eviction failed",
                          exc_info=True)
+    kv_pool = getattr(gen, "kv_pool", None)
+    drain = getattr(kv_pool, "drain", None)
+    if callable(drain):
+        try:
+            drain()
+        except Exception:
+            _log.warning("[tick-guard] kv_pool drain failed", exc_info=True)
     uids = [u for u in dict.fromkeys(uids + list(also)) if u not in leave]
     st.prefill_step_caps.clear()
     st.prefill_peer_reclaim_stage.clear()

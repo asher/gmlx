@@ -5325,13 +5325,18 @@ class _TurboQuantAttentionMixin:
 
     def prefix_cache_merge(self, rows, prefix_lens):
         """Merge compatible packed rows into ``BatchTurboQuantKVCache``."""
-        from .models.cache import KVCache
+        # gmlx: recognize plain KV subclasses (paged KV) as cold empty rows.
+        from .models.cache import is_plain_kv_cache
 
         if not rows or len(rows) != len(prefix_lens):
             return None
 
         def is_cold_empty(row):
-            return type(row) is KVCache and row.keys is None and row.values is None
+            return (
+                is_plain_kv_cache(row)
+                and row.keys is None
+                and row.values is None
+            )
 
         populated = []
         for row in rows:

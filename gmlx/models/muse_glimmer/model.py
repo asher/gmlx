@@ -54,6 +54,7 @@ from gmlx.cache.kv_cache import (
     RotatingKVCache,
     _rows_unpadded,
     create_causal_mask,
+    is_plain_kv_cache,
 )
 from gmlx.envflags import env_bool
 
@@ -171,7 +172,7 @@ def _cache_claims_fa_verify_pre(
     if ks is not None and (ks.dtype != dtype or vs is None or vs.dtype != dtype):
         return False
     tc = type(cache)
-    if tc is KVCache:
+    if is_plain_kv_cache(cache):
         if qL == 1 and B == 1:
             return cache.offset + 1 >= 2048
         return True
@@ -255,7 +256,7 @@ def _fa_verify_sdpa(
     ends = None
     win = window or 0
 
-    if cache is None or type(cache) is KVCache:
+    if cache is None or is_plain_kv_cache(cache):
         pass
     elif type(cache) is BufferedRotatingKVCache:
         if cache.keep != 0:

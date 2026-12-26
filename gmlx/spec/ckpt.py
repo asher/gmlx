@@ -204,7 +204,15 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
                 if blocks:
                     manager.release(blocks)
                     blocks = []
+                if warm is not None and warm is not cw:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(warm, exclude=cw)
                 warm, prefix_len, tier = cw, cp, "ckpt"
+            elif cw is not None:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(cw)
         elif mode == "exact" and not ckpt_off:
             # Exact-tier anchor: the shared-system-prefix clone in the
             # gmlx anchor LRU wins only when strictly longer than the
@@ -220,7 +228,15 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
                 if blocks:
                     manager.release(blocks)
                     blocks = []
+                if warm is not None and warm is not aw:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(warm, exclude=aw)
                 warm, prefix_len, tier = aw, ap, "anchor"
+            elif aw is not None:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(aw)
         if warm and 0 < prefix_len < len(ids_list) and tier in (
                 "exact", "anchor"):
             # Same batch-aware merge admission applies to its picks: raw
@@ -241,16 +257,33 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
             cfg = _live_kv_quant_config(batch.model)
             if cfg is None:
                 from gmlx.spec.kv_quant import dequantize_exact_row
-                warm = dequantize_exact_row(warm)
+                warm_deq = dequantize_exact_row(warm)
+                if warm_deq is not warm:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(warm, exclude=warm_deq)
+                    warm = warm_deq
             if _apc._prompt_cache_is_batch_shaped(batch.prompt_cache):
-                warm, _ = _apc.make_warm_batch_exact_cache_multi(
+                warm_merged, _ = _apc.make_warm_batch_exact_cache_multi(
                     [warm], prefix_lens=[prefix_len], kv_quant_config=cfg)
+                if warm_merged is not warm:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(warm, exclude=warm_merged)
+                    warm = warm_merged
         if warm and 0 < prefix_len < len(ids_list):
             # The formation stamp sits on the caches this restore replaces;
             # a plain batch restores before it is stamped, this one after.
             from gmlx.upstream.cascade_sdpa import stamp_restored
             stamp_restored(batch.prompt_cache, warm, ids_list)
-            batch.prompt_cache = warm
+            setter = getattr(batch, "set_prompt_cache", None)
+            if callable(setter):
+                setter(warm)
+            else:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(batch.prompt_cache, exclude=warm)
+                batch.prompt_cache = warm
             # Matched blocks stay acquired until the stock post-prefill
             # harvest releases them (the warm-cache concatenation is
             # lazy; the pool must not recycle these blocks before it
@@ -281,8 +314,13 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
                     head: Any = batch.prompt_cache[0]
                     head._kq_apc_drafter_warm = side
                     _log.info("APC sidecar hit: prefix=%d", prefix_len)
-        elif blocks:
-            manager.release(blocks)
+        else:
+            if warm is not None:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(warm)
+            if blocks:
+                manager.release(blocks)
     batch._mtp_l1_prefix_len = l1_prefix
     batch._apc_manager = manager
     batch._apc_mode = mode
@@ -1304,13 +1342,24 @@ def _plain_ckpt_init(batch) -> None:
         and 0 < cp < len(ids_list)
         and view._apc_suffix_is_text_only(ids_list, cp)
     ):
-        batch.prompt_cache = warm
+        setter = getattr(batch, "set_prompt_cache", None)
+        if callable(setter):
+            setter(warm)
+        else:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(batch.prompt_cache, exclude=warm)
+            batch.prompt_cache = warm
         _trim_prompt_columns(batch, cp)
         batch._processed_prompt_columns = cp
         restored = cp
         batch._kq_apc_restored = (int(cp), "ckpt")     # live request view
         _log.info("APC L1 hit: prefix=%d suffix=%d tier=ckpt",
                   cp, len(ids_list) - cp)
+    elif warm is not None:
+        from gmlx.cache.kv_cache import release_prompt_cache
+
+        release_prompt_cache(warm)
     guard = int(meta.get("checkpoint_len") or 0)
     _ckpt_arm_schedule(batch, meta, guard, restored, bs)
     batch._apc_harvest_enabled = False

@@ -563,7 +563,7 @@ def fused_attention_profile(model, prompt_cache):
     leaves, since quantized and KVarN caches run their own prefill
     attention, which materializes. With no cache to inspect, the dense
     model stays."""
-    from gmlx.cache.kv_cache import ArraysCache
+    from gmlx.cache.kv_cache import ArraysCache, is_plain_kv_cache
 
     if cpu_default_device():
         return None
@@ -584,7 +584,8 @@ def fused_attention_profile(model, prompt_cache):
             continue
         local_caches += 1
         # Recurrent ArraysCache subclasses hold no attention keys.
-        if type(c) not in plain and not isinstance(c, ArraysCache):
+        if (type(c) not in plain and not isinstance(c, ArraysCache)
+                and not is_plain_kv_cache(c)):
             return None
         if _cache_is_quantized(c):
             return None

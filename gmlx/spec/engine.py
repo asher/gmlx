@@ -630,11 +630,12 @@ def install_owned_b1_spec_cache() -> None:
         return
 
     def _owned_spec_cache(lm, *, draft_kind, batch_size, left_padding,
-                          make_cache):
+                          make_cache, kv_pool=None):
         if draft_kind == "mtp" and batch_size == 1:
-            return kv_cache.make_prompt_cache(lm)
+            return kv_cache.make_prompt_cache(lm, kv_pool=kv_pool)
         return _orig(lm, draft_kind=draft_kind, batch_size=batch_size,
-                     left_padding=left_padding, make_cache=make_cache)
+                     left_padding=left_padding, make_cache=make_cache,
+                     kv_pool=kv_pool)
 
     _owned_spec_cache.__dict__[_OWNED_B1_CACHE_FLAG] = True
     _owned_spec_cache.__dict__["_gmlx_orig"] = _orig

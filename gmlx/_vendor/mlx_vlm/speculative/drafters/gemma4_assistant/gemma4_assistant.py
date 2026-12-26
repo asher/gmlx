@@ -117,6 +117,11 @@ class Gemma4AssistantDraftModel(nn.Module):
         self._kv_valid_len = 0
         return self.make_cache()
 
+    # gmlx: release cached target shared_kv views without resetting bindings
+    # or stats so target KV pages are never pinned past the round loop.
+    def release_shared_kv(self) -> None:
+        self._shared_kv = None
+
     def set_shared_kv(
         self,
         shared_kv_states: dict,
