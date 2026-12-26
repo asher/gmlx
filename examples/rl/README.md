@@ -41,8 +41,9 @@ jupyter lab examples/rl
 2 shards, 128 GB Mac recommended, from `unsloth/Qwen4-35B-A3B-GGUF`). Pull it
 with `gmlx pull` (or export the absolute path to shard 1 if you already have
 the files locally). On a smaller Mac, `Qwen3.5-9B-Q4_K_M` (`5.5 GiB`,
-`gmlx pull qwen3.5-9b --quant Q4_K_M --no-vision`) trains `triage` in a few
-minutes with a clear gain. Very small models such as `Qwen3-0.6B-Q8_0` test
+`gmlx pull qwen3.5-9b --quant Q4_K_M --no-vision`) reaches higher `p_gold`
+(`0.72 -> 0.87`) and one more correct answer (`9/12 -> 10/12`) on `triage` in
+about 3.5 minutes. Very small models such as `Qwen3-0.6B-Q8_0` test
 the workflow quickly, though they may show small, none, or negative accuracy
 changes on these policies:
 
