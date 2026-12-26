@@ -43,6 +43,7 @@ _EVICTED: dict[str, list[int]] = {}
 _APC_REFS: dict = {}           # registry name -> weakref of the manager
 _ARENA_REFS: dict = {}         # registry name -> weakref of the feeder
 _SPEC_PREFIX_REFS: dict = {}   # registry name -> weakref of the cache
+_KVPOOL_REFS: dict = {}        # registry name -> weakref of the PagePool
 _SNAPS_NAME = "decode_snaps"
 
 
@@ -62,15 +63,30 @@ def evicted_by_kind() -> dict[str, tuple[int, int]]:
 
 
 def registered_holders(kind: str) -> list:
-    """Live holders registered under ``apc``, ``arena``, or ``spec_prefix``."""
+    """Live holders registered under ``apc``, ``arena``, ``spec_prefix``, or ``kvpool``."""
     with _REG_LOCK:
         refs = {
             "apc": _APC_REFS,
             "arena": _ARENA_REFS,
             "spec_prefix": _SPEC_PREFIX_REFS,
+            "kvpool": _KVPOOL_REFS,
         }.get(kind, {})
         snap = list(refs.values())
     return [h for h in (r() for r in snap) if h is not None]
+
+
+def register_kvpool(pool) -> str:
+    """Register a PagePool under ``kvpool:<id>`` with direct byte-targeted eviction."""
+    name = f"kvpool:{id(pool)}"
+    _register_weak(_KVPOOL_REFS, name, pool)
+    return name
+
+
+def unregister_kvpool(pool) -> None:
+    name = f"kvpool:{id(pool)}"
+    with _REG_LOCK:
+        _KVPOOL_REFS.pop(name, None)
+        unregister_cache(name)
 
 
 def register_reclaimable(
@@ -1261,15 +1277,36 @@ def _evict_fallback_apc_participants(want: int) -> tuple[int, int]:
 
 
 def run_step_d(want_bytes: int) -> tuple[int, int]:
-    """Step d (costly to rebuild): local prompt caches in coldest-first order:
-    APC idle blocks -> decode_snaps -> APC exact clones -> sidecars ->
-    spec_prefix -> anchors -> APC ckpt records."""
+    """Step d (costly to rebuild): non-evicting PagePool reclaim (soft tails,
+    Q14(a) dedup, empty extents) first, then local prompt caches in coldest-
+    first order: APC idle blocks -> decode_snaps -> APC exact clones ->
+    sidecars -> spec_prefix -> anchors -> APC ckpt records -> kvpool."""
     want = max(0, int(want_bytes))
     freed = 0
     pending = 0
 
     def _rem() -> int:
         return max(0, want - (freed + pending))
+
+    # Reclaim retired soft tails, dedup idle pages, and drop empty extents
+    # BEFORE evicting any APC or L0 cache entry.
+    for pool in registered_holders("kvpool"):
+        if _rem() <= 0:
+            break
+        fn = getattr(pool, "reclaim_non_evicting_bytes", None)
+        if fn is None:
+            continue
+        try:
+            got = int(fn(_rem()) or 0)
+        except Exception:
+            _log.warning(
+                "[memory] kvpool non-evicting reclaim failed; skipping",
+                exc_info=True,
+            )
+            continue
+        if got > 0:
+            _record_eviction("kvpool", got)
+            freed += got
 
     if _rem() > 0:
         freed += _evict_apc_tier("evict_idle_blocks_bytes", _rem())
@@ -1294,6 +1331,14 @@ def run_step_d(want_bytes: int) -> tuple[int, int]:
         freed += f
         pending += p
     if freed > 0:
+        # Flush any extents emptied by APC/L0 eviction above back to the OS.
+        for pool in registered_holders("kvpool"):
+            flush_fn = getattr(pool, "flush_reclaimed_extents", None)
+            if callable(flush_fn):
+                try:
+                    flush_fn()
+                except Exception:
+                    _log.debug("[memory] kvpool flush_reclaimed_extents failed", exc_info=True)
         _clear_mlx_cache_measured()
     with _REG_LOCK:
         _RECLAIM_STATS["step_d_runs_total"] += 1

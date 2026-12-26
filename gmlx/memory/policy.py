@@ -280,9 +280,22 @@ def cover_admission_shortfall(
             spec_avail = 0
     kv_pool = getattr(gen, "kv_pool", None)
     pool_avail = 0
-    if kv_pool is not None and callable(getattr(kv_pool, "reclaimable_room_bytes", None)):
+    if kv_pool is not None:
         try:
-            pool_avail = max(0, int(kv_pool.reclaimable_room_bytes() or 0))
+            os_rec = (
+                max(0, int(kv_pool.os_reclaimable_bytes() or 0))
+                if callable(getattr(kv_pool, "os_reclaimable_bytes", None))
+                else 0
+            )
+            os_ev = (
+                max(0, int(kv_pool.os_evictable_bytes() or 0))
+                if callable(getattr(kv_pool, "os_evictable_bytes", None))
+                else 0
+            )
+            # Only count whole extents droppable back to the OS (never free
+            # slots trapped inside live extents); apc_avail excludes paged
+            # spans/handles when kv_pool is attached.
+            pool_avail = max(os_rec, os_ev)
         except Exception:
             pool_avail = 0
 
@@ -2053,10 +2066,10 @@ def project_admission(gen, candidates):
     if head is None:
         return None
     kv_pool = getattr(gen, "kv_pool", None)
-    if kv_pool is not None and callable(getattr(kv_pool, "reclaimable_room_bytes", None)):
+    if kv_pool is not None and callable(getattr(kv_pool, "os_reclaimable_bytes", None)):
         try:
-            head = head + max(0, int(kv_pool.reclaimable_room_bytes() or 0))
-        except Exception:  # noqa: S110 - best-effort paged room credit
+            head = head + max(0, int(kv_pool.os_reclaimable_bytes() or 0))
+        except Exception:  # noqa: S110 - best-effort paged OS-droppable room
             pass
     cand_tokens = []
     prompts = []

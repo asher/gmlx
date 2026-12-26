@@ -771,10 +771,16 @@ class _ChatBuild:
                     from gmlx.cache.paged_kv import build_page_pool_for_model
                     from gmlx.stream.installs import wrapper_chain
 
+                    ctx_len = (
+                        getattr(rg, "max_model_len", None)
+                        or getattr(build_spec, "context_length", None)
+                        or 32768
+                    )
                     kv_pool = build_page_pool_for_model(
                         rg.model,
                         apc_manager=manager,
                         env=env,
+                        context_length=int(ctx_len),
                         kv_quant_active=kv_quant_on,
                     )
                     if kv_pool is not None:

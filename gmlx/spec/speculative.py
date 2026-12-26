@@ -6790,6 +6790,7 @@ def _owned_decode_rounds_batch_body(
                 b[orig] = new_tokens_list[j][-1]
             positions[orig] = positions[orig] + accepted_list[j] + 1
 
+        did_rollback = False
         if any(a < bs - 1 for a in accepted_list) and _has_rollback:
             with mx.stream(generation_stream):
                 # A lone row passes its int, a batch the per-row list.
@@ -6797,6 +6798,7 @@ def _owned_decode_rounds_batch_body(
                 # uniform accepts (_uniform_batch_accept).
                 acc = accepted_list[0] if n_active == 1 else accepted_list
                 _rollback_fn(prompt_cache, verify.gdn_states, acc, bs)
+            did_rollback = True
 
         if _needs_shared_kv and not gated:
             rejected_global = bs - (max_a + 1)
@@ -6819,6 +6821,11 @@ def _owned_decode_rounds_batch_body(
             shared_kv = next_shared_kv
         else:
             next_shared_kv = shared_kv
+
+        if did_rollback and n_active == 1:
+            from gmlx.cache.paged_kv import commit_prompt_cache
+
+            commit_prompt_cache(prompt_cache, stream=generation_stream)
 
         # Retire finished rows into the shared APC while their KV is still in
         # the batch cache (the filter below drops it). Runs after this

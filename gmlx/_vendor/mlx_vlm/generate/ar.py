@@ -4000,8 +4000,17 @@ class BatchGenerator:
         kv_pool = getattr(self, "kv_pool", None)
         matched_blocks = picks[0].get("matched_blocks")
         if matched_blocks:
-            if (kv_pool is not None
-                    and getattr(matched_blocks[0].kv_handle(), "is_paged", False)):
+            handles = [b.kv_handle() for b in matched_blocks]
+            if (
+                kv_pool is not None
+                and handles
+                and all(
+                    getattr(h, "is_paged", False)
+                    and h.pool is kv_pool
+                    and h.layer_indices == handles[0].layer_indices
+                    for h in handles
+                )
+            ):
                 return _apc.make_warm_kv_cache(matched_blocks, kv_pool=kv_pool)
             return None
         warm = picks[0].get("warm_cache")

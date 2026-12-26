@@ -174,12 +174,17 @@ class PagedKVCache(KVCache):
 
         # Conservative move-copy if caller appended after trim() without commit(),
         # or if appending [prev, new_off) would overwrite rows below shared_bound
-        # on a page pinned by an APC/L0 holder.
-        if (lease.trimmed and prev < lease.max_written) or pool.would_overwrite_shared(
-            lease, prev, new_off
-        ):
+        # on a page pinned by an APC/L0 holder. Only missed-commit rollbacks
+        # increment pool_rollback_moves; committed shared CoW uses force_move.
+        is_rollback = bool(lease.trimmed and prev < lease.max_written)
+        is_shared_cow = pool.would_overwrite_shared(lease, prev, new_off)
+        if is_rollback or is_shared_cow:
             pool.ensure_capacity(
-                lease, new_off, stream=cur_stream, for_rollback=True
+                lease,
+                new_off,
+                stream=cur_stream,
+                for_rollback=is_rollback,
+                force_move=True,
             )
 
         if new_off > lease.capacity_rows:
@@ -201,7 +206,9 @@ class PagedKVCache(KVCache):
                 self.layer_idx, lease.extent_id, (rk, rv), lease_id=id(lease)
             )
             object.__setattr__(self, "_offset", new_off)
-            pool.note_layer_appended(lease, new_off, stream=cur_stream)
+            pool.note_layer_appended(
+                lease, new_off, prev_offset=prev, stream=cur_stream
+            )
             return rk[..., :new_off, :], rv[..., :new_off, :]
 
         # Split-row fallback (M2): scatter write + gather read.
@@ -210,7 +217,9 @@ class PagedKVCache(KVCache):
         )
         object.__setattr__(self, "_split_deps", list(res))
         object.__setattr__(self, "_offset", new_off)
-        pool.note_layer_appended(lease, new_off, stream=cur_stream)
+        pool.note_layer_appended(
+            lease, new_off, prev_offset=prev, stream=cur_stream
+        )
         return pool.gather_lease_layer(lease, self.layer_idx, 0, new_off)
 
     # ---- Properties & raising setters ---------------------------------------
@@ -361,8 +370,10 @@ class PagedKVCache(KVCache):
         return total
 
     def admit_bytes(self) -> tuple[float, int, float]:
-        """Governor / update_kv_rates accounting: unique pages owned by this
-        layer, without walking arrays or double-counting shared pages."""
+        """Governor / update_kv_rates accounting: price the full dense
+        per-token byte rate of all tokens [0, offset) in O(1), without walking
+        arrays or discounting shared checkpoint pages (M2 batch joins copy all
+        tokens into dense BatchKVCache)."""
         if self._dense_fallback:
             d = self._dense
             off = int(d.offset)
@@ -370,26 +381,13 @@ class PagedKVCache(KVCache):
             if off <= 0 or nb <= 0:
                 return 0.0, 0, 0.0
             return nb / off, off, 0.0
-        lease: RowLease = self._lease
         off = self.offset
         if off <= 0:
             return 0.0, 0, 0.0
-        pool: PagePool = self._pool
-        p = pool.page_size
-        lbpp = pool.layer_bytes_per_page(self.layer_idx)
-        if not lease.admitted:
-            # Unadmitted pending hit: price proportionally.
-            return lbpp / p, off, 0.0
-        # Count only pages uniquely owned by this lease (refcount == 1).
-        unique_pages = 0
-        for pid in lease.pages:
-            ext, slot = pool._ext_slot(pid)
-            if ext.owner_of(slot) is lease and ext.refcount[slot] == 1:
-                unique_pages += 1
-        if unique_pages == 0:
-            return 0.0, off, 0.0
-        unique_bytes = unique_pages * lbpp
-        return unique_bytes / max(1, off), off, 0.0
+        nb = int(self.nbytes)
+        if nb <= 0:
+            return 0.0, 0, 0.0
+        return nb / off, off, 0.0
 
     # ---- Droppable build cursor snapshot/restore ----------------------------
 
@@ -782,19 +780,92 @@ def restore_disk_layers_to_paged(
     lease.set_admission_hint(prefix_len, 0)
     out = [PagedKVCache.create(pool, lease, i) for i in range(n_layers)]
     step = max(1, int(chunk_tokens))
-    for start in range(0, int(prefix_len), step):
-        end = min(int(prefix_len), start + step)
-        outs: list[mx.array] = []
-        for li in range(n_layers):
-            k_chunk = mx.contiguous(layer_keys[li][..., start:end, :])
-            v_chunk = mx.contiguous(layer_values[li][..., start:end, :])
-            rk, rv = out[li].update_and_fetch(k_chunk, v_chunk)
-            outs.append(rk)
-            outs.append(rv)
-        if outs:
-            mx.eval(*outs)
-    commit_prompt_cache(out)
+    try:
+        for start in range(0, int(prefix_len), step):
+            end = min(int(prefix_len), start + step)
+            outs: list[mx.array] = []
+            for li in range(n_layers):
+                k_chunk = mx.contiguous(layer_keys[li][..., start:end, :])
+                v_chunk = mx.contiguous(layer_values[li][..., start:end, :])
+                rk, rv = out[li].update_and_fetch(k_chunk, v_chunk)
+                outs.append(rk)
+                outs.append(rv)
+            if outs:
+                mx.eval(*outs)
+        commit_prompt_cache(out)
+    except BaseException:
+        from gmlx.cache.kv_cache import release_prompt_cache
+
+        release_prompt_cache(out)
+        raise
     return out
+
+
+def _read_cfg_int(cfg: Any, attr: str) -> int | None:
+    if cfg is None:
+        return None
+    if isinstance(cfg, dict):
+        v = cfg.get(attr)
+    else:
+        v = getattr(cfg, attr, None)
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int) and v > 0:
+        return v
+    return None
+
+
+def _resolve_model_context_length(model: Any, base_ctx: int) -> tuple[int, str]:
+    """Resolve maximum context length and model_type across wrapper chains and
+    nested VLM text_config / language_model.{config,args} objects."""
+    ctx = int(base_ctx)
+    model_type = ""
+    candidates: list[Any] = []
+    seen: set[int] = set()
+    cur = model
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        candidates.append(cur)
+        lm = getattr(cur, "language_model", None)
+        if lm is not None and id(lm) not in seen:
+            seen.add(id(lm))
+            candidates.append(lm)
+        nxt = getattr(cur, "_model", None)
+        if nxt is None:
+            nxt = getattr(cur, "model", None)
+        cur = nxt
+
+    cfg_objs: list[Any] = []
+    for obj in candidates:
+        for attr in ("config", "args"):
+            c = getattr(obj, attr, None)
+            if c is None:
+                continue
+            cfg_objs.append(c)
+            tc = c.get("text_config") if isinstance(c, dict) else getattr(c, "text_config", None)
+            if tc is not None:
+                cfg_objs.append(tc)
+
+    for cfg in cfg_objs:
+        if not model_type:
+            mt = cfg.get("model_type") if isinstance(cfg, dict) else getattr(cfg, "model_type", None)
+            if isinstance(mt, str) and mt:
+                model_type = mt
+        for attr in (
+            "max_position_embeddings",
+            "max_seq_len",
+            "context_length",
+            "n_ctx",
+            "max_sequence_length",
+        ):
+            v = _read_cfg_int(cfg, attr)
+            if v is not None:
+                ctx = max(ctx, min(v, 1 << 20))
+    if not model_type:
+        model_type = type(model).__name__
+    return ctx, model_type
 
 
 def build_page_pool_for_model(
@@ -828,26 +899,28 @@ def build_page_pool_for_model(
             per_tok = float(boot.get("per_token_bytes", 0.0) or 0.0)
 
     p = choose_page_size(per_tok)
-    # Count full-attention layers from a cheap probe cache if available.
+    # Count full-attention layers from a cheap probe cache if available
+    # (falling back to language_model on VLM wrappers).
     num_layers = 0
-    try:
-        from gmlx.cache.kv_cache import make_prompt_cache
+    from gmlx.cache.kv_cache import make_prompt_cache
 
+    try:
         probe = make_prompt_cache(model)
         num_layers = sum(1 for c in probe if type(c) is KVCache)
     except Exception:
         _log.debug("[paged-kv] probe layer count skipped", exc_info=True)
+    if num_layers == 0:
+        lm = getattr(model, "language_model", None)
+        if lm is not None:
+            try:
+                probe_lm = make_prompt_cache(lm)
+                num_layers = sum(1 for c in probe_lm if type(c) is KVCache)
+            except Exception:
+                _log.debug("[paged-kv] lm probe layer count skipped", exc_info=True)
 
-    ctx = max(p, int(context_length or 32768))
-    cfg = getattr(model, "config", None) or getattr(model, "args", None)
-    if cfg is not None:
-        for attr in ("max_position_embeddings", "max_seq_len", "context_length"):
-            v = getattr(cfg, attr, None)
-            if isinstance(v, int) and v > 0:
-                ctx = max(ctx, min(v, 1 << 20))
-                break
+    base_ctx = max(p, int(context_length or 32768))
+    ctx, model_type = _resolve_model_context_length(model, base_ctx)
 
-    model_type = str(getattr(cfg, "model_type", "") or type(model).__name__)
     pool = PagePool(
         num_layers=num_layers,
         page_size=p,

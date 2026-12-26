@@ -4582,31 +4582,33 @@ def make_warm_kv_cache(
 
     if not matched_blocks:
         return []
-    # gmlx: zero-copy paged block restore when matched blocks hold PagedBlockHandles.
-    first_h = matched_blocks[0].kv_handle()
+    # gmlx: zero-copy paged block restore only when every matched block holds a
+    # PagedBlockHandle on the same pool and layer_indices; mixed matches fall
+    # through to join_blocks.
+    handles = [b.kv_handle() for b in matched_blocks]
+    first_h = handles[0]
     if (
         kv_quant_config is None
         and getattr(first_h, "is_paged", False)
         and (kv_pool is None or kv_pool is first_h.pool)
+        and all(
+            getattr(h, "is_paged", False)
+            and h.pool is first_h.pool
+            and h.layer_indices == first_h.layer_indices
+            for h in handles[1:]
+        )
     ):
-        from gmlx.cache.page_pool import PagedBlockHandle
         from gmlx.cache.paged_kv import PagedKVCache
 
         pool = first_h.pool
-        handles = [b.kv_handle() for b in matched_blocks]
         prefix_len = sum(h.tokens for h in handles)
         lease = pool.create_lease()
         out = [
             PagedKVCache.create(pool, lease, li) for li in first_h.layer_indices
         ]
-        # Independent pin handles so pending_blocks release never mutates APCBlock handles.
-        pinned: List[Any] = []
-        for h in handles:
-            ph = PagedBlockHandle(
-                pool, h.page_id, h.row_offset, h.length, h.layer_indices
-            )
-            pool._add_holder(ph.page_id, ph, ph.row_offset + ph.length)
-            pinned.append(ph)
+        # Independent pin handles acquired under pool._lock so pending_blocks
+        # release never mutates APCBlock handles.
+        pinned = pool.pin_block_handles(handles)
         for c in out:
             c.set_pending_blocks(pinned, prefix_len)
         return out
@@ -4986,6 +4988,11 @@ def _prompt_cache_is_batch_shaped(caches: Sequence[Any]) -> bool:
     """True when every entry can row-extract (Batch* / ArraysCache layout)."""
 
     def can_extract_row(cache: Any) -> bool:
+        # gmlx: PagedKVCache is single-row plain KV (subclasses KVCache) even
+        # though it provides extract(0) for generic callers; never classify it
+        # as batch-shaped or lone exact/disk/ckpt restores and stores copy dense.
+        if getattr(cache, "is_plain_kv", False):
+            return False
         if not callable(getattr(cache, "extract", None)):
             return False
         children = getattr(cache, "caches", None)
@@ -5111,9 +5118,10 @@ def harvest_blocks_from_batch_cache(
     (continuous-batching prefill). With ``batch_idx`` unset, harvests a
     single-request cache. Either way, adds the new prefix to APC.
     """
-    # gmlx: zero-copy paged block harvest directly into PagedBlockHandles.
+    # gmlx: zero-copy paged block harvest directly into PagedBlockHandles
+    # (BatchGenerator passes batch_idx=0 even for lone paged stacks).
     if (
-        batch_idx is None
+        batch_idx in (None, 0)
         and batch_caches
         and all(
             getattr(c, "is_paged", False)

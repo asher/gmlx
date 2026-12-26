@@ -843,9 +843,11 @@ class TestReleasePromptCacheExits:
             raising=False,
         )
         b_batch_hit = _FakeL1Batch([old_l1_batch])
-        got_batch_len = _ckpt._l1_lookup_and_arm_store(
-            b_batch_hit, mgr, "exact", 0
-        )
+        with monkeypatch.context() as mp:
+            mp.setattr(_apc, "_prompt_cache_is_batch_shaped", lambda c: True)
+            got_batch_len = _ckpt._l1_lookup_and_arm_store(
+                b_batch_hit, mgr, "exact", 0
+            )
         assert got_batch_len == 4
         assert old_l1_batch.releases == 1
         assert warm_batch_hit.releases == 1

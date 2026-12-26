@@ -619,23 +619,39 @@ class GmlxAPCManager(_apc.APCManager):
         return freed
 
     def reclaimable_bytes(self) -> int:
-        """Bytes ``evict_bytes`` can free: idle pool blocks, exact-prefix
-        clones, and ckpt records with the blocks only they pin. A block a
-        row leases is not counted."""
+        """Bytes ``evict_bytes`` can free back to OS headroom: idle dense pool
+        blocks, dense exact-prefix clones, and non-paged ckpt record bytes.
+        A block a row leases is not counted; paged handles and spans are
+        accounted by PagePool.os_reclaimable_bytes / os_evictable_bytes so
+        idle paged entries trapped inside a live extent never overstate OS
+        headroom."""
+        from .page_pool import LayerPageSpan
+
         total = 0
         with self.lock:
+            has_pool = getattr(self, "kv_pool", None) is not None
             pins: dict = {}
             idx = getattr(self, "_kq_ckpt_records", None)
             for rec in (idx or {}).values():
-                total += int(getattr(rec, "nbytes", 0) or 0)
+                nb = int(getattr(rec, "nbytes", 0) or 0)
+                if has_pool and getattr(rec, "kv_span", None) is not None:
+                    nb = max(0, nb - int(getattr(rec.kv_span, "nbytes", 0) or 0))
+                total += nb
                 for blocks in (rec.main_blocks, rec.bounded_blocks):
                     for b in blocks or ():
                         pins[id(b)] = pins.get(id(b), 0) + 1
             for b in self.pool:
                 if b.ref_cnt == pins.get(id(b), 0):
+                    h = b.kv_handle()
+                    if has_pool and h is not None and getattr(h, "is_paged", False):
+                        continue
                     total += b.resident_bytes()
             for e in self._exact_cache.values():
-                total += int(_apc._cache_nbytes(e.prompt_cache))
+                for c in e.prompt_cache:
+                    if has_pool and isinstance(c, LayerPageSpan):
+                        continue
+                    nb = getattr(c, "nbytes", 0)
+                    total += int(nb) if isinstance(nb, int) else 0
         return total
 
     def _evict_idle_blocks(self, want: int) -> int:
@@ -935,11 +951,13 @@ class GmlxAPCManager(_apc.APCManager):
         )
         # Start with holder_refs=1 (this scope's local ref); each LayerPageSpan
         # adds its own ref so partial failure never leaks any ref.
+        was_retired = bool(lease.retired)
         span = pool.capture_span(
             lease,
             len(token_tuple),
             retire=bool(retire),
             salted_page_hashes=salted_hashes,
+            layer_indices=tuple(int(c.layer_idx) for c in paged),
             holder_refs=1,
         )
         if span is None:
@@ -1009,6 +1027,8 @@ class GmlxAPCManager(_apc.APCManager):
                 for item in stored_items:
                     if isinstance(item, LayerPageSpan):
                         item.release()
+            if retire and not was_retired and not (stored_mem or stored_disk):
+                pool.unretire_lease(lease)
             # Drop this scope's local placeholder ref.
             span.release()
         if stored_mem:
@@ -1052,13 +1072,17 @@ class GmlxAPCManager(_apc.APCManager):
         _seed_parent = h["seed_parent"]
         _hash_tokens = h["hash_tokens"]
         _disk_block_cls = h["disk_block_cls"]
+        if isinstance(extra_hash, MediaSalt):
+            if skip_first_n_tokens and not self._chain_held(
+                token_ids, extra_hash, skip_first_n_tokens
+            ):
+                skip_first_n_tokens = 0
         allow_disk = self.disk is not None and (_ckpt_disk is None or _ckpt_disk)
         n_full = min(len(token_ids), lease.offset) // bs
         skip_full = skip_first_n_tokens // bs
         new_blocks = []
         disk_blocks = []
-
-        from .page_pool import PagedBlockHandle
+        disk_span = None
 
         with self.lock:
             parent = _seed_parent
@@ -1101,12 +1125,12 @@ class GmlxAPCManager(_apc.APCManager):
                 tok_start = i * bs
                 page_idx = tok_start // page_sz
                 row_off = tok_start % page_sz
-                if page_idx >= len(lease.pages):
+                handle = pool.attach_block_handle(
+                    lease, page_idx, row_off, bs, layer_indices
+                )
+                if handle is None:
                     self._free_push(b)
                     break
-                pid = lease.pages[page_idx]
-                handle = PagedBlockHandle(pool, pid, row_off, bs, layer_indices)
-                pool._add_holder(pid, handle, row_off + bs)
                 b.set_kv_handle(handle)
                 b.block_hash = h2
                 b.token_ids = chunk
@@ -1119,29 +1143,37 @@ class GmlxAPCManager(_apc.APCManager):
                 parent = h2
 
             if allow_disk and disk_blocks:
-                span = pool.capture_span(lease, n_full * bs, retire=False)
-                if span is not None:
-                    try:
-                        self.disk.save_layer_major_blocks(
-                            disk_blocks,
-                            [],
-                            [],
-                            bs,
-                            paged=True,
-                            page_span=span,
-                            layer_indices=layer_indices,
-                        )
-                    except Exception as e:
-                        _apc.logger.warning(
-                            "APC paged disk save scheduling failed: %s", e
-                        )
-                    finally:
-                        span.release()
+                disk_span = pool.capture_span(
+                    lease,
+                    n_full * bs,
+                    retire=False,
+                    layer_indices=layer_indices,
+                )
 
             self.stats.pool_used = sum(
                 1 for x in self.pool if x.block_hash is not None
             )
             self.stats.pool_bytes = int(pool.pool_bytes())  # pyright: ignore[reportAttributeAccessIssue]
+
+        # Schedule disk writes outside self.lock so mx.eval / queue.Full
+        # backpressure never blocks concurrent governor or lookup threads.
+        if disk_span is not None:
+            try:
+                self.disk.save_layer_major_blocks(
+                    disk_blocks,
+                    [],
+                    [],
+                    bs,
+                    paged=True,
+                    page_span=disk_span,
+                    layer_indices=layer_indices,
+                )
+            except Exception as e:
+                _apc.logger.warning(
+                    "APC paged disk save scheduling failed: %s", e
+                )
+            finally:
+                disk_span.release()
 
         pool.enforce_idle_budget()
         return new_blocks
