@@ -38,26 +38,28 @@ jupyter lab examples/rl
 ### Decision-steering setup (`decision-steering-lora.ipynb`)
 
 `decision-steering-lora.ipynb` defaults to `Qwen4-35B-A3B-Q8_0` (`55.9 GiB`,
-2 shards, 128 GB Mac recommended, from `unsloth/Qwen4-35B-A3B-GGUF`). Pull it
-with `gmlx pull` (or export the absolute path to shard 1 if you already have
-the files locally). On a smaller Mac, `Qwen3.5-9B-Q4_K_M` (`5.5 GiB`,
-`gmlx pull qwen3.5-9b --quant Q4_K_M --no-vision`) reaches higher `p_gold`
-(`0.72 -> 0.87`) and one more correct answer (`9/12 -> 10/12`) on `triage` in
-about 3.5 minutes. Very small models such as `Qwen3-0.6B-Q8_0` test
-the workflow quickly, though they may show small, none, or negative accuracy
-changes on these policies:
+2 shards) and trains all three packs (`autonomy`, `router`, `triage`).
+
+#### 128 GB Mac
 
 ```sh
 gmlx pull qwen4-35b-a3b --quant Q8_0 --no-vision --no-drafter
 export GMLX_MODEL="qwen4-35b-a3b"
-# optional: subset of packs
-export GMLX_DECISION_PACKS="autonomy,triage"
-export GMLX_WORK_DIR="$PWD/rl-decisions-work"
 jupyter lab examples/rl/decision-steering-lora.ipynb
 ```
 
-Omit `GMLX_DECISION_PACKS` to train all three packs (`autonomy`, `router`,
-`triage`). Set `GMLX_LR` to override the default `2e-5` learning rate.
+#### Smaller Mac
+
+```sh
+gmlx pull qwen3.5-9b --quant Q4_K_M --no-vision
+export GMLX_MODEL="qwen3.5-9b"
+export GMLX_DECISION_PACKS="triage"
+jupyter lab examples/rl/decision-steering-lora.ipynb
+```
+
+Optional env vars: `GMLX_DECISION_PACKS` (subset of `autonomy`, `router`,
+`triage`), `GMLX_LR` (default `2e-5`), and `GMLX_WORK_DIR`. See Section 4 of the
+notebook for measured results.
 
 See [Reinforcement learning](../../docs/rl.md),
 [Preference optimization and SFT continuation](../../docs/rl-preference.md),

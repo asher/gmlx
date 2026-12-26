@@ -188,10 +188,9 @@ the parity test swaps in the helper's legacy `random.Random(j)` order loop
 to compare multi-pass averaging and chunk composition, while separate tests
 check gmlx's `_orders`.
 
-The intended differences are few. For `samples > 1`, gmlx uses evenly spaced
-rotations and reversed rotations (then distinct `random.Random(0)` shuffles
-past `2 * n`) instead of the helper's per-order `random.Random(j)` shuffle,
-which repeated orders on small option counts. The helper rounds its answers
+The intended differences are few. For `samples > 1`, gmlx uses the rotation
+scheme described in [One question](#one-question) instead of the helper's
+`random.Random(j)` shuffle. The helper rounds its answers
 to four decimals and gmlx does not. `confidence` is the official Jev value,
 as on DiffusionGemma. The route refuses a state that holds an image, which
 the helper would send to a vision model. `ask` and `ask_if` apply, and a
