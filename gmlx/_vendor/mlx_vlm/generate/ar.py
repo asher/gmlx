@@ -2811,6 +2811,9 @@ class SpeculativeGenerationBatch:
             self._kq_rounds_dead = True
             injections = getattr(self.model, "_generator_injections", None)
             if injections:
+                for inj in injections:
+                    if isinstance(inj, dict):
+                        cache.release_prompt_cache(inj.get("prompt_cache"))
                 injections.clear()
             raise
 

@@ -217,6 +217,7 @@ def release_prompt_cache(
         if callable(c_rel):
             if seen is None:
                 seen = set()
+                seen.add(id(caches))
             cid = id(c)
             if cid not in seen:
                 seen.add(cid)

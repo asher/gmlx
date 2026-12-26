@@ -926,6 +926,50 @@ class TestReleasePromptCacheExits:
         g2.close()
         assert stub_preempt.releases == 0
 
+    def test_failed_spec_round_releases_queued_injections_before_clear(self):
+        """When SpeculativeGenerationBatch._advance catches a failed decode
+        round, it releases every queued injection's prompt_cache before
+        clearing model._generator_injections, and dropping the batch releases
+        the live row once."""
+        live = _StrictPagedStub()
+        q1 = _StrictPagedStub()
+        q2 = _StrictPagedStub()
+
+        def _failing_rounds():
+            raise RuntimeError("simulated out-of-memory")
+            yield  # pragma: no cover
+
+        model = types.SimpleNamespace(
+            _generator_injections=[
+                {"uids": [2], "prompt_cache": [q1]},
+                {"uids": [3], "prompt_cache": [q2]},
+            ]
+        )
+        sb = object.__new__(_ar.SpeculativeGenerationBatch)
+        sb.model = model
+        sb._rounds_iter = _failing_rounds()
+        sb._all_uids = [1, 2, 3]
+        sb._finished = [False, False, False]
+        sb.uids = [1]
+        sb.prompt_cache = [live]
+        sb._pending_injections = []
+
+        try:
+            sb._advance()
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as exc:
+            assert "out-of-memory" in str(exc)
+
+        assert model._generator_injections == []
+        assert q1.releases == 1
+        assert q2.releases == 1
+        assert live.releases == 0
+
+        _ar.BatchGenerator._release_generation_batch(sb)
+        assert live.releases == 1
+        assert q1.releases == 1
+        assert q2.releases == 1
+
 
 class TestDiskWriterPagedGuard:
     def test_paged_copies_chunks_while_writer_paused_dense_zero_copy(self, tmp_path):
