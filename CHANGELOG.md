@@ -18,8 +18,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `POST /v1/systemone` letter and template readouts with `samples > 1` now
-  emit distinct option orderings (position-balanced cyclic shifts for up to 5
-  options, distinct shuffles above 5) instead of repeating seeded shuffles.
+  use evenly spaced rotations at every option count (so `samples <= n` never
+  places an option on the same letter twice), extending with reversed rotations
+  and distinct seeded shuffles past `n`.
 
 ## [0.6.0] - 2026-12-25
 

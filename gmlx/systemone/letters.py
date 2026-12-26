@@ -262,36 +262,49 @@ def _probs(scores: list[float]) -> list[float]:
 
 def _orders(n: int, orderings: int) -> list[list[int]]:
     """Each lettering of ``n`` options as indices: the given order alone,
-    distinct cyclic and reversed-cyclic orders (position-balanced on each
-    ``n`` and ``2 * n`` prefix) for ``n <= 5`` with remaining permutations
-    shuffled deterministically when needed, or distinct seeded shuffles for
-    ``n > 5``."""
+    evenly spaced rotations for ``orderings <= n`` so no option repeats a
+    letter, all ``n`` forward rotations plus evenly spaced reversed rotations
+    up to ``2 * n`` (for ``n >= 3``), then distinct seeded shuffles up to
+    ``n!`` and cycling past ``n!``."""
     if orderings <= 1:
         return [list(range(n))]
     if n <= 1:
         return [list(range(n)) for _ in range(orderings)]
-    if n <= 5:
-        pool = [[(i + s) % n for i in range(n)] for s in range(n)]
-        if n >= 3:
+    if orderings <= n:
+        return [
+            [(i + (j * n) // orderings) % n for i in range(n)]
+            for j in range(orderings)
+        ]
+    pool = [[(i + s) % n for i in range(n)] for s in range(n)]
+    if n >= 3:
+        if orderings <= 2 * n:
+            rem = orderings - n
+            pool.extend([
+                [(n - 1 - i + (j * n) // rem) % n for i in range(n)]
+                for j in range(rem)
+            ])
+        else:
             pool.extend([[(n - 1 - i + s) % n for i in range(n)] for s in range(n)])
-        if len(pool) < orderings and len(pool) < math.factorial(n):
-            used = {tuple(order) for order in pool}
-            rest = [list(p) for p in itertools.permutations(range(n)) if p not in used]
-            random.Random(0).shuffle(rest)
-            pool.extend(rest)
-        return [list(pool[j % len(pool)]) for j in range(orderings)]
-    limit = min(orderings, math.factorial(n))
-    rng = random.Random(0)
-    seen: set[tuple[int, ...]] = set()
-    out: list[list[int]] = []
-    while len(out) < limit:
-        order = list(range(n))
-        rng.shuffle(order)
-        key = tuple(order)
-        if key not in seen:
-            seen.add(key)
-            out.append(order)
-    return [list(out[j % len(out)]) for j in range(orderings)]
+            limit = min(orderings, math.factorial(n))
+            if len(pool) < limit:
+                used = {tuple(order) for order in pool}
+                if n <= 5:
+                    rest = [
+                        list(p) for p in itertools.permutations(range(n))
+                        if p not in used
+                    ]
+                    random.Random(0).shuffle(rest)
+                    pool.extend(rest)
+                else:
+                    rng = random.Random(0)
+                    while len(pool) < limit:
+                        order = list(range(n))
+                        rng.shuffle(order)
+                        key = tuple(order)
+                        if key not in used:
+                            used.add(key)
+                            pool.append(order)
+    return [list(pool[j % len(pool)]) for j in range(orderings)]
 
 
 def _chunks(options, most: int = 52) -> list:

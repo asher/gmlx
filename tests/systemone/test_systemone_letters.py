@@ -195,11 +195,27 @@ def test_orders_are_distinct_and_position_balanced():
     orders_3_8[0][0] = 99
     assert orders_3_8[6] != orders_3_8[0]
 
-    for n, count in ((6, 6), (52, 8)):
+    for n, count in ((6, 6), (8, 3), (8, 11), (8, 16), (6, 14), (52, 8)):
         orders = letters._orders(n, count)
         assert len(orders) == count
         assert len({tuple(o) for o in orders}) == count
         assert all(sorted(o) == list(range(n)) for o in orders)
+        if count <= n:
+            for opt in range(n):
+                assert len({o.index(opt) for o in orders}) == count
+        elif count <= 2 * n:
+            for opt in range(n):
+                assert len({o.index(opt) for o in orders[:n]}) == n
+                assert len({o.index(opt) for o in orders[n:]}) == count - n
+                if count == 2 * n:
+                    assert Counter(o.index(opt) for o in orders) == {
+                        pos: 2 for pos in range(n)
+                    }
+
+    assert letters._orders(3, 6) == [
+        [0, 1, 2], [1, 2, 0], [2, 0, 1],
+        [2, 1, 0], [0, 2, 1], [1, 0, 2],
+    ]
 
 
 def test_samples_3_sends_distinct_balanced_prompts_for_three_options():
