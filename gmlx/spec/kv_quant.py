@@ -407,9 +407,14 @@ def install_spec_kv_quant() -> None:
                 "unquantized", reason
             )
 
-    def _quantizing_spec_cache(lm, *, draft_kind, batch_size, left_padding, make_cache):
+    def _quantizing_spec_cache(lm, *, draft_kind, batch_size, left_padding,
+                               make_cache, kv_pool=None):
         from gmlx.cache.kvarn_serve import spec_cache_build
 
+        params = _stamped_spec_params(lm)
+        if params is None:
+            params = boot_params
+        eff_pool = None if (batch_size == 1 and params) else kv_pool
         # The stock make_cache closure passes the boot scheme through;
         # suspend the serve wrap so spec targets never get a batch kvarn
         # cache (the verify walk needs trim, which it does not support).
@@ -420,12 +425,10 @@ def install_spec_kv_quant() -> None:
                 batch_size=batch_size,
                 left_padding=left_padding,
                 make_cache=make_cache,
+                kv_pool=eff_pool,
             )
         if draft_kind != "mtp":
             return caches
-        params = _stamped_spec_params(lm)
-        if params is None:
-            params = boot_params
         if batch_size != 1:
             if params and params.get("scheme") == "kvarn":
                 out = _kvarn_batch_spec_cache(lm, caches, left_padding, params)

@@ -47,7 +47,7 @@ class ApcPrefixes(Prefixes):
     the prefix, never a shorter one."""
 
     def __init__(self, manager, salt: int, make_cache: Callable[[], Any]):
-        from gmlx.cache.kv_cache import KVCache
+        from gmlx.cache.kv_cache import is_plain_kv_cache
         from gmlx.cache.snapshot import ckpt_layout
 
         self.manager = manager
@@ -56,7 +56,7 @@ class ApcPrefixes(Prefixes):
         self.layout = ckpt_layout(probe, int(manager.block_size))
         if self.layout is not None:
             self.tier = "ckpt"
-        elif probe and all(type(c) is KVCache or getattr(c, "plain_kv", False)
+        elif probe and all(is_plain_kv_cache(c) or getattr(c, "plain_kv", False)
                            for c in probe):
             self.tier = "exact"
         else:

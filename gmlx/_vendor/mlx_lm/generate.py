@@ -871,7 +871,10 @@ def _make_cache(model, left_padding, max_kv_size):
     """
 
     def to_batch_cache(c):
-        if type(c) is KVCache:
+        # gmlx: treat plain KV subclasses (paged KV) like KVCache.
+        from gmlx.cache.kv_cache import is_plain_kv_cache
+
+        if is_plain_kv_cache(c):
             return BatchKVCache(left_padding)
         elif isinstance(c, ArraysCache):
             c.left_padding = mx.array(left_padding)

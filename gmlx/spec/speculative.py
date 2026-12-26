@@ -65,6 +65,7 @@ from .helpers import (
     _mtp_draft_hidden,
     _mtp_draft_position,
     _mtp_next_block_size,
+    _mtp_shared_kv_from_prompt_cache,
     _mtp_verify_target,
     _record_speculative_round,
     _slice_shared_kv_after_reject,
@@ -1893,6 +1894,23 @@ def _owned_decode_rounds(
     drafter,
     lm,
     prompt_cache: list,
+    **kwargs,
+) -> Iterator[int]:
+    """Owned MTP decode loop, shared by the CLI prefill+decode path and the
+    serve decode-only path."""
+    try:
+        yield from _owned_decode_rounds_body(
+            model, drafter, lm, prompt_cache, **kwargs
+        )
+    finally:
+        _release_drafter_shared_kv(drafter)
+
+
+def _owned_decode_rounds_body(
+    model,
+    drafter,
+    lm,
+    prompt_cache: list,
     *,
     hidden: mx.array,
     b: int,
@@ -3387,9 +3405,18 @@ def _owned_decode_rounds(
                 with mx.stream(generation_stream):
                     _rollback_fn(prompt_cache, verify.gdn_states, accepted, bs)
             if _needs_shared_kv:
-                next_shared_kv = _slice_shared_kv_after_reject(
-                    verify.shared_kv_states, bs - (accepted + 1))
+                rejected = bs - (accepted + 1)
                 kv_offset += accepted + 1
+                if rejected > 0:
+                    reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
+                    if reread:
+                        next_shared_kv = reread
+                    else:
+                        next_shared_kv = _slice_shared_kv_after_reject(
+                            verify.shared_kv_states, rejected)
+                    verify.shared_kv_states = {}
+                else:
+                    next_shared_kv = verify.shared_kv_states
                 drafter.set_shared_kv(next_shared_kv, kv_offset,
                                       position=_mtp_draft_position(kv_offset),
                                       kv_valid_len=kv_offset)
@@ -3409,6 +3436,7 @@ def _owned_decode_rounds(
             _prev_end = time.perf_counter()
 
     finally:
+        _release_drafter_shared_kv(drafter)
         if round_keys is not None:
             round_keys.give()
         if _clear_held is not None:
@@ -3442,16 +3470,31 @@ def _owned_decode_rounds(
                 f"copied={copier.copied} accepted={copier.accepted}")
 
 
+def _release_drafter_shared_kv(drafter) -> None:
+    rel = getattr(drafter, "release_shared_kv", None)
+    if callable(rel):
+        rel()
+
+
+def _set_deferred_retire(prompt_cache, flag: bool) -> None:
+    if prompt_cache:
+        try:
+            setattr(prompt_cache[0], "_kq_deferred_retire", flag)
+        except Exception:  # noqa: S110 - non-extensible test stub
+            pass
+
+
 def _reserve_prompt_kv(caches, more: int) -> None:
     """Give each cache room for ``more`` further tokens in one allocation.
     Without it a KVCache regrows on every prefill chunk: the whole KV is
     copied and the old buffer freed each time, and at depth the freed
     buffers stay in the footprint until the driver reclaims them. Only the
     plain classes: subclasses keep side arrays that grow on their own."""
-    from gmlx.cache.kv_cache import KVCache, QuantizedKVCache
+    from gmlx.cache.kv_cache import QuantizedKVCache, is_plain_kv_cache
 
     for c in caches or ():
-        if type(c) in (KVCache, QuantizedKVCache) and isinstance(c.offset, int):
+        if ((is_plain_kv_cache(c) or type(c) is QuantizedKVCache)
+                and isinstance(c.offset, int)):
             c.prefix_cache_reserve(c.offset + more)
 
 
@@ -3803,6 +3846,7 @@ def owned_server_rounds(
                     # would run them, and a drafter that stores its own KV
                     # beside the prompt cache is reset by the step's
                     # release first: they run here.
+                    _set_deferred_retire(prompt_cache, True)
                     queue.append(functools.partial(
                         _close_and_retire, rounds, model, prompt_cache,
                         list(generated), retire_ctx, drafter, sidecar_ctx))
@@ -3841,8 +3885,8 @@ def owned_server_rounds(
             cb_phase.spec_rounds(False, model)
         if rounds is not None:
             rounds.close()
-        if (retire_ctx is not None
-                and getattr(model, "_kq_preempt_capture", None) is not None):
+        preempting = getattr(model, "_kq_preempt_capture", None) is not None
+        if retire_ctx is not None and preempting:
             # Preempt close: the cache keeps the captured round tail past
             # `generated`, so a snapshot here would disagree with the
             # delivered stream. The rebuilt row drops retirement by design.
@@ -3851,6 +3895,10 @@ def owned_server_rounds(
             _retire_b1(model, prompt_cache, generated, retire_ctx,
                        drafter=drafter, sidecar_ctx=sidecar_ctx)
             retire_ctx = None
+        if not preempting and prompt_cache is not None:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(prompt_cache)
         # Always-on per-request acceptance summary: the aggregate record a
         # serve run keeps by default (GMLX_ROUND_LOG for per-round detail).
         al = list(getattr(drafter, "accept_lens", None) or ())
@@ -4187,12 +4235,13 @@ def _owner():
 
 
 class _HeldStore:
-    __slots__ = ("job", "key", "nbytes", "t0", "owner")
+    __slots__ = ("job", "key", "nbytes", "t0", "owner", "prompt_cache")
 
-    def __init__(self, job, key, nbytes, owner=None):
+    def __init__(self, job, key, nbytes, owner=None, prompt_cache=None):
         self.job, self.key, self.nbytes = job, key, nbytes
         self.owner = _owner() if owner is None else owner
         self.t0 = time.perf_counter()
+        self.prompt_cache = prompt_cache
 
 
 def has_held_stores() -> bool:
@@ -4212,11 +4261,19 @@ def _held_bytes() -> int:
 def _drop_held_stores(fraction: float) -> int:
     """The governor's release: drop held stores, oldest first, until
     ``fraction`` of their bytes is freed. A dropped store stores nothing."""
+    from gmlx.cache.kv_cache import release_prompt_cache
+
     freed = 0
+    dropped = []
     with _held_lock:
         want = sum(h.nbytes for h in _held_stores) * min(1.0, float(fraction))
         while _held_stores and freed < want:
-            freed += _held_stores.pop(0).nbytes
+            h = _held_stores.pop(0)
+            freed += h.nbytes
+            dropped.append(h)
+    for h in dropped:
+        _set_deferred_retire(h.prompt_cache, False)
+        release_prompt_cache(h.prompt_cache)
     if freed:
         _log.info("held prompt cache stores dropped for memory: %.1f MB",
                   freed / 1e6)
@@ -4270,7 +4327,8 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
                             retire, drafter=drafter, sidecar_ctx=sidecar_ctx,
                             lcp=lcp)
     with _held_lock:
-        _held_stores.append(_HeldStore(job, key, nbytes))
+        _held_stores.append(
+            _HeldStore(job, key, nbytes, prompt_cache=prompt_cache))
     return True
 
 
@@ -4278,6 +4336,8 @@ def run_held_stores(reason: str) -> None:
     """Run the calling worker's held stores, oldest first. A store held by
     another engine's worker is left to it: it writes that engine's prompt
     cache. Never raises."""
+    from gmlx.cache.kv_cache import release_prompt_cache
+
     me = _owner()
     while True:
         with _held_lock:
@@ -4290,6 +4350,9 @@ def run_held_stores(reason: str) -> None:
             h.job()
         except Exception:  # noqa: BLE001
             _log.exception("held prompt cache store failed")
+        finally:
+            _set_deferred_retire(h.prompt_cache, False)
+            release_prompt_cache(h.prompt_cache)
         _round_log_note("held store %s: waited %.3f ms ran %.3f ms" % (
             reason, (t0 - h.t0) * 1e3, (time.perf_counter() - t0) * 1e3))
 
@@ -4310,20 +4373,29 @@ def _close_and_retire(rounds, model, prompt_cache, generated, retire_ctx,
                       drafter, sidecar_ctx) -> None:
     """Close a finished request's round loop (its mid-round rollback trims
     the target cache to the delivered tokens), then retire its KV."""
-    t0 = time.perf_counter()
-    rounds.close()
-    t1 = time.perf_counter()
+    from gmlx.cache.kv_cache import release_prompt_cache
+
     held = False
-    if retire_ctx is not None:
-        # GMLX_SPEC_RETIRE_AFTER_FINAL=0 stores before the last token.
-        held = _STORE_WHEN_IDLE and _RETIRE_AFTER_FINAL and _hold_store(
-            model, prompt_cache, generated, retire_ctx, drafter, sidecar_ctx)
+    try:
+        t0 = time.perf_counter()
+        rounds.close()
+        t1 = time.perf_counter()
+        if retire_ctx is not None:
+            # GMLX_SPEC_RETIRE_AFTER_FINAL=0 stores before the last token.
+            held = _STORE_WHEN_IDLE and _RETIRE_AFTER_FINAL and _hold_store(
+                model, prompt_cache, generated, retire_ctx, drafter, sidecar_ctx)
+            if not held:
+                _retire_b1(model, prompt_cache, generated, retire_ctx,
+                           drafter=drafter, sidecar_ctx=sidecar_ctx)
+        _round_log_note("end close %.3f ms retire %.3f ms%s" % (
+            (t1 - t0) * 1e3, (time.perf_counter() - t1) * 1e3,
+            " held" if held else ""))
+    finally:
         if not held:
-            _retire_b1(model, prompt_cache, generated, retire_ctx,
-                       drafter=drafter, sidecar_ctx=sidecar_ctx)
-    _round_log_note("end close %.3f ms retire %.3f ms%s" % (
-        (t1 - t0) * 1e3, (time.perf_counter() - t1) * 1e3,
-        " held" if held else ""))
+            _set_deferred_retire(prompt_cache, False)
+            release_prompt_cache(prompt_cache)
+        else:
+            _set_deferred_retire(prompt_cache, True)
 
 
 def _retire_lcp(retire: dict, seq: list[int], generated) -> int | None:
@@ -4761,17 +4833,52 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
     its joined copy are evaluated before the next layer's are built, so a
     join holds one layer's old and new arrays together and not every
     layer's."""
-    for i, cache in enumerate(prompt_cache):
-        lifted = _lift_live_cache(cache)
-        if lifted is not cache:
-            prompt_cache[i] = cache = lifted
-        _eval_cache(cache)
-        extend_fn = getattr(cache, "extend", None)
-        if callable(extend_fn):
-            other = _lift_injected_cache(cache, inj_cache[i])
-            extend_fn(other)
+    from gmlx.cache.kv_cache import release_prompt_cache
+
+    replaced: list[Any] = []
+    done_idx = 0
+    ok = False
+    try:
+        for i, cache in enumerate(prompt_cache):
+            done_idx = i
+            orig_live = cache
+            orig_live_members = getattr(cache, "caches", None)
+            lifted = _lift_live_cache(cache)
+            if lifted is not orig_live:
+                prompt_cache[i] = cache = lifted
+                replaced.append(orig_live)
+            elif isinstance(orig_live_members, (tuple, list)):
+                cur_members = getattr(cache, "caches", None)
+                if isinstance(cur_members, (tuple, list)):
+                    for om, nm in zip(orig_live_members, cur_members):
+                        if nm is not om:
+                            replaced.append(om)
             _eval_cache(cache)
-            del other
+            extend_fn = getattr(cache, "extend", None)
+            if callable(extend_fn):
+                orig_inj = inj_cache[i]
+                orig_inj_members = getattr(orig_inj, "caches", None)
+                other = _lift_injected_cache(cache, orig_inj)
+                extend_fn(other)
+                _eval_cache(cache)
+                if orig_inj is not cache:
+                    replaced.append(orig_inj)
+                if isinstance(orig_inj_members, (tuple, list)):
+                    cur_inj = getattr(other, "caches", None)
+                    if isinstance(cur_inj, (tuple, list)):
+                        for om, nm in zip(orig_inj_members, cur_inj):
+                            if nm is not om:
+                                replaced.append(om)
+                if other is not orig_inj and other is not cache:
+                    replaced.append(other)
+                del other
+            done_idx = i + 1
+        ok = True
+    finally:
+        if not ok:
+            replaced.extend(inj_cache[done_idx:])
+        if replaced:
+            release_prompt_cache(replaced, exclude=prompt_cache)
 
 
 _width_cap_memo: tuple[str, int | None] = ("", None)
@@ -5290,6 +5397,22 @@ def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
 
 
 def _owned_decode_rounds_batch(
+    model,
+    drafter,
+    lm,
+    prompt_cache: list,
+    **kwargs,
+) -> Iterator[tuple[list[int | None], Any]]:
+    """Owned batched MTP decode loop (B >= 1 under continuous batching)."""
+    try:
+        yield from _owned_decode_rounds_batch_body(
+            model, drafter, lm, prompt_cache, **kwargs
+        )
+    finally:
+        _release_drafter_shared_kv(drafter)
+
+
+def _owned_decode_rounds_batch_body(
     model,
     drafter,
     lm,
@@ -6016,15 +6139,33 @@ def _owned_decode_rounds_batch(
                                  "width; plain decode")
             for inj in gen_inj:
                 B_new = len(inj["uids"])
+                inj_cache = inj["prompt_cache"]
+                inj_offset = _mtp_cache_offset_max(inj_cache)
+                # Read left padding and pop sidecar stashes before joining
+                # releases inj_cache.
+                inj_lp = _batch_left_padding(inj_cache) if B_new > 1 else None
+                want_seed_kv = (
+                    (mixed and not need_arm and B_new == 1)
+                    or (
+                        not gated
+                        and hidden is not None
+                        and not mixed
+                        and B_new == 1
+                        and callable(getattr(drafter, "inject_rows", None))
+                        and getattr(drafter, "keeps_rows_apart", False)
+                    )
+                )
+                seed_kv = _streamed_seed_kv(inj_cache) if want_seed_kv else None
+                inj_ctx = _pop_retire_ctx(inj_cache) if B_new == 1 else None
+                _pop_drafter_warm(inj_cache)
+                inj_hook = _pop_thinking_hook(inj_cache)
                 row_deltas = _join_deltas(
                     row_deltas, len(active_idx),
                     _row_deltas(inj.get("rope_deltas"), B_new), B_new)
-                _join_injected_caches(prompt_cache, inj["prompt_cache"])
+                _join_injected_caches(prompt_cache, inj_cache)
                 if ring is not None and ring.cap is not None:
                     # A row joining a parked batch: its prompt's trailing
                     # positions start its ring.
-                    inj_lp = (_batch_left_padding(inj["prompt_cache"])
-                              if B_new > 1 else None)
                     for row in range(B_new):
                         toks = hid = None
                         if (inj.get("hidden") is not None
@@ -6039,15 +6180,12 @@ def _owned_decode_rounds_batch(
                 # the drafter holds no state to inject into, and the capture
                 # round will build hidden/shared-KV for every row at once.
                 if mixed and not need_arm:
-                    seed_kv = (_streamed_seed_kv(inj["prompt_cache"])
-                               if B_new == 1 else None)
-                    inj_lp = _batch_left_padding(inj["prompt_cache"])
                     for row in range(B_new):
                         toks, hid = None, None
                         if inj.get("hidden") is not None:
                             toks, hid = _strip_row(
                                 inj.get("prompt_tokens"), inj["hidden"],
-                                inj_lp if B_new > 1 else None, row)
+                                inj_lp, row)
                         _mixed_admit(
                             B_orig + row, toks, hid,
                             mx.array([int(inj["first_tokens_list"][row])],
@@ -6059,10 +6197,6 @@ def _owned_decode_rounds_batch(
                         # A drafter that keeps rows apart starts the row
                         # from the head KV its prefill streamed; the
                         # capture then holds only the unstreamed tail.
-                        seed_kv = (_streamed_seed_kv(inj["prompt_cache"])
-                                   if B_new == 1 and getattr(
-                                       drafter, "keeps_rows_apart", False)
-                                   else None)
                         inject_fn(
                             inj["prompt_tokens"], inj["hidden"],
                             inj["first_tokens"], draft_sampler,
@@ -6075,19 +6209,8 @@ def _owned_decode_rounds_batch(
                     inj_hidden = _mtp_draft_hidden(lm, inj_hidden)
                     hidden = mx.concatenate([hidden, inj_hidden], axis=0)
 
-                # A single-request injection carries its APC retirement
-                # context on its (un-merged) cache's first entry; pop it
-                # before the injected cache object is discarded. Multi-row
-                # injections were prefilled batched, where APC is off.
-                # The drafter-KV sidecar stash is popped and dropped: the
-                # batched drafter's KV is shared across lanes, so a per-row
-                # warm restore needs extend machinery this loop doesn't have.
-                inj_ctx = (_pop_retire_ctx(inj["prompt_cache"])
-                           if B_new == 1 else None)
-                _pop_drafter_warm(inj["prompt_cache"])
                 # A solo-prefilled injected cache may carry a thinking-budget
-                # stash; batched rows cannot honor it, so pop and drop.
-                inj_hook = _pop_thinking_hook(inj["prompt_cache"])
+                # stash; batched rows cannot honor it, so warn and drop.
                 if inj_hook is not None and getattr(
                         inj_hook, "budget", None) is not None:
                     print("[thinking-budget] dropped: request joined a "
@@ -6095,7 +6218,6 @@ def _owned_decode_rounds_batch(
                           flush=True)
                 drop_mtp_hook(inj_hook, warn=True)
 
-                inj_offset = _mtp_cache_offset_max(inj["prompt_cache"])
                 # Entries without per-row budgets (older producers, test
                 # fakes) inherit the host scalar, the pre-existing behavior.
                 inj_max = inj.get("max_tokens") or [max_tokens] * B_new
@@ -6608,8 +6730,19 @@ def _owned_decode_rounds_batch(
 
         if _needs_shared_kv and not gated:
             rejected_global = bs - (max_a + 1)
-            next_shared_kv = _slice_shared_kv_batch(
-                verify.shared_kv_states, rejected_global, accepted_list, max_a)
+            if rejected_global > 0 and n_active == 1:
+                reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
+                if reread:
+                    next_shared_kv = reread
+                else:
+                    next_shared_kv = _slice_shared_kv_batch(
+                        verify.shared_kv_states, rejected_global,
+                        accepted_list, max_a)
+                verify.shared_kv_states = {}
+            else:
+                next_shared_kv = _slice_shared_kv_batch(
+                    verify.shared_kv_states, rejected_global,
+                    accepted_list, max_a)
             # Track the freshest slice so an injection merge has a live
             # fallback dict (an armed-from-capture generator starts with
             # shared_kv=None; the prefill-armed one would go stale).
@@ -6908,14 +7041,19 @@ def owned_server_rounds_batch(
             pass
         if handoff.get("drafter") is None or hidden is not None or B != 1:
             handoff = None
-    yield from _owned_decode_rounds_batch(
-        model, drafter, lm, prompt_cache,
-        hidden=hidden, b=b, shared_kv=shared_kv_states,
-        seed_tokens=prompt_tokens,
-        emitted=list(emitted), max_tokens=max_tokens,
-        sampler=eff_sampler, draft_block_size=draft_block_size,
-        stop_check=stop_check, eos_token_ids=eos_token_ids,
-        row_ids=row_ids, retire_ctx0=retire_ctx0,
-        thinking_hook=thinking_hook, row_procs=row_procs, handoff=handoff,
-        rope_deltas=rope_deltas, row_settings=row_settings,
-        default_row=default_row, lp_k=logprobs_cap, uids=row_uids)
+    try:
+        yield from _owned_decode_rounds_batch(
+            model, drafter, lm, prompt_cache,
+            hidden=hidden, b=b, shared_kv=shared_kv_states,
+            seed_tokens=prompt_tokens,
+            emitted=list(emitted), max_tokens=max_tokens,
+            sampler=eff_sampler, draft_block_size=draft_block_size,
+            stop_check=stop_check, eos_token_ids=eos_token_ids,
+            row_ids=row_ids, retire_ctx0=retire_ctx0,
+            thinking_hook=thinking_hook, row_procs=row_procs, handoff=handoff,
+            rope_deltas=rope_deltas, row_settings=row_settings,
+            default_row=default_row, lp_k=logprobs_cap, uids=row_uids)
+    finally:
+        from gmlx.cache.kv_cache import release_prompt_cache
+
+        release_prompt_cache(prompt_cache)

@@ -35,9 +35,9 @@ from gmlx.cache.kv_cache import (
     BatchKVCache,
     BatchRotatingKVCache,
     BufferedRotatingKVCache,
-    KVCache,
     RotatingKVCache,
     _rows_unpadded,
+    is_plain_kv_cache,
     shift_host_row,
 )
 from gmlx.envflags import env_bool, env_int
@@ -223,19 +223,15 @@ def _table(model) -> dict:
 
 
 def _linear_owned(c, prev: int, L: int, dtype) -> bool:
+    own = getattr(c, "_kv_own", None)
+    if own is None or own[0] != id(c) or getattr(c, "_kv_hw", None) != prev:
+        return False
     ks, vs = c.keys, c.values
     if ks is None or vs is None or ks.dtype != dtype or vs.dtype != dtype:
         return False
     if prev + L > ks.shape[2]:
         return False
-    own = getattr(c, "_kv_own", None)
-    return (
-        own is not None
-        and own[0] == id(c)
-        and own[1] is ks
-        and own[2] is vs
-        and getattr(c, "_kv_hw", None) == prev
-    )
+    return own[1] is ks and own[2] is vs
 
 
 def _plan_layer(layer, c, B: int, L: int, dtype, shared_cache: dict):
@@ -244,7 +240,7 @@ def _plan_layer(layer, c, B: int, L: int, dtype, shared_cache: dict):
     if c is None:
         return None
     tc = type(c)
-    if tc is KVCache:
+    if is_plain_kv_cache(c):
         if B != 1 or layer.use_sliding:
             return None
         prev = int(c.offset)

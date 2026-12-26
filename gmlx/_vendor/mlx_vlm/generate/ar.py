@@ -1107,7 +1107,10 @@ def _extend_cache(cache_a, cache_b):
     # gmlx: pooled ArraysCache and row-list BatchQSAKVCache do not allocate
     # temporary whole-layer copies, so evaluate all of them in one batch.
     pooled_eval = []
+    # gmlx: track replaced single-row or consumed source caches for release.
+    replaced = []
     for ca, cb in zip(cache_a, cache_b):
+        ca_orig, cb_orig = ca, cb
         if not _is_batch_cache_entry(ca) and hasattr(ca.__class__, "merge"):
             ca = ca.__class__.merge([ca])
         if not _is_batch_cache_entry(cb) and hasattr(cb.__class__, "merge"):
@@ -1120,9 +1123,17 @@ def _extend_cache(cache_a, cache_b):
             # gmlx: one layer's joined copy at a time, not every layer's at the
             # next step.
             _eval_cache(ca)
+        if ca_orig is not ca:
+            replaced.append(ca_orig)
+        if cb_orig is not ca:
+            replaced.append(cb_orig)
+        if cb is not cb_orig and cb is not ca:
+            replaced.append(cb)
         extended.append(ca)
     if pooled_eval:
         mx.eval(pooled_eval)
+    if replaced:
+        cache.release_prompt_cache(replaced, exclude=extended)
     return extended
 
 
@@ -2083,42 +2094,50 @@ class GenerationBatch:
         """Extend this batch with another generation batch."""
         # gmlx: admission runs only after a decode step that returned.
         assert getattr(self, "_kq_owed", None) is None
-        # gmlx: if this batch emitted token 1 without submitting step 1,
-        # prime token 2 before concatenating with a newcomer's _next_tokens.
-        # Publish lora rows and flip cb_phase to decode, since extend runs
-        # outside the _step wrappers (after prefill_arm or direct extend).
-        if getattr(self, "_kq_pending_inputs", None) is not None and len(other.uids) > 0:
-            _cb = sys.modules.get("gmlx.serve.cb_phase")
-            if _cb is not None and callable(getattr(_cb, "flip", None)):
-                _cb.flip("decode", getattr(self, "model", None))
-            _lr = sys.modules.get("gmlx.lora_rows")
-            if _lr is not None and callable(getattr(_lr, "published", None)):
-                with _lr.published(getattr(self, "uids", [])):
-                    self._prime_pending()
-            else:
-                self._prime_pending()
+        # gmlx: release other.prompt_cache if any pre-merge eval or extend fails.
         self_was_empty = len(self.uids) == 0
-        if not self_was_empty and len(other.uids) > 0:
-            self._eval_pending_state()
-            other._eval_pending_state()
+        try:
+            # gmlx: if this batch emitted token 1 without submitting step 1,
+            # prime token 2 before concatenating with a newcomer's _next_tokens.
+            # Publish lora rows and flip cb_phase to decode, since extend runs
+            # outside the _step wrappers (after prefill_arm or direct extend).
+            if getattr(self, "_kq_pending_inputs", None) is not None and len(other.uids) > 0:
+                _cb = sys.modules.get("gmlx.serve.cb_phase")
+                if _cb is not None and callable(getattr(_cb, "flip", None)):
+                    _cb.flip("decode", getattr(self, "model", None))
+                _lr = sys.modules.get("gmlx.lora_rows")
+                if _lr is not None and callable(getattr(_lr, "published", None)):
+                    with _lr.published(getattr(self, "uids", [])):
+                        self._prime_pending()
+                else:
+                    self._prime_pending()
+            if not self_was_empty and len(other.uids) > 0:
+                self._eval_pending_state()
+                other._eval_pending_state()
 
-        self_has_processors = self.logits_processors and any(self.logits_processors)
-        other_has_processors = other.logits_processors and any(other.logits_processors)
-        if self_has_processors or other_has_processors:
-            self._ensure_logits_processor_slots(force=bool(other_has_processors))
-            other._ensure_logits_processor_slots(force=bool(self_has_processors))
-            self._ensure_token_context(force=bool(other_has_processors))
-            other._ensure_token_context(force=bool(self_has_processors))
-        else:
-            self.token_context = []
-            other.token_context = []
-            self.logits_processors = []
-            other.logits_processors = []
+            self_has_processors = self.logits_processors and any(self.logits_processors)
+            other_has_processors = other.logits_processors and any(other.logits_processors)
+            if self_has_processors or other_has_processors:
+                self._ensure_logits_processor_slots(force=bool(other_has_processors))
+                other._ensure_logits_processor_slots(force=bool(self_has_processors))
+                self._ensure_token_context(force=bool(other_has_processors))
+                other._ensure_token_context(force=bool(self_has_processors))
+            else:
+                self.token_context = []
+                other.token_context = []
+                self.logits_processors = []
+                other.logits_processors = []
 
-        # gmlx: from here a failure leaves the batch half extended.
-        self._kq_extending = True
-        self.uids.extend(other.uids)
-        self.prompt_cache = _extend_cache(self.prompt_cache, other.prompt_cache)
+            # gmlx: from here a failure leaves the batch half extended.
+            self._kq_extending = True
+            self.uids.extend(other.uids)
+            self.prompt_cache = _extend_cache(self.prompt_cache, other.prompt_cache)
+        except BaseException:
+            if other.prompt_cache is not self.prompt_cache:
+                cache.release_prompt_cache(other.prompt_cache)
+            raise
+        if not self_was_empty:
+            other.prompt_cache = []
         self.max_tokens.extend(other.max_tokens)
         self._num_tokens.extend(other._num_tokens)
         self.token_context.extend(other.token_context)
@@ -2246,6 +2265,8 @@ class GenerationBatch:
             self._kq_owed_lazy_quiet = None  # gmlx: clear pending lazy mirror
             self._kq_pending_inputs = None  # gmlx: clear deferred token-1 input
             self._kq_forced_next = None
+            # gmlx: release any paged leases before clearing prompt_cache.
+            cache.release_prompt_cache(self.prompt_cache)
             self.prompt_cache.clear()
             self._current_tokens = None
             self._current_lps = None
@@ -2611,6 +2632,13 @@ class SpeculativeGenerationBatch:
 
     def extend(self, other: "SpeculativeGenerationBatch"):
         if len(self) == 0:
+            # gmlx: release any cache held by the finished batch before overwrite.
+            if other is not self:
+                rel = getattr(self, "_kq_release_heavy_state", None)
+                if callable(rel):
+                    rel()
+                else:
+                    cache.release_prompt_cache(getattr(self, "prompt_cache", None))
             self.__dict__.update(other.__dict__)
             return
         raise RuntimeError("Cannot extend an active speculative generation batch.")
@@ -2621,6 +2649,17 @@ class SpeculativeGenerationBatch:
             if uid not in keep_uids:
                 self._finished[i] = True
         self._refresh_uids()
+        # gmlx: when all rows are dropped before rounds start, release caches.
+        if (
+            not keep
+            and getattr(self, "_rounds_iter", None) is None
+            and not any(
+                getattr(c, "_kq_deferred_retire", False)
+                for c in (getattr(self, "prompt_cache", None) or ())
+            )
+        ):
+            cache.release_prompt_cache(getattr(self, "prompt_cache", None))
+            self.prompt_cache = []
 
     def cache_states(self):
         # gmlx: pooled ArraysCache returns its backing pools directly so
@@ -2772,6 +2811,9 @@ class SpeculativeGenerationBatch:
             self._kq_rounds_dead = True
             injections = getattr(self.model, "_generator_injections", None)
             if injections:
+                for inj in injections:
+                    if isinstance(inj, dict):
+                        cache.release_prompt_cache(inj.get("prompt_cache"))
                 injections.clear()
             raise
 
@@ -2856,6 +2898,7 @@ class PromptProcessingBatch:
         draft_kind: Optional[str] = None,
         draft_block_size: Optional[int] = None,
         greedy_sampling: bool = False,
+        kv_pool: Optional[Any] = None,  # gmlx: explicit page pool seam
     ):
         self.model = model
         self.uids = uids
@@ -2867,6 +2910,7 @@ class PromptProcessingBatch:
         self.draft_kind = draft_kind
         self.draft_block_size = draft_block_size
         self.greedy_sampling = greedy_sampling
+        self._kv_pool = kv_pool  # gmlx: target-only pool for lone rows
 
         lengths = [len(ids) for ids in input_ids]
         max_length = max(lengths)
@@ -2939,6 +2983,16 @@ class PromptProcessingBatch:
             )
             self._cached_tokens_per_row.append(prefix_len)
 
+        # gmlx: paging applies only when kv quant is off (Q15a).
+        active_kv_pool = (
+            kv_pool
+            if kv_pool is not None
+            and kv_bits is None
+            and kv_key_bits is None
+            and kv_value_bits is None
+            and kv_quant_scheme != "kvarn"
+            else None
+        )
         if warm_cache is not None:
             self.prompt_cache = warm_cache
         elif draft_model is not None and draft_kind is not None:
@@ -2947,6 +3001,7 @@ class PromptProcessingBatch:
                 draft_kind=draft_kind,
                 batch_size=len(input_ids),
                 left_padding=left_padding,
+                kv_pool=active_kv_pool,
                 make_cache=lambda lm, lp: _make_cache(
                     lm,
                     lp,
@@ -2965,9 +3020,11 @@ class PromptProcessingBatch:
             len(input_ids) == 1
             and right_pad_per_row is None
             and kv_bits is None
-            and hasattr(model, "make_cache")
+            and (hasattr(model, "make_cache") or active_kv_pool is not None)
         ):
-            self.prompt_cache = cache.make_prompt_cache(model)
+            self.prompt_cache = cache.make_prompt_cache(
+                model, kv_pool=active_kv_pool
+            )
         else:
             self.prompt_cache = _make_cache(
                 model,
@@ -2982,49 +3039,86 @@ class PromptProcessingBatch:
                 quantized_kv_start=quantized_kv_start,
                 prefill_length=max_length,
             )
+        self._stamp_paged_hint(self.prompt_cache)
 
-        # Declare per-row right-padding on each cache so finalize() can roll
-        # it into left-padding once the prefill forward pass is complete.
-        if right_pad_per_row is not None and any(right_pad_per_row):
-            for c in self.prompt_cache:
-                prepare = getattr(c, "prepare", None)
-                if not callable(prepare):
-                    self._apc_harvest_enabled = False
-                    self._release_apc_meta_blocks()
-                    raise RuntimeError(
-                        "APC mixed prefill requires a prompt cache with prepare()"
+        # gmlx: release self.prompt_cache if any post-build init step raises.
+        try:
+            # Declare per-row right-padding on each cache so finalize() can roll
+            # it into left-padding once the prefill forward pass is complete.
+            if right_pad_per_row is not None and any(right_pad_per_row):
+                for c in self.prompt_cache:
+                    prepare = getattr(c, "prepare", None)
+                    if not callable(prepare):
+                        self._apc_harvest_enabled = False
+                        self._release_apc_meta_blocks()
+                        raise RuntimeError(
+                            "APC mixed prefill requires a prompt cache with prepare()"
+                        )
+                    prepare(
+                        right_padding=right_pad_per_row,
+                        lengths=self._suffix_lens,
                     )
-                prepare(right_padding=right_pad_per_row, lengths=self._suffix_lens)
 
-        self.prefill_step_size = _default_prefill_step_size_for_offload(
-            self.model, self.prefill_step_size, draft_model, DEFAULT_PREFILL_STEP_SIZE
-        )
-        if self.prefill_step_size is not None:
-            policy_kwargs = dict(self._prompt_kwargs)
-            if draft_model is not None and draft_kind is not None:
-                policy_kwargs.update(
-                    speculative_prefill_kwargs(draft_kind, draft_model)
-                )
-            if not _chunked_prefill_enabled(
+            self.prefill_step_size = _default_prefill_step_size_for_offload(
                 self.model,
-                input_ids=self._input_ids,
-                inputs_embeds=self._inputs_embeds,
-                prompt_cache=self.prompt_cache,
-                draft_model=draft_model,
-                draft_kind=draft_kind,
-                prefill_kwargs=policy_kwargs,
-            ):
-                self.prefill_step_size = None
-
-        if self._apc_coordinator is not None:
-            self._apc_coordinator.prepare_prefill(
-                self._prompt_tokens_per_row,
-                prefix_lengths=self._cached_tokens_per_row,
-                prefill_step_size=self.prefill_step_size,
+                self.prefill_step_size,
+                draft_model,
+                DEFAULT_PREFILL_STEP_SIZE,
             )
+            if self.prefill_step_size is not None:
+                policy_kwargs = dict(self._prompt_kwargs)
+                if draft_model is not None and draft_kind is not None:
+                    policy_kwargs.update(
+                        speculative_prefill_kwargs(draft_kind, draft_model)
+                    )
+                if not _chunked_prefill_enabled(
+                    self.model,
+                    input_ids=self._input_ids,
+                    inputs_embeds=self._inputs_embeds,
+                    prompt_cache=self.prompt_cache,
+                    draft_model=draft_model,
+                    draft_kind=draft_kind,
+                    prefill_kwargs=policy_kwargs,
+                ):
+                    self.prefill_step_size = None
+
+            if self._apc_coordinator is not None:
+                self._apc_coordinator.prepare_prefill(
+                    self._prompt_tokens_per_row,
+                    prefix_lengths=self._cached_tokens_per_row,
+                    prefill_step_size=self.prefill_step_size,
+                )
+        except BaseException:
+            cache.release_prompt_cache(self.prompt_cache)
+            self.prompt_cache = []
+            raise
 
     def __len__(self):
         return len(self.uids)
+
+    # gmlx: replace prompt_cache, releasing any displaced paged leases and
+    # stamping the batch's (prompt_tokens, max_tokens) hint onto any
+    # unadmitted paged lease in new_caches.
+    def set_prompt_cache(self, new_caches: List[Any]) -> None:
+        old = getattr(self, "prompt_cache", None)
+        if old is not None and old is not new_caches:
+            cache.release_prompt_cache(old, exclude=new_caches)
+        self.prompt_cache = new_caches
+        self._stamp_paged_hint(new_caches)
+
+    def _stamp_paged_hint(self, caches: Any) -> None:
+        if not caches:
+            return
+        per_row = getattr(self, "_prompt_tokens_per_row", None)
+        prompt_tokens = int(
+            per_row[0] if per_row else getattr(self, "_total_prompt_tokens", 0)
+        )
+        max_toks = getattr(self, "max_tokens", None)
+        max_tokens = int(max_toks[0]) if max_toks else 0
+        for c in caches:
+            stamp = getattr(c, "set_admission_hint", None)
+            if callable(stamp):
+                stamp(prompt_tokens, max_tokens)
 
     def _release_apc_meta_blocks(self):
         if self._apc_manager is None:
@@ -3708,10 +3802,12 @@ class BatchGenerator:
         greedy_sampling: bool = False,
         logprobs_cap: Optional[int] = None,
         default_row: Optional[Any] = None,
+        kv_pool: Optional[Any] = None,  # gmlx: explicit page pool seam
     ):
         self.model = model
         self.max_tokens = max_tokens
         self.processor = processor
+        self.kv_pool = kv_pool  # gmlx: passed to PromptProcessingBatch
         self.kv_bits = kv_bits
         self.kv_key_bits = kv_key_bits
         self.kv_value_bits = kv_value_bits
@@ -3900,7 +3996,8 @@ class BatchGenerator:
         if (warm is None or picks[0].get("matched_blocks")
                 or self.kv_bits is not None
                 or getattr(self, "draft_model", None) is not None
-                or not hasattr(self.model, "make_cache")
+                or (not hasattr(self.model, "make_cache")
+                    and getattr(self, "kv_pool", None) is None)
                 or _apc._prompt_cache_is_batch_shaped(warm)):
             return None
         return list(warm)
@@ -4098,10 +4195,21 @@ class BatchGenerator:
                 kv_quant_config=_quant_cfg,
             )
         if warm_cache is None:
+            # gmlx: release any unmerged warm caches before falling back cold.
+            for p in picks:
+                if p is not None and p.get("warm_cache") is not None:
+                    cache.release_prompt_cache(p["warm_cache"])
             # gmlx: the rows' caches do not merge into a batch, so the hits
             # are dropped and every row prefills cold. Count and say so.
             _apc_hits_dropped(manager, picks)
             return None
+        if lone is None:
+            # gmlx: release per-row warm caches copied into the merged batch.
+            for p in picks:
+                if p is not None:
+                    pw = p.get("warm_cache")
+                    if pw is not None and pw is not warm_cache:
+                        cache.release_prompt_cache(pw, exclude=warm_cache)
 
         apc_meta = [
             {
@@ -4153,6 +4261,7 @@ class BatchGenerator:
             draft_kind=getattr(self, "draft_kind", None),
             draft_block_size=getattr(self, "draft_block_size", None),
             greedy_sampling=getattr(self, "greedy_sampling", False),
+            kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
         )
 
     def _build_apc_meta_for_cold(
@@ -4186,7 +4295,38 @@ class BatchGenerator:
     def stream(self):
         return self._stream
 
+    # gmlx: release any queued injection caches attached to a spec decode batch.
+    @staticmethod
+    def _release_generation_batch(gb) -> None:
+        if gb is None:
+            return
+        pending = getattr(gb, "_pending_injections", None)
+        if pending:
+            for other in pending:
+                cache.release_prompt_cache(getattr(other, "prompt_cache", None))
+            gb._pending_injections = []
+        injections = getattr(
+            getattr(gb, "model", None), "_generator_injections", None
+        )
+        if injections:
+            for inj in injections:
+                if isinstance(inj, dict):
+                    cache.release_prompt_cache(inj.get("prompt_cache"))
+            injections.clear()
+        rel = getattr(gb, "_kq_release_heavy_state", None)
+        if callable(rel):
+            rel()
+        else:
+            cache.release_prompt_cache(getattr(gb, "prompt_cache", None))
+
     def close(self):
+        # gmlx: release any active prompt and decode caches on generator close.
+        pb = getattr(self, "_prompt_batch", None)
+        if pb is not None:
+            cache.release_prompt_cache(getattr(pb, "prompt_cache", None))
+            pb.prompt_cache = []
+            self._prompt_batch = None
+        self._release_generation_batch(getattr(self, "_generation_batch", None))
         if self._wire_stack is not None:
             self._wire_stack.close()
             self._wire_stack = None
@@ -4287,10 +4427,11 @@ class BatchGenerator:
             # Being prefilled
             if self._prompt_batch is not None and uid in self._prompt_batch.uids:
                 if len(self._prompt_batch.uids) == 1:
-                    # gmlx: give back the prefix blocks the prefill holds.
+                    # gmlx: give back the prefix blocks and paged leases the prefill holds.
                     self._prompt_batch._apc_harvest_enabled = False
                     self._prompt_batch._release_apc_meta_blocks()
                     self._prompt_batch.uids = []
+                    cache.release_prompt_cache(self._prompt_batch.prompt_cache)
                     self._prompt_batch.prompt_cache = []
                     self._prompt_batch = None
                     mx.clear_cache()
@@ -4374,6 +4515,8 @@ class BatchGenerator:
     def _kq_empty_generation_batch(self) -> None:
         """Replace the decode batch with an empty one, without evaluating or
         filtering it."""
+        # gmlx: release any paged leases held by the replaced decode batch.
+        self._release_generation_batch(getattr(self, "_generation_batch", None))
         self._generation_batch = _bind_rows(
             GenerationBatch.empty(
                 self.model,
@@ -4388,6 +4531,10 @@ class BatchGenerator:
 
     def _extend_generation_batch(self, gen_batch) -> None:
         if len(self._generation_batch) == 0:
+            # gmlx: release any cache left on the empty decode batch.
+            old = self._generation_batch
+            if old is not gen_batch:
+                cache.release_prompt_cache(getattr(old, "prompt_cache", None))
             self._generation_batch = gen_batch
         else:
             self._generation_batch.extend(gen_batch)
@@ -4671,6 +4818,7 @@ class BatchGenerator:
                 draft_kind=getattr(self, "draft_kind", None),
                 draft_block_size=getattr(self, "draft_block_size", None),
                 greedy_sampling=getattr(self, "greedy_sampling", False),
+                kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
             )
             self._prompt_tokens_counter += self._prompt_batch.total_prompt_tokens
 

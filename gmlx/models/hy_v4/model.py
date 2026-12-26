@@ -56,7 +56,7 @@ from gmlx.cache import refusals
 from gmlx.envflags import env_bool, env_int
 from gmlx.cache.attention import create_attention_mask
 from gmlx.cache.kv_append import depends_keys, root_values
-from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
+from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache, is_plain_kv_cache
 from gmlx.cache.row_batch import RowBatchCache
 from gmlx.models.deepseek_v4.hyper_connection import HyperHead
 from gmlx.models.hy_v4_flash import positions as rope_positions
@@ -362,7 +362,7 @@ def _one_row_entry(entry, template):
     if type(solo) is not type(template):
         # A full layer's BatchKVCache gives a KVCache: the model's own
         # class holds the rows, for its append and its refusals.
-        if not (isinstance(template, KVCache) and type(solo) is KVCache):
+        if not (isinstance(template, KVCache) and is_plain_kv_cache(solo)):
             raise TypeError(f"hy_v4: a {type(solo).__name__} row for a "
                             f"{type(template).__name__} layer")
         template.keys, template.values = solo.keys, solo.values

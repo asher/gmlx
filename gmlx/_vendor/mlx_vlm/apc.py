@@ -376,10 +376,11 @@ def _clone_prompt_cache_for_apc(
 
 def _dense_checkpoint_trimmable(prompt_cache: Sequence[Any], token_len: int) -> bool:
     """Only ordinary dense K/V contains the state for every earlier prefix."""
-    from .models.cache import KVCache
+    # gmlx: treat plain KV subclasses (paged KV) like KVCache.
+    from .models.cache import is_plain_kv_cache
 
     return bool(prompt_cache) and all(
-        type(c) is KVCache
+        is_plain_kv_cache(c)
         and c.offset == token_len
         and c.keys is not None
         and c.values is not None
@@ -453,15 +454,29 @@ def _packed_match_len(
 
 def _dense_checkpoint_prefix(prompt_cache: Sequence[Any], prefix_len: int) -> List[Any]:
     """Build views for cloning without allocating the discarded dense suffix."""
+    # gmlx: build prefix views through _row_view() + trim() when available so
+    # paged layers never receive direct attribute writes.
     from .models.cache import KVCache
 
     out = []
     for source in prompt_cache:
-        c = KVCache()
-        c.step = source.step
-        c.keys = source.keys[..., :prefix_len, :]
-        c.values = source.values[..., :prefix_len, :]
-        c.offset = prefix_len
+        if hasattr(source, "_row_view"):
+            c = source._row_view(0)
+            c.step = source.step
+            drop = int(c.offset) - prefix_len
+            if drop > 0:
+                c.trim(drop)
+            elif int(c.offset) != prefix_len:
+                c.offset = prefix_len
+            if type(c) is KVCache and c.keys is not None:
+                c.keys = c.keys[..., :prefix_len, :]
+                c.values = c.values[..., :prefix_len, :]
+        else:
+            c = KVCache()
+            c.step = source.step
+            c.keys = source.keys[..., :prefix_len, :]
+            c.values = source.values[..., :prefix_len, :]
+            c.offset = prefix_len
         out.append(c)
     return out
 
@@ -2682,6 +2697,8 @@ class DiskBlockStore:
         layer_keys: Sequence[mx.array],
         layer_values: Sequence[mx.array],
         block_size: int,
+        *,
+        paged: bool = False,
     ) -> None:
         """Schedule a layer-major shard write directly from a KV cache.
 
@@ -2692,16 +2709,72 @@ class DiskBlockStore:
             return
         shared_layer_keys = list(layer_keys)
         shared_layer_values = list(layer_values)
-        # Generation uses a thread-local Metal stream. Materialize the live
-        # cache on its producer thread before handing references to the disk
-        # worker; a worker cannot evaluate an unresolved graph owned by that
-        # stream. This is synchronization only — it creates no staging copy.
-        mx.eval(shared_layer_keys + shared_layer_values)
         all_block_hashes = [b.block_hash for b in blocks]
         store_id = self._shard_id_for(all_block_hashes)
         segment_count = (
             len(blocks) + self._shard_max_blocks - 1
         ) // self._shard_max_blocks
+        # gmlx: paged slabs can be recycled once the caller releases its lease;
+        # materialize detached chunk copies on the producer thread only when
+        # layers are paged, leaving dense writes unchanged with zero copies.
+        if paged:
+            bs = int(block_size)
+            for start in range(0, len(blocks), self._shard_max_blocks):
+                chunk = list(blocks[start : start + self._shard_max_blocks])
+                block_hashes = [b.block_hash for b in chunk]
+                ranges = self._contiguous_ranges(
+                    [b.source_block_idx for b in chunk]
+                )
+                chunk_keys: List[mx.array] = []
+                chunk_values: List[mx.array] = []
+                for k_src, v_src in zip(shared_layer_keys, shared_layer_values):
+                    k_parts = [
+                        k_src[..., r0 * bs : r1 * bs, :] for r0, r1 in ranges
+                    ]
+                    v_parts = [
+                        v_src[..., r0 * bs : r1 * bs, :] for r0, r1 in ranges
+                    ]
+                    k_cat = (
+                        k_parts[0]
+                        if len(k_parts) == 1
+                        else mx.concatenate(k_parts, axis=2)
+                    )
+                    v_cat = (
+                        v_parts[0]
+                        if len(v_parts) == 1
+                        else mx.concatenate(v_parts, axis=2)
+                    )
+                    chunk_keys.append(_copy_mlx_array(k_cat))
+                    chunk_values.append(_copy_mlx_array(v_cat))
+                mx.eval(chunk_keys + chunk_values)
+                reindexed = [
+                    _DiskLayerMajorBlock(
+                        block_hash=b.block_hash,
+                        parent_hash=b.parent_hash,
+                        extra_hash=b.extra_hash,
+                        token_ids=b.token_ids,
+                        source_block_idx=idx,
+                    )
+                    for idx, b in enumerate(chunk)
+                ]
+                snapshot = _DiskLayerMajorSnapshot(
+                    blocks=reindexed,
+                    layer_keys=chunk_keys,
+                    layer_values=chunk_values,
+                    block_size=bs,
+                    store_id=store_id,
+                    segment_index=start // self._shard_max_blocks,
+                    segment_count=segment_count,
+                )
+                self._enqueue_shard(
+                    self._shard_id_for(block_hashes), block_hashes, snapshot
+                )
+            return
+        # Generation uses a thread-local Metal stream. Materialize the live
+        # cache on its producer thread before handing references to the disk
+        # worker; a worker cannot evaluate an unresolved graph owned by that
+        # stream. This is synchronization only — it creates no staging copy.
+        mx.eval(shared_layer_keys + shared_layer_values)
         for start in range(0, len(blocks), self._shard_max_blocks):
             chunk = list(blocks[start : start + self._shard_max_blocks])
             block_hashes = [b.block_hash for b in chunk]
@@ -2891,7 +2964,8 @@ class DiskBlockStore:
             arrays[f"{prefix}_v"] = c.values
             return True
 
-        if type(c) is lm_cache.KVCache:
+        # gmlx: plain KV subclasses (paged KV) serialize as kind="kv".
+        if lm_cache.is_plain_kv_cache(c):
             off = int(getattr(c, "offset", 0) or 0)
             metadata[f"{prefix}_kind"] = "kv"
             metadata[f"{prefix}_offset"] = str(off)
@@ -4037,6 +4111,7 @@ class APCManager:
         *,
         extra_hash: int = 0,
         skip_first_n_tokens: int = 0,
+        paged: bool = False,  # gmlx: forward paged disk chunk-copy guard
     ) -> List[APCBlock]:
         """Slice ``layer_keys`` / ``layer_values`` into block_size chunks and
         store any new full blocks beyond ``skip_first_n_tokens``.
@@ -4198,8 +4273,13 @@ class APCManager:
                 parent = h
             if self.disk is not None and disk_blocks:
                 try:
+                    # gmlx: pass paged flag when caller harvested paged layers.
                     self.disk.save_layer_major_blocks(
-                        disk_blocks, layer_keys, layer_values, self.block_size
+                        disk_blocks,
+                        layer_keys,
+                        layer_values,
+                        self.block_size,
+                        **({"paged": True} if paged else {}),
                     )
                 except Exception as e:
                     logger.warning("APC disk save scheduling failed: %s", e)
@@ -4321,7 +4401,12 @@ def _fill_stream_layer_cache(
         merged_v = mx.concatenate(
             [merged_v, mx.zeros(v_pad_shape, dtype=merged_v.dtype)], axis=2
         )
-    c = reuse_cache if reuse_cache is not None else KVCache()
+    # gmlx: never assign foreign arrays onto a non-exact KVCache subclass.
+    c = (
+        reuse_cache
+        if reuse_cache is not None and type(reuse_cache) is KVCache
+        else KVCache()
+    )
     c.keys = merged_k
     c.values = merged_v
     c.offset = prefix_len
@@ -4899,12 +4984,15 @@ def harvest_blocks_from_batch_cache(
             v = v[batch_idx : batch_idx + 1]
         layer_keys.append(k)
         layer_values.append(v)
+    # gmlx: propagate paged flag so disk writes copy out of paged slabs.
+    paged = any(getattr(c, "is_paged", False) for c in batch_caches)
     return apc_manager.store_kv_blocks(
         full_token_ids,
         layer_keys,
         layer_values,
         extra_hash=extra_hash,
         skip_first_n_tokens=skip_first_n_tokens,
+        **({"paged": True} if paged else {}),
     )
 
 

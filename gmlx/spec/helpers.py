@@ -395,8 +395,15 @@ _WARNED_KVARN_READBACK = [False]
 
 
 def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> dict:
-    layers = getattr(getattr(lm, "model", None), "layers", [])
-    if len(prompt_cache) != len(layers):
+    model = getattr(lm, "model", None)
+    layers = getattr(model, "layers", [])
+    n_cache = len(prompt_cache)
+    first_shared = getattr(model, "first_kv_shared_layer_idx", None)
+    if n_cache != len(layers) and not (
+        isinstance(first_shared, int)
+        and 0 < first_shared <= len(layers)
+        and n_cache == first_shared
+    ):
         return {}
     if any(
         getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache
@@ -411,7 +418,7 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
         return {}
 
     shared_kv_states = {}
-    for layer, layer_cache in zip(layers, prompt_cache):
+    for layer, layer_cache in zip(layers[:n_cache], prompt_cache):
         if layer_cache is None or not hasattr(layer_cache, "state"):
             continue
         # Handing layer_cache.state to the drafter creates a live alias;
@@ -431,6 +438,17 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
         ):
             keys = layer_cache._temporal_order(keys)
             values = layer_cache._temporal_order(values)
+        elif hasattr(layer_cache, "rotated") and hasattr(layer_cache, "_idx"):
+            # BatchRotatingKVCache does not subclass RotatingKVCache and its
+            # .state returns ring-ordered buffers without rolling.
+            idx = int(layer_cache._idx)
+            if getattr(layer_cache, "rotated", False):
+                if idx != int(keys.shape[2]):
+                    keys = mx.roll(keys, -idx, axis=2)
+                    values = mx.roll(values, -idx, axis=2)
+            elif idx < int(keys.shape[2]):
+                keys = keys[..., :idx, :]
+                values = values[..., :idx, :]
         shared_kv_states[layer.layer_type] = (keys, values)
     return shared_kv_states
 

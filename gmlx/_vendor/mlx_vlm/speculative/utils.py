@@ -149,7 +149,9 @@ def make_speculative_prompt_cache(
     batch_size: int,
     left_padding,
     make_cache: Callable,
+    kv_pool: Any = None,  # gmlx: explicit target-only pool seam
 ):
+    del kv_pool
     # Every drafter builds its prompt cache through `make_cache`, so the cache
     # type the server asked for with --kv-bits is what speculation runs on. The
     # batch caches it returns satisfy the rollback contract speculation needs

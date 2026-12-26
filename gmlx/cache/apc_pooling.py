@@ -660,20 +660,32 @@ def install_batched_cachelist_admission() -> None:
         from gmlx._vendor.mlx_vlm.generate.ar import _collect_no_copy_eval
 
         from .kv_append import eval_cache
+        from .kv_cache import release_prompt_cache
 
         extended = []
         # Pooled ArraysCache and row-list caches do not allocate temporary
         # whole-layer copies; evaluate them in one batch instead of syncing
         # once per layer.
         batched_eval = []
+        replaced = []
         for ca, cb in zip(cache_a, cache_b):
+            ca_orig, cb_orig = ca, cb
             ca = _promote(ca)
-            ca.extend(_promote(cb))
+            cb = _promote(cb)
+            ca.extend(cb)
             if not _collect_no_copy_eval(ca, batched_eval):
                 eval_cache(ca)
+            if ca_orig is not ca:
+                replaced.append(ca_orig)
+            if cb_orig is not ca:
+                replaced.append(cb_orig)
+            if cb is not cb_orig and cb is not ca:
+                replaced.append(cb)
             extended.append(ca)
         if batched_eval:
             mx.eval(batched_eval)
+        if replaced:
+            release_prompt_cache(replaced, exclude=extended)
         return extended
 
     _extend_cache.__dict__["_kq_batched_cachelist"] = True

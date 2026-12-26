@@ -63,6 +63,7 @@ _POOLING_TAG = "_PoolingCache"
 _KVARN_TAG = "_KVarNKVCache"
 _QUANT_TAG = "_QuantizedKV"
 _STATE_TAG = "_StateContract"
+_SPAN_TAG = "_SpanRef"
 
 
 def _trim_rotating_state(c: Any, keys: mx.array, values: mx.array):
@@ -124,9 +125,23 @@ def _owned_pair(keys: mx.array, values: mx.array):
 
 def _snapshot_entry(c: Any) -> Any:
     """Snapshot one prompt_cache entry, preserving offset for all cache types."""
+    capture_span = getattr(c, "capture_l0_span", None)
+    if callable(capture_span):
+        span = capture_span()
+        if span is not None:
+            return (_SPAN_TAG, span)
     from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache, DS4PoolingCache
     if isinstance(c, CacheList):
-        return (_CACHELIST_TAG, [_snapshot_entry(sub) for sub in c.caches])
+        subs: list[Any] = []
+        done = False
+        try:
+            for sub in c.caches:
+                subs.append(_snapshot_entry(sub))
+            done = True
+        finally:
+            if not done:
+                _release_snaps(subs)
+        return (_CACHELIST_TAG, subs)
     if isinstance(c, (DS4PoolingCache, DS4BatchPoolingCache)):
         # DeepSeek-V4 pooled-KV cache: no keys/values attrs, so the generic
         # branch would silently corrupt it on restore. state slices are lazy
@@ -172,8 +187,45 @@ def _snapshot_entry(c: Any) -> Any:
     return (state[0], state[1], int(offset), int(_idx))
 
 
+def _restore_dense_kv(
+    c: Any,
+    keys: mx.array,
+    values: mx.array,
+    offset: int,
+    _idx: int | None = None,
+) -> None:
+    """Restore dense K/V tensors into one cache layer, routing through
+    ``restore_dense_kv`` when the target cache manages its own storage."""
+    restore_dense = getattr(c, "restore_dense_kv", None)
+    if callable(restore_dense):
+        restore_dense(keys, values, int(offset))
+        return
+    from .kv_append import release_ring
+    release_ring(c)
+    c.keys, c.values = _owned_pair(keys, values)
+    c.offset = int(offset)
+    if _idx is not None and hasattr(c, "_idx"):
+        c._idx = _idx
+
+
 def _restore_entry(c: Any, snap: Any) -> None:
     """Restore one prompt_cache entry from a snapshot."""
+    if isinstance(snap, tuple) and snap[0] == _SPAN_TAG:
+        _, span = snap
+        restore_span = getattr(c, "restore_l0_span", None)
+        if callable(restore_span):
+            restore_span(span)
+            return
+        materialize = getattr(span, "materialize", None)
+        if callable(materialize):
+            keys, values, offset = materialize()
+            _restore_dense_kv(c, keys, values, int(offset))
+            return
+        raise TypeError(
+            f"cannot restore L0 span {type(span).__name__} into "
+            f"{type(c).__name__}: expected restore_l0_span() or "
+            f"span.materialize()"
+        )
     if isinstance(snap, tuple) and snap[0] == _CACHELIST_TAG:
         if isinstance(c, CacheList):
             # Member counts vary per layer on the mixed stacks (deepseek_v41
@@ -218,12 +270,7 @@ def _restore_entry(c: Any, snap: Any) -> None:
         c.state = tuple(mx.contiguous(a) for a in state)
         return
     keys, values, offset, _idx = snap
-    from .kv_append import release_ring
-    release_ring(c)
-    c.keys, c.values = _owned_pair(keys, values)
-    c.offset = offset
-    if hasattr(c, "_idx"):
-        c._idx = _idx
+    _restore_dense_kv(c, keys, values, int(offset), _idx=_idx)
 
 
 def _eval_snapshot(snaps: list[Any]) -> None:
@@ -240,7 +287,9 @@ def _eval_snapshot(snaps: list[Any]) -> None:
 
 def _collect_snapshot_arrays(snaps: list[Any], out: list[mx.array]) -> None:
     for snap in snaps:
-        if isinstance(snap, tuple) and len(snap) >= 2 and snap[0] == _CACHELIST_TAG:
+        if isinstance(snap, tuple) and len(snap) >= 2 and snap[0] == _SPAN_TAG:
+            continue
+        elif isinstance(snap, tuple) and len(snap) >= 2 and snap[0] == _CACHELIST_TAG:
             _collect_snapshot_arrays(snap[1], out)
         elif (
             isinstance(snap, tuple)
@@ -264,6 +313,40 @@ def _collect_snapshot_arrays(snaps: list[Any], out: list[mx.array]) -> None:
             out.extend([snap[0], snap[1]])
 
 
+def _span_nbytes(snaps: list[Any], seen: set[int] | None = None) -> int:
+    total = 0
+    if seen is None:
+        seen = set()
+    for snap in snaps:
+        if isinstance(snap, tuple) and len(snap) >= 2:
+            if snap[0] == _SPAN_TAG:
+                span = snap[1]
+                sid = id(span)
+                if sid not in seen:
+                    seen.add(sid)
+                    total += int(getattr(span, "nbytes", 0) or 0)
+            elif snap[0] == _CACHELIST_TAG:
+                total += _span_nbytes(snap[1], seen)
+    return total
+
+
+def _release_snaps(snaps: list[Any], seen: set[int] | None = None) -> None:
+    if seen is None:
+        seen = set()
+    for snap in snaps:
+        if isinstance(snap, tuple) and len(snap) >= 2:
+            if snap[0] == _SPAN_TAG:
+                span = snap[1]
+                sid = id(span)
+                if sid not in seen:
+                    seen.add(sid)
+                    rel = getattr(span, "release", None)
+                    if callable(rel):
+                        rel()
+            elif snap[0] == _CACHELIST_TAG:
+                _release_snaps(snap[1], seen)
+
+
 def _entry_nbytes(kv_snaps: list[Any], hidden: mx.array,
                   first_logits: mx.array | None = None) -> int:
     """Bytes pinned by one entry. Dedup by array identity: K-eq-V layers
@@ -273,7 +356,7 @@ def _entry_nbytes(kv_snaps: list[Any], hidden: mx.array,
         arrays.append(first_logits)
     _collect_snapshot_arrays(kv_snaps, arrays)
     seen = set()
-    total = 0
+    total = _span_nbytes(kv_snaps)
     for a in arrays:
         if id(a) in seen:
             continue
@@ -319,6 +402,9 @@ class _PrefixEntry:
     @property
     def key(self) -> tuple[Any, tuple[int, ...]]:
         return (self.salt, self.token_ids)
+
+    def release(self) -> None:
+        _release_snaps(self.kv_snaps)
 
 
 class SpecPrefixCache:
@@ -435,35 +521,50 @@ class SpecPrefixCache:
 
         # The snapshot is lazy until _eval_snapshot, and nbytes needs only
         # shapes, so the whole keep decision runs before any copy.
-        kv_snaps = [_snapshot_entry(c) for c in prompt_cache]
-        entry = _PrefixEntry(_salt_at(salt, len(ids)), ids, kv_snaps, hidden,
-                             first_logits)
-        key = entry.key
+        kv_snaps: list[Any] = []
+        committed = False
+        try:
+            for c in prompt_cache:
+                kv_snaps.append(_snapshot_entry(c))
+            entry = _PrefixEntry(_salt_at(salt, len(ids)), ids, kv_snaps,
+                                 hidden, first_logits)
+            key = entry.key
 
-        refused = self._refusal(entry)
-        if refused:
-            _log.info("APC store skipped: %s (prefix len=%d)", refused,
-                      len(ids))
-            return
+            refused = self._refusal(entry)
+            if refused:
+                _log.info("APC store skipped: %s (prefix len=%d)", refused,
+                          len(ids))
+                return
 
-        # Make room before materializing, so the copy never lands on a full
-        # layer and a store stays within the budget. The new entry is never
-        # the victim, so the entries kept are the ones insert-then-trim kept.
-        with self._lock:
-            self._drop(key)
-            self._evict_lru_for(1, entry.nbytes)
+            # Make room before materializing, so the copy never lands on a full
+            # layer and a store stays within the budget. The new entry is never
+            # the victim, so the entries kept are the ones insert-then-trim kept.
+            evicted: list[_PrefixEntry] = []
+            with self._lock:
+                old = self._drop(key)
+                if old is not None:
+                    evicted.append(old)
+                evicted.extend(self._evict_lru_for(1, entry.nbytes))
+            for victim in evicted:
+                victim.release()
 
-        _eval_snapshot(kv_snaps)
-        mx.eval(hidden, *(() if first_logits is None else (first_logits,)))
+            _eval_snapshot(kv_snaps)
+            mx.eval(hidden, *(() if first_logits is None else (first_logits,)))
 
-        # No trim after the insert: only this engine thread stores, and
-        # other threads only remove, so the room made above still holds.
-        with self._lock:
-            self._drop(key)
-            self._entries[key] = entry
-            self._total_bytes += entry.nbytes
-            global _STORES
-            _STORES += 1
+            # No trim after the insert: only this engine thread stores, and
+            # other threads only remove, so the room made above still holds.
+            with self._lock:
+                old2 = self._drop(key)
+                self._entries[key] = entry
+                self._total_bytes += entry.nbytes
+                global _STORES
+                _STORES += 1
+            committed = True
+            if old2 is not None:
+                old2.release()
+        finally:
+            if not committed:
+                _release_snaps(kv_snaps)
 
     def _refusal(self, entry: _PrefixEntry) -> str | None:
         """Why the layer would keep nothing of ``entry``, or None to keep
@@ -476,25 +577,31 @@ class SpecPrefixCache:
                     f"{self._max_bytes / 2**20:.1f} MB")
         return None
 
-    def _drop(self, key) -> None:
-        """Pop ``key`` if held. Caller holds the lock."""
+    def _drop(self, key) -> _PrefixEntry | None:
+        """Pop ``key`` if held and return it so the caller releases outside
+        the lock. Caller holds the lock."""
         old = self._entries.pop(key, None)
         if old is not None:
             self._total_bytes -= old.nbytes
+        return old
 
-    def _evict_lru_for(self, entries: int, nbytes: int) -> None:
+    def _evict_lru_for(self, entries: int, nbytes: int) -> list[_PrefixEntry]:
         """Pop least recently used entries until ``entries`` more entries
-        of ``nbytes`` fit both bounds. Caller holds the lock."""
+        of ``nbytes`` fit both bounds. Returns popped entries for lock-free
+        release. Caller holds the lock."""
+        victims: list[_PrefixEntry] = []
         while self._entries and (
             len(self._entries) + entries > self._max
             or self._total_bytes + nbytes > self._max_bytes
         ):
             _, evicted = self._entries.popitem(last=False)
             self._total_bytes -= evicted.nbytes
+            victims.append(evicted)
             _log.debug(
                 "APC evict prefix len=%d (%.1f MB)",
                 len(evicted.token_ids), evicted.nbytes / 2**20,
             )
+        return victims
 
     def restore(self, entry: _PrefixEntry, prompt_cache: list) -> None:
         """Restore target KV from a cached entry into prompt_cache."""
@@ -503,8 +610,11 @@ class SpecPrefixCache:
 
     def clear(self) -> None:
         with self._lock:
+            entries = list(self._entries.values())
             self._entries.clear()
             self._total_bytes = 0
+        for entry in entries:
+            entry.release()
 
     def governor_bytes(self) -> int:
         """Bytes the entries pin, snapshots and hiddens together; the
@@ -520,12 +630,16 @@ class SpecPrefixCache:
         if want <= 0:
             return 0
         freed = n = 0
+        victims: list[_PrefixEntry] = []
         with self._lock:
             while self._entries and freed < want:
                 _, evicted = self._entries.popitem(last=False)
                 self._total_bytes -= evicted.nbytes
+                victims.append(evicted)
                 freed += evicted.nbytes
                 n += 1
+        for victim in victims:
+            victim.release()
         if n:
             _log.info("APC prefix layer: evicted %d entries, %.2f GB, for "
                       "memory", n, freed / 1e9)
@@ -538,8 +652,8 @@ class SpecPrefixCache:
         if fraction <= 0.0:
             return 0
         with self._lock:
-            return self.evict_bytes(
-                max(1, math.ceil(self._total_bytes * fraction)))
+            want = max(1, math.ceil(self._total_bytes * fraction))
+        return self.evict_bytes(want)
 
     def __len__(self) -> int:
         with self._lock:

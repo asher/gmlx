@@ -352,16 +352,18 @@ def _first_rows(cache: Any, offset: int, rows: int) -> Any | None:
     KV cache holds, so a clone of them holds those rows alone. Returns None
     for any other cache kind, whose clone is trimmed and keeps trailing rows
     in its backing buffers."""
-    from .kv_cache import BatchKVCache, KVCache
+    from .kv_cache import BatchKVCache, is_plain_kv_cache
 
-    if type(cache) not in (KVCache, BatchKVCache) or cache.keys is None:
+    if not (is_plain_kv_cache(cache) or type(cache) is BatchKVCache) or cache.keys is None:
         return None
     if int(cache.keys.shape[0]) != 1:
         return None
     view = cache._row_view(0)
     if int(view.offset) != int(offset):
         return None
-    view.offset = int(rows)
+    drop = int(view.offset) - int(rows)
+    if drop > 0:
+        view.trim(drop)
     return view
 
 
@@ -2147,6 +2149,9 @@ def ckpt_store(
                 _ckpt_decline(manager, "short_chain")
                 return None
 
+            paged_kv = any(getattr(c, "is_paged", False) for c in kv_caches)
+            paged_kw = {"paged": True} if paged_kv else {}
+
             def _once():
                 # The chain's new blocks are priced against the shared
                 # room before the copy, under the lock the copy runs in.
@@ -2156,13 +2161,15 @@ def ckpt_store(
                         (tuple(ids), int(extra_hash)))
                     if eval_async:
                         got = store_blocks(span_ids, ks, vs, extra_hash=extra,
-                                           disk=disk, eval_async=True)
+                                           disk=disk, eval_async=True,
+                                           **paged_kw)
                     elif store_blocks is not None:
                         got = store_blocks(
-                            span_ids, ks, vs, extra_hash=extra, disk=disk)
+                            span_ids, ks, vs, extra_hash=extra, disk=disk,
+                            **paged_kw)
                     else:
                         got = manager.store_kv_blocks(
-                            span_ids, ks, vs, extra_hash=extra)
+                            span_ids, ks, vs, extra_hash=extra, **paged_kw)
                 if victims:
                     _note_budget_evictions(
                         manager, SimpleNamespace(p=p, kind=kind), victims,
@@ -2986,16 +2993,33 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
 def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:
     """Trim a row snapshot to its first ``n`` tokens, or None if any layer
     cannot be truncated faithfully (rotation, recurrent state, pooling)."""
-    from .kv_cache import KVCache
+    from .kv_cache import KVCache, is_plain_kv_cache
 
     for c in snap:
         if not isinstance(c, KVCache) or int(getattr(c, "offset", 0)) < n:
             return None
+    out = []
     for c in snap:
-        c.keys = c.keys[..., :n, :]
-        c.values = c.values[..., :n, :]
-        c.offset = n
-    return snap
+        if getattr(c, "is_paged", False) or (
+            is_plain_kv_cache(c) and type(c) is not KVCache
+        ):
+            view = c._row_view(0)
+            drop = int(view.offset) - n
+            if drop > 0:
+                view.trim(drop)
+            if type(view) is KVCache and view.keys is not None:
+                view.keys = view.keys[..., :n, :]
+                view.values = view.values[..., :n, :]
+            out.append(view)
+        else:
+            drop = int(c.offset) - n
+            if drop > 0:
+                c.trim(drop)
+            if c.keys is not None:
+                c.keys = c.keys[..., :n, :]
+                c.values = c.values[..., :n, :]
+            out.append(c)
+    return out
 
 
 # Decode-time checkpoints (the predicted-LCP path). A ckpt-tier entry
@@ -3306,10 +3330,13 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
         if isinstance(c, KVCache) and not isinstance(c, RotatingKVCache):
             if c.keys is None or int(getattr(c, "offset", 0) or 0) < p:
                 return None
-            k = KVCache()
-            k.keys = c.keys[..., :p, :]
-            k.values = c.values[..., :p, :]
-            k.offset = p
+            k = c._row_view(0)
+            drop = int(k.offset) - p
+            if drop > 0:
+                k.trim(drop)
+            if type(k) is KVCache and k.keys is not None:
+                k.keys = k.keys[..., :p, :]
+                k.values = k.values[..., :p, :]
             out.append(k)
         else:
             if si >= len(states):

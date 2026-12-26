@@ -1357,6 +1357,7 @@ class ResponseGenerator:
             draft_block_size=_get_draft_block_size_from_env(),
             greedy_sampling=args.temperature == 0,
             prefill_step_size=self._effective_prefill_step_size(),
+            kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
         )
         # gmlx: a requeued row replays its delivered tokens,
         # embedded here as the prompt was.
@@ -2451,6 +2452,17 @@ class ResponseGenerator:
                 )
                 _notify_queues(error_queues.values(), e, None)
                 active.clear()
+                # gmlx: release active prompt and decode caches on batch failure.
+                if batch_gen is not None and callable(
+                    getattr(batch_gen, "close", None)
+                ):
+                    try:
+                        batch_gen.close()
+                    except Exception:
+                        logger.debug(
+                            "batch_gen close failed during error cleanup",
+                            exc_info=True,
+                        )
                 batch_gen = None
                 gc.collect()
                 mx.clear_cache()

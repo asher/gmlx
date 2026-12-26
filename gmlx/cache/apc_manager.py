@@ -846,7 +846,8 @@ class GmlxAPCManager(_apc.APCManager):
         return warm, matched
 
     def store_ckpt_blocks(self, token_ids, layer_keys, layer_values,
-                          *, extra_hash=0, disk=True, eval_async=False):
+                          *, extra_hash=0, disk=True, eval_async=False,
+                          paged=False):
         """Block store for checkpoint chains, always per-block. The
         layer-major branch would return no blocks (an unpinnable record)
         and clone the whole prefix into the 2-slot exact LRU. disk=False
@@ -855,7 +856,8 @@ class GmlxAPCManager(_apc.APCManager):
         submitted, not waited for (a memory-only chain)."""
         return self.store_kv_blocks(
             token_ids, layer_keys, layer_values, extra_hash=extra_hash,
-            _ckpt_disk=bool(disk), _eval_async=bool(eval_async))
+            _ckpt_disk=bool(disk), _eval_async=bool(eval_async),
+            paged=paged)
 
     @staticmethod
     def _kernel_floor_hit() -> bool:
@@ -880,7 +882,7 @@ class GmlxAPCManager(_apc.APCManager):
 
     def store_kv_blocks(self, token_ids, layer_keys, layer_values,
                         *, extra_hash=0, skip_first_n_tokens=0,
-                        _ckpt_disk=None, _eval_async=False):
+                        _ckpt_disk=None, _eval_async=False, paged=False):
         """The block store, with each block of a prompt with images keyed
         on the salt at its end (``block_chain``). A warm turn may have
         restored its prefix from another tier, or from blocks evicted
@@ -893,7 +895,7 @@ class GmlxAPCManager(_apc.APCManager):
         return self._store_kv_blocks_copy(
             token_ids, layer_keys, layer_values, extra_hash=extra_hash,
             skip_first_n_tokens=skip_first_n_tokens, _ckpt_disk=_ckpt_disk,
-            eval_async=_eval_async)
+            eval_async=_eval_async, paged=paged)
 
     def _chain_held(self, token_ids, extra_hash, n_tokens: int) -> bool:
         """Whether ``block_chain`` holds every block of the first
@@ -913,7 +915,7 @@ class GmlxAPCManager(_apc.APCManager):
 
     def _store_kv_blocks_copy(self, token_ids, layer_keys, layer_values,
                               *, extra_hash=0, skip_first_n_tokens=0,
-                              _ckpt_disk=None, eval_async=False):
+                              _ckpt_disk=None, eval_async=False, paged=False):
         from gmlx.memory.peaks import gpu_work_scope
 
         with gpu_work_scope(self, "apc"):
@@ -923,11 +925,13 @@ class GmlxAPCManager(_apc.APCManager):
                 skip_first_n_tokens=skip_first_n_tokens,
                 _ckpt_disk=_ckpt_disk,
                 eval_async=eval_async,
+                paged=paged,
             )
 
     def _store_kv_blocks_copy_body(self, token_ids, layer_keys, layer_values,
                                    *, extra_hash=0, skip_first_n_tokens=0,
-                                   _ckpt_disk=None, eval_async=False):
+                                   _ckpt_disk=None, eval_async=False,
+                                   paged=False):
         import mlx.core as mx
 
         h = _store_helpers()
@@ -938,7 +942,8 @@ class GmlxAPCManager(_apc.APCManager):
             out = super().store_kv_blocks(
                 token_ids, layer_keys, layer_values,
                 extra_hash=int(extra_hash),
-                skip_first_n_tokens=skip_first_n_tokens)
+                skip_first_n_tokens=skip_first_n_tokens,
+                **({"paged": True} if paged else {}))
             # The upstream base store has the same inline exact branch.
             self._trim_exact_to_budget()
             return out
@@ -1173,7 +1178,8 @@ class GmlxAPCManager(_apc.APCManager):
                     guard.eval(*(list(layer_keys) + list(layer_values)),
                                site="apc-disk-save", owner="owned")
                     self.disk.save_layer_major_blocks(
-                        disk_blocks, layer_keys, layer_values, self.block_size
+                        disk_blocks, layer_keys, layer_values, self.block_size,
+                        **({"paged": True} if paged else {}),
                     )
                 except Exception as e:
                     _apc.logger.warning(

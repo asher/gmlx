@@ -72,7 +72,7 @@ from gmlx._vendor.mlx_vlm.models.rope_utils import initialize_rope
 
 from . import topk
 from .drafter_protocol import DraftStash, native_block_size
-from gmlx.cache.kv_cache import BufferedRotatingKVCache, KVCache
+from gmlx.cache.kv_cache import BufferedRotatingKVCache, KVCache, is_plain_kv_cache
 from gmlx.envflags import env_bool, env_choice, env_float, env_int
 
 _LAYER_TYPES = ("full_attention", "sliding_attention")
@@ -2301,7 +2301,7 @@ class DFlashDrafter(nn.Module):
                 if (c.keep or c.keys is None or c._planned_drop(n)
                         or c._idx + n > int(c.keys.shape[2])):
                     return None
-            elif type(c) is KVCache:
+            elif is_plain_kv_cache(c):
                 n = int(rows)
             else:
                 return None

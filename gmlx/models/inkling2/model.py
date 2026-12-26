@@ -44,6 +44,7 @@ from gmlx.cache.kv_cache import (
     KVCache,
     RotatingKVCache,
     _rows_unpadded,
+    is_plain_kv_cache,
 )
 from gmlx.load.row_fusion import fuse_float_rows, fuse_kquant_rows, split_rows
 from gmlx.models.inkling2 import records, row_kernels
@@ -448,8 +449,9 @@ def _key_distances(cache, n_queries: int, n_keys: int, rows=None) -> mx.array:
     back = n_queries - 1 - i
     kind = type(cache)
     # A buffered sliding cache returns its keys in time order, newest last.
-    if cache is None or kind in (KVCache, BatchKVCache,
-                                 BufferedRotatingKVCache):
+    if (cache is None or kind in (KVCache, BatchKVCache,
+                                  BufferedRotatingKVCache)
+            or is_plain_kv_cache(cache)):
         if kind is BatchKVCache and getattr(cache, "_row_ends", None) is not None:
             raise NotImplementedError(
                 "inkling2: rows with different ends are not supported")
@@ -588,10 +590,11 @@ class Attention(nn.Module):
         """Attention with the folded bias and a zero sink logit. ``q`` is
         [B, H, L, D]; returns [B, H, L, D]."""
         kind = type(cache)
-        if (pad_mask is None and kind in _ONE_MASK
+        if (pad_mask is None
+                and (kind in _ONE_MASK or is_plain_kv_cache(cache))
                 and row_kernels.mask_eligible(r, k.shape[2])):
             return self._attend_one_mask(q, k, v, r, sink, cache)
-        if cache is None or kind in _TIME_ORDERED:
+        if cache is None or kind in _TIME_ORDERED or is_plain_kv_cache(cache):
             return self._attend_banded(q, k, v, r, sink, cache, pad_mask)
         return self._attend_dense(q, k, v, r, sink, cache, pad_mask)
 

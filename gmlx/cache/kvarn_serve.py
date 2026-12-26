@@ -337,13 +337,23 @@ def _install_ppb_fastpath(_ar):
         # warm-adopted cache declines as populated/trimmed.
         if _ppb_rebuild_declined(self, kwargs) is not None:
             return
-        self.prompt_cache = _ar._make_cache(
+        new_caches = _ar._make_cache(
             self.model,
             list(self._left_padding_per_row),
             kv_bits=None,
             kv_group_size=kwargs.get("kv_group_size", 64),
             kv_quant_scheme="kvarn",
         )
+        setter = getattr(self, "set_prompt_cache", None)
+        if callable(setter):
+            setter(new_caches)
+        else:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(
+                getattr(self, "prompt_cache", None), exclude=new_caches
+            )
+            self.prompt_cache = new_caches
 
     _kvarn_ppb_init.__dict__[_PPB_FLAG] = True
     ppb.__init__ = link(_kvarn_ppb_init, _orig_init)
