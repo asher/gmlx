@@ -847,6 +847,8 @@ def restore_disk_layers_to_paged(
     lease.set_admission_hint(prefix_len, 0)
     out = [PagedKVCache.create(pool, lease, i) for i in range(n_layers)]
     step = max(1, int(chunk_tokens))
+    from gmlx.eval_guard import guard
+
     try:
         for start in range(0, int(prefix_len), step):
             end = min(int(prefix_len), start + step)
@@ -858,7 +860,7 @@ def restore_disk_layers_to_paged(
                 outs.append(rk)
                 outs.append(rv)
             if outs:
-                mx.eval(*outs)
+                guard.eval(*outs, site="paged-disk-restore", owner="scratch")
         commit_prompt_cache(out)
     except BaseException:
         from gmlx.cache.kv_cache import release_prompt_cache
@@ -935,6 +937,28 @@ def _resolve_model_context_length(model: Any, base_ctx: int) -> tuple[int, str]:
     return ctx, model_type
 
 
+_REQUIRED_KQ_POOL_OPS = (
+    "KVStream",
+    "KVPoolRef",
+    "kv_append_strided",
+    "kv_pool_view",
+    "kv_pool_gather",
+    "kv_pool_scatter",
+    "kv_pool_copy_rows",
+    "kv_pool_fill",
+)
+
+
+def kq_has_paged_pool_ops(kq_mod: Any = None) -> bool:
+    """True when the installed mlx_kquant exposes all M1 paged KV pool ops."""
+    if kq_mod is None:
+        try:
+            import mlx_kquant as kq_mod
+        except ImportError:
+            return False
+    return all(hasattr(kq_mod, name) for name in _REQUIRED_KQ_POOL_OPS)
+
+
 def build_page_pool_for_model(
     model: Any,
     *,
@@ -948,6 +972,13 @@ def build_page_pool_for_model(
     if kv_quant_active or not paged_dense_enabled(env):
         return None
     if model is None:
+        return None
+    if not kq_has_paged_pool_ops():
+        _log.warning(
+            "[paged-kv] GMLX_KV_PAGED=dense requested, but installed mlx-kquant "
+            "lacks paged pool ops (requires mlx-kquant>=0.7.3); falling back "
+            "to dense KVCache"
+        )
         return None
 
     # Estimate per-token bytes from boot_kv_costs or model block_costs.

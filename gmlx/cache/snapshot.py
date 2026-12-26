@@ -1384,9 +1384,13 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                             kc.values = tv
                             kc.offset = disk_tail_len
                             disk_tails.append(kc)
-                        import mlx.core as mx
+                        from gmlx.eval_guard import guard
 
-                        mx.eval(*(a for t in disk_tails for a in (t.keys, t.values)))
+                        guard.eval(
+                            *(a for t in disk_tails for a in (t.keys, t.values)),
+                            site="ckpt-replay-standin-tails",
+                            owner="scratch",
+                        )
                 _ckpt_disk_write(manager, list(snap.ids), prompt_cache,
                                  snap.layout, snap.p, disk_b_full,
                                  disk_tail_len, snap.states, disk_tails,
@@ -2360,7 +2364,7 @@ def ckpt_store(
             # Materialize unaligned KV tails ONLY for the disk skeleton (never
             # retained on the in-RAM _CkptRecord).
             if skeleton_disk and getattr(manager, "disk", None) is not None and orig_tail_len > 0:
-                import mlx.core as mx
+                from gmlx.eval_guard import guard
 
                 disk_paged_tails = []
                 for c in kv_caches:
@@ -2372,7 +2376,11 @@ def ckpt_store(
                     kc.values = tv
                     kc.offset = orig_tail_len
                     disk_paged_tails.append(kc)
-                mx.eval(*(a for t in disk_paged_tails for a in (t.keys, t.values)))
+                guard.eval(
+                    *(a for t in disk_paged_tails for a in (t.keys, t.values)),
+                    site="ckpt-store-paged-tails",
+                    owner="scratch",
+                )
         elif b_full > 0 and kv_caches:
             lk = [c.keys[..., :b_full, :] for c in kv_caches]
             lv = [c.values[..., :b_full, :] for c in kv_caches]

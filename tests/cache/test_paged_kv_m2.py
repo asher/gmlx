@@ -58,6 +58,7 @@ from gmlx.cache.paged_kv import (
     build_page_pool_for_model,
     commit_prompt_cache,
     has_paged_layers,
+    kq_has_paged_pool_ops,
     paged_no_grow,
     prepare_paged_capacity,
     queue_release_prompt_cache,
@@ -65,6 +66,11 @@ from gmlx.cache.paged_kv import (
 )
 from gmlx.cache.prefix_cache import SpecPrefixCache
 from gmlx.cache.snapshot import ckpt_lookup, ckpt_store, retirement_store
+
+_NEEDS_KQ_POOL = pytest.mark.skipif(
+    not kq_has_paged_pool_ops(kq),
+    reason="needs a kq build with KVStream, kv_append_strided, and kv_pool_* ops",
+)
 
 
 def _make_streams(n_layers: int = 2, heads: int = 2, dim: int = 16, dtype=mx.float16):
@@ -136,6 +142,12 @@ class TestPagePoolCore:
         with pytest.raises(ValueError):
             choose_page_size(65_536, override=64)
 
+        assert kq_has_paged_pool_ops(types.SimpleNamespace()) is False
+        monkeypatch.setenv("GMLX_KV_PAGED", "dense")
+        monkeypatch.setattr("gmlx.cache.paged_kv.kq_has_paged_pool_ops", lambda _kq=None: False)
+        assert build_page_pool_for_model(types.SimpleNamespace()) is None
+
+    @_NEEDS_KQ_POOL
     def test_extent_schedule_and_region_ceiling(self):
         sched = compute_extent_schedule(budget_pages=256, max_pages_by_ceiling=1024)
         assert len(sched) == 16
@@ -167,6 +179,7 @@ class TestPagePoolCore:
         finally:
             pool.close()
 
+    @_NEEDS_KQ_POOL
     def test_one_page_fit_floor_and_partial_alloc_rollback(self, monkeypatch):
         # Headroom allows only 1 page -> fit fallback allocates 1-page extent.
         streams = _make_streams(2, heads=2, dim=16)
@@ -206,6 +219,7 @@ class TestPagePoolCore:
         finally:
             pool2.close()
 
+    @_NEEDS_KQ_POOL
     def test_residency_lifecycle(self):
         pool = _make_pool(n_layers=1, page_size=128, budget_pages=8)
         try:
@@ -216,6 +230,7 @@ class TestPagePoolCore:
         finally:
             pool.close()
 
+    @_NEEDS_KQ_POOL
     def test_soft_tail_and_far_end_small_admission(self):
         assert compute_soft_tail_pages(1, 512, 256) == 2
         assert compute_soft_tail_pages(4, 2048, 256) == 4
@@ -235,6 +250,7 @@ class TestPagePoolCore:
         finally:
             pool.close()
 
+    @_NEEDS_KQ_POOL
     def test_never_steal_live_soft_tail_and_retired_soft_tail_reclaim(self):
         pool = _make_pool(n_layers=1, page_size=128, budget_pages=8)
         try:
@@ -262,6 +278,7 @@ class TestPagePoolCore:
         finally:
             pool.close()
 
+    @_NEEDS_KQ_POOL
     def test_cross_stream_drain_and_bound_session_wait(self, monkeypatch):
         pool = _make_pool(n_layers=1, page_size=128, budget_pages=8)
         waited = []
@@ -282,6 +299,7 @@ class TestPagePoolCore:
         finally:
             pool.close()
 
+    @_NEEDS_KQ_POOL
     def test_idle_compaction_moves_idle_only_and_rebinds_holders(self):
         pool = _make_pool(n_layers=2, page_size=128, budget_pages=32)
         try:
@@ -342,6 +360,7 @@ class TestPagePoolCore:
 # ---------------------------------------------------------------------------
 
 
+@_NEEDS_KQ_POOL
 class TestPagedKVCacheAndHazards:
     def test_parity_random_append_trim_commit_move(self):
         pool = _make_pool(n_layers=2, page_size=128, budget_pages=32)
@@ -665,6 +684,7 @@ class TestPagedKVCacheAndHazards:
 # ---------------------------------------------------------------------------
 
 
+@_NEEDS_KQ_POOL
 class TestAPCTiersDedupAndDisk:
     def test_block_tier_lifts_max_pool_tensors_and_kq_evict_lowers_shared_bound(self):
         pool = _make_pool(n_layers=2, page_size=256, budget_pages=16)
@@ -1032,6 +1052,7 @@ class TestAPCTiersDedupAndDisk:
 # ---------------------------------------------------------------------------
 
 
+@_NEEDS_KQ_POOL
 class TestGovernorServeAndSeam:
     def test_governor_registration_admit_bytes_and_eviction(self):
         from gmlx.memory import reclaim as _reclaim
@@ -1747,6 +1768,7 @@ class TestGovernorServeAndSeam:
 # ---------------------------------------------------------------------------
 
 
+@_NEEDS_KQ_POOL
 class TestReviewRegressionFixes:
     def test_stale_page_hash_index_not_resurrected_after_extent_drop_or_compaction(self):
         """Regression: monotonic pool generation, quarantine hash cleanup, and
