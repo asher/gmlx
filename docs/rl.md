@@ -387,8 +387,8 @@ finished, and exits with code `130`.
 
 ## Example notebooks
 
-Three self-contained Jupyter notebooks under `examples/rl/` run end to end
-on any Apple Silicon Mac with a local GGUF (no external dataset downloads
+Four self-contained Jupyter notebooks under `examples/rl/` run end to end
+on Apple Silicon with a local GGUF (no external dataset downloads
 required):
 
 - [`examples/rl/rlvr-and-dpo.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
@@ -407,6 +407,11 @@ required):
   types (`lora`, `vera`, `tinylora`, and `cvec`) on the same preference task,
   scores them together with `gmlx kld`, inspects learned vector norms with
   `gmlx cvec inspect`, and trains a control vector with RLVR.
+- [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb):
+  trains offline DPO LoRA adapters (`autonomy`, `router`, and `triage`) for
+  `POST /v1/systemone`, evaluates and sweeps strength in one `gmlx.lora_rows`
+  load, and checks drift with `gmlx kld`. Targets `Qwen4-35B-A3B-Q8_0` or
+  `Qwen3.5-9B-Q4_K_M` on smaller Macs.
 
 ## Where to go next
 
@@ -426,4 +431,4 @@ required):
 - [Example notebooks](#example-notebooks): runnable walkthroughs under
   [`examples/rl/`](https://github.com/asher/gmlx/blob/main/examples/rl/README.md)
   covering single-turn RLVR, preference optimization, multi-turn
-  environments, and all four adapter types.
+  environments, all four adapter types, and decision-steering LoRA.

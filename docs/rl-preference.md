@@ -270,3 +270,8 @@ or rerun with fewer `--steps`.
   compare disk size, drift, and runtime steering across `lora`, `vera`,
   `tinylora`, and `cvec` on the same preference task, plus RLVR
   control-vector steering.
+- [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb):
+  train three offline DPO decision-steering LoRA adapters for
+  `POST /v1/systemone` option-letter prompts (`autonomy`, `router`, `triage`)
+  with single-load `gmlx.lora_rows` evaluation and strength dialing, plus
+  `gmlx kld`.

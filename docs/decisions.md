@@ -71,6 +71,12 @@ rank answers, not as a probability.
 its own decision prompt and its `decision` adapter, which IBM trained to
 pick among options. One served model then handles both chat and decisions.
 
+To train your own policy-specific LoRA adapters for `POST /v1/systemone`
+option-letter prompts on a general chat or MoE model (including
+hyper-connection models where control vectors are unsupported), see
+[`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb),
+and select a trained adapter per request with `"adapters"`.
+
 [`server.systemone.model`](config.md#serversystemonemodel) answers a request
 whose `model` is absent or unknown, such as a Jev client's `jev-latest`. A
 request with `"model": "openjev"` reaches OpenJev. A file with one model,

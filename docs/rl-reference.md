@@ -768,7 +768,8 @@ for runnable Python API notebooks.
   `--expert-rank`, `--rank`, `--lora-alpha`, `--scale`, `--rslora`,
   `--lora-plus-ratio`, `--num-layers`, `--keys`, `--vera-d-init`,
   `--tinylora-u`, and `--tinylora-tie`). Block `0` cannot be steered in
-  llama.cpp's format.
+  llama.cpp's format. For a worked LoRA alternative on `qwen4exp`, see
+  [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb).
 - Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk are
   refused on backprop algorithms even with `--no-grad-checkpoint`, and
   require `--algo es` for RL post-training.
