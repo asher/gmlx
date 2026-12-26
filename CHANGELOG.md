@@ -6,23 +6,25 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
 ### Added
 
-- Experimental cluster mode: split a GGUF across Thunderbolt-paired Macs
-  with `gmlx cluster` and `gmlx serve` (single-Mac loopback tested only).
-- Experimental cluster pairing: lets the menu bar app request Local Network
-  permission (macOS asks once more for microphone and notifications).
-- Experimental cluster vision: keeps vision for Qwen3-VL, Qwen3-Omni,
-  Kimi K2.5, MiniMax M3, Pixtral and Llava on the coordinating Mac.
-- Experimental cluster option `cluster.coordinate: never` keeps a Mac from
-  splitting its own models, while it still holds layers for the other Macs.
-- Experimental cluster re-home: reloads a temporarily split model whole
-  after `cluster.rehome_idle_s` (300 s) idle once it fits again.
-- Experimental cluster placement: either Mac can coordinate any allowed
-  layer range, and `cluster.ctx` is a target when weights fit.
 - `gmlx rl` and `gmlx.tune.rl.train_rl` train LoRA adapters on resident GGUFs
   with RLVR (Dr.GRPO, GRPO, DAPO) or preference pairs (DPO, SimPO), supporting
   verifiers, SFT adapter continuation, eval, and resumable checkpoints.
+- `gmlx rl --algo es` adds forward-only antithetic Evolution Strategies
+  (`--es-sigma`, `--es-pop`, defaulting to TinyLoRA and `--group-size 1`)
+  and `--stream-experts` for over-RAM MoE RL post-training over single-turn
+  verifiers and multi-turn environments, with resident and streamed
+  checkpoint resume compatibility.
+- `gmlx rl` supports multi-turn RLVR environments (`--env`, `--env-cmd`,
+  `--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`) with append-only
+  observation formatting, masked environment tokens, and multi-turn greedy eval.
+- `gmlx rl` supports 3D MoE `ffn_down_exps` LoRA (`--expert-lora`), stacked
+  frozen SFT continuation (`--stack-init-adapter`, `--export-delta-only`), and
+  VeRA and TinyLoRA (`--adapter-type vera` and `tinylora`), exporting standard
+  GGUF LoRA files.
 - Control-vector steering (`gmlx cvec make` and `inspect`, `--control-vector`,
   and `control_vectors:` in `gmlx.yaml`) across `run`, `chat` (`/cvec`),
   `serve`, `kld`, `capture` and `validate`, plus `gmlx rl --adapter-type cvec`
@@ -31,71 +33,71 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx cvec make --method pca` extracts control vectors from line-for-line
   paired prompt rows (`gmlx capture --rows`), and `gmlx cvec merge` combines
   control-vector GGUFs linearly with per-input weights.
-- `gmlx rl` supports 3D MoE `ffn_down_exps` LoRA (`--expert-lora`), stacked
-  frozen SFT continuation (`--stack-init-adapter`, `--export-delta-only`), and
-  VeRA and TinyLoRA (`--adapter-type vera` and `tinylora`), exporting standard
-  GGUF LoRA files.
-- `gmlx rl` supports multi-turn RLVR environments (`--env`, `--env-cmd`,
-  `--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`) with append-only
-  observation formatting, masked environment tokens, and multi-turn greedy eval.
-- `gmlx rl --algo es` adds forward-only antithetic Evolution Strategies
-  (`--es-sigma`, `--es-pop`, defaulting to TinyLoRA and `--group-size 1`)
-  and `--stream-experts` for over-RAM MoE RL post-training over single-turn
-  verifiers and multi-turn environments, with resident and streamed
-  checkpoint resume compatibility.
+- Experimental cluster mode: split a GGUF across Thunderbolt-paired Macs
+  with `gmlx cluster` and `gmlx serve` (single-Mac loopback tested only).
+- Experimental cluster vision: keeps vision for Qwen3-VL, Qwen3-Omni,
+  Kimi K2.5, MiniMax M3, Pixtral and Llava on the coordinating Mac.
+- Experimental cluster placement: either Mac can coordinate any allowed
+  layer range, and `cluster.ctx` is a target when weights fit.
+- Experimental cluster re-home: reloads a temporarily split model whole
+  after `cluster.rehome_idle_s` (300 s) idle once it fits again.
+- Experimental cluster option `cluster.coordinate: never` keeps a Mac from
+  splitting its own models, while it still holds layers for the other Macs.
+- Experimental cluster pairing: lets the menu bar app request Local Network
+  permission (macOS asks once more for microphone and notifications).
 - Tree-DFlash2 best-first candidate tree verification speeds up NemoChonk
   DFlash 2 drafting on supporting GPUs, including wide residual readout taps
   for Flash-422B drafters.
 - Opt-in rolling suffix context copy reuses repeated runs from both the prompt
   and generated output on MTP and Tree-DFlash2 decoding.
-- `POST /v1/adapters/reload` reloads changed LoRA adapters and control vectors
-  in place on a resident model without reloading base weights.
-- `/v1/metrics` now reports `server.memory` (ceiling, machine VM counters,
-  per-owner memory inventory, table cache bytes, active MLX limits, peak
-  measurement stats, reclaim counters, paused request stats, and peer reclaim
-  stats) and kernel floor action metrics under `server.governor`.
-- `server.reserve_gb` lets `gmlx serve` hold back an optional amount of RAM
-  in GB outside the GPU limit (off by default, replacing the fixed 10% RAM
-  reserve).
 - `/v1/chat/completions` and `/v1/completions` now support non-streaming
   multi-sample rollouts (`n > 1`) with per-choice seeding and prefix-cache
   staging, `return_sampled_logprobs` for exact active-sampler logprobs, and
   `return_token_ids` on `/v1/completions`.
+- `POST /v1/adapters/reload` reloads changed LoRA adapters and control vectors
+  in place on a resident model without reloading base weights.
+- `server.reserve_gb` lets `gmlx serve` hold back an optional amount of RAM
+  in GB outside the GPU limit (off by default, replacing the fixed 10% RAM
+  reserve).
+- `/v1/metrics` now reports `server.memory` (ceiling, machine VM counters,
+  per-owner memory inventory, table cache bytes, active MLX limits, peak
+  measurement stats, reclaim counters, paused request stats, and peer reclaim
+  stats) and kernel floor action metrics under `server.governor`.
 
 ### Changed
 
-- Require `mlx-kquant==0.7.1` and `mlx==0.33.0`.
-- Mistral NemoChonk runs prefill and decode faster with chunked GDP attention,
-  fused ReLU2 epilogues, pre-attention shortcut routing overlap, quantized `q4`
-  MTP draft heads, and hybrid MXFP4 plus planar INT8 GGUF support.
-- NemoChonk streaming MoE disables fused segmented and mix gathers when expert
-  stacks stream from CPU, and switches to segmented MoE matmul from 80 pairs.
-- GPU `min_p`-only sampling uses a fused Metal Gumbel sampler.
-- Qwen4-35B-A3B speculative decoding runs faster by default.
-- Served chat requests return the first token faster by caching chat template
-  parsing for thinking controls, emitting token one at the end of prefill, and
-  deferring prompt cache clears until the next GPU submit when headroom allows.
-- Qwen4 fused decode stays active through 32 rows when configured with a wider
-  `GMLX_DECODE_BATCH`.
-- Qwen4-35B-A3B, Gemma 4, and Qwen3 decode run fewer GPU kernels per token via
-  fused half-weight MoE routers, half-query QSA dense attention, Gemma 4 fused
-  expert GLU and sliding-window QK-norm/RoPE with in-place rotating KV appends,
-  and Qwen3 residual norm handoff.
-- Speculative decoding avoids DFlash 2 Metal shader recompiles on shorter tail
-  blocks and removes per-step host syncs in the Gemma 4 assistant drafter.
-- Add `qwen4-35b-a3b` (paired with `unsloth`'s Q8_0 DFlash 2 drafter) to the `gmlx pull` catalog, replacing `qwen3.6-35b-a3b` and `ornith-1.5-35b-a3b`.
+- Require `mlx-kquant==0.7.2` and `mlx==0.33.0`.
 - Memory handling now acts on measured room under the macOS GPU limit instead
   of refusing or stopping prompts on estimates: short memory reclaims cheap
   caches first, shrinks chunks, drops non-pinned tables and idle peer segments
   before local prompt caches, pauses newest replayable requests with SSE
   keepalives, and fails a request only when it runs alone at the smallest
   chunk.
-- Experimental cluster mode coordinates remote memory reclaim across paired
-  Macs without breaking mixed-version skew links.
 - Removed the 5% raised-limit GPU margin and the fixed 10% RAM reserve
   (replaced by optional `server.reserve_gb`), and changed `run`, `chat`,
   `image`, `video` and `rl` preflights to refuse only on known weights over
   the GPU limit while warning on estimates.
+- Served chat requests return the first token faster by caching chat template
+  parsing for thinking controls, emitting token one at the end of prefill, and
+  deferring prompt cache clears until the next GPU submit when headroom allows.
+- Qwen4-35B-A3B, Gemma 4, and Qwen3 decode run fewer GPU kernels per token via
+  fused half-weight MoE routers, half-query QSA dense attention, Gemma 4 fused
+  expert GLU and sliding-window QK-norm/RoPE with in-place rotating KV appends,
+  and Qwen3 residual norm handoff.
+- Mistral NemoChonk runs prefill and decode faster with chunked GDP attention,
+  fused ReLU2 epilogues, pre-attention shortcut routing overlap, quantized `q4`
+  MTP draft heads, and hybrid MXFP4 plus planar INT8 GGUF support.
+- Qwen4-35B-A3B speculative decoding runs faster by default.
+- Speculative decoding avoids DFlash 2 Metal shader recompiles on shorter tail
+  blocks and removes per-step host syncs in the Gemma 4 assistant drafter.
+- Qwen4 fused decode stays active through 32 rows when configured with a wider
+  `GMLX_DECODE_BATCH`.
+- GPU `min_p`-only sampling uses a fused Metal Gumbel sampler.
+- Add `qwen4-35b-a3b` (paired with `unsloth`'s Q8_0 DFlash 2 drafter) to the `gmlx pull` catalog, replacing `qwen3.6-35b-a3b` and `ornith-1.5-35b-a3b`.
+- Experimental cluster mode coordinates remote memory reclaim across paired
+  Macs without breaking mixed-version skew links.
+- NemoChonk streaming MoE disables fused segmented and mix gathers when expert
+  stacks stream from CPU, and switches to segmented MoE matmul from 80 pairs.
 
 ### Removed
 
@@ -109,34 +111,34 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Fixed loading and expert streaming on 4-D padded `hy_v4_flash` GGUFs.
-- Batched Inkling-2 decode at batch size 1 now matches single-stream decode on
-  M5 GPUs.
-- `gmlx capture` now records activations cleanly on Muse Glimmer, NemoChonk,
-  Hy4, Hy4-flash and DeepSeek-V4.1.
-- Batched Qwen3.5 prefill with per-request adapters or control vectors applies
-  each row's strengths instead of failing or mixing rows.
-- Background `gmlx serve` now starts on python.org Python on macOS.
-- On macOS, menu bar and service prompts always name gmlx, never Python.
-  Re-run `gmlx service install` to update existing services.
 - `gmlx train` and `gmlx distill eval` run every layer of a Falcon-H1 model,
   where they ran its first layer alone and trained or scored the wrong output.
-- A GGUF header whose counts or lengths run past the end of its file is refused
-  at once, where a scan walked it and held memory in step with the file's size.
 - DeepSeek-V4, V4.1 and GLM-5 Next requests batched with ones of other
   lengths match their output alone, also after the longest finishes.
-- A GGUF header that claims more than 8 dimensions for a tensor is refused at
-  once, where the scan could run for hours.
-- Stopping `gmlx serve` while a video job runs no longer marks the job as
-  failed. After a restart it reads `server_restarted`.
-- Speculative decoding with an MTP drafter no longer holds several times its
-  512 MB cache limit.
-- `gmlx serve` leaves SIGTERM ignored when the program that started it had
-  ignored it.
-- An image job on a server short of memory no longer leaves MLX's buffer cache
-  stuck at the image job's 2 GiB limit after it finishes.
+- Batched Inkling-2 decode at batch size 1 now matches single-stream decode on
+  M5 GPUs.
+- Batched Qwen3.5 prefill with per-request adapters or control vectors applies
+  each row's strengths instead of failing or mixing rows.
+- Fixed loading and expert streaming on 4-D padded `hy_v4_flash` GGUFs.
 - Two overlapping generations no longer drop the GPU wired limit to zero while
   the second generation is still running.
+- Speculative decoding with an MTP drafter no longer holds several times its
+  512 MB cache limit.
+- An image job on a server short of memory no longer leaves MLX's buffer cache
+  stuck at the image job's 2 GiB limit after it finishes.
+- A GGUF header whose counts or lengths run past the end of its file is refused
+  at once, where a scan walked it and held memory in step with the file's size.
+- A GGUF header that claims more than 8 dimensions for a tensor is refused at
+  once, where the scan could run for hours.
+- Background `gmlx serve` now starts on python.org Python on macOS.
+- `gmlx capture` now records activations cleanly on Muse Glimmer, NemoChonk,
+  Hy4, Hy4-flash and DeepSeek-V4.1.
+- Stopping `gmlx serve` while a video job runs no longer marks the job as
+  failed. After a restart it reads `server_restarted`.
+- On macOS, menu bar and service prompts always name gmlx, never Python.
+  Re-run `gmlx service install` to update existing services.
+- `gmlx serve` leaves SIGTERM ignored when the program that started it had
+  ignored it.
 
 ## [0.5.14] - 2026-12-20
 
