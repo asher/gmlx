@@ -36,10 +36,10 @@ classifiers = [
 # a stale venv resolves these constraints only once, so the pip pin alone
 # can't catch it. See docs/internals/upstream-upgrades.md.
 dependencies = [
-    # 0.7.1 pins mlx 0.33.0, above the copied mlx-vlm's floor of 0.32.2
+    # 0.7.2 pins mlx 0.33.0, above the copied mlx-vlm's floor of 0.32.2
     # (tests/test_ci_pins.py checks the CI pin); pinned exact so a later
     # mlx-kquant targeting a newer mlx does not pull into an older gmlx.
-    "mlx-kquant==0.7.1",
+    "mlx-kquant==0.7.2",
     # Direct imports of both throughout (mx.*, np.*).
     "mlx",
     "numpy",

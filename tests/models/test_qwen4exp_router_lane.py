@@ -186,27 +186,35 @@ def test_rows_and_calls_the_lane_form_does_not_take(monkeypatch):
 
 def test_the_fused_router_takes_the_lane_form_with_lane_rows(
         monkeypatch):
-    seen = []
-    real = ro.router_topk_lane
+    seen_kq = []
+    real_kq = kq.moe_router_matmul_topk
 
-    def spy(*a):
-        seen.append(a[0].shape[0])
-        return real(*a)
+    def spy_kq(*a, **kw):
+        seen_kq.append((a[0].shape[0], a[1].dtype))
+        return real_kq(*a, **kw)
 
-    monkeypatch.setattr(ro, "router_topk_lane", spy)
+    seen_ro = []
+    real_ro = ro.router_topk_lane
+
+    def spy_ro(*a):
+        seen_ro.append(a[0].shape[0])
+        return real_ro(*a)
+
+    monkeypatch.setattr(kq, "moe_router_matmul_topk", spy_kq)
+    monkeypatch.setattr(ro, "router_topk_lane", spy_ro)
     x, w = _rows(256, 2048, mx.bfloat16, 0)
     w16 = ro.lane_rows(w)
     got = mods._router_topk(kq, x, w, 8, True, True, rc16=w16)
     ki, ks = kq.moe_router_topk(mx.array(_lane_sums(x, w))[None], 8, True)
     assert mx.array_equal(got[0], ki).item() and _ulps(got[1], ks) == 0
-    assert seen == [1]
+    assert seen_kq == [(1, mx.bfloat16)] and seen_ro == []
     # Two rows take it too, each row as alone.
     x2 = mx.concatenate([x, x])
     g = mods._router_topk(kq, x2, w, 8, True, True, rc16=w16)
     assert mx.array_equal(g[0][1:], ki).item() and _ulps(g[1][1:], ks) == 0
-    assert seen == [1, 2]
-    # Past 32 rows or with no lane rows: kq's bits. A block that does not
-    # opt in routes as it does without lane rows.
+    assert seen_kq == [(1, mx.bfloat16), (2, mx.bfloat16)] and seen_ro == []
+    # Past 32 rows or with no lane rows: kq's float32 bits. A block that does
+    # not opt in routes as it does without lane rows.
     x33 = mx.concatenate([x] * 33)
     for xs, r16 in ((x33, w16), (x, None)):
         g = mods._router_topk(kq, xs, w, 8, True, True, rc16=r16)
@@ -215,7 +223,6 @@ def test_the_fused_router_takes_the_lane_form_with_lane_rows(
     g = mods._router_topk(kq, x, w, 8, True, False, rc16=w16)
     k = mods._router_topk(kq, x, w, 8, True, False)
     assert mx.array_equal(g[0], k[0]).item() and _ulps(g[1], k[1]) == 0
-    assert seen == [1, 2]
 
 
 D, N, E, TOP = 256, 128, 16, 4
@@ -254,19 +261,32 @@ def _routed(monkeypatch, b, x):
     return y, seen
 
 
+def _spy_lane(monkeypatch):
+    """Spy on kq.moe_router_matmul_topk when called with a half-float weight.
+    Returns a list of (xf, rc16, (inds, sc))."""
+    calls = []
+    real = kq.moe_router_matmul_topk
+
+    def spy(xf, w, *a, **kw):
+        out = real(xf, w, *a, **kw)
+        if w.dtype in (mx.float16, mx.bfloat16):
+            calls.append((xf, w, out))
+        return out
+
+    monkeypatch.setattr(kq, "moe_router_matmul_topk", spy)
+    return calls
+
+
 def test_a_qwen4_block_routes_one_row_in_the_lane_form_and_the_lever_keeps_kq_s(
         monkeypatch):
     mx.random.seed(9)
     x = mx.random.normal((1, 1, D)).astype(mx.bfloat16)
-    ran = []
-    real = ro.router_topk_lane
-    monkeypatch.setattr(ro, "router_topk_lane",
-                        lambda *a: ran.append(a[0].shape[0]) or real(*a))
+    ran = _spy_lane(monkeypatch)
     y, seen = _routed(monkeypatch, _block(), x)
-    assert seen == [(1, True)] and ran == [1]
+    assert seen == [(1, True)] and [c[0].shape[0] for c in ran] == [1]
     monkeypatch.setattr(q4, "_ROUTER_F32", True)
     y32, seen32 = _routed(monkeypatch, _block(), x)
-    assert seen32 == [(1, False)] and ran == [1]
+    assert seen32 == [(1, False)] and [c[0].shape[0] for c in ran] == [1]
     # The two routes differ by logit rounding: the same experts here, and
     # outputs a half-float step apart at most.
     a = np.array(y.astype(mx.float32)).astype(np.float64)
@@ -327,15 +347,7 @@ def _kq_block(seed=5, exact=True):
 def test_a_k_quant_qwen4_block_routes_one_row_in_the_lane_form(monkeypatch):
     mx.random.seed(11)
     x = mx.random.normal((1, 1, D)).astype(mx.bfloat16)
-    picks = []
-    real = ro.router_topk_lane
-
-    def spy(xf, rc16, top_k, norm):
-        out = real(xf, rc16, top_k, norm)
-        picks.append((xf, rc16, out))
-        return out
-
-    monkeypatch.setattr(ro, "router_topk_lane", spy)
+    picks = _spy_lane(monkeypatch)
     b = _kq_block()
     y, seen = _routed(monkeypatch, b, x)
     assert seen == [(1, True)] and len(picks) == 1
@@ -369,27 +381,19 @@ def test_a_k_quant_qwen4_block_routes_a_row_the_same_alone_and_in_a_batch(
     window) a request decodes with the experts it has alone. float32 is the
     hyper-connection stream's dtype, which the block casts before it
     routes."""
-    picks = []
-    real = ro.router_topk_lane
-
-    def spy(xf, rc16, top_k, norm):
-        out = real(xf, rc16, top_k, norm)
-        picks.append(out)
-        return out
-
-    monkeypatch.setattr(ro, "router_topk_lane", spy)
+    picks = _spy_lane(monkeypatch)
     b = _kq_block()
     mx.random.seed(13)
     x = mx.random.normal((1, 5, D)).astype(mx.bfloat16).astype(dt)
     y = b(x)
     mx.eval(y)
-    assert len(picks) == 1 and picks[0][0].shape == (5, TOP)
+    assert len(picks) == 1 and picks[0][2][0].shape == (5, TOP)
     for m in range(5):
         ym = b(x[:, m:m + 1])
         mx.eval(ym)
-        ai, asc = picks[-1]
-        assert mx.array_equal(picks[0][0][m:m + 1], ai).item()
-        assert _ulps(picks[0][1][m:m + 1], asc) == 0
+        ai, asc = picks[-1][2]
+        assert mx.array_equal(picks[0][2][0][m:m + 1], ai).item()
+        assert _ulps(picks[0][2][1][m:m + 1], asc) == 0
     assert len(picks) == 6
 
 
@@ -411,40 +415,30 @@ def test_the_flag_read_at_import_keeps_kq_s_form_on_both_blocks():
 def test_the_blocks_pass_lane_rows_through_32_rows(monkeypatch, rows, lane):
     """Both blocks take the lane form through 32 rows a call and kq's or
     the stock router past it."""
-    ran = []
-    real = ro.router_topk_lane
-    monkeypatch.setattr(ro, "router_topk_lane",
-                        lambda *a: ran.append(a[0].shape[0]) or real(*a))
+    ran = _spy_lane(monkeypatch)
     mx.random.seed(17)
     x = mx.random.normal((1, rows, D)).astype(mx.bfloat16)
     for b in (_kq_block(), _block()):
         ran.clear()
         y = b(x)
         mx.eval(y)
-        assert ran == ([rows] if lane else []), (type(b).__name__, ran)
+        got = [c[0].shape[0] for c in ran]
+        assert got == ([rows] if lane else []), (type(b).__name__, got)
 
 
 def test_a_plain_qwen4_block_routes_a_row_the_same_alone_and_in_a_batch(
         monkeypatch):
-    picks = []
-    real = ro.router_topk_lane
-
-    def spy(xf, rc16, top_k, norm):
-        out = real(xf, rc16, top_k, norm)
-        picks.append(out)
-        return out
-
-    monkeypatch.setattr(ro, "router_topk_lane", spy)
+    picks = _spy_lane(monkeypatch)
     b = _block()
     mx.random.seed(19)
     x = mx.random.normal((1, 5, D)).astype(mx.bfloat16)
     mx.eval(b(x))
-    assert len(picks) == 1 and picks[0][0].shape == (5, TOP)
+    assert len(picks) == 1 and picks[0][2][0].shape == (5, TOP)
     for m in range(5):
         mx.eval(b(x[:, m:m + 1]))
-        ai, asc = picks[-1]
-        assert mx.array_equal(picks[0][0][m:m + 1], ai).item()
-        assert _ulps(picks[0][1][m:m + 1], asc) == 0
+        ai, asc = picks[-1][2]
+        assert mx.array_equal(picks[0][2][0][m:m + 1], ai).item()
+        assert _ulps(picks[0][2][1][m:m + 1], asc) == 0
 
 
 def test_dropping_the_fused_wires_drops_the_lane_rows():

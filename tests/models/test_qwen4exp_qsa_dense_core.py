@@ -183,7 +183,9 @@ def test_inputs_the_kernels_do_not_read_are_declined(monkeypatch):
         return qc.qsa_dense_attend(*args) is None
 
     assert not declined()
-    assert declined(q=lambda a: a.astype(mx.bfloat16))
+    assert not declined(q=lambda a: a.astype(mx.bfloat16))
+    assert not declined(q=lambda a: a.astype(mx.float16))
+    assert declined(q=lambda a: a.astype(mx.int32))
     assert declined(q=lambda a: mx.concatenate([a, a], axis=2))
     assert declined(q=lambda a: mx.concatenate([a, a], axis=0))
     assert declined(q=lambda a: a[0])
@@ -256,14 +258,14 @@ def _layer():
 
 
 def _decode(layer, prefill, widths, monkeypatch, core: bool, cap=8,
-            dtype=mx.float32, mask=None):
+            dtype=mx.float32, mask=None, prefill_dtype=mx.bfloat16):
     """A 16-bit prefill below the sparse boundary, then decode and
     verify-width steps with rollbacks, on a tail of ``cap`` rows."""
     monkeypatch.setenv("GMLX_Q4_KV_TAIL", str(cap))
     monkeypatch.setenv("GMLX_Q4_QSA_CORE", "1" if core else "0")
     mx.random.seed(31)
     cache = QSAKVCache(ratio=4)
-    layer(mx.random.normal((1, prefill, 128)).astype(mx.bfloat16),
+    layer(mx.random.normal((1, prefill, 128)).astype(prefill_dtype),
           mask="causal", cache=cache)
     outs = []
     for w in widths:
@@ -311,14 +313,68 @@ def test_the_attention_module_takes_the_kernels_with_sdpa_s_output(
         assert a.dtype == mx.float32 and mx.array_equal(a, b).item()
 
 
-@pytest.mark.parametrize("why", ["half_query", "mask"])
-def test_the_attention_module_keeps_sdpa_for_what_the_kernels_do_not_read(
-        monkeypatch, served, why):
+@pytest.mark.parametrize("q_dtype", [mx.bfloat16, mx.float16])
+def test_the_attention_module_serves_half_query_bit_exact(
+        monkeypatch, served, q_dtype):
+    """Half-precision queries below 1024 keys take qsa_dense_attend with zero
+    KV concat copies and match SDPA bit-for-bit."""
     layer = _layer()
-    kw = {}
-    if why == "half_query":
-        kw["dtype"] = mx.bfloat16
-    elif why == "mask":
-        kw["mask"] = lambda n: mx.zeros((1, 1, 1, n))
-    outs = _decode(layer, 300, [1, 1, 1], monkeypatch, True, **kw)
+    if q_dtype == mx.float16:
+        layer.set_dtype(mx.float16)
+    got = _decode(layer, 300, [1, 1, 1], monkeypatch, True, dtype=q_dtype,
+                  prefill_dtype=q_dtype)
+    assert len(served) == 3 and all(served)
+    served.clear()
+    ref = _decode(layer, 300, [1, 1, 1], monkeypatch, False, dtype=q_dtype,
+                  prefill_dtype=q_dtype)
+    assert len(served) == 3 and not any(served)
+    for a, b in zip(got, ref):
+        assert a.dtype == b.dtype and mx.array_equal(a, b).item()
+
+
+@two_pass
+@pytest.mark.parametrize("q_dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("n_keys", [1024, 1500])
+def test_half_query_past_1024_keys_matches_f64_reference(q_dtype, n_keys):
+    """Half-precision queries at >= 1024 keys run the two-pass dense kernel
+    with float32 partial sums, staying as close or closer to float64 than
+    stock SDPA."""
+    args = _case(N=n_keys, dtype=q_dtype, seed=41 + n_keys)
+    q_f32 = args[0]
+    q_h = q_f32.astype(q_dtype)
+    args_h = [q_h, *args[1:]]
+    got = qc.qsa_dense_attend(*args_h)
+    assert got is not None and got.dtype == q_dtype
+    kb, kt, vb, vt, bl, n, scale = args[1:]
+    k_full = mx.concatenate([kb[:, :, :bl], kt[:, :, : n - bl]], axis=2)
+    v_full = mx.concatenate([vb[:, :, :bl], vt[:, :, : n - bl]], axis=2)
+    stock = mx.fast.scaled_dot_product_attention(
+        q_h, k_full, v_full, scale=scale)
+    mx.eval(got, stock, q_h, k_full, v_full)
+    # True float64 attention reference in NumPy (GQA repeat across groups).
+    q64 = np.array(q_h.astype(mx.float32), dtype=np.float64)
+    k64 = np.array(k_full.astype(mx.float32), dtype=np.float64)
+    v64 = np.array(v_full.astype(mx.float32), dtype=np.float64)
+    reps = q64.shape[1] // k64.shape[1]
+    k64 = np.repeat(k64, reps, axis=1)
+    v64 = np.repeat(v64, reps, axis=1)
+    scores = np.matmul(q64, np.swapaxes(k64, -1, -2)) * float(scale)
+    scores -= scores.max(axis=-1, keepdims=True)
+    probs = np.exp(scores)
+    probs /= probs.sum(axis=-1, keepdims=True)
+    ref_f64 = np.matmul(probs, v64)
+
+    got64 = np.array(got.astype(mx.float32), dtype=np.float64)
+    stock64 = np.array(stock.astype(mx.float32), dtype=np.float64)
+    err_got = float(np.abs(got64 - ref_f64).max())
+    err_stock = float(np.abs(stock64 - ref_f64).max())
+    eps = 1e-2 if q_dtype == mx.bfloat16 else 2e-3
+    assert err_got <= max(err_stock, eps)
+
+
+def test_the_attention_module_keeps_sdpa_for_what_the_kernels_do_not_read(
+        monkeypatch, served):
+    layer = _layer()
+    outs = _decode(layer, 300, [1, 1, 1], monkeypatch, True,
+                   mask=lambda n: mx.zeros((1, 1, 1, n)))
     assert served == [] and len(outs) == 3

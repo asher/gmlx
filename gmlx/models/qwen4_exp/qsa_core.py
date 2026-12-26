@@ -39,11 +39,11 @@ _PASS1 = r"""
     const int b = n / LQ;
     const int l = n % LQ;
     const int o_offset = n * H + G * kvh + g;
-    const device float* qp = q + o_offset * D + lane * qk;
+    const device QT* qp = q + o_offset * D + lane * qk;
     float qs[qk];
     float o[qk];
     for (int i = 0; i < qk; i++) {
-        qs[i] = sc[0] * qp[i];
+        qs[i] = sc[0] * float(qp[i]);
         o[i] = 0;
     }
     float max_score = -FLT_MAX;
@@ -111,7 +111,7 @@ _PASS2 = r"""
         part + (size_t)head * BLOCKS * D + simd_gid * D + simd_lid * ept;
     const device float* sp = sums + head * BLOCKS;
     const device float* mp = maxs + head * BLOCKS;
-    device float* outp = out + head * D + simd_gid * ept;
+    device QT* outp = out + head * D + simd_gid * ept;
     float sum_exp_score = 0.0;
     float max_score = -FLT_MAX;
     for (int b = 0; b < BLOCKS / BN; ++b) {
@@ -141,7 +141,7 @@ _PASS2 = r"""
     }
     if (simd_lid == 0) {
         for (int i = 0; i < ept; i++) {
-            outp[i] = o[i];
+            outp[i] = QT(o[i]);
         }
     }
 """
@@ -190,10 +190,10 @@ _ONE_PASS = r"""
     threadgroup float outputs[BN * BD];
     threadgroup float max_scores[BN];
     threadgroup float sum_exp_scores[BN];
-    const device float* qp = q + (size_t)head * D + simd_lid * qk;
-    device float* outp = out + (size_t)head * D + simd_gid * qk;
+    const device QT* qp = q + (size_t)head * D + simd_lid * qk;
+    device QT* outp = out + (size_t)head * D + simd_gid * qk;
     for (int i = 0; i < qk; i++) {
-        qs[i] = sc[0] * qp[i];
+        qs[i] = sc[0] * float(qp[i]);
     }
     for (int i = 0; i < qk; i++) {
         o[i] = 0;
@@ -250,7 +250,7 @@ _ONE_PASS = r"""
     }
     if (simd_lid == 0) {
         for (int i = 0; i < qk; i++) {
-            outp[i] = o[i];
+            outp[i] = QT(o[i]);
         }
     }
 """
@@ -386,12 +386,13 @@ def qsa_core_attend(q, kb, kt, vb, vt, sel, tail, bias, base_len: int,
                 mx.array([base_len], dtype=mx.int32),
                 mx.array([scale], dtype=mx.float32)],
         template=[("D", D), ("G", G), ("BLOCKS", blocks), ("KK", K),
-                  ("RR", R), ("LQ", L), ("KT", kb.dtype)],
+                  ("RR", R), ("LQ", L), ("KT", kb.dtype), ("QT", mx.float32)],
         grid=(32 * Hkv, G * n, blocks), threadgroup=(32, G, 1),
         output_shapes=[(n, H, blocks, D), (n, H, blocks), (n, H, blocks)],
         output_dtypes=[mx.float32, mx.float32, mx.float32])
     return k2(
-        inputs=[part, sums, maxs], template=[("D", D), ("BLOCKS", blocks)],
+        inputs=[part, sums, maxs],
+        template=[("D", D), ("BLOCKS", blocks), ("QT", mx.float32)],
         grid=(1024 * n * H, 1, 1), threadgroup=(1024, 1, 1),
         output_shapes=[(n, H, 1, D)], output_dtypes=[mx.float32])[0]
 
@@ -399,11 +400,13 @@ def qsa_core_attend(q, kb, kt, vb, vt, sel, tail, bias, base_len: int,
 def qsa_dense_attend(q, kb, kt, vb, vt, base_len: int, n_keys: int,
                      scale: float):
     """``mx.fast.scaled_dot_product_attention`` of the one-row queries ``q``
-    [B, H, 1, D] float32 over rows ``0 .. n_keys - 1`` of the cache, no
-    mask. Rows below ``base_len`` are read from ``kb`` and ``vb``, the rest
-    from ``kt`` and ``vt`` (``None`` when every row is in the base).
-    Returns [B, H, 1, D] float32 with the bits of sdpa over a float32 copy
-    of the rows, or None where the kernels do not apply."""
+    [B, H, 1, D] float32/bfloat16/float16 over rows ``0 .. n_keys - 1`` of
+    the cache, no mask. Rows below ``base_len`` are read from ``kb`` and
+    ``vb``, the rest from ``kt`` and ``vt`` (``None`` when every row is in
+    the base). Returns [B, H, 1, D] in q's dtype, or None where the kernels
+    do not apply. Float32 queries match sdpa bit for bit at every key count;
+    half-float queries match bit for bit below 1024 keys and keep float32
+    partial sums past 1024 keys (closer to float64 than stock sdpa)."""
     if not env_bool("GMLX_Q4_QSA_CORE", True):
         return None
     if mx.default_device().type != mx.DeviceType.gpu:
@@ -416,7 +419,8 @@ def qsa_dense_attend(q, kb, kt, vb, vt, base_len: int, n_keys: int,
         return None
     B, H, one, D = q.shape
     Hkv = kb.shape[1]
-    if (one != 1 or q.dtype != mx.float32 or D not in (128, 256)
+    if (one != 1 or q.dtype not in (mx.float32, mx.bfloat16, mx.float16)
+            or D not in (128, 256)
             or kb.shape[0] != B or kb.shape[3] != D
             or Hkv < 1 or H % Hkv or not 1 <= H // Hkv <= 16
             or kb.dtype not in _HALF
@@ -439,16 +443,19 @@ def qsa_dense_attend(q, kb, kt, vb, vt, base_len: int, n_keys: int,
         if n_keys >= 1024:
             return None
         return one_pass(
-            inputs=ins, template=[("D", D), ("G", G), ("KT", kb.dtype)],
+            inputs=ins,
+            template=[("D", D), ("G", G), ("KT", kb.dtype), ("QT", q.dtype)],
             grid=(1024 * B * H, 1, 1), threadgroup=(1024, 1, 1),
-            output_shapes=[(B, H, 1, D)], output_dtypes=[mx.float32])[0]
+            output_shapes=[(B, H, 1, D)], output_dtypes=[q.dtype])[0]
     part, sums, maxs = k1(
         inputs=ins,
-        template=[("D", D), ("G", G), ("BLOCKS", blocks), ("KT", kb.dtype)],
+        template=[("D", D), ("G", G), ("BLOCKS", blocks), ("KT", kb.dtype),
+                  ("QT", q.dtype)],
         grid=(32 * Hkv, G * B, blocks), threadgroup=(32, G, 1),
         output_shapes=[(B, H, blocks, D), (B, H, blocks), (B, H, blocks)],
         output_dtypes=[mx.float32, mx.float32, mx.float32])
     return _kerns()[1](
-        inputs=[part, sums, maxs], template=[("D", D), ("BLOCKS", blocks)],
+        inputs=[part, sums, maxs],
+        template=[("D", D), ("BLOCKS", blocks), ("QT", q.dtype)],
         grid=(1024 * B * H, 1, 1), threadgroup=(1024, 1, 1),
-        output_shapes=[(B, H, 1, D)], output_dtypes=[mx.float32])[0]
+        output_shapes=[(B, H, 1, D)], output_dtypes=[q.dtype])[0]

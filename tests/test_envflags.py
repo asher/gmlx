@@ -477,17 +477,15 @@ def test_f16_head_kernel_kill_switch(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# GMLX_GEMMA_FUSED_GLU is genuinely tri-state (1 = force on, 0 = force off,
-# unset/other = codec-gated auto), so it stays a raw read; pin the shape and
-# the unset default so a refactor to env_bool cannot silently drop the auto arm.
+# GMLX_GEMMA_FUSED_GLU is read live per call so A/B harnesses can flip arms
+# in-process (0 = force off, unset or 1 = fused GLU on inside wide-NX window).
 
 
 def test_gemma_fused_glu_tristate_unset_default():
     modules = importlib.import_module("gmlx.load.modules")
     src = inspect.getsource(modules)
     assert 'os.environ.get("GMLX_GEMMA_FUSED_GLU", "")' in src
-    assert 'env == "1"' in src  # force-on arm
-    assert 'env != "0"' in src  # auto arm (codec-gated) unless forced off
+    assert 'env != "0"' in src
 
 
 def test_gdn_zba_merge_content_and_load_order():

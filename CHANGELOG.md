@@ -77,6 +77,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deferring prompt cache clears until the next GPU submit when headroom allows.
 - Qwen4 fused decode stays active through 32 rows when configured with a wider
   `GMLX_DECODE_BATCH`.
+- Qwen4-35B-A3B, Gemma 4, and Qwen3 decode run fewer GPU kernels per token via
+  fused half-weight MoE routers, half-query QSA dense attention, Gemma 4 fused
+  expert GLU and sliding-window QK-norm/RoPE with in-place rotating KV appends,
+  and Qwen3 residual norm handoff.
 - Speculative decoding avoids DFlash 2 Metal shader recompiles on shorter tail
   blocks and removes per-step host syncs in the Gemma 4 assistant drafter.
 - Add `qwen4-35b-a3b` (paired with `unsloth`'s Q8_0 DFlash 2 drafter) to the `gmlx pull` catalog, replacing `qwen3.6-35b-a3b` and `ornith-1.5-35b-a3b`.

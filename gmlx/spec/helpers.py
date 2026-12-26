@@ -20,6 +20,7 @@ from collections.abc import Callable
 import mlx.core as mx
 import mlx.nn as nn
 
+from gmlx.cache.kv_append import release_ring
 from gmlx.cache.kv_cache import (
     BatchRotatingKVCache,
     BufferedRotatingKVCache,
@@ -413,6 +414,10 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
     for layer, layer_cache in zip(layers, prompt_cache):
         if layer_cache is None or not hasattr(layer_cache, "state"):
             continue
+        # Handing layer_cache.state to the drafter creates a live alias;
+        # release rotating-ring ownership so the next 1-token append copies
+        # rather than overwriting the drafter's view in place.
+        release_ring(layer_cache)
         state = layer_cache.state
         if state is None or len(state) < 2:
             continue

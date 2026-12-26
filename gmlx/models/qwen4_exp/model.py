@@ -4901,7 +4901,8 @@ class Attention(nn.Module):
 
         if selection is None:
             out = None
-            if (mask is None and q.dtype == mx.float32
+            if (mask is None
+                    and q.dtype in (mx.float32, mx.bfloat16, mx.float16)
                     and (attend := getattr(cache, "attend_all",
                                            None)) is not None):
                 # A decode row below the sparse boundary: every cache row,

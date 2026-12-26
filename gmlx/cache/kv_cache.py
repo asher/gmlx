@@ -33,8 +33,9 @@ from gmlx import mlx_guards
 from .host_rows import (HostRow, host_row, int_rows, set_host_row, shift_host_row,
                         sub_rows)
 # gmlx: in-place append and the capacity grid; see gmlx/cache/kv_append.py.
-from .kv_append import (grid_capacity, grow, grow_levers, kv_write, mark_fresh,
-                        mark_ring_own, release, release_ring)
+from .kv_append import (INPLACE, _kq, grid_capacity, grow, grow_levers,
+                        kv_write, mark_fresh, mark_ring_own, release,
+                        release_ring, ring_owned)
 
 
 def should_quantize_kv_layer(layer_idx: int, num_layers: int) -> bool:
@@ -1071,12 +1072,23 @@ class RotatingKVCache(_BaseCache):
         if self._idx == self.max_size:
             self._idx = self.keep
 
-        # Assign (gmlx: fresh handle so any snapshot holding the old array
-        # keeps its buffer via MLX CoW, then record unsealed ring ownership).
-        self.keys = self.keys.__copy__()
-        self.values = self.values.__copy__()
-        self.keys[..., self._idx : self._idx + S, :] = keys
-        self.values[..., self._idx : self._idx + S, :] = values
+        # Assign (gmlx: when ring ownership is sealed against the preceding
+        # attention output, write the ring slot in place via kq.kv_append to
+        # avoid copying the whole rotating buffer under pipelined decode;
+        # otherwise take fresh handles so any snapshot keeps its buffer).
+        if (INPLACE and self.keys is not self.values
+                and ring_owned(self, self.keys, self.values)
+                and self._idx + S <= self.keys.shape[2]
+                and mx.default_device().type == mx.DeviceType.gpu):
+            k_in = keys if keys.dtype == self.keys.dtype else keys.astype(self.keys.dtype)
+            v_in = values if values.dtype == self.values.dtype else values.astype(self.values.dtype)
+            self.keys = _kq.kv_append(self.keys, k_in, self._idx)
+            self.values = _kq.kv_append(self.values, v_in, self._idx)
+        else:
+            self.keys = self.keys.__copy__()
+            self.values = self.values.__copy__()
+            self.keys[..., self._idx : self._idx + S, :] = keys
+            self.values[..., self._idx : self._idx + S, :] = values
         mark_ring_own(self, sealed=False)
         self.offset += S
         self._idx += S
@@ -3068,12 +3080,23 @@ class BatchRotatingKVCache(_BaseCache):
         if self.rotated:
             shift_host_row(self, "left_padding", -S)
 
-        # Assign (gmlx: fresh handle so any snapshot holding the old array
-        # keeps its buffer via MLX CoW, then record unsealed ring ownership).
-        self.keys = self.keys.__copy__()
-        self.values = self.values.__copy__()
-        self.keys[..., self._idx : self._idx + S, :] = keys
-        self.values[..., self._idx : self._idx + S, :] = values
+        # Assign (gmlx: when ring ownership is sealed against the preceding
+        # attention output, write the ring slot in place via kq.kv_append to
+        # avoid copying the whole rotating buffer under pipelined decode;
+        # otherwise take fresh handles so any snapshot keeps its buffer).
+        if (INPLACE and self.keys is not self.values
+                and ring_owned(self, self.keys, self.values)
+                and self._idx + S <= self.keys.shape[2]
+                and mx.default_device().type == mx.DeviceType.gpu):
+            k_in = keys if keys.dtype == self.keys.dtype else keys.astype(self.keys.dtype)
+            v_in = values if values.dtype == self.values.dtype else values.astype(self.values.dtype)
+            self.keys = _kq.kv_append(self.keys, k_in, self._idx)
+            self.values = _kq.kv_append(self.values, v_in, self._idx)
+        else:
+            self.keys = self.keys.__copy__()
+            self.values = self.values.__copy__()
+            self.keys[..., self._idx : self._idx + S, :] = keys
+            self.values[..., self._idx : self._idx + S, :] = values
         mark_ring_own(self, sealed=False)
         self._offset += S
         shift_host_row(self, "offset", S)
