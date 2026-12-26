@@ -373,8 +373,8 @@ Key RLVR and LoRA options:
   `self_attn.v_proj`, `self_attn.o_proj`, `mlp.gate_proj`, `mlp.up_proj`,
   `mlp.down_proj`): layer-relative Python module paths to adapt. These 7
   defaults skip [GDN](glossary.md#gdn) `linear_attn.*` projections on
-  Qwen3.5, 3.6, 3.8, and 4 and routed MoE expert stacks. On hybrid GDN
-  and MoE models, add
+  Qwen3.5, 3.6, 3.8, and 4 and routed MoE expert stacks. On these Qwen
+  hybrid GDN and MoE models, add
   `mlp.shared_expert.gate_proj,mlp.shared_expert.up_proj,mlp.shared_expert.down_proj,linear_attn.out_proj`
   to `--keys` so the non-attention and shared-expert layers receive
   adapters. Output head keys are refused.

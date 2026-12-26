@@ -422,10 +422,11 @@ required):
   scores them together with `gmlx kld`, inspects learned vector norms with
   `gmlx cvec inspect`, and trains a control vector with RLVR.
 - [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb):
-  trains offline DPO LoRA adapters (`autonomy`, `router`, and `triage`) for
-  `POST /v1/systemone`, evaluates and sweeps runtime strength in one model
-  load, and checks drift with `gmlx kld`. Targets `Qwen4-35B-A3B-Q8_0` or
-  `Qwen3.5-9B-Q4_K_M` on smaller Macs.
+  trains offline DPO LoRA adapters (`triage` and `autonomy`) for
+  `POST /v1/systemone`, compares against 30-shot prompting, evaluates and
+  sweeps runtime strength in one model load, and checks drift with
+  `gmlx kld`. Targets `Qwen4-35B-A3B-Q8_0` or `Qwen3.5-9B-Q4_K_M` on
+  smaller Macs.
 
 ## Where to go next
 

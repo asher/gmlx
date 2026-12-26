@@ -78,7 +78,8 @@ After tightening `criteria` descriptions (see
 [When answers go wrong](#when-answers-go-wrong)), train a policy-specific
 DPO LoRA adapter when base priors still override house policy, when few-shot
 examples would bloat every request, or when one loaded server model must
-switch policies per request. See
+switch policies per request. A decision adapter shifts judgment and decision
+thresholds rather than teaching new facts. See
 [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb)
 and select a trained adapter per request with `"adapters"`. This `A)`
 letter-prompt LoRA workflow targets general chat and MoE models, not `d1`
@@ -351,6 +352,9 @@ do not fix it. These changes do, from the cheapest:
    `1900s` get the Suez Canal right.
 3. On DiffusionGemma, send `"think": "auto"`, as the next section shows.
 4. Answer with OpenJev, the most accurate and the slowest.
+5. On a general chat or MoE model, compare against few-shot examples in the
+   request or train a policy-specific DPO adapter as shown in
+   [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb).
 
 Before your code acts on the numbers, test states whose answers you know
 and pick each threshold from how the model scores them. Some answers stay

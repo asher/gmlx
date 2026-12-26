@@ -24,7 +24,9 @@ quickstart and basic terms.
 
 `--kl-beta` and `--entropy-coef` are refused on `dpo` and `simpo` (use
 `--dpo-beta` instead). RLVR-only flags `--tis-cap`, `--clip-low`,
-`--clip-high`, and `--norm-adv` are unused.
+`--clip-high`, and `--norm-adv` are unused. On DPO, the reference pass
+reuses the single resident base GGUF in memory rather than loading a second
+copy.
 
 ## Offline DPO and SimPO
 
@@ -275,6 +277,7 @@ or rerun with fewer `--steps`.
   `tinylora`, and `cvec` on the same preference task, plus RLVR
   control-vector steering.
 - [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb):
-  train three offline DPO decision-steering LoRA adapters for
-  `POST /v1/systemone` option-letter prompts (`autonomy`, `router`, `triage`)
-  with single-load evaluation, runtime strength sweeps, and `gmlx kld`.
+  train two offline DPO decision-steering LoRA adapters for
+  `POST /v1/systemone` option-letter prompts (`triage` and `autonomy`),
+  compare against 30-shot prompting, sweep runtime strength, and check drift
+  with `gmlx kld`.
