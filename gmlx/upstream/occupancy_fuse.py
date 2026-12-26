@@ -155,7 +155,11 @@ def _mlp_eligible(m) -> bool:
 
 
 def _make_fused_attention(base_cls):
+    from gmlx.cache.paged_kv import attn_class_supports_paged_view
+
     class _FusedAttention(base_cls):
+        reads_paged_kv = attn_class_supports_paged_view(base_cls)
+
         def __call__(self, x, mask=None, cache=None):
             if (
                 not _on()
@@ -223,7 +227,11 @@ def _make_fused_attention(base_cls):
 
 
 def _make_fused_qwen35_attention(base_cls):
+    from gmlx.cache.paged_kv import attn_class_supports_paged_view
+
     class _FusedQwen35Attention(base_cls):
+        reads_paged_kv = attn_class_supports_paged_view(base_cls)
+
         def __call__(self, x, mask=None, cache=None):
             if (
                 not _on()

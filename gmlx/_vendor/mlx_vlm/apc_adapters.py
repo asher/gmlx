@@ -317,11 +317,11 @@ def resolve_capability(
         return overrides[t]
     if t in _CAPABILITY:
         return _CAPABILITY[t]
-    # gmlx: plain KV subclasses (paged KV) keep PAGEABLE capability instead
-    # of falling back to CHECKPOINT through KVCache in MRO.
+    # gmlx: plain KV subclasses and PagedBatchKVCache keep PAGEABLE capability
+    # instead of falling back to CHECKPOINT/UNSUPPORTED.
     from .models.cache import is_plain_kv_cache
 
-    if is_plain_kv_cache(cache):
+    if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
         return Capability.PAGEABLE
     for base in t.__mro__[1:]:
         if base in _CAPABILITY:
@@ -365,10 +365,10 @@ def apc_block_eligible(cache: Any) -> bool:
     """True if ``cache`` supports block-level (pageable KV) APC reuse."""
     if hasattr(cache, "dequantize_for_apc"):
         return True
-    # gmlx: plain KV subclasses (paged KV) are block-eligible.
+    # gmlx: plain KV subclasses and PagedBatchKVCache are block-eligible.
     from .models.cache import is_plain_kv_cache
 
-    if is_plain_kv_cache(cache):
+    if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
         return True
     _, block_types = _apc_type_tables()
     return type(cache) in block_types

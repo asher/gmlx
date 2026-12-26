@@ -346,6 +346,10 @@ def scaled_dot_product_attention(
 
         return kvarn_attention(queries, keys.cache, scale, mask, sinks)
 
+    paged = sys.modules.get("gmlx.cache.paged_sdpa")
+    if paged is not None and isinstance(keys, paged.PagedKVView):
+        return paged.paged_attention(queries, keys.cache, scale, mask, sinks)
+
     tq = sys.modules.get("gmlx._vendor.mlx_vlm.turboquant")
     if tq is not None and isinstance(
         cache, (tq.TurboQuantKVCache, tq.BatchTurboQuantKVCache)

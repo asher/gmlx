@@ -633,7 +633,12 @@ class TestPagedKVCacheAndHazards:
             pool.close()
 
     def test_q11a_join_conversion_submit_before_release_under_audit(self, monkeypatch):
+        from gmlx.cache import paged_kv as _pkv
+
         monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        # Exercise the Q11(a) dense BatchKVCache fallback path when M3 batch
+        # pool ops are unavailable (M3 paged+paged joins stay PagedBatchKVCache).
+        monkeypatch.setattr(_pkv, "kq_has_paged_batch_ops", lambda _kq=None: False)
         pool = _make_pool(n_layers=2, page_size=128, budget_pages=16)
         try:
             r1 = _wrap_stack(pool, 2)

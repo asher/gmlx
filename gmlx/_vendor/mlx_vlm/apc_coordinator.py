@@ -325,10 +325,23 @@ class APCCoordinator:
 
         # Batch extraction can itself allocate a full row before store_exact_cache
         # decides whether it can afford another retained snapshot.
+        # gmlx: paged layers store zero-copy PageSpans, so count only non-paged layers.
         if _prompt_cache_is_batch_shaped(prompt_cache):
             if self.manager.disk is not None:
                 self.manager.disk.flush()
-            if not self.manager._make_room(_cache_nbytes(prompt_cache)):
+            need_layers = [
+                c
+                for c in prompt_cache
+                if not (
+                    getattr(c, "is_paged_batch", False)
+                    or (
+                        getattr(c, "is_paged", False)
+                        and not getattr(c, "_dense_fallback", False)
+                    )
+                )
+            ]
+            need_bytes = _cache_nbytes(need_layers) if need_layers else 0
+            if need_bytes > 0 and not self.manager._make_room(need_bytes):
                 with self.manager.lock:
                     self.manager.stats.memory_skips += 1
                 return False

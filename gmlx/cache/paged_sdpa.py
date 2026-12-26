@@ -1,0 +1,405 @@
+"""Paged KV pool SDPA route: attention over PagedBatchKVCache and split-row PagedKVCache.
+
+``PagedKVView`` is a lightweight handle returned by ``PagedBatchKVCache.update_and_fetch``
+(and split-row ``PagedKVCache.update_and_fetch`` when M3 kq pool SDPA ops are
+available). Attention dispatchers (``gmlx.cache.attention``, ``gmlx.models.qwen35.attn``,
+``gmlx.models.gemma4.dispatch``, ``gmlx.models.muse_glimmer.model``, and
+``gmlx.cache.row_ends``) unwrap ``PagedKVView`` and call ``paged_attention``.
+
+Decode (qL == 1) and narrow verify folds route to ``kq.sdpa_decode_gqa_pool``;
+wider speculative verify folds (qL up to 64, or 32 at head_dim 512) route to
+``kq.sdpa_fa_verify_pool`` with single-dispatch ``q_chunks``. Both pool kernels
+read per-row page tables directly with explicit ``max_kv_len`` (hard upper bound:
+known lengths above ``max_kv_len`` raise ValueError and runtime lengths past it
+return NaN). Prefill chunks, left-padded cold chunks, unsupported head dims/dtypes,
+and custom array masks fall back cleanly per row without padding other rows.
+"""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import threading
+from typing import Any
+
+import mlx.core as mx
+
+_POOL_HEAD_DIMS = (64, 128, 256, 512)
+_POOL_DTYPES = (mx.float16, mx.bfloat16)
+
+# Thread-local pinned registry of cache-generated causal batch masks so every
+# layer sharing one mask built on layer 0 recognizes it in O(1) without syncing.
+_PAGED_MASK_MEMO: dict[int, mx.array] = {}
+_PAGED_MASK_CAP = 16
+_paged_mask_mine = threading.local()
+
+
+class _RegisteredPagedMasks(collections.deque):
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            while self:
+                _forget_paged_mask(self.popleft())
+
+
+def _forget_paged_mask(mask: mx.array) -> None:
+    ent = _PAGED_MASK_MEMO.get(id(mask))
+    if ent is mask:
+        _PAGED_MASK_MEMO.pop(id(mask), None)
+
+
+def register_paged_mask(mask: mx.array) -> None:
+    """Record a standard causal batch mask built by PagedBatchKVCache.make_mask."""
+    _PAGED_MASK_MEMO[id(mask)] = mask
+    try:
+        mine = _paged_mask_mine.masks
+    except AttributeError:
+        mine = _paged_mask_mine.masks = _RegisteredPagedMasks()
+    for m in mine:
+        if m is mask:
+            return
+    mine.append(mask)
+    if len(mine) > _PAGED_MASK_CAP:
+        _forget_paged_mask(mine.popleft())
+
+
+def is_registered_paged_mask(mask: Any) -> bool:
+    """True when ``mask`` is an exact cache-generated mask from PagedBatchKVCache."""
+    if not isinstance(mask, mx.array):
+        return False
+    return _PAGED_MASK_MEMO.get(id(mask)) is mask
+
+
+class PagedKVView:
+    """Lightweight handle returned by paged update_and_fetch for pool SDPA routes.
+
+    Exposes ``shape``, ``dtype``, and ``ndim`` without materializing slab data.
+    Direct array indexing fails loudly so a model that bypasses paged SDPA is
+    caught immediately rather than producing wrong output.
+    """
+
+    __slots__ = ("cache", "side")
+
+    def __init__(self, cache: Any, side: str) -> None:
+        self.cache = cache
+        self.side = side
+
+    @property
+    def ndim(self) -> int:
+        return 4
+
+    @property
+    def dtype(self) -> mx.Dtype:
+        streams = self.cache.pool.layer_streams(self.cache.layer_idx)
+        if streams:
+            idx = 0 if self.side == "k" else 1
+            return streams[idx].dtype
+        return mx.float16
+
+    @property
+    def shape(self) -> tuple[int, int, int, int]:
+        c = self.cache
+        streams = c.pool.layer_streams(c.layer_idx)
+        idx = 0 if self.side == "k" else 1
+        heads = int(streams[idx].heads) if streams else 0
+        width = int(streams[idx].width) if streams else 0
+        if getattr(c, "is_paged_batch", False):
+            b = c.batch_size
+            t = int(c._idx)
+        else:
+            b = 1
+            t = int(c.offset)
+        return (b, heads, t, width)
+
+    def materialize(self) -> mx.array:
+        """Materialize a dense [B, H, T, D] array for callers that require one."""
+        return self.cache.keys if self.side == "k" else self.cache.values
+
+    def _bypass(self, what: str) -> None:
+        raise RuntimeError(
+            f"[paged-kv] {what} on PagedKVView: attention bypassed the paged "
+            "SDPA route; materialize via .materialize() or route through "
+            "gmlx.cache.paged_sdpa.paged_attention"
+        )
+
+    def __getitem__(self, idx: Any) -> Any:
+        self._bypass("indexing")
+
+    def __len__(self) -> int:
+        self._bypass("len()")
+
+    def __iter__(self) -> Any:
+        self._bypass("iteration")
+
+
+def _fa_pool_chunks(gqa: int, q_len: int, max_rows: int) -> int | None:
+    """Smallest divisor ``q_chunks`` of ``gqa`` with ``(gqa // q_chunks) * q_len <= max_rows``."""
+    if q_len <= 0 or q_len > max_rows or gqa <= 0:
+        return None
+    for chunks in range(1, gqa + 1):
+        if gqa % chunks == 0 and (gqa // chunks) * q_len <= max_rows:
+            return chunks
+    return None
+
+
+def _is_standard_causal_mask(mask: Any, q_len: int, cache: Any) -> bool:
+    """True if ``mask`` encodes only standard end-aligned causal visibility
+    (and optional batch left-padding, which paged caches never store in slabs)."""
+    if mask is None:
+        return q_len == 1
+    if isinstance(mask, str):
+        return mask in ("causal", "left_padded_decode")
+    if isinstance(mask, mx.array):
+        if is_registered_paged_mask(mask):
+            return True
+        if q_len == 1:
+            from gmlx.cache.attention import _registered_starts
+
+            if _registered_starts(mask) is not None:
+                return True
+    del cache
+    return False
+
+
+def _row_kv_for_fallback(row_cache: Any) -> tuple[mx.array, mx.array]:
+    """Zero-copy single-run view or gather for one PagedKVCache row."""
+    off = int(row_cache.offset)
+    if getattr(row_cache, "_dense_fallback", False):
+        return row_cache.keys[..., :off, :], row_cache.values[..., :off, :]
+    lease = row_cache.lease
+    if lease.single_run:
+        rk, rv = row_cache._ensure_run_views()
+        return rk[..., :off, :], rv[..., :off, :]
+    return row_cache.pool.gather_lease_layer(lease, row_cache.layer_idx, 0, off)
+
+
+def _slice_custom_row_mask(
+    mask: mx.array,
+    b: int,
+    pad: int,
+    real_q: int,
+    row_len: int,
+    row_pad: int,
+    shadow_idx: int,
+) -> mx.array:
+    """Slice a 2D/3D/4D custom array mask to row ``b``'s real query and key spans."""
+    m = mask
+    while m.ndim < 4:
+        m = mx.expand_dims(m, axis=max(m.ndim - 2, 0))
+    b_idx = 0 if m.shape[0] == 1 else b
+    m = m[b_idx : b_idx + 1]
+    if m.shape[-2] > real_q:
+        m = m[..., pad : pad + real_q, :]
+    k_w = int(m.shape[-1])
+    if k_w == row_len:
+        return m
+    if shadow_idx > 0 and k_w >= row_pad + row_len and k_w == shadow_idx:
+        return m[..., row_pad : row_pad + row_len]
+    if k_w > row_len:
+        return m[..., k_w - row_len : k_w]
+    return m
+
+
+def _combine_row_mask_with_window(
+    row_mask: Any, real_q: int, row_len: int, window: int, dtype: mx.Dtype
+) -> Any:
+    if window <= 0 or row_len <= window:
+        return row_mask
+    from gmlx.cache.kv_cache import create_causal_mask
+
+    win_mask = create_causal_mask(
+        real_q, offset=row_len - real_q, window_size=window
+    )
+    if row_mask is None or (isinstance(row_mask, str) and row_mask == "causal"):
+        return win_mask
+    if isinstance(row_mask, mx.array):
+        if row_mask.dtype == mx.bool_:
+            return row_mask & win_mask
+        return mx.where(win_mask, row_mask, mx.array(-mx.inf, dtype=dtype))
+    return win_mask
+
+
+def _per_row_fallback_attention(
+    queries: mx.array,
+    rows: list[Any],
+    cache: Any,
+    scale: float,
+    mask: Any,
+    sinks: mx.array | None,
+    query_pads: list[int] | None,
+    window: int,
+) -> mx.array:
+    """Exact per-row attention fallback for prefill chunks, left-padded cold
+    chunks, unsupported shapes, or arbitrary custom masks."""
+    b_size, _hq, q_len, _d = queries.shape
+    is_batch = bool(getattr(cache, "is_paged_batch", False))
+    shadow_pads = list(getattr(cache, "_pads", ())) if is_batch else [0] * b_size
+    shadow_idx = int(getattr(cache, "_idx", 0)) if is_batch else 0
+    is_std_mask = _is_standard_causal_mask(mask, q_len, cache)
+    outs: list[mx.array] = []
+    for b in range(b_size):
+        row_c = rows[b]
+        row_len = int(row_c.offset)
+        pad = int(query_pads[b]) if query_pads is not None and b < len(query_pads) else 0
+        pad = min(max(pad, 0), q_len)
+        real_q = q_len - pad
+        if row_len <= 0 or real_q <= 0:
+            outs.append(mx.zeros((1, queries.shape[1], q_len, queries.shape[3]), dtype=queries.dtype))
+            continue
+        k_b, v_b = _row_kv_for_fallback(row_c)
+        if k_b.dtype != queries.dtype:
+            k_b = k_b.astype(queries.dtype)
+        if v_b.dtype != queries.dtype:
+            v_b = v_b.astype(queries.dtype)
+        q_b = queries[b : b + 1, :, pad:, :]
+        if isinstance(mask, mx.array) and not is_std_mask:
+            r_pad = int(shadow_pads[b]) if b < len(shadow_pads) else 0
+            row_mask: Any = _slice_custom_row_mask(
+                mask, b, pad, real_q, row_len, r_pad, shadow_idx
+            )
+        elif mask is None:
+            row_mask = None
+        elif real_q == 1:
+            row_mask = None
+        else:
+            row_mask = "causal"
+        row_mask = _combine_row_mask_with_window(
+            row_mask, real_q, row_len, window, queries.dtype
+        )
+        out_b = mx.fast.scaled_dot_product_attention(
+            q_b, k_b, v_b, scale=scale, mask=row_mask, sinks=sinks
+        )
+        if pad > 0:
+            z = mx.zeros((1, out_b.shape[1], pad, out_b.shape[3]), dtype=out_b.dtype)
+            out_b = mx.concatenate([z, out_b], axis=2)
+        outs.append(out_b)
+    if len(outs) == 1:
+        return outs[0]
+    return mx.concatenate(outs, axis=0)
+
+
+def paged_attention(
+    queries: mx.array,
+    cache: Any,
+    scale: float,
+    mask: Any = None,
+    sinks: mx.array | None = None,
+    *,
+    window: int = 0,
+) -> mx.array:
+    """Attention over a ``PagedBatchKVCache`` or split-row ``PagedKVCache``.
+
+    Dispatches ``kq.sdpa_decode_gqa_pool`` (decode and narrow/sink verify) or
+    ``kq.sdpa_fa_verify_pool`` (wider batched speculative verify with single-
+    dispatch ``q_chunks``), passing an explicit hard ``max_kv_len``. Falls back
+    to exact per-row attention for prefill chunks, left-padded cold chunks,
+    custom array masks, or unsupported head dims/dtypes.
+    """
+    is_batch = bool(getattr(cache, "is_paged_batch", False))
+    rows = list(cache.rows) if is_batch else [cache]
+    b_size, hq, q_len, d = queries.shape
+    raw_query_pads = getattr(cache, "_last_step_query_pads", None) if is_batch else None
+    last_step_len = int(getattr(cache, "_last_step_len", 0)) if is_batch else 0
+    if raw_query_pads is not None and last_step_len > q_len > 0:
+        # Gemma-4 keep_last: cache updated with all last_step_len columns while
+        # queries carry only the trailing q_len columns.
+        shift = last_step_len - q_len
+        query_pads: list[int] | None = [max(0, int(p) - shift) for p in raw_query_pads]
+    else:
+        query_pads = list(raw_query_pads) if raw_query_pads is not None else None
+    has_qpad = bool(query_pads and any(p > 0 for p in query_pads))
+
+    # Any dense-fallback row or active query left-padding uses exact per-row fallback.
+    if (
+        len(rows) != b_size
+        or has_qpad
+        or any(getattr(r, "_dense_fallback", False) for r in rows)
+    ):
+        return _per_row_fallback_attention(
+            queries, rows, cache, scale, mask, sinks, query_pads, window
+        )
+
+    pool = cache.pool
+    li = int(cache.layer_idx)
+    streams = pool.layer_streams(li)
+    lengths = [int(r.offset) for r in rows]
+    leases = [r.lease for r in rows]
+
+    # Check pool kernel eligibility.
+    if (
+        streams is None
+        or len(streams) != 2
+        or d not in _POOL_HEAD_DIMS
+        or queries.dtype not in _POOL_DTYPES
+        or streams[0].dtype != queries.dtype
+        or streams[1].dtype != queries.dtype
+        or streams[0].width != d
+        or streams[1].width != d
+        or streams[0].heads != streams[1].heads
+        or hq % streams[0].heads != 0
+        or any(length < q_len for length in lengths)
+        or not _is_standard_causal_mask(mask, q_len, cache)
+    ):
+        return _per_row_fallback_attention(
+            queries, rows, cache, scale, mask, sinks, query_pads, window
+        )
+
+    n_kv_heads = int(streams[0].heads)
+    gqa = hq // n_kv_heads
+    kq = pool._kq
+    max_fa_rows = 32 if d == 512 else 64
+
+    # Decode (qL == 1): sdpa_decode_gqa_pool handles sinks and gqa <= 16.
+    can_decode_pool = (
+        window == 0
+        and 1 <= q_len <= 4
+        and gqa <= 16
+        and (q_len == 1 or gqa * ((q_len + 1) // 2) <= 32)
+        and hasattr(kq, "sdpa_decode_gqa_pool")
+    )
+    fa_chunks = (
+        _fa_pool_chunks(gqa, q_len, max_fa_rows)
+        if (sinks is None and 1 <= q_len <= max_fa_rows and hasattr(kq, "sdpa_fa_verify_pool"))
+        else None
+    )
+
+    if q_len == 1 and can_decode_pool:
+        ref, max_kv_len = pool.make_sdpa_pool_ref(leases, li, lengths)
+        return kq.sdpa_decode_gqa_pool(
+            queries,
+            ref,
+            float(scale),
+            sinks=sinks,
+            max_kv_len=max(1, max_kv_len),
+        )
+
+    # Narrow verify (qL 2..4, gqa*qL < 18, no window) or sinks present: decode_gqa_pool.
+    if q_len >= 2 and can_decode_pool and (sinks is not None or (gqa * q_len < 18 and fa_chunks is not None) or fa_chunks is None):
+        ref, max_kv_len = pool.make_sdpa_pool_ref(leases, li, lengths)
+        return kq.sdpa_decode_gqa_pool(
+            queries,
+            ref,
+            float(scale),
+            sinks=sinks,
+            max_kv_len=max(1, max_kv_len),
+        )
+
+    # Wider speculative verify (or decode with gqa > 16 / window > 0): sdpa_fa_verify_pool.
+    if fa_chunks is not None:
+        ref, max_kv_len = pool.make_sdpa_pool_ref(leases, li, lengths)
+        n_rows = (gqa // fa_chunks) * q_len
+        q_fold = mx.contiguous(
+            queries.reshape(b_size, n_kv_heads * fa_chunks, n_rows, d)
+        )
+        out = kq.sdpa_fa_verify_pool(
+            q_fold,
+            ref,
+            float(scale),
+            q_len,
+            window=int(window),
+            max_kv_len=max(1, max_kv_len),
+        )
+        return out.reshape(b_size, hq, q_len, d)
+
+    return _per_row_fallback_attention(
+        queries, rows, cache, scale, mask, sinks, query_pads, window
+    )

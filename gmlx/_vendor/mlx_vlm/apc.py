@@ -3712,7 +3712,12 @@ class APCManager:
                     resident -= _cache_nbytes(
                         self._exact_cache[next(iter(self._exact_cache))].prompt_cache
                     )
-                    self._exact_cache.popitem(last=False)
+                    # gmlx: release any paged PageSpan items held by evicted exact entries.
+                    _, _ev = self._exact_cache.popitem(last=False)
+                    for _it in getattr(_ev, "prompt_cache", ()) or ():
+                        _rel = getattr(_it, "release", None)
+                        if callable(_rel):
+                            _rel()
                 else:
                     block = self._free_head
                     while block is not None and block.block_hash is None:
@@ -3904,7 +3909,12 @@ class APCManager:
                                                 len(self._exact_cache)
                                                 > self._exact_cache_max
                                             ):
-                                                self._exact_cache.popitem(last=False)
+                                                # gmlx: release paged spans on exact-cache eviction.
+                                                _, _ev = self._exact_cache.popitem(last=False)
+                                                for _it in getattr(_ev, "prompt_cache", ()) or ():
+                                                    _rel = getattr(_it, "release", None)
+                                                    if callable(_rel):
+                                                        _rel()
                                     return prompt_cache, disk_prefix_len
                             with self.lock:
                                 self.stats.exact_hits += 1
@@ -3931,7 +3941,12 @@ class APCManager:
             # does holds a remote snapshot the other Mac dropped: drop it.
             with self.lock:
                 if best_key is not None and self._exact_cache.get(best_key) is best_entry:
-                    self._exact_cache.pop(best_key, None)
+                    # gmlx: release paged spans on dropped exact entry.
+                    _ev = self._exact_cache.pop(best_key, None)
+                    for _it in getattr(_ev, "prompt_cache", ()) or ():
+                        _rel = getattr(_it, "release", None)
+                        if callable(_rel):
+                            _rel()
             return None, 0
         with self.lock:
             self.stats.exact_hits += 1
@@ -4041,6 +4056,12 @@ class APCManager:
                 )
                 return False
             if self._exact_cache_max > 0:
+                # gmlx: release replaced or evicted paged spans in _exact_cache.
+                _old = self._exact_cache.pop(key, None)
+                for _it in getattr(_old, "prompt_cache", ()) or ():
+                    _rel = getattr(_it, "release", None)
+                    if callable(_rel):
+                        _rel()
                 self._exact_cache[key] = APCExactCacheEntry(
                     token_ids=token_tuple,
                     extra_hash=int(extra_hash),
@@ -4048,7 +4069,11 @@ class APCManager:
                 )
                 self._exact_cache.move_to_end(key)
                 while len(self._exact_cache) > self._exact_cache_max:
-                    self._exact_cache.popitem(last=False)
+                    _, _ev = self._exact_cache.popitem(last=False)
+                    for _it in getattr(_ev, "prompt_cache", ()) or ():
+                        _rel = getattr(_it, "release", None)
+                        if callable(_rel):
+                            _rel()
                 stored = True
         if stored:
             apc_trace(
@@ -4278,6 +4303,12 @@ class APCManager:
                 )
                 if copied is not None:
                     key = _sequence_hash(token_tuple, extra_hash, self.block_size)
+                    # gmlx: release replaced or evicted paged spans in _exact_cache.
+                    _old = self._exact_cache.pop(key, None)
+                    for _it in getattr(_old, "prompt_cache", ()) or ():
+                        _rel = getattr(_it, "release", None)
+                        if callable(_rel):
+                            _rel()
                     self._exact_cache[key] = APCExactCacheEntry(
                         token_ids=token_tuple,
                         extra_hash=int(extra_hash),
@@ -4285,7 +4316,11 @@ class APCManager:
                     )
                     self._exact_cache.move_to_end(key)
                     while len(self._exact_cache) > self._exact_cache_max:
-                        self._exact_cache.popitem(last=False)
+                        _, _ev = self._exact_cache.popitem(last=False)
+                        for _it in getattr(_ev, "prompt_cache", ()) or ():
+                            _rel = getattr(_it, "release", None)
+                            if callable(_rel):
+                                _rel()
                     self.stats.exact_stores += 1
                     layer_major_stored = True
             parent = SEED_PARENT_HASH
@@ -4430,6 +4465,12 @@ class APCManager:
             self._free_head = self._free_tail = None
             for b in self.pool:
                 self._free_push(b)
+            # gmlx: release paged spans before clearing _exact_cache.
+            for _ev in self._exact_cache.values():
+                for _it in getattr(_ev, "prompt_cache", ()) or ():
+                    _rel = getattr(_it, "release", None)
+                    if callable(_rel):
+                        _rel()
             self._exact_cache.clear()
             self.stats = APCStats()
 
@@ -4973,6 +5014,18 @@ def extract_prompt_cache_from_batch(
             if callable(row_view):
                 out.append(row_view(batch_idx))
                 continue
+        # gmlx: borrow live PagedKVCache row views when storing a snapshot so
+        # _store_exact_paged captures a zero-copy PageSpan instead of copying
+        # the row to a dense KVCache (keeps hybrid multi-turn batches paged).
+        if lazy and getattr(c, "is_paged_batch", False):
+            row_cache = getattr(c, "row_cache", None)
+            if callable(row_cache):
+                rc = row_cache(batch_idx)
+                if getattr(rc, "is_paged", False) and not getattr(
+                    rc, "_dense_fallback", False
+                ):
+                    out.append(rc)
+                    continue
         extract = getattr(c, "extract", None)
         if not callable(extract):
             return None

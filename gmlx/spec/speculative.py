@@ -4617,7 +4617,7 @@ def _filter_batch_rows_empty(prompt_cache: list) -> None:
         if getattr(c, "caches", None) is not None:
             continue
         lp = getattr(c, "left_padding", None)
-        if lp is None or getattr(c, "keys", "no") == "no":
+        if getattr(c, "is_paged", False) or lp is None or getattr(c, "keys", "no") == "no":
             c.filter(empty)
             continue
         c.keys = None
@@ -4908,6 +4908,26 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
     replaced: list[Any] = []
     done_idx = 0
     ok = False
+    ingested_inj: list[Any] | None = None
+    if any(
+        (
+            getattr(ca, "is_paged_batch", False)
+            or (
+                getattr(ca, "is_paged", False)
+                and not getattr(ca, "_dense_fallback", False)
+            )
+        )
+        and not getattr(cb, "is_paged_batch", False)
+        and not (
+            getattr(cb, "is_paged", False)
+            and not getattr(cb, "_dense_fallback", False)
+        )
+        for ca, cb in zip(prompt_cache, inj_cache)
+    ):
+        from gmlx.cache.paged_kv import ingest_dense_stack_for_paged_batch
+
+        ingested_inj = ingest_dense_stack_for_paged_batch(prompt_cache, inj_cache)
+    src_inj = ingested_inj if ingested_inj is not None else inj_cache
     try:
         for i, cache in enumerate(prompt_cache):
             done_idx = i
@@ -4927,19 +4947,32 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
             extend_fn = getattr(cache, "extend", None)
             if callable(extend_fn):
                 orig_inj = inj_cache[i]
-                orig_inj_members = getattr(orig_inj, "caches", None)
-                other = _lift_injected_cache(cache, orig_inj)
+                cur_inj_entry = src_inj[i]
+                orig_inj_members = getattr(cur_inj_entry, "caches", None)
+                other = _lift_injected_cache(cache, cur_inj_entry)
+                if getattr(cache, "is_paged_batch", False) != getattr(
+                    other, "is_paged_batch", False
+                ):
+                    if getattr(cache, "is_paged_batch", False):
+                        replaced.append(cache)
+                        prompt_cache[i] = cache = cache.to_dense_batch()
+                        extend_fn = cache.extend
+                    if getattr(other, "is_paged_batch", False):
+                        replaced.append(other)
+                        other = other.to_dense_batch()
                 extend_fn(other)
                 _eval_cache(cache)
                 if orig_inj is not cache:
                     replaced.append(orig_inj)
+                if cur_inj_entry is not orig_inj and cur_inj_entry is not cache:
+                    replaced.append(cur_inj_entry)
                 if isinstance(orig_inj_members, (tuple, list)):
                     cur_inj = getattr(other, "caches", None)
                     if isinstance(cur_inj, (tuple, list)):
                         for om, nm in zip(orig_inj_members, cur_inj):
                             if nm is not om:
                                 replaced.append(om)
-                if other is not orig_inj and other is not cache:
+                if other is not orig_inj and other is not cur_inj_entry and other is not cache:
                     replaced.append(other)
                 del other
             done_idx = i + 1
@@ -4947,6 +4980,8 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
     finally:
         if not ok:
             replaced.extend(inj_cache[done_idx:])
+            if ingested_inj is not None:
+                replaced.extend(ingested_inj[done_idx:])
         if replaced:
             release_prompt_cache(replaced, exclude=prompt_cache)
 
@@ -6802,19 +6837,25 @@ def _owned_decode_rounds_batch_body(
 
         if _needs_shared_kv and not gated:
             rejected_global = bs - (max_a + 1)
-            if rejected_global > 0 and n_active == 1:
+            from gmlx.cache.paged_kv import has_paged_layers
+
+            if (did_rollback and has_paged_layers(prompt_cache)) or (
+                rejected_global > 0 and n_active == 1
+            ):
                 reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
                 if reread:
                     next_shared_kv = reread
                 else:
                     next_shared_kv = _slice_shared_kv_batch(
                         verify.shared_kv_states, rejected_global,
-                        accepted_list, max_a)
+                        accepted_list, max_a,
+                        already_rolled_back=did_rollback)
                 verify.shared_kv_states = {}
             else:
                 next_shared_kv = _slice_shared_kv_batch(
                     verify.shared_kv_states, rejected_global,
-                    accepted_list, max_a)
+                    accepted_list, max_a,
+                    already_rolled_back=did_rollback)
             # Track the freshest slice so an injection merge has a live
             # fallback dict (an armed-from-capture generator starts with
             # shared_kv=None; the prefill-armed one would go stale).
@@ -6822,7 +6863,7 @@ def _owned_decode_rounds_batch_body(
         else:
             next_shared_kv = shared_kv
 
-        if did_rollback and n_active == 1:
+        if did_rollback:
             from gmlx.cache.paged_kv import commit_prompt_cache
 
             commit_prompt_cache(prompt_cache, stream=generation_stream)
@@ -6977,11 +7018,29 @@ def _owned_decode_rounds_batch_body(
 def _slice_shared_kv_batch(
     shared_kv_states: dict, rejected_global: int,
     accepted_list: list[int], max_a: int,
+    *, already_rolled_back: bool = True,
 ) -> dict:
-    """Slice and per-row tail-zero shared_kv after batched reject."""
+    """Slice and per-row tail-zero shared_kv after batched reject.
+
+    When an entry holds a live PagedKVView after rollback, materialize() already
+    reads the rolled-back left-padded layout; skip double-slicing and right-side
+    masking that would erase newest valid tokens on shorter rows.
+    """
     next_shared_kv = {}
     for k, kv in shared_kv_states.items():
         K, V = kv
+        is_live_view = (
+            getattr(K, "cache", None) is not None and hasattr(K, "materialize")
+        ) or (
+            getattr(V, "cache", None) is not None and hasattr(V, "materialize")
+        )
+        if hasattr(K, "materialize"):
+            K = K.materialize()
+        if hasattr(V, "materialize"):
+            V = V.materialize()
+        if is_live_view and already_rolled_back:
+            next_shared_kv[k] = (K, V)
+            continue
         valid = K.shape[-2] - rejected_global
         if valid >= K.shape[-2]:
             K_next, V_next = K, V

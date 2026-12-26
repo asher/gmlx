@@ -14,6 +14,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   spans, salted-hash prefix deduplication, and disk-tier span pinning.
 - `gmlx rl` and `gmlx.tune.rl.train_rl` accept `--reasoning-effort`
   (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
+- Unpadded batched paged KV cache (`PagedBatchKVCache`) with pool SDPA
+  routing (`sdpa_decode_gqa_pool`, `sdpa_fa_verify_pool`), per-row ends
+  and cascade metadata, batch speculative commit, and per-route zero-copy
+  prefix mapping (`GMLX_KV_PAGED_HIT_POLICY`).
 
 ### Fixed
 

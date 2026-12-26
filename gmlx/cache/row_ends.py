@@ -43,7 +43,7 @@ def _plain_batch_caches(caches):
         members = getattr(c, "caches", None)
         if isinstance(members, (tuple, list)):
             yield from _plain_batch_caches(members)
-        elif type(c) is BatchKVCache:
+        elif type(c) is BatchKVCache or getattr(c, "is_paged_batch", False):
             yield c
 
 
@@ -99,6 +99,11 @@ def row_ends_attention(queries, keys, values, cache, scale):
     ends = getattr(cache, "_row_ends", None)
     if ends is None:
         return None
+    import sys
+
+    paged = sys.modules.get("gmlx.cache.paged_sdpa")
+    if paged is not None and isinstance(keys, paged.PagedKVView):
+        return paged.paged_attention(queries, keys.cache, scale, mask="causal")
     if _kq_route_ok(queries, keys):
         import mlx_kquant as kq
 

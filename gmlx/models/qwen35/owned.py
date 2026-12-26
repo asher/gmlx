@@ -209,6 +209,9 @@ def _extract_row_cache(cache_entry, row: int):
             row_cache.lengths = lengths[row : row + 1]
         return row_cache
 
+    if getattr(cache_entry, "is_paged_batch", False):
+        return cache_entry.row_cache(row)
+
     if hasattr(cache_entry, "extract") and not cache_entry.empty():
         return cache_entry.extract(row)
 
@@ -259,6 +262,17 @@ def _batched_padded_prefill(self, inputs, h, cache, position_ids):
 
     row_outputs = []
     row_caches = [[] for _ in cache]
+    batch_offsets = []
+    for cache_entry in cache:
+        offsets = getattr(cache_entry, "offset", None)
+        if (
+            isinstance(offsets, mx.array)
+            and offsets.ndim > 0
+            and offsets.size >= h.shape[0]
+        ):
+            batch_offsets.append(offsets[: h.shape[0]])
+        else:
+            batch_offsets.append(None)
     for row, pad in enumerate(pads):
         pad = min(max(pad, 0), h.shape[1])
         row_inputs = inputs[row : row + 1, pad:]
@@ -297,7 +311,11 @@ def _batched_padded_prefill(self, inputs, h, cache, position_ids):
         if cache[i] is None:
             continue
         if hasattr(cache[i].__class__, "merge"):
-            merged = cache[i].__class__.merge(entries)
+            merged = _L._restore_batch_padding_metadata(
+                cache[i].__class__.merge(entries),
+                batch_offsets[i],
+                h.shape[1],
+            )
             carry_stamp(cache[i], merged)
             cache[i] = merged
     return mx.concatenate(row_outputs, axis=0)

@@ -2991,7 +2991,11 @@ def _make_fused_gemma_attn(base_cls, caps):
 
     base_mod = base_cls.__module__
 
+    from gmlx.cache.paged_kv import attn_class_supports_paged_view
+
     class _FusedKQuantGemmaAttention(base_cls):
+        reads_paged_kv = attn_class_supports_paged_view(base_cls)
+
         def __call__(self, x, mask=None, cache=None, shared_kv=None,
                      offset=None, keep_last=None, window=None):
             B, L, _ = x.shape
