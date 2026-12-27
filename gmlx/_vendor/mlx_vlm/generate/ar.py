@@ -1109,27 +1109,62 @@ def _extend_cache(cache_a, cache_b):
     pooled_eval = []
     # gmlx: track replaced single-row or consumed source caches for release.
     replaced = []
-    for ca, cb in zip(cache_a, cache_b):
-        ca_orig, cb_orig = ca, cb
-        if not _is_batch_cache_entry(ca) and hasattr(ca.__class__, "merge"):
-            ca = ca.__class__.merge([ca])
-        if not _is_batch_cache_entry(cb) and hasattr(cb.__class__, "merge"):
-            cb = cb.__class__.merge([cb])
-        for entry in (ca, cb):
-            if not callable(getattr(entry, "extend", None)):
-                raise ValueError(f"{type(entry)} does not yet support batching")
-        ca.extend(cb)
-        if not _collect_no_copy_eval(ca, pooled_eval):
-            # gmlx: one layer's joined copy at a time, not every layer's at the
-            # next step.
-            _eval_cache(ca)
-        if ca_orig is not ca:
-            replaced.append(ca_orig)
-        if cb_orig is not ca:
-            replaced.append(cb_orig)
-        if cb is not cb_orig and cb is not ca:
-            replaced.append(cb)
-        extended.append(ca)
+    # gmlx: when dense rows join a live paged stack, ingest only the incoming
+    # dense rows into the pool so the live paged batch avoids copying every row
+    # to dense (falls back to to_dense_batch on OOM or mismatch).
+    ingested_b = None
+    if any(
+        (
+            getattr(ca, "is_paged_batch", False)
+            or (
+                getattr(ca, "is_paged", False)
+                and not getattr(ca, "_dense_fallback", False)
+            )
+        )
+        and not getattr(cb, "is_paged_batch", False)
+        and not (
+            getattr(cb, "is_paged", False)
+            and not getattr(cb, "_dense_fallback", False)
+        )
+        for ca, cb in zip(cache_a, cache_b)
+    ):
+        from gmlx.cache.paged_kv import ingest_dense_stack_for_paged_batch
+
+        ingested_b = ingest_dense_stack_for_paged_batch(list(cache_a), list(cache_b))
+    src_b = ingested_b if ingested_b is not None else cache_b
+    try:
+        for ca, cb, cb_orig in zip(cache_a, src_b, cache_b):
+            ca_orig = ca
+            if not _is_batch_cache_entry(ca) and hasattr(ca.__class__, "merge"):
+                ca = ca.__class__.merge([ca])
+            if not _is_batch_cache_entry(cb) and hasattr(cb.__class__, "merge"):
+                cb = cb.__class__.merge([cb])
+            for entry in (ca, cb):
+                if not callable(getattr(entry, "extend", None)):
+                    raise ValueError(f"{type(entry)} does not yet support batching")
+            # gmlx: mixed paged-batch + dense-batch join demotes the paged side to a
+            # submitted dense BatchKVCache before extend() so source leases release cleanly.
+            if getattr(ca, "is_paged_batch", False) != getattr(cb, "is_paged_batch", False):
+                if getattr(ca, "is_paged_batch", False):
+                    ca = ca.to_dense_batch()
+                if getattr(cb, "is_paged_batch", False):
+                    cb = cb.to_dense_batch()
+            ca.extend(cb)
+            if not _collect_no_copy_eval(ca, pooled_eval):
+                # gmlx: one layer's joined copy at a time, not every layer's at the
+                # next step.
+                _eval_cache(ca)
+            if ca_orig is not ca:
+                replaced.append(ca_orig)
+            if cb_orig is not ca:
+                replaced.append(cb_orig)
+            if cb is not cb_orig and cb is not ca:
+                replaced.append(cb)
+            extended.append(ca)
+    except BaseException:
+        if ingested_b is not None:
+            cache.release_prompt_cache(ingested_b, exclude=extended)
+        raise
     if pooled_eval:
         mx.eval(pooled_eval)
     if replaced:
@@ -1170,6 +1205,7 @@ def _make_cache(
     kv_quant_scheme=DEFAULT_KV_QUANT_SCHEME,
     quantized_kv_start=0,
     prefill_length=0,
+    kv_pool=None,
 ):
     """
     Convert a list of regular caches into their corresponding
@@ -1270,14 +1306,14 @@ def _make_cache(
         model_cache = model.make_cache()
         # gmlx: a kv_policy_exempt side cache neither quantizes nor counts.
         quantize = cache.kv_policy_flags(model_cache)
-        return [
+        out_caches = [
             to_batch_cache(c, quantize=q)
             for c, q in zip(model_cache, quantize)
         ]
     else:
         if kv_bits is not None:
             n = len(model.layers)
-            return [
+            out_caches = [
                 (
                     _make_quant_cache(left_padding)
                     if cache.should_quantize_kv_layer(i, n)
@@ -1285,7 +1321,26 @@ def _make_cache(
                 )
                 for i in range(n)
             ]
-        return [cache.BatchKVCache(left_padding) for _ in model.layers]
+        else:
+            out_caches = [cache.BatchKVCache(left_padding) for _ in model.layers]
+    # gmlx: wrap empty top-level BatchKVCache layers into PagedBatchKVCache
+    # when a PagePool is active and kv quant is off (Q15a / M3).
+    if (
+        kv_pool is not None
+        and kv_bits is None
+        and kv_key_bits is None
+        and kv_value_bits is None
+        and kv_quant_scheme != "kvarn"
+    ):
+        wrap_batch = getattr(kv_pool, "wrap_batch_prompt_cache", None)
+        if callable(wrap_batch):
+            try:
+                wrapped = wrap_batch(out_caches, left_padding, model=model)
+            except TypeError:
+                wrapped = wrap_batch(out_caches, left_padding)
+            if isinstance(wrapped, list):
+                out_caches = wrapped
+    return out_caches
 
 
 @dataclass
@@ -3014,6 +3069,7 @@ class PromptProcessingBatch:
                     kv_quant_scheme=kv_quant_scheme,
                     quantized_kv_start=quantized_kv_start,
                     prefill_length=max_length,
+                    kv_pool=active_kv_pool,
                 ),
             )
         elif (
@@ -3038,6 +3094,7 @@ class PromptProcessingBatch:
                 kv_quant_scheme=kv_quant_scheme,
                 quantized_kv_start=quantized_kv_start,
                 prefill_length=max_length,
+                kv_pool=active_kv_pool,
             )
         self._stamp_paged_hint(self.prompt_cache)
 
@@ -3530,6 +3587,10 @@ class PromptProcessingBatch:
                         "APC mixed prefill requires a prompt cache with finalize()"
                     )
                 finalize()
+            # gmlx: authorize in-place overwrite past finalized right-pad trim.
+            from gmlx.cache.paged_kv import commit_prompt_cache
+
+            commit_prompt_cache(self.prompt_cache)
         if logger.isEnabledFor(logging.DEBUG) and os.environ.get("APC_DEBUG"):
             c0 = self.prompt_cache[0] if self.prompt_cache else None
             if c0 is not None:
@@ -3998,6 +4059,9 @@ class BatchGenerator:
         # gmlx: lone block-tier warm hit on a paged pool restores directly as
         # PagedKVCache (zero copy until first touch) instead of dense BatchKVCache.
         kv_pool = getattr(self, "kv_pool", None)
+        will_batch = bool(getattr(self._generation_batch, "uids", None)) or (
+            len(getattr(self, "unprocessed_prompts", None) or ()) > len(picks)
+        )
         matched_blocks = picks[0].get("matched_blocks")
         if matched_blocks:
             handles = [b.kv_handle() for b in matched_blocks]
@@ -4011,14 +4075,125 @@ class BatchGenerator:
                     for h in handles
                 )
             ):
-                return _apc.make_warm_kv_cache(matched_blocks, kv_pool=kv_pool)
+                wc = _apc.make_warm_kv_cache(matched_blocks, kv_pool=kv_pool)
+                if wc is not None and will_batch:
+                    for c in wc:
+                        lease = getattr(c, "lease", None)
+                        if lease is not None:
+                            lease.set_hit_route("batch")
+                return wc
             return None
         warm = picks[0].get("warm_cache")
         if (warm is None
                 or (not hasattr(self.model, "make_cache") and kv_pool is None)
                 or _apc._prompt_cache_is_batch_shaped(warm)):
             return None
+        if will_batch:
+            for c in warm:
+                lease = getattr(c, "lease", None)
+                if lease is not None:
+                    lease.set_hit_route("batch")
         return list(warm)
+
+    def _kq_batch_warm_cache(
+        self, picks, prefix_lens: List[int]
+    ) -> Optional[List[Any]]:
+        """Build a multi-row paged warm batch cache directly from per-row
+        paged block/exact hits (setting Q12(b) hit_route='batch' so shared
+        prefix pages map zero-copy) when kv_pool and M3 batch ops are active."""
+        kv_pool = getattr(self, "kv_pool", None)
+        if (
+            kv_pool is None
+            or not getattr(kv_pool, "supports_paged_view", True)
+            or len(picks) <= 1
+            or self.kv_bits is not None
+            or getattr(self, "kv_key_bits", None) is not None
+            or getattr(self, "kv_value_bits", None) is not None
+            or getattr(self, "kv_quant_scheme", DEFAULT_KV_QUANT_SCHEME) == "kvarn"
+        ):
+            return None
+        from gmlx.cache.paged_kv import kq_has_paged_batch_ops
+
+        if not kq_has_paged_batch_ops(getattr(kv_pool, "_kq", None)):
+            return None
+
+        row_stacks: List[List[Any]] = []
+        created: List[List[Any]] = []
+        merged_layers: Optional[List[Any]] = None
+        try:
+            for p, pl in zip(picks, prefix_lens):
+                if p is None or int(pl) <= 0:
+                    cold = cache.make_prompt_cache(self.model, kv_pool=kv_pool)
+                    for c in cold:
+                        lease = getattr(c, "lease", None)
+                        if lease is not None:
+                            lease.set_hit_route("batch")
+                    created.append(cold)
+                    row_stacks.append(cold)
+                    continue
+                matched_blocks = p.get("matched_blocks")
+                if matched_blocks:
+                    handles = [b.kv_handle() for b in matched_blocks]
+                    if (
+                        handles
+                        and all(
+                            getattr(h, "is_paged", False)
+                            and h.pool is kv_pool
+                            and h.layer_indices == handles[0].layer_indices
+                            for h in handles
+                        )
+                    ):
+                        wc = _apc.make_warm_kv_cache(matched_blocks, kv_pool=kv_pool)
+                        if wc is None:
+                            return None
+                        for c in wc:
+                            lease = getattr(c, "lease", None)
+                            if lease is not None:
+                                lease.set_hit_route("batch")
+                        created.append(wc)
+                        row_stacks.append(wc)
+                        continue
+                    return None
+                warm = p.get("warm_cache")
+                if warm is None or _apc._prompt_cache_is_batch_shaped(warm):
+                    return None
+                for c in warm:
+                    lease = getattr(c, "lease", None)
+                    if lease is not None:
+                        lease.set_hit_route("batch")
+                row_stacks.append(list(warm))
+
+            if not row_stacks or not row_stacks[0]:
+                return None
+            n_layers = len(row_stacks[0])
+            if any(len(s) != n_layers for s in row_stacks):
+                return None
+            if not any(
+                getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
+                for c in row_stacks[0]
+            ):
+                return None
+            out: List[Any] = []
+            for li in range(n_layers):
+                col = [s[li] for s in row_stacks]
+                if all(
+                    getattr(c, "is_paged", False)
+                    and not getattr(c, "_dense_fallback", False)
+                    for c in col
+                ):
+                    merged = col[0].prefix_cache_merge(col, prefix_lens)
+                else:
+                    merged = _apc._merge_exact_cache_entries(col, prefix_lens)
+                if merged is None:
+                    return None
+                out.append(merged)
+            merged_layers = out
+            return merged_layers
+        except Exception:
+            return None
+        finally:
+            for c_list in created:
+                cache.release_prompt_cache(c_list, exclude=merged_layers)
 
     def _kq_owned_ladder_restores(self, sequences: List[tuple]) -> bool:
         """Whether the owned MTP ladder looks this one request up instead:
@@ -4171,6 +4346,11 @@ class BatchGenerator:
         _quant_cfg = _quant_policy.to_config() if _quant_policy is not None else None
         coordinator = getattr(self, "apc", None)
         lone = self._kq_lone_warm_cache(picks)
+        batch_paged_warm = (
+            self._kq_batch_warm_cache(picks, prefix_lens)
+            if lone is None
+            else None
+        )
         if lone is not None:
             # gmlx: a lone warm request prefills its suffix on the hit's own
             # single-row clone, as a lone fresh request prefills on the
@@ -4183,6 +4363,16 @@ class BatchGenerator:
                     prefix_lengths=prefix_lens,
                 )
             warm_cache = lone
+        elif batch_paged_warm is not None:
+            # gmlx: multi-row paged warm batch merges per-row PagedKVCache hits
+            # directly into PagedBatchKVCache (Q12(b) zero-copy shared prefix).
+            if coordinator is not None:
+                coordinator.prepare_prefill(
+                    [len(ids) for ids in full_ids],
+                    prefill_step_size=self.prefill_step_size,
+                    prefix_lengths=prefix_lens,
+                )
+            warm_cache = batch_paged_warm
         elif coordinator is not None:
             warm_cache, _ = coordinator.merge_rows(
                 picks,
@@ -4838,6 +5028,26 @@ class BatchGenerator:
                 greedy_sampling=getattr(self, "greedy_sampling", False),
                 kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
             )
+            # gmlx: tag concurrent or joining prefill rows (including ckpt/L1
+            # restores installed inside PromptProcessingBatch.__init__) for
+            # Q12(b) zero-copy shared-prefix mapping before first admit_lease.
+            if (
+                (
+                    num_active > 0
+                    or bool(self._unprocessed_sequences)
+                    or len(uids) > 1
+                )
+                and getattr(self._prompt_batch, "prompt_cache", None)
+            ):
+                for _c in self._prompt_batch.prompt_cache:
+                    _lease = getattr(_c, "lease", None)
+                    if _lease is not None:
+                        _lease.set_hit_route("batch")
+                    else:
+                        for _r in getattr(_c, "rows", ()) or ():
+                            _rl = getattr(_r, "lease", None)
+                            if _rl is not None:
+                                _rl.set_hit_route("batch")
             self._prompt_tokens_counter += self._prompt_batch.total_prompt_tokens
 
             if self._prompt_batch.needs_processing():

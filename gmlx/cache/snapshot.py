@@ -356,9 +356,12 @@ def _first_rows(cache: Any, offset: int, rows: int) -> Any | None:
     in its backing buffers."""
     from .kv_cache import BatchKVCache, is_plain_kv_cache
 
-    if not (is_plain_kv_cache(cache) or type(cache) is BatchKVCache) or cache.keys is None:
+    if getattr(cache, "is_paged_batch", False):
+        if cache.empty() or int(cache.batch_size) != 1:
+            return None
+    elif not (is_plain_kv_cache(cache) or type(cache) is BatchKVCache) or cache.keys is None:
         return None
-    if int(cache.keys.shape[0]) != 1:
+    elif int(cache.keys.shape[0]) != 1:
         return None
     view = cache._row_view(0)
     if int(view.offset) != int(offset):
@@ -1497,17 +1500,30 @@ def ckpt_governor_release(manager, fraction: float) -> int:
     return freed
 
 
-def ckpt_release_coldest_split(manager) -> tuple[int, int] | None:
+def ckpt_release_coldest_split(
+    manager, *, include_paged: bool = True
+) -> tuple[int, int] | None:
     """Release the least recently used ckpt record and return
     ``(non_paged_own_bytes, paged_span_bytes)``, or None when no record is left.
     When ``kv_pool`` is not attached, all record bytes are returned in the
-    first element."""
+    first element. When ``include_paged`` is False, records with zero non-paged
+    bytes are skipped so trapped paged spans are not unpinned for 0 OS bytes."""
     idx = _ckpt_records(manager)
     has_pool = getattr(manager, "kv_pool", None) is not None
     with manager.lock:
         if not idx:
             return None
-        _, rec = idx.popitem(last=False)
+        victim_key = None
+        for k, cand in idx.items():
+            own_c = int(getattr(cand, "nbytes", 0) or 0)
+            if has_pool and getattr(cand, "kv_span", None) is not None:
+                own_c = max(0, own_c - int(getattr(cand.kv_span, "nbytes", 0) or 0))
+            if include_paged or own_c > 0:
+                victim_key = k
+                break
+        if victim_key is None:
+            return None
+        rec = idx.pop(victim_key)
         own = int(getattr(rec, "nbytes", 0) or 0)
         paged_nb = 0
         if has_pool and getattr(rec, "kv_span", None) is not None:
@@ -3794,13 +3810,52 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
     """
     from gmlx._vendor.mlx_vlm import apc as _apc
 
-    # Zero-copy paged exact retirement: store a PageSpan directly when row 0
-    # holds active PagedKVCache layers (without copying arrays into dense KVCache).
-    if row == 0 and any(
-        getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
-        for c in prompt_cache
+    # Zero-copy paged exact retirement: store a PageSpan directly for a lone
+    # PagedKVCache stack (row == 0) or a batch stack containing PagedBatchKVCache
+    # layers (pure or hybrid with RotatingKVCache / ArraysCache / SwitchRouter).
+    paged_target = None
+    if (
+        row == 0
+        and prompt_cache
+        and any(
+            getattr(c, "is_paged", False)
+            and not getattr(c, "is_paged_batch", False)
+            and not getattr(c, "_dense_fallback", False)
+            for c in prompt_cache
+        )
+        and not any(getattr(c, "is_paged_batch", False) for c in prompt_cache)
     ):
-        covered = _cache_offset_max(prompt_cache)
+        paged_target = prompt_cache
+    elif (
+        prompt_cache
+        and any(
+            getattr(c, "is_paged_batch", False)
+            and 0 <= row < len(getattr(c, "rows", ()))
+            for c in prompt_cache
+        )
+    ):
+        cand: list[Any] = []
+        ok_hybrid = True
+        for c in prompt_cache:
+            if getattr(c, "is_paged_batch", False):
+                if not (0 <= row < len(getattr(c, "rows", ()))):
+                    ok_hybrid = False
+                    break
+                cand.append(c.row_cache(row))
+            else:
+                one = _row_snapshot([c], row, lazy=True)
+                if one is None or len(one) != 1:
+                    ok_hybrid = False
+                    break
+                cand.append(one[0])
+        if ok_hybrid and any(
+            getattr(r, "is_paged", False) and not getattr(r, "_dense_fallback", False)
+            for r in cand
+        ):
+            paged_target = cand
+
+    if paged_target is not None:
+        covered = _cache_offset_max(paged_target)
         if covered and covered != len(ids):
             _log.warning("APC retirement skipped: row covers %d tokens, key %d",
                          covered, len(ids))
@@ -3808,13 +3863,13 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
         if max_len is not None and max_len < len(ids):
             from .kv_cache import is_plain_kv_cache
 
-            if max_len < 2 or not all(is_plain_kv_cache(c) for c in prompt_cache):
+            if max_len < 2 or not all(is_plain_kv_cache(c) for c in paged_target):
                 return 0
             ids = ids[:max_len]
         if len(ids) < getattr(manager, "exact_cache_min_tokens", 1):
             return 0
         stored = manager.store_exact_cache(
-            ids, prompt_cache, extra_hash=extra_hash, retire=True
+            ids, paged_target, extra_hash=extra_hash, retire=True
         )
         return len(ids) if stored else 0
 

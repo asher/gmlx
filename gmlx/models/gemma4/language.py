@@ -153,6 +153,8 @@ class Experts(nn.Module):
 
 
 class Attention(nn.Module):
+    reads_paged_kv = True
+
     def __init__(
         self,
         config: TextConfig,
@@ -1034,7 +1036,12 @@ class LanguageModel(nn.Module):
 
             if trim > 0 and hasattr(c, "trim"):
                 c.trim(trim)
-            if is_batch and hasattr(c, "_idx") and c.keys is not None and max_a > 0:
+            has_kv = (
+                not c.empty()
+                if getattr(c, "is_paged_batch", False)
+                else c.keys is not None
+            )
+            if is_batch and hasattr(c, "_idx") and has_kv and max_a > 0:
                 kv_len = c._idx
                 ve = valid_ends.tolist()
                 verify_start = kv_len - n

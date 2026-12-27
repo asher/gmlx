@@ -63,29 +63,48 @@ def install_apc_lone_harvest() -> None:
     def harvest_blocks_from_batch_cache(
         apc_manager, batch_caches, full_token_ids,
         *, batch_idx=None, extra_hash=0, skip_first_n_tokens=0):
-        # Zero-copy paged block harvest when a lone PagedKVCache stack is
-        # harvested (BatchGenerator passes batch_idx=0 even for lone requests).
-        if (
-            batch_idx in (None, 0)
-            and batch_caches
-            and all(
-                getattr(c, "is_paged", False)
-                and not getattr(c, "_dense_fallback", False)
-                and hasattr(c, "pool")
-                and hasattr(c, "lease")
+        row = 0 if batch_idx is None else int(batch_idx)
+        # Zero-copy paged block harvest for either a lone PagedKVCache stack or
+        # any row of a PagedBatchKVCache stack.
+        paged_row_caches = None
+        if batch_caches and hasattr(apc_manager, "store_paged_kv_blocks"):
+            if (
+                batch_idx in (None, 0)
+                and all(
+                    getattr(c, "is_paged", False)
+                    and not getattr(c, "is_paged_batch", False)
+                    and not getattr(c, "_dense_fallback", False)
+                    and hasattr(c, "pool")
+                    and hasattr(c, "lease")
+                    for c in batch_caches
+                )
+                and len({id(c.pool) for c in batch_caches}) == 1
+                and len({id(c.lease) for c in batch_caches}) == 1
+            ):
+                paged_row_caches = batch_caches
+            elif all(
+                getattr(c, "is_paged_batch", False)
+                and 0 <= row < len(getattr(c, "rows", ()))
                 for c in batch_caches
-            )
-            and len({id(c.pool) for c in batch_caches}) == 1
-            and len({id(c.lease) for c in batch_caches}) == 1
-            and hasattr(apc_manager, "store_paged_kv_blocks")
-        ):
+            ):
+                rc = [c.row_cache(row) for c in batch_caches]
+                if (
+                    all(
+                        getattr(r, "is_paged", False)
+                        and not getattr(r, "_dense_fallback", False)
+                        for r in rc
+                    )
+                    and len({id(r.pool) for r in rc}) == 1
+                    and len({id(r.lease) for r in rc}) == 1
+                ):
+                    paged_row_caches = rc
+        if paged_row_caches is not None:
             return apc_manager.store_paged_kv_blocks(
                 full_token_ids,
-                batch_caches,
+                paged_row_caches,
                 extra_hash=extra_hash,
                 skip_first_n_tokens=skip_first_n_tokens,
             )
-        row = 0 if batch_idx is None else int(batch_idx)
         layer_keys = []
         layer_values = []
         for c in batch_caches:

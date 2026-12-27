@@ -506,6 +506,8 @@ def _refuse_quantized(cache) -> None:
 
 
 class Attention(nn.Module):
+    reads_paged_kv = False
+
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
         dim = args.hidden_size

@@ -149,6 +149,9 @@ def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
         return
     if callable(getattr(obj, "release", None)):
         seen.add(oid)
+        lease = getattr(obj, "_lease", None)
+        if lease is not None:
+            seen.add(id(lease))
         for attr in ("caches", "rows"):
             nested = getattr(obj, attr, None)
             if isinstance(nested, (list, tuple)):
@@ -183,9 +186,13 @@ def release_prompt_cache(
     rel = getattr(caches, "release", None)
     if callable(rel):
         cid = id(caches)
-        if seen is None or cid not in seen:
+        lease = getattr(caches, "_lease", None)
+        lid = id(lease) if lease is not None else None
+        if seen is None or (cid not in seen and (lid is None or lid not in seen)):
             if seen is not None:
                 seen.add(cid)
+                if lid is not None:
+                    seen.add(lid)
             rel()
         return
     if not isinstance(caches, (list, tuple)):
@@ -219,8 +226,12 @@ def release_prompt_cache(
                 seen = set()
                 seen.add(id(caches))
             cid = id(c)
-            if cid not in seen:
+            lease = getattr(c, "_lease", None)
+            lid = id(lease) if lease is not None else None
+            if cid not in seen and (lid is None or lid not in seen):
                 seen.add(cid)
+                if lid is not None:
+                    seen.add(lid)
                 c_rel()
         elif isinstance(c, (list, tuple)):
             if seen is None:
@@ -277,7 +288,10 @@ def make_prompt_cache(
     if kv_pool is not None:
         wrap = getattr(kv_pool, "wrap_prompt_cache", None)
         if callable(wrap):
-            return wrap(caches)
+            try:
+                return wrap(caches, model=model)
+            except TypeError:
+                return wrap(caches)
     return caches
 
 

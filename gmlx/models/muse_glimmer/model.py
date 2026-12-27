@@ -347,6 +347,8 @@ class ModelArgs(BaseModelArgs):
 
 
 class Attention(nn.Module):
+    reads_paged_kv = True
+
     def __init__(self, args: ModelArgs, use_sliding: bool):
         super().__init__()
         dim = args.hidden_size
@@ -470,9 +472,22 @@ class Attention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = window_sdpa.claim(
-            queries, keys, values, cache, self.scale, self.window
-        )
+        import sys as _sys
+
+        _paged_mod = _sys.modules.get("gmlx.cache.paged_sdpa")
+        if _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):
+            p_mask = None if mask is _SKIPPED_MASK else mask
+            output = _paged_mod.paged_attention(
+                queries,
+                keys.cache,
+                self.scale,
+                mask=p_mask if p_mask is not None or L == 1 else "causal",
+                window=int(self.window or 0),
+            )
+        else:
+            output = window_sdpa.claim(
+                queries, keys, values, cache, self.scale, self.window
+            )
         if output is None and not self.training:
             output = _fa_verify_sdpa(
                 queries, keys, values, cache, self.scale, self.window, mask=mask

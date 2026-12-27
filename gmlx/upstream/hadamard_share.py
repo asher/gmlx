@@ -57,7 +57,11 @@ def _mlp_eligible(m) -> bool:
 
 
 def _make_shared_attention(base_cls):
+    from gmlx.cache.paged_kv import attn_class_supports_paged_view
+
     class _SharedQwen35Attention(base_cls):
+        reads_paged_kv = attn_class_supports_paged_view(base_cls)
+
         def __call__(self, x, mask=None, cache=None):
             B, L, D = x.shape
 

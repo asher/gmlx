@@ -764,6 +764,9 @@ def _extract_row_cache(cache_entry, row: int):
             row_cache.lengths = lengths[row : row + 1]
         return row_cache
 
+    if getattr(cache_entry, "is_paged_batch", False):
+        return cache_entry.row_cache(row)
+
     if hasattr(cache_entry, "extract") and not cache_entry.empty():
         return cache_entry.extract(row)
 
@@ -775,6 +778,10 @@ def _extract_row_cache(cache_entry, row: int):
 
 
 def _is_single_row_batch_cache(cache_entry) -> bool:
+    if getattr(cache_entry, "is_paged_batch", False):
+        # PagedBatchKVCache delegates B == 1 unpadded steps directly to its
+        # single-run PagedKVCache without extract/merge overhead.
+        return False
     left_padding = getattr(cache_entry, "left_padding", None)
     # Quantized batch caches must update in place; the singleton shortcut
     # rebuilds only plain BatchKVCache state after the row-wise forward.
@@ -803,6 +810,8 @@ def _pad_row_time(x: mx.array, pad: int, target_length: int) -> mx.array:
 def _restore_batch_padding_metadata(cache_entry, offsets, steps: int):
     if offsets is None:
         return cache_entry
+    if getattr(cache_entry, "is_paged_batch", False):
+        return cache_entry.restore_shadow_padding(offsets, steps)
     if not (
         hasattr(cache_entry, "offset")
         and hasattr(cache_entry, "left_padding")
@@ -1541,6 +1550,8 @@ def _target_verify_left_padded_attention(
 
 
 class Qwen3_5Attention(nn.Module):
+    reads_paged_kv = True
+
     def __init__(self, args: TextConfig):
         super().__init__()
         self.num_key_value_heads = args.num_key_value_heads
@@ -1636,6 +1647,7 @@ class Qwen3_5Attention(nn.Module):
             cos, sin = position_embeddings
             queries, keys = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
 
+        orig_mask = mask
         if mask is not None and isinstance(mask, mx.array):
             if (
                 cache is not None
@@ -1645,7 +1657,8 @@ class Qwen3_5Attention(nn.Module):
                 kv_seq_len = int(cache._idx) + L
             elif isinstance(kv_seq_len, mx.array):
                 kv_seq_len = kv_seq_len.max().item()
-            mask = mask[..., : int(kv_seq_len)]
+            if int(mask.shape[-1]) != int(kv_seq_len):
+                mask = mask[..., : int(kv_seq_len)]
 
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
@@ -1656,7 +1669,20 @@ class Qwen3_5Attention(nn.Module):
         if left_padded_decode:
             mask = None
 
-        if getattr(cache, "_row_ends", None) is not None:
+        import sys as _sys
+
+        _paged_mod = _sys.modules.get("gmlx.cache.paged_sdpa")
+        if _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):
+            _std_mask = (
+                orig_mask is None
+                or isinstance(orig_mask, str)
+                or _paged_mod.is_registered_paged_mask(orig_mask)
+            )
+            p_mask = ("causal" if L > 1 else None) if _std_mask else mask
+            output = _paged_mod.paged_attention(
+                queries, keys.cache, self.scale, mask=p_mask
+            )
+        elif getattr(cache, "_row_ends", None) is not None:
             # Rows of an uneven native head batch end apart (gmlx/cache/row_ends.py).
             output = row_ends_attention(queries, keys, values, cache, self.scale)
         elif (target_verify and L > 1) or left_padded_decode:
@@ -2153,13 +2179,19 @@ def rollback_attention_caches(caches, accepted_list: list, block_size: int) -> l
             if any(extra_trim_list):
                 prepare = getattr(c, "prepare", None)
                 finalize = getattr(c, "finalize", None)
-                if c.keys is not None and callable(prepare) and callable(finalize):
+                has_kv = (
+                    not c.empty()
+                    if getattr(c, "is_paged_batch", False)
+                    else c.keys is not None
+                )
+                if has_kv and callable(prepare) and callable(finalize):
                     prepare(right_padding=extra_trim_list)
                     finalize()
                     right_trimmed = True
         if (
             is_batch
             and not right_trimmed
+            and not getattr(c, "is_paged_batch", False)
             and hasattr(c, "_idx")
             and c.keys is not None
             and max_a > 0

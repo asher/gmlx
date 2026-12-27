@@ -1236,21 +1236,27 @@ def _evict_apc_tier(method: str, want: int) -> int:
         if fn is None:
             continue
         # Skip paged-only APC managers when every paged entry is trapped in
-        # live extents (os_evictable_bytes == 0 and no dense reclaimable bytes)
-        # so OS pressure reclaim never wipes cached chats for 0 freed bytes.
+        # live extents (os_evictable_bytes == 0). In a mixed manager that still
+        # holds dense reclaimable bytes alongside trapped paged entries, evict
+        # only the dense entries so trapped paged blocks are never unpinned for
+        # 0 freed OS bytes.
         kv_pool = getattr(mgr, "kv_pool", None)
+        allow_paged = True
         if kv_pool is not None:
             rec_fn = getattr(mgr, "reclaimable_bytes", None)
             os_ev_fn = getattr(kv_pool, "os_evictable_bytes", None)
-            if (
-                callable(rec_fn)
-                and callable(os_ev_fn)
-                and int(rec_fn() or 0) == 0
-                and int(os_ev_fn() or 0) == 0
-            ):
-                continue
+            if callable(os_ev_fn) and int(os_ev_fn() or 0) == 0:
+                allow_paged = False
+                if callable(rec_fn) and int(rec_fn() or 0) == 0:
+                    continue
         try:
-            got = int(fn(rem) or 0)
+            if not allow_paged:
+                try:
+                    got = int(fn(rem, include_paged=False) or 0)
+                except TypeError:
+                    got = int(fn(rem) or 0)
+            else:
+                got = int(fn(rem) or 0)
         except Exception:
             _log.warning(
                 "[memory] APC %s failed; skipping manager",

@@ -24,6 +24,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+from typing import Any
 
 from gmlx.upstream.patching import link, wrapped_with
 
@@ -668,20 +669,58 @@ def install_batched_cachelist_admission() -> None:
         # once per layer.
         batched_eval = []
         replaced = []
-        for ca, cb in zip(cache_a, cache_b):
-            ca_orig, cb_orig = ca, cb
-            ca = _promote(ca)
-            cb = _promote(cb)
-            ca.extend(cb)
-            if not _collect_no_copy_eval(ca, batched_eval):
-                eval_cache(ca)
-            if ca_orig is not ca:
-                replaced.append(ca_orig)
-            if cb_orig is not ca:
-                replaced.append(cb_orig)
-            if cb is not cb_orig and cb is not ca:
-                replaced.append(cb)
-            extended.append(ca)
+        ingested_b = None
+        if any(
+            (
+                getattr(ca, "is_paged_batch", False)
+                or (
+                    getattr(ca, "is_paged", False)
+                    and not getattr(ca, "_dense_fallback", False)
+                )
+            )
+            and not getattr(cb, "is_paged_batch", False)
+            and not (
+                getattr(cb, "is_paged", False)
+                and not getattr(cb, "_dense_fallback", False)
+            )
+            for ca, cb in zip(cache_a, cache_b)
+        ):
+            from .paged_kv import ingest_dense_stack_for_paged_batch
+
+            ingested_b = ingest_dense_stack_for_paged_batch(
+                list(cache_a), list(cache_b)
+            )
+        src_b = ingested_b if ingested_b is not None else cache_b
+        try:
+            for ca_in, cb_in, cb_orig in zip(cache_a, src_b, cache_b):
+                ca_orig = ca_in
+                ca: Any = _promote(ca_in)
+                cb: Any = _promote(cb_in)
+                if getattr(ca, "is_paged_batch", False) != getattr(
+                    cb, "is_paged_batch", False
+                ):
+                    if getattr(ca, "is_paged_batch", False):
+                        to_dense = getattr(ca, "to_dense_batch", None)
+                        if callable(to_dense):
+                            ca = to_dense()
+                    if getattr(cb, "is_paged_batch", False):
+                        to_dense = getattr(cb, "to_dense_batch", None)
+                        if callable(to_dense):
+                            cb = to_dense()
+                ca.extend(cb)
+                if not _collect_no_copy_eval(ca, batched_eval):
+                    eval_cache(ca)
+                if ca_orig is not ca:
+                    replaced.append(ca_orig)
+                if cb_orig is not ca:
+                    replaced.append(cb_orig)
+                if cb is not cb_orig and cb is not ca:
+                    replaced.append(cb)
+                extended.append(ca)
+        except BaseException:
+            if ingested_b is not None:
+                release_prompt_cache(ingested_b, exclude=extended)
+            raise
         if batched_eval:
             mx.eval(batched_eval)
         if replaced:

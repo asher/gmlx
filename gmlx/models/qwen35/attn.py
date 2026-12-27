@@ -951,6 +951,7 @@ class OwnedQwen3_5Attention(_L.Qwen3_5Attention):
             cos, sin = position_embeddings
             queries, keys = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
 
+        orig_mask = mask
         if mask is not None and isinstance(mask, mx.array):
             if (
                 cache is not None
@@ -960,7 +961,8 @@ class OwnedQwen3_5Attention(_L.Qwen3_5Attention):
                 kv_seq_len = int(cache._idx) + L
             elif isinstance(kv_seq_len, mx.array):
                 kv_seq_len = kv_seq_len.max().item()
-            mask = mask[..., : int(kv_seq_len)]
+            if int(mask.shape[-1]) != int(kv_seq_len):
+                mask = mask[..., : int(kv_seq_len)]
 
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
@@ -971,8 +973,21 @@ class OwnedQwen3_5Attention(_L.Qwen3_5Attention):
         if left_padded_decode:
             mask = None
 
+        import sys as _sys
+
+        _paged_mod = _sys.modules.get("gmlx.cache.paged_sdpa")
         if isinstance(keys, KVarNView):
             output = _kvarn_attention(queries, cache=cache, scale=self.scale, mask=mask)
+        elif _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):
+            _std_mask = (
+                orig_mask is None
+                or isinstance(orig_mask, str)
+                or _paged_mod.is_registered_paged_mask(orig_mask)
+            )
+            p_mask = ("causal" if L > 1 else None) if _std_mask else mask
+            output = _paged_mod.paged_attention(
+                queries, keys.cache, self.scale, mask=p_mask
+            )
         elif getattr(cache, "_row_ends", None) is not None:
             # Rows of an uneven native head batch end apart (gmlx/cache/row_ends.py).
             output = row_ends_attention(queries, keys, values, cache, self.scale)

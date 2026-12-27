@@ -1797,6 +1797,30 @@ def _install_plain_ckpt_decode() -> None:
                             continue
                         from gmlx.cache.snapshot import _row_snapshot, row_snapshot
                         if stash.get("mode") == "exact" and any(
+                            getattr(c, "is_paged_batch", False)
+                            for c in self.prompt_cache
+                        ):
+                            # Borrow live PagedKVCache rows so _exact_retirement
+                            # stores a zero-copy PageSpan instead of copying the
+                            # leaving row to a dense KVCache.
+                            paged_rows = []
+                            for c in self.prompt_cache:
+                                if getattr(c, "is_paged_batch", False) and 0 <= i < len(
+                                    getattr(c, "rows", ())
+                                ):
+                                    rc = c.row_cache(i)
+                                    if getattr(rc, "is_paged", False) and not getattr(
+                                        rc, "_dense_fallback", False
+                                    ):
+                                        paged_rows.append(rc)
+                                        continue
+                                one = _row_snapshot([c], i, lazy=True)
+                                if one is None or len(one) != 1:
+                                    paged_rows = None
+                                    break
+                                paged_rows.append(one[0])
+                            rows = paged_rows
+                        elif stash.get("mode") == "exact" and any(
                                 getattr(c, "cluster_remote", False)
                                 for c in self.prompt_cache):
                             # An exact store copies a lazy row once: a

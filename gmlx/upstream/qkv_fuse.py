@@ -56,8 +56,11 @@ def _eligible(m) -> bool:
 
 def _make_fused(base_cls):
     from gmlx.cache.attention import scaled_dot_product_attention
+    from gmlx.cache.paged_kv import attn_class_supports_paged_view
 
     class _FusedQKVAttention(base_cls):
+        reads_paged_kv = attn_class_supports_paged_view(base_cls)
+
         def __call__(self, x, mask, cache=None):
             # Fused path: single-row decode with a cache. Everything else
             # (prefill, batch, speculative widths) is the stock forward.
