@@ -39,7 +39,8 @@ jupyter lab examples/rl
 
 `decision-steering-lora.ipynb` defaults to `Qwen4-35B-A3B-Q8_0` (`55.9 GiB`,
 2 shards) and trains two packs: `triage` (lead positive example, 90 balanced
-training pairs, 12 validation pairs, 48 held-out evals) and `autonomy` (cautionary safety example, 90 training pairs, 12 validation pairs,
+training pairs, 12 validation pairs, 48 held-out evals) and `autonomy`
+(cautionary safety example, 90 training pairs, 12 validation pairs,
 42 held-out evals), comparing zero-shot base, class-interleaved 30-shot
 prompting, and each rank-4 adapter. If you ran Quick setup above in this shell
 (`export GMLX_MODEL="$PWD/Qwen3-0.6B-Q8_0.gguf"`), override `GMLX_MODEL` before
