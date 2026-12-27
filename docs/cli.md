@@ -1218,7 +1218,8 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--kv-bits BITS` | None | Quantize rollout KV cache (`2`, `3`, `4`, `6`, or `8` bits, `head_dim % 64 == 0`, warns and falls back to fp16 on unsupported stacks, disallowed offline). |
 | `--system-prompt STR` | None | Prepend this system message before templated user prompts. |
 | `--thinking MODE` | Template default | Set thinking control to `on`, `off`, or `adaptive`. |
-| `--no-chat-template` | Off | Tokenize `prompt` text directly (refuses `messages`, system, thinking). |
+| `--reasoning-effort LEVEL` | Template default | Set the reasoning depth on models that support effort levels (refused before load if unsupported). |
+| `--no-chat-template` | Off | Tokenize `prompt` text directly (refuses `messages`, system, thinking, reasoning effort). |
 | `--eval-every N` | `25` | Run held-out eval every N steps (plus step 0 and final). |
 | `--ckpt-dir DIR` | `./rl-ckpt` | Write atomic resumable checkpoints under this directory. |
 | `--no-ckpt` | Off | Disable saving run checkpoints. |

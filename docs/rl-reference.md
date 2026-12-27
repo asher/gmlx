@@ -36,7 +36,7 @@ Validation runs before model load:
   is already `"system"`.
 - `"split"` accepts `"train"` (default when omitted) or `"eval"`.
 - `--no-chat-template` requires non-empty `"prompt"` text and refuses
-  `"messages"`, `--system-prompt`, and `--thinking`.
+  `"messages"`, `--system-prompt`, `--thinking`, and `--reasoning-effort`.
 - Any rendered prompt that tokenizes to zero tokens is refused.
 - In `--dpo-data` and `--eval-dpo-data`, `"chosen"` and `"rejected"` must
   be non-empty strings.
@@ -587,7 +587,8 @@ If preflight warns or refuses to start, try these knobs in order:
    `--rollout-batch-size` or pass `--kv-bits 8`. Offline `--dpo-data` has
    no rollout KV cache and disallows `--kv-bits`.
 2. On rollout runs, lower `--max-completion-tokens` (and add
-   `--thinking off` if appropriate). On multi-turn runs, also set a
+   `--thinking off` or a lower `--reasoning-effort` if appropriate). On
+   multi-turn runs, also set a
    tighter `--max-episode-tokens`, `--max-turns`, or `--max-obs-tokens`,
    since default preflight sizes for `max_turns * max_completion_tokens`
    plus `(max_turns - 1) * max_obs_tokens`.
@@ -618,7 +619,8 @@ checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
 `--reward-cmd`, `--on-reward-error`, `--env-cmd`, `--on-env-error`,
 `--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`, `--steps`,
 `--temperature`, `--dpo-beta`, `--simpo-gamma`, `--es-sigma`,
-`--es-pop`, `--hf-source`, and core training and optimizer settings).
+`--es-pop`, `--reasoning-effort`, `--hf-source`, and core training and
+optimizer settings).
 Under `--algo es`, checkpoints persist exact float32 master weights in
 `trainable.safetensors`, step metrics, and deterministic RNG metadata in
 `state.json`, and skip `optimizer.safetensors`. `--stream-experts` is

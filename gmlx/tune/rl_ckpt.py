@@ -219,6 +219,7 @@ def rl_fingerprint(
         "kv_bits": cfg.kv_bits,
         "system_prompt": cfg.system_prompt,
         "thinking": cfg.thinking,
+        "reasoning_effort": cfg.reasoning_effort,
         "apply_chat_template": bool(cfg.apply_chat_template),
         "reward_cmd": reward_cmd,
         "on_reward_error": cfg.on_reward_error,

@@ -12,6 +12,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `GMLX_KV_PAGED_AUDIT=1` NaN-fill audit) for serve prompt batches with
   zero-copy single-run slab views, span-backed APC tiers and L0 prefix
   spans, salted-hash prefix deduplication, and disk-tier span pinning.
+- `gmlx rl` and `gmlx.tune.rl.train_rl` accept `--reasoning-effort`
+  (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
 
 ## [0.6.0] - 2026-12-25
 

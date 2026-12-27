@@ -174,6 +174,45 @@ def test_no_chat_template_conflicts_refused():
         rollout.render_prompt({"prompt": "hi"}, tok, system_prompt="sys", apply_chat_template=False)
     with pytest.raises(ValueError):
         rollout.render_prompt({"prompt": "hi"}, tok, thinking="off", apply_chat_template=False)
+    with pytest.raises(ValueError):
+        rollout.render_prompt({"prompt": "hi"}, tok, reasoning_effort="low", apply_chat_template=False)
+
+
+def test_render_prompt_maps_reasoning_effort_for_muse_glimmer_template():
+    class _MuseTok(_FakeTokenizer):
+        def __init__(self):
+            super().__init__()
+            self.chat_template = (
+                "{%- set _effort = reasoning_strength | default('xhigh') -%}"
+                "{%- set _map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+                "Reasoning strength: {{ _map[_effort] }}. "
+                "{%- for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"
+            )
+            self.seen_kwargs = []
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            self.seen_kwargs.append(dict(kw))
+            effort = kw.get("reasoning_strength", "xhigh")
+            strength = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}[effort]
+            body = "|".join(f"{m['role']}:{m['content']}" for m in messages)
+            return f"Reasoning strength: {strength}. {body}"
+
+    tok = _MuseTok()
+    r_def, _ = rollout.render_prompt({"prompt": "hi"}, tok)
+    r_low, _ = rollout.render_prompt({"prompt": "hi"}, tok, reasoning_effort="low")
+    r_med, _ = rollout.render_prompt({"prompt": "hi"}, tok, reasoning_effort="medium")
+    assert "Reasoning strength: 512." in r_def
+    assert "Reasoning strength: 8." in r_low
+    assert "Reasoning strength: 32." in r_med
+    assert tok.seen_kwargs == [{}, {"reasoning_strength": "low"}, {"reasoning_strength": "medium"}]
+
+    # Templates reading reasoning_effort directly receive reasoning_effort.
+    tok2 = _FakeTokenizer()
+    tok2.chat_template = "{{ reasoning_effort | default('xhigh') }}"
+    seen = []
+    tok2.apply_chat_template = lambda msgs, **kw: (seen.append(dict(kw)) or f"effort={kw.get('reasoning_effort', 'xhigh')}")
+    r2, _ = rollout.render_prompt({"prompt": "hi"}, tok2, reasoning_effort="low")
+    assert r2 == "effort=low" and seen == [{"tokenize": False, "add_generation_prompt": True, "reasoning_effort": "low"}]
 
 
 def test_seeded_reasoning_filter_handles_preopened_think():
