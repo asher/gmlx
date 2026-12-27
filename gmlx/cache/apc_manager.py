@@ -303,7 +303,7 @@ class GmlxAPCManager(_apc.APCManager):
                 )
                 if reclaimable < need_cap:
                     return False
-                if self.evict_bytes(need_cap) < need_cap:
+                if self.evict_bytes(need_cap, include_paged=False) < need_cap:
                     if int(self.governor_bytes()) + retain > max_b:
                         return False
         mem_res = max(0, int(getattr(self, "memory_reserve_bytes", 0) or 0))
@@ -706,21 +706,29 @@ class GmlxAPCManager(_apc.APCManager):
         self._free_head = b
 
     def _evict_idle_blocks_split(
-        self, want: int, *, include_paged: bool = True
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
     ) -> tuple[int, int]:
         """Evict idle blocks from the head of the free queue until progress
-        reaches ``want`` (counting ``os_freed + paged_unpinned`` when
-        ``include_paged`` is True, or ``os_freed`` alone when False). When
-        ``include_paged`` is False, paged blocks are skipped and restored to
-        the head in their original LRU order without unpinning."""
+        reaches ``want``. Paged blocks excluded by ``include_paged=False`` or
+        ``evictable_pools`` (and non-paged blocks when
+        ``include_non_paged=False``) are skipped and restored to the head in
+        their original LRU order without unpinning."""
+        if not include_paged and not include_non_paged:
+            return 0, 0
         has_pool = getattr(self, "kv_pool", None) is not None
         os_freed = 0
         unpinned = 0
-        skipped_paged: list = []
+        skipped: list = []
         guard = len(self.pool)
         try:
             while (
-                (os_freed + unpinned) if include_paged else os_freed
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
             ) < want and guard > 0:
                 guard -= 1
                 head = self._free_head
@@ -728,9 +736,17 @@ class GmlxAPCManager(_apc.APCManager):
                     break
                 h = head.kv_handle()
                 is_paged = has_pool and h is not None and getattr(h, "is_paged", False)
-                if is_paged and not include_paged:
+                if is_paged:
+                    if not include_paged or (
+                        evictable_pools is not None
+                        and id(getattr(h, "pool", None)) not in evictable_pools
+                    ):
+                        self._free_remove(head)
+                        skipped.append(head)
+                        continue
+                elif not include_non_paged:
                     self._free_remove(head)
-                    skipped_paged.append(head)
+                    skipped.append(head)
                     continue
                 nb = head.resident_bytes()
                 b = self._evict_lru()
@@ -745,7 +761,7 @@ class GmlxAPCManager(_apc.APCManager):
                 else:
                     os_freed += nb
         finally:
-            for sb in reversed(skipped_paged):
+            for sb in reversed(skipped):
                 self._free_push_head(sb)
         return os_freed, unpinned
 
@@ -753,22 +769,37 @@ class GmlxAPCManager(_apc.APCManager):
         """Evict idle blocks up to ``want`` bytes; return non-paged OS bytes freed."""
         return self._evict_idle_blocks_split(want)[0]
 
-    def _exact_entry_bytes_split(self, prompt_cache, has_pool: bool) -> tuple[int, int]:
+    def _exact_entry_bytes_split(
+        self,
+        prompt_cache,
+        has_pool: bool,
+        *,
+        evictable_pools: set[int] | None = None,
+    ) -> tuple[int, int]:
         from .page_pool import LayerPageSpan
 
         os_b = 0
-        paged_b = 0
+        elig_paged_b = 0
         for c in prompt_cache:
             nb = getattr(c, "nbytes", 0)
             nb_i = int(nb) if isinstance(nb, int) else 0
             if has_pool and isinstance(c, LayerPageSpan):
-                paged_b += nb_i
+                if (
+                    evictable_pools is None
+                    or id(c.span.pool) in evictable_pools
+                ):
+                    elig_paged_b += nb_i
             else:
                 os_b += nb_i
-        return os_b, paged_b
+        return os_b, elig_paged_b
 
     def evict_idle_blocks_bytes(
-        self, want: int, *, include_paged: bool = True
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
     ) -> int:
         """Evict coldest idle pool blocks up to ``want`` bytes. Returns actual
         non-paged OS bytes freed (paged handles are accounted by PagePool)."""
@@ -777,34 +808,55 @@ class GmlxAPCManager(_apc.APCManager):
             return 0
         with self.lock:
             freed, _ = self._evict_idle_blocks_split(
-                want, include_paged=include_paged
+                want,
+                include_paged=include_paged,
+                include_non_paged=include_non_paged,
+                evictable_pools=evictable_pools,
             )
         if freed:
             _invalidate_free_ram()
         return freed
 
     def evict_exact_bytes(
-        self, want: int, *, include_paged: bool = True
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
     ) -> int:
         """Evict oldest exact-prefix entries up to ``want`` bytes. Returns
         actual non-paged OS bytes freed (LayerPageSpans are accounted by PagePool)."""
         want = int(want)
-        if want <= 0:
+        if want <= 0 or (not include_paged and not include_non_paged):
             return 0
         has_pool = getattr(self, "kv_pool", None) is not None
         os_freed = 0
         unpinned = 0
         with self.lock:
             while (
-                (os_freed + unpinned) if include_paged else os_freed
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
             ) < want and self._exact_cache:
                 victim_key = None
                 victim_split = (0, 0)
                 for k, cand in self._exact_cache.items():
                     eb_os, eb_paged = self._exact_entry_bytes_split(
-                        cand.prompt_cache, has_pool
+                        cand.prompt_cache,
+                        has_pool,
+                        evictable_pools=evictable_pools,
                     )
-                    if include_paged or eb_os > 0:
+                    if (include_non_paged and eb_os > 0) or (
+                        include_paged
+                        and (
+                            eb_paged > 0
+                            if (
+                                evictable_pools is not None
+                                or not include_non_paged
+                            )
+                            else True
+                        )
+                    ):
                         victim_key = k
                         victim_split = (eb_os, eb_paged)
                         break
@@ -820,21 +872,32 @@ class GmlxAPCManager(_apc.APCManager):
         return os_freed
 
     def evict_ckpt_bytes(
-        self, want: int, *, include_paged: bool = True
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
     ) -> int:
         """Evict coldest ckpt records (and blocks they unpin) up to ``want``
         bytes. Returns actual non-paged OS bytes freed."""
         want = int(want)
-        if want <= 0:
+        if want <= 0 or (not include_paged and not include_non_paged):
             return 0
         from .snapshot import ckpt_release_coldest_split
 
         os_freed = 0
         unpinned = 0
         with self.lock:
-            while ((os_freed + unpinned) if include_paged else os_freed) < want:
+            while (
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
+            ) < want:
                 res = ckpt_release_coldest_split(
-                    self, include_paged=include_paged
+                    self,
+                    include_paged=include_paged,
+                    include_non_paged=include_non_paged,
+                    evictable_pools=evictable_pools,
                 )
                 if res is None:
                     break
@@ -842,11 +905,17 @@ class GmlxAPCManager(_apc.APCManager):
                 os_freed += own_os
                 unpinned += span_paged
                 self.stats.memory_evictions += 1
-                progress = (os_freed + unpinned) if include_paged else os_freed
+                progress = (
+                    (os_freed if include_non_paged else 0)
+                    + (unpinned if include_paged else 0)
+                )
                 rem = max(0, want - progress)
                 if rem > 0:
                     bf_os, bf_paged = self._evict_idle_blocks_split(
-                        rem, include_paged=include_paged
+                        rem,
+                        include_paged=include_paged,
+                        include_non_paged=include_non_paged,
+                        evictable_pools=evictable_pools,
                     )
                     os_freed += bf_os
                     unpinned += bf_paged
@@ -854,31 +923,54 @@ class GmlxAPCManager(_apc.APCManager):
             _invalidate_free_ram()
         return os_freed
 
-    def evict_bytes(self, want: int, *, include_paged: bool = True) -> int:
+    def evict_bytes(
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
+    ) -> int:
         """Evict at least ``want`` bytes, the coldest first, and return actual
         non-paged OS bytes freed (paged handles and spans are unpinned for
         PagePool to reclaim/drop). Idle pool blocks go first, exact-prefix
         clones follow, and ckpt records last. Rows in flight never lose blocks."""
         want = int(want)
-        if want <= 0:
+        if want <= 0 or (not include_paged and not include_non_paged):
             return 0
         from .snapshot import ckpt_release_coldest_split
 
         has_pool = getattr(self, "kv_pool", None) is not None
         with self.lock:
             os_freed, unpinned = self._evict_idle_blocks_split(
-                want, include_paged=include_paged
+                want,
+                include_paged=include_paged,
+                include_non_paged=include_non_paged,
+                evictable_pools=evictable_pools,
             )
             while (
-                (os_freed + unpinned) if include_paged else os_freed
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
             ) < want and self._exact_cache:
                 victim_key = None
                 victim_split = (0, 0)
                 for k, cand in self._exact_cache.items():
                     eb_os, eb_paged = self._exact_entry_bytes_split(
-                        cand.prompt_cache, has_pool
+                        cand.prompt_cache,
+                        has_pool,
+                        evictable_pools=evictable_pools,
                     )
-                    if include_paged or eb_os > 0:
+                    if (include_non_paged and eb_os > 0) or (
+                        include_paged
+                        and (
+                            eb_paged > 0
+                            if (
+                                evictable_pools is not None
+                                or not include_non_paged
+                            )
+                            else True
+                        )
+                    ):
                         victim_key = k
                         victim_split = (eb_os, eb_paged)
                         break
@@ -889,9 +981,15 @@ class GmlxAPCManager(_apc.APCManager):
                 unpinned += victim_split[1]
                 _release_exact_entry(e)
                 self.stats.memory_evictions += 1
-            while ((os_freed + unpinned) if include_paged else os_freed) < want:
+            while (
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
+            ) < want:
                 res = ckpt_release_coldest_split(
-                    self, include_paged=include_paged
+                    self,
+                    include_paged=include_paged,
+                    include_non_paged=include_non_paged,
+                    evictable_pools=evictable_pools,
                 )
                 if res is None:
                     break
@@ -899,11 +997,17 @@ class GmlxAPCManager(_apc.APCManager):
                 os_freed += own_os
                 unpinned += span_paged
                 self.stats.memory_evictions += 1
-                progress = (os_freed + unpinned) if include_paged else os_freed
+                progress = (
+                    (os_freed if include_non_paged else 0)
+                    + (unpinned if include_paged else 0)
+                )
                 rem = max(0, want - progress)
                 if rem > 0:
                     bf_os, bf_paged = self._evict_idle_blocks_split(
-                        rem, include_paged=include_paged
+                        rem,
+                        include_paged=include_paged,
+                        include_non_paged=include_non_paged,
+                        evictable_pools=evictable_pools,
                     )
                     os_freed += bf_os
                     unpinned += bf_paged
@@ -973,6 +1077,7 @@ class GmlxAPCManager(_apc.APCManager):
                         and (
                             len(entry.token_ids) > c.span.window_size
                             or int(c.span.window_start_pos) > 0
+                            or int(c.span.valid_start_pos) > 0
                         )
                     )
                     for c in entry.prompt_cache
@@ -1006,8 +1111,8 @@ class GmlxAPCManager(_apc.APCManager):
         warm: list = []
         pending_clones: list = []
         ok = False
+        leases_by_span: dict[int, Any] = {}
         try:
-            leases_by_span: dict[int, Any] = {}
             for item in stored_items:
                 if isinstance(item, LayerPageSpan):
                     sp = item.span
@@ -1036,10 +1141,13 @@ class GmlxAPCManager(_apc.APCManager):
                 mx.eval(*pending_clones)
             ok = True
         finally:
-            if not ok and warm:
-                from .kv_cache import release_prompt_cache
+            if not ok:
+                if warm:
+                    from .kv_cache import release_prompt_cache
 
-                release_prompt_cache(warm)
+                    release_prompt_cache(warm)
+                for lease in leases_by_span.values():
+                    lease.release()
             for sp in pinned_spans:
                 sp.unpin()
 

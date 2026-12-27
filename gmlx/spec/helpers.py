@@ -399,7 +399,12 @@ def _mtp_draft_hidden(lm: nn.Module, hidden: mx.array) -> mx.array:
 _WARNED_KVARN_READBACK = [False]
 
 
-def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> dict:
+def _mtp_shared_kv_from_prompt_cache(
+    lm: nn.Module,
+    prompt_cache: list[Any],
+    *,
+    prefix_align_paged_batch: bool = False,
+) -> dict:
     model = getattr(lm, "model", None)
     layers = getattr(model, "layers", [])
     n_cache = len(prompt_cache)
@@ -430,6 +435,14 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
         # release rotating-ring ownership so the next 1-token append copies
         # rather than overwriting the drafter's view in place.
         release_ring(layer_cache)
+        if prefix_align_paged_batch and getattr(
+            layer_cache, "is_paged_batch", False
+        ):
+            keys, values = layer_cache._materialize_padded_kv(left_align=True)
+            if keys is None or values is None:
+                continue
+            shared_kv_states[layer.layer_type] = (keys, values)
+            continue
         state = layer_cache.state
         if state is None or len(state) < 2:
             continue
@@ -455,6 +468,18 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
             elif idx < int(keys.shape[2]):
                 keys = keys[..., :idx, :]
                 values = values[..., :idx, :]
+        if prefix_align_paged_batch and hasattr(layer_cache, "left_padding"):
+            # Mixed paged + dense batch: normalize dense batch layers using
+            # each layer's own left_padding and offset so every layer type
+            # enters set_shared_kv(..., left_padding=None) prefix-aligned.
+            from gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks import (
+                _normalize_shared_kv_tensor,
+            )
+
+            lp_c = layer_cache.left_padding
+            off_c = getattr(layer_cache, "offset", keys.shape[2])
+            keys = _normalize_shared_kv_tensor(keys, off_c, lp_c)
+            values = _normalize_shared_kv_tensor(values, off_c, lp_c)
         shared_kv_states[layer.layer_type] = (keys, values)
     return shared_kv_states
 

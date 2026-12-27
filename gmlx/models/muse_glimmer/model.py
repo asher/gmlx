@@ -165,7 +165,7 @@ def _cache_claims_fa_verify_pre(
         return False
     if Hq % Hkv != 0 or _fa_verify_fold(Hq // Hkv, qL, D) is None:
         return False
-    if cache is None:
+    if cache is None or getattr(cache, "is_paged", False):
         return False
     ks = getattr(cache, "keys", None)
     vs = getattr(cache, "values", None)
@@ -630,6 +630,21 @@ class DecoderLayer(nn.Module):
         return h + self.post_feedforward_layernorm(r)
 
 
+def _cache_kv_dtypes_match(c, dtype) -> bool:
+    """True when cache ``c`` has no keys yet or its K/V dtypes match ``dtype``,
+    reading stream metadata on paged caches without materializing slabs."""
+    if getattr(c, "is_paged", False):
+        streams = c.pool.layer_streams(c.layer_idx)
+        if not streams:
+            return True
+        return streams[0].dtype == dtype and streams[1].dtype == dtype
+    ks = getattr(c, "keys", None)
+    if ks is None:
+        return True
+    vs = getattr(c, "values", None)
+    return ks.dtype == dtype and vs is not None and vs.dtype == dtype
+
+
 class MuseGlimmerModel(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -665,10 +680,7 @@ class MuseGlimmerModel(nn.Module):
                 and env_bool("GMLX_SWA_KQ", True)
                 and all(
                     window_sdpa._cache_in_order(c)
-                    and (
-                        c.keys is None
-                        or (c.keys.dtype == h.dtype and c.values.dtype == h.dtype)
-                    )
+                    and _cache_kv_dtypes_match(c, h.dtype)
                     for layer, c in zip(self.layers, caches)
                     if layer.use_sliding
                 )

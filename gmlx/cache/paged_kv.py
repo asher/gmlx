@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import sys
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 import mlx.core as mx
 
@@ -66,6 +66,7 @@ class PagedKVCache(KVCache):
     is_paged = True
     _kv_routed = False
     _kv_grid = False
+    layer_idx: int
 
     def __new__(cls, *args: Any, **kwargs: Any):
         # Generic ``type(c)()`` construction returns a dense KVCache so callers
@@ -1391,9 +1392,12 @@ class PagedBatchKVCache(_BaseCache):
             dense._gmlx_cascade = stamp
         return dense
 
-    def _materialize_padded_kv(self) -> tuple[mx.array | None, mx.array | None]:
-        """Materialize a dense left-padded [B, H, _idx, D] pair for external
-        readers (for example _mtp_shared_kv_from_prompt_cache or tests)."""
+    def _materialize_padded_kv(
+        self, *, left_align: bool = False
+    ) -> tuple[mx.array | None, mx.array | None]:
+        """Materialize a dense [B, H, _idx, D] pair for external readers (for
+        example _mtp_shared_kv_from_prompt_cache or tests). When ``left_align``
+        is True, each row starts at column 0 with tail zeros."""
         if self.empty() or self._idx <= 0:
             return None, None
         row_pairs: list[tuple[mx.array | None, mx.array | None]] = []
@@ -1416,10 +1420,10 @@ class PagedBatchKVCache(_BaseCache):
         for bi, (rk, rv) in enumerate(row_pairs):
             if rk is None or rv is None:
                 continue
-            rlen = int(rk.shape[2])
+            rlen = min(int(rk.shape[2]), max(0, int(self.rows[bi].offset)))
             if rlen <= 0:
                 continue
-            pad = int(self._pads[bi])
+            pad = 0 if left_align else int(self._pads[bi])
             end = min(t, pad + rlen)
             take = max(0, end - pad)
             if take > 0:
@@ -1756,8 +1760,14 @@ class PagedWindowKVCache(RotatingKVCache):
         new_off = prev + n
         cur_stream = mx.default_stream(mx.default_device())
 
+        max_win_rows = pool.max_pages_per_row * pool.page_size
         try:
             if not lease.admitted:
+                if (new_off - lease.start_pos) > max_win_rows:
+                    raise PagePoolOutOfMemoryError(
+                        f"window step needs {new_off - lease.start_pos} local rows, "
+                        f"exceeds window PagePool table limit {max_win_rows}"
+                    )
                 pool.admit_lease(lease, new_off, stream=cur_stream)
                 if lease.offset != prev and prev == 0:
                     prev = lease.offset
@@ -1780,6 +1790,12 @@ class PagedWindowKVCache(RotatingKVCache):
                     pool.pop_window_front_pages(
                         lease, target_committed=cap_comm, stream=cur_stream
                     )
+
+            if (new_off - lease.start_pos) > max_win_rows:
+                raise PagePoolOutOfMemoryError(
+                    f"window step needs {new_off - lease.start_pos} local rows, "
+                    f"exceeds window PagePool table limit {max_win_rows}"
+                )
 
             is_rollback = bool(lease.trimmed and prev < lease.max_written)
             is_shared_cow = pool.would_overwrite_shared(lease, prev, new_off)
@@ -1902,7 +1918,15 @@ class PagedWindowKVCache(RotatingKVCache):
             k, v = self._dense.keys, self._dense.values
             if k is None or v is None:
                 return None, None
-            return self._dense._temporal_order(k), self._dense._temporal_order(v)
+            tk = self._dense._temporal_order(k)
+            tv = self._dense._temporal_order(v)
+            cap = min(max(0, int(self._dense.offset)), self.max_size)
+            if cap <= 0:
+                return None, None
+            if int(tk.shape[2]) > cap:
+                tk = tk[:, :, -cap:, :]
+                tv = tv[:, :, -cap:, :]
+            return tk, tv
         off = int(object.__getattribute__(self, "_offset"))
         lease: RowLease = self._lease
         if off <= 0 and lease.pending_span is None:
@@ -2259,6 +2283,7 @@ class PagedWindowKVCache(RotatingKVCache):
             lease.pending_span = span
             lease.pending_len = int(match_len)
             lease.dropped_pages = int(span.window_start_pos) // self._pool.page_size
+            lease.valid_start_pos = max(lease.start_pos, int(span.valid_start_pos))
             lease._sync_leak_box()
         object.__setattr__(self, "_offset", int(match_len))
 
@@ -2554,8 +2579,14 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         lease = row_c.lease
         prev = int(row_c.offset)
         new_off = prev + n
+        max_win_rows = pool.max_pages_per_row * pool.page_size
         try:
             if not lease.admitted:
+                if (new_off - lease.start_pos) > max_win_rows:
+                    raise PagePoolOutOfMemoryError(
+                        f"window batch step needs {new_off - lease.start_pos} local rows, "
+                        f"exceeds window PagePool table limit {max_win_rows}"
+                    )
                 pool.admit_lease(lease, new_off, stream=cur_stream)
                 if lease.offset != prev and prev == 0:
                     prev = lease.offset
@@ -2575,6 +2606,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     pool.pop_window_front_pages(
                         lease, target_committed=cap_comm, stream=cur_stream
                     )
+            if (new_off - lease.start_pos) > max_win_rows:
+                raise PagePoolOutOfMemoryError(
+                    f"window batch step needs {new_off - lease.start_pos} local rows, "
+                    f"exceeds window PagePool table limit {max_win_rows}"
+                )
             is_rollback = bool(lease.trimmed and prev < lease.max_written)
             is_shared_cow = pool.would_overwrite_shared(lease, prev, new_off)
             if is_rollback or is_shared_cow:
@@ -2921,9 +2957,12 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
     def _row_view(self, idx: int) -> RotatingKVCache:
         return self.rows[int(idx)]._detached_dense_copy()
 
-    def _materialize_padded_kv(self) -> tuple[mx.array | None, mx.array | None]:
-        """Materialize a dense right-aligned [B, H, T_win, D] pair matching
-        BatchRotatingKVCache._temporal_order for external readers."""
+    def _materialize_padded_kv(
+        self, *, left_align: bool = False
+    ) -> tuple[mx.array | None, mx.array | None]:
+        """Materialize a dense [B, H, T_win, D] pair matching
+        BatchRotatingKVCache._temporal_order for external readers. When
+        ``left_align`` is True, each row starts at column 0 with tail zeros."""
         if self.empty() or self._idx <= 0:
             return None, None
         row_pairs: list[tuple[mx.array | None, mx.array | None]] = []
@@ -2932,6 +2971,13 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         t_win = 0
         for r in self.rows:
             rk, rv = r._read_window_kv()
+            if rk is not None and rv is not None:
+                cap = min(max(0, int(r.offset)), self.max_size)
+                if cap <= 0:
+                    rk, rv = None, None
+                elif int(rk.shape[2]) > cap:
+                    rk = rk[:, :, -cap:, :]
+                    rv = rv[:, :, -cap:, :]
             row_pairs.append((rk, rv))
             if rk is not None and rv is not None:
                 t_win = max(t_win, int(rk.shape[2]))
@@ -2951,9 +2997,13 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             rlen = int(rk.shape[2])
             if rlen <= 0:
                 continue
-            start = t_win - rlen
-            keys[bi : bi + 1, :, start:t_win, :] = rk
-            vals[bi : bi + 1, :, start:t_win, :] = rv
+            if left_align:
+                keys[bi : bi + 1, :, :rlen, :] = rk
+                vals[bi : bi + 1, :, :rlen, :] = rv
+            else:
+                start = t_win - rlen
+                keys[bi : bi + 1, :, start:t_win, :] = rk
+                vals[bi : bi + 1, :, start:t_win, :] = rv
         mx.async_eval(keys, vals)
         return keys, vals
 
@@ -3144,24 +3194,84 @@ def restore_disk_layers_to_paged(
     """Scatter disk-restored per-layer K/V into a fresh PagedKVCache stack in
     chunks (one-chunk transient) and commit."""
     n_layers = len(layer_keys)
+    plen = int(prefix_len)
+    if len(layer_values) != n_layers or plen < 0:
+        raise ValueError("disk restore layer_keys/layer_values mismatch")
+    for li in range(n_layers):
+        if (
+            int(layer_keys[li].shape[2]) < plen
+            or int(layer_values[li].shape[2]) < plen
+        ):
+            raise ValueError(
+                f"disk restore layer {li} length mismatch: expected >= {plen}, "
+                f"got K={int(layer_keys[li].shape[2])} V={int(layer_values[li].shape[2])}"
+            )
     pool.ensure_num_layers(n_layers)
     lease = pool.create_lease()
-    lease.set_admission_hint(prefix_len, 0)
+    lease.set_admission_hint(plen, 0)
     out = [PagedKVCache.create(pool, lease, i) for i in range(n_layers)]
     step = max(1, int(chunk_tokens))
     from gmlx.eval_guard import guard
 
     try:
-        for start in range(0, int(prefix_len), step):
-            end = min(int(prefix_len), start + step)
+        for start in range(0, plen, step):
+            end = min(plen, start + step)
             outs: list[mx.array] = []
             for li in range(n_layers):
                 k_chunk = mx.contiguous(layer_keys[li][..., start:end, :])
                 v_chunk = mx.contiguous(layer_values[li][..., start:end, :])
                 out[li].update_and_fetch(k_chunk, v_chunk)
+                if out[li]._dense_fallback:
+                    raise PagePoolOutOfMemoryError(
+                        "dense PagePool exhausted during disk restore"
+                    )
                 outs.extend(out[li].pool_eval_arrays())
             if outs:
                 guard.eval(*outs, site="paged-disk-restore", owner="scratch")
+        for li in range(n_layers):
+            if int(out[li].offset) != plen:
+                raise ValueError(
+                    f"disk restore layer {li} assembled offset {int(out[li].offset)} != {plen}"
+                )
+        commit_prompt_cache(out)
+    except BaseException:
+        from gmlx.cache.kv_cache import release_prompt_cache
+
+        release_prompt_cache(out)
+        raise
+    return out
+
+
+def restore_disk_window_layers_to_paged(
+    pool: PagePool,
+    layer_keys: list[mx.array],
+    layer_values: list[mx.array],
+    offset: int,
+    max_sizes: Sequence[int],
+) -> list[PagedWindowKVCache]:
+    """Scatter disk-restored per-layer canonical window K/V into a fresh
+    PagedWindowKVCache stack sharing one window RowLease, then commit."""
+    n_layers = len(layer_keys)
+    pool.ensure_num_layers(n_layers)
+    max_w = max((int(w) for w in max_sizes), default=0)
+    lease = pool.create_lease(window_size=max_w)
+    out = [
+        PagedWindowKVCache.create(pool, lease, i, max_size=int(max_sizes[i]))
+        for i in range(n_layers)
+    ]
+    from gmlx.eval_guard import guard
+
+    try:
+        outs: list[mx.array] = []
+        for li in range(n_layers):
+            out[li].restore_dense_kv(layer_keys[li], layer_values[li], int(offset))
+            if out[li]._dense_fallback:
+                raise PagePoolOutOfMemoryError(
+                    "window PagePool exhausted during disk restore"
+                )
+            outs.extend(out[li].pool_eval_arrays())
+        if outs:
+            guard.eval(*outs, site="paged-window-disk-restore", owner="scratch")
         commit_prompt_cache(out)
     except BaseException:
         from gmlx.cache.kv_cache import release_prompt_cache
@@ -3400,6 +3510,15 @@ def ingest_dense_stack_for_paged_batch(
                     wrapped: Any = PagedBatchWindowKVCache(
                         pool, li, win_rows, w, left_padding=lp
                     )
+                    rp = getattr(cb, "_right_padding", None)
+                    if rp is not None:
+                        wrapped._right_padding = mx.array(rp, dtype=mx.int32)
+                    if getattr(cb, "_row_ends_armed", False):
+                        wrapped._row_ends_armed = True
+                    re_in = getattr(cb, "_row_ends", None)
+                    if re_in is not None:
+                        wrapped._set_row_ends(list(re_in))
+                        wrapped._rebind_offset()
                 else:
                     in_rows: list[PagedKVCache] = []
                     for bi in range(b_in):
@@ -3731,11 +3850,24 @@ def build_page_pool_for_model(
     spec_cache = getattr(model, "_spec_prefix_cache", None)
     if spec_cache is None and getattr(model, "language_model", None) is not None:
         spec_cache = getattr(model.language_model, "_spec_prefix_cache", None)
+    def _evict_pool_apc(mgr: Any, want: int, pid: int) -> int:
+        try:
+            return int(
+                mgr.evict_bytes(
+                    want, evictable_pools={pid}, include_non_paged=False
+                )
+                or 0
+            )
+        except TypeError:
+            return int(mgr.evict_bytes(want) or 0)
+
     for pool in iter_pools(primary):
         pool.register_governor()
         if apc_manager is not None:
             pool.register_evict_callback(
-                lambda want, mgr=apc_manager: int(mgr.evict_bytes(want) or 0)
+                lambda want, mgr=apc_manager, pid=id(pool): _evict_pool_apc(
+                    mgr, want, pid
+                )
             )
         if spec_cache is not None and callable(
             getattr(spec_cache, "evict_bytes", None)

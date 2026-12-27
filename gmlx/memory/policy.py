@@ -343,7 +343,45 @@ def cover_admission_shortfall(
     direct = 0
     if left > 0 and apc_mgr is not None and callable(getattr(apc_mgr, "evict_bytes", None)):
         try:
-            got = max(0, int(apc_mgr.evict_bytes(left) or 0))
+            kv_pool = getattr(apc_mgr, "kv_pool", None)
+            if kv_pool is not None:
+                from gmlx.cache.page_pool import iter_pools
+
+                pools = iter_pools(kv_pool)
+                evictable_pools = {
+                    id(p)
+                    for p in pools
+                    if callable(getattr(p, "os_evictable_bytes", None))
+                    and int(p.os_evictable_bytes() or 0) > 0
+                }
+                if evictable_pools:
+                    try:
+                        got = max(
+                            0,
+                            int(
+                                apc_mgr.evict_bytes(
+                                    left,
+                                    include_paged=True,
+                                    evictable_pools=evictable_pools,
+                                )
+                                or 0
+                            ),
+                        )
+                    except TypeError:
+                        got = max(0, int(apc_mgr.evict_bytes(left) or 0))
+                else:
+                    try:
+                        got = max(
+                            0,
+                            int(
+                                apc_mgr.evict_bytes(left, include_paged=False)
+                                or 0
+                            ),
+                        )
+                    except TypeError:
+                        got = max(0, int(apc_mgr.evict_bytes(left) or 0))
+            else:
+                got = max(0, int(apc_mgr.evict_bytes(left) or 0))
             direct += got
             left = max(0, left - got)
         except Exception:
@@ -575,7 +613,15 @@ def check_cache_copy(
             if avail is not None and avail < deficit:
                 return False
         if deficit > 0:
-            freed = int(cache.evict_bytes(deficit) or 0)
+            if getattr(cache, "kv_pool", None) is not None:
+                try:
+                    freed = int(
+                        cache.evict_bytes(deficit, include_paged=False) or 0
+                    )
+                except TypeError:
+                    freed = int(cache.evict_bytes(deficit) or 0)
+            else:
+                freed = int(cache.evict_bytes(deficit) or 0)
             if freed > 0:
                 _reclaim._clear_mlx_cache_measured()
                 room = _read_room()

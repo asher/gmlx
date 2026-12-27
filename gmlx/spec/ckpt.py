@@ -1796,13 +1796,13 @@ def _install_plain_ckpt_decode() -> None:
                         ):
                             continue
                         from gmlx.cache.snapshot import _row_snapshot, row_snapshot
-                        if stash.get("mode") == "exact" and any(
+                        if any(
                             getattr(c, "is_paged_batch", False)
                             for c in self.prompt_cache
                         ):
-                            # Borrow live PagedKVCache rows so _exact_retirement
-                            # stores a zero-copy PageSpan instead of copying the
-                            # leaving row to a dense KVCache.
+                            # Borrow live PagedKVCache / PagedWindowKVCache rows
+                            # so both exact and ckpt retirement store zero-copy
+                            # PageSpans instead of copying the leaving row dense.
                             paged_rows = []
                             for c in self.prompt_cache:
                                 if getattr(c, "is_paged_batch", False) and 0 <= i < len(

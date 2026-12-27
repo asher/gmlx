@@ -1036,11 +1036,15 @@ class LanguageModel(nn.Module):
 
             if trim > 0 and hasattr(c, "trim"):
                 c.trim(trim)
-            has_kv = (
-                not c.empty()
-                if getattr(c, "is_paged_batch", False)
-                else c.keys is not None
-            )
+            if is_batch and hasattr(c, "_idx") and max_a > 0:
+                has_kv = (
+                    not c.empty()
+                    if getattr(c, "is_paged_batch", False)
+                    or getattr(c, "is_paged", False)
+                    else c.keys is not None
+                )
+            else:
+                has_kv = False
             if is_batch and hasattr(c, "_idx") and has_kv and max_a > 0:
                 kv_len = c._idx
                 ve = valid_ends.tolist()

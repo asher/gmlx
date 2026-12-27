@@ -1242,24 +1242,35 @@ def _evict_apc_tier(method: str, want: int) -> int:
         # 0 freed OS bytes.
         kv_pool = getattr(mgr, "kv_pool", None)
         allow_paged = True
+        evictable_pools: set[int] | None = None
         if kv_pool is not None:
             from gmlx.cache.page_pool import iter_pools
 
             rec_fn = getattr(mgr, "reclaimable_bytes", None)
             pools = iter_pools(kv_pool)
-            any_evictable = any(
-                callable(getattr(p, "os_evictable_bytes", None))
-                and int(p.os_evictable_bytes() or 0) > 0
-                for p in pools
-            )
-            if pools and not any_evictable:
-                allow_paged = False
-                if callable(rec_fn) and int(rec_fn() or 0) == 0:
-                    continue
+            if pools:
+                evictable_pools = {
+                    id(p)
+                    for p in pools
+                    if callable(getattr(p, "os_evictable_bytes", None))
+                    and int(p.os_evictable_bytes() or 0) > 0
+                }
+                if not evictable_pools:
+                    allow_paged = False
+                    if callable(rec_fn) and int(rec_fn() or 0) == 0:
+                        continue
         try:
             if not allow_paged:
                 try:
                     got = int(fn(rem, include_paged=False) or 0)
+                except TypeError:
+                    got = int(fn(rem) or 0)
+            elif evictable_pools is not None:
+                try:
+                    got = int(
+                        fn(rem, include_paged=True, evictable_pools=evictable_pools)
+                        or 0
+                    )
                 except TypeError:
                     got = int(fn(rem) or 0)
             else:
