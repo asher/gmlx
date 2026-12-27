@@ -13,9 +13,9 @@ gmlx serve ~/models/unsloth__Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf --adapter ~/mo
 gmlx trains on the quantized GGUF as it is and keeps no full-precision
 copy, so you can fine-tune a model that fits in memory only when quantized.
 This page covers chat models. Image models take LoRAs too, as
-[Use a LoRA](images.md#use-a-lora) describes. For verifiable tasks or
-preference pairs, [Reinforcement learning](rl.md) trains the same GGUF
-LoRA format with `gmlx rl`.
+[Use a LoRA](images.md#use-a-lora) describes. For choosing among prompting,
+activation steering, SFT, preference tuning, RL and distillation, see
+[Choose a training command](rl.md#choose-a-training-command).
 
 - [Training data](#training-data)
 - [Train an adapter](#train-an-adapter)
@@ -92,7 +92,11 @@ The adapter covers every linear layer in the top `--num-layers` layers.
 On SenseNova Loop, which runs some layers twice, each layer counts once and
 its adapter applies on every pass.
 `--num-layers` and `--rank` trade what the adapter can learn against
-memory, and the defaults of 8 layers at rank 8 are a good start. When a
+memory, and the defaults of 8 layers at rank 8 are a good start. Each
+adapted weight matrix gets two thin matrices (`lora_a` and `lora_b`) of
+width `rank`, whose product is multiplied by `alpha / rank` (called `scale`)
+and added to the frozen base weight. Higher `rank` stores more capacity, and
+higher `scale` moves the layer output further per update. When a
 longer `--max-seq-length` runs out of memory, add `--grad-checkpoint`,
 which needs `--dropout 0` and costs time. [gmlx train](cli.md#gmlx-train)
 lists the flags. You can continue training an exported SFT adapter with

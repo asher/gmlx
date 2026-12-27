@@ -96,6 +96,7 @@ def test_gemma4_fused_router_experts_swa_and_rotating_kv(codec, monkeypatch):
     assert type(shell.layers[0].mlp).__name__ == "_FusedKQuantGemmaMLP"
     assert type(shell.layers[0].router).__name__ == "_FusedKQuantGemmaRouter"
     assert type(shell.layers[0].experts).__name__ == "_FusedKQuantGemmaExperts"
+    assert getattr(shell.layers[0], "_kq_next", None) is shell.layers[1]
 
     # Run prefill (6 tokens) + 6 decode tokens (wrapping sliding_window=8).
     mx.random.seed(23)
@@ -104,56 +105,70 @@ def test_gemma4_fused_router_experts_swa_and_rotating_kv(codec, monkeypatch):
     ]
     mx.eval(*xs)
 
-    def run_all(fused_on: bool):
+    def run_fused():
         caches = [RotatingKVCache(max_size=cfg.sliding_window) for _ in shell.layers]
-        outs = []
+        trace = []
         kv_appends = []
         router_calls = []
-        if fused_on:
-            real_kva = kq.kv_append
-            real_rmt = kq.moe_router_matmul_topk
+        real_kva = kq.kv_append
+        real_rmt = kq.moe_router_matmul_topk
 
-            def spy_kva(*a, **kw):
-                kv_appends.append(a[2])
-                return real_kva(*a, **kw)
+        def spy_kva(*a, **kw):
+            kv_appends.append(a[2])
+            return real_kva(*a, **kw)
 
-            def spy_rmt(*a, **kw):
-                router_calls.append(a[0].shape)
-                return real_rmt(*a, **kw)
+        def spy_rmt(*a, **kw):
+            router_calls.append(a[0].shape)
+            return real_rmt(*a, **kw)
 
-            monkeypatch.setattr(kq, "kv_append", spy_kva)
-            monkeypatch.setattr(kq, "moe_router_matmul_topk", spy_rmt)
-        for step_x in xs:
-            h = step_x
-            for lay, c in zip(shell.layers, caches):
-                if fused_on:
-                    h, _, _ = lay(h, mask=None, cache=c)
-                else:
-                    # Run stock methods directly on the same weights.
-                    orig = stock_classes[lay.layer_idx]
-                    saved = (type(lay), type(lay.self_attn), type(lay.mlp),
-                             type(lay.router), type(lay.experts))
-                    lay.__class__ = orig[0]
-                    lay.self_attn.__class__ = orig[1]
-                    lay.mlp.__class__ = orig[2]
-                    lay.router.__class__ = orig[3]
-                    lay.experts.__class__ = orig[4]
-                    try:
-                        h, _, _ = lay(h, mask=None, cache=c)
-                    finally:
-                        lay.__class__ = saved[0]
-                        lay.self_attn.__class__ = saved[1]
-                        lay.mlp.__class__ = saved[2]
-                        lay.router.__class__ = saved[3]
-                        lay.experts.__class__ = saved[4]
-            mx.eval(h)
-            outs.append(h)
-        if fused_on:
-            monkeypatch.undo()
-        return outs, caches, kv_appends, router_calls
+        with monkeypatch.context() as mp:
+            mp.setattr(kq, "kv_append", spy_kva)
+            mp.setattr(kq, "moe_router_matmul_topk", spy_rmt)
+            for step_x in xs:
+                h = step_x
+                per = []
+                for lay, c in zip(shell.layers, caches):
+                    h_in = h
+                    h, _, _ = lay(h_in, mask=None, cache=c)
+                    per.append((h_in, h))
+                mx.eval(*[out for _, out in per])
+                trace.append(per)
+        return trace, caches, kv_appends, router_calls
 
-    got_outs, got_caches, kva_calls, router_calls = run_all(True)
-    ref_outs, _, _, _ = run_all(False)
+    def run_stock(fused_trace):
+        caches = [RotatingKVCache(max_size=cfg.sliding_window) for _ in shell.layers]
+        outs = []
+        for per in fused_trace:
+            step_outs = []
+            for lay, c, (h_in, _) in zip(shell.layers, caches, per):
+                # Run stock methods directly on the same weights.
+                orig = stock_classes[lay.layer_idx]
+                saved = (type(lay), type(lay.self_attn), type(lay.mlp),
+                         type(lay.router), type(lay.experts))
+                lay.__class__ = orig[0]
+                lay.self_attn.__class__ = orig[1]
+                lay.mlp.__class__ = orig[2]
+                lay.router.__class__ = orig[3]
+                lay.experts.__class__ = orig[4]
+                try:
+                    r, _, _ = lay(h_in, mask=None, cache=c)
+                finally:
+                    lay.__class__ = saved[0]
+                    lay.self_attn.__class__ = saved[1]
+                    lay.mlp.__class__ = saved[2]
+                    lay.router.__class__ = saved[3]
+                    lay.experts.__class__ = saved[4]
+                step_outs.append(r)
+            mx.eval(*step_outs)
+            outs.append(step_outs)
+        return outs
+
+    # Compare each layer on the fused pass's own inputs, as in
+    # test_expert_store.py. The float32 expert mix rounds slightly
+    # differently from stock bfloat16 and can push the next layer across
+    # a router top-k near-tie.
+    fused_trace, got_caches, kva_calls, router_calls = run_fused()
+    ref_outs = run_stock(fused_trace)
 
     # Half-weight router fusion actually ran through kq.moe_router_matmul_topk.
     assert len(router_calls) > 0
@@ -175,12 +190,13 @@ def test_gemma4_fused_router_experts_swa_and_rotating_kv(codec, monkeypatch):
     mx.eval(got_caches[0].keys, snap_k)
     assert np.array_equal(np.array(snap_k.astype(mx.float32)), snap_copy)
 
-    # Output parity across prefill + wrapped decode steps.
-    for g, r in zip(got_outs, ref_outs):
-        ga = np.array(g.astype(mx.float32))
-        ra = np.array(r.astype(mx.float32))
-        rel = np.linalg.norm(ga - ra) / max(np.linalg.norm(ra), 1e-6)
-        assert rel < 3e-2
+    # Output parity per layer across prefill + wrapped decode steps.
+    for step_i, (step_got, step_ref) in enumerate(zip(fused_trace, ref_outs)):
+        for layer_i, ((_, g), r) in enumerate(zip(step_got, step_ref)):
+            ga = np.array(g.astype(mx.float32))
+            ra = np.array(r.astype(mx.float32))
+            rel = np.linalg.norm(ga - ra) / max(np.linalg.norm(ra), 1e-6)
+            assert rel < 3e-2, f"step {step_i} layer {layer_i}: rel={rel:.6f}"
 
 
 def test_gemma4_batch_rotating_kv_sealed_and_mlp_prefill_threshold(monkeypatch):

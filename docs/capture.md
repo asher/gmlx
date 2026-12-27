@@ -15,7 +15,9 @@ gmlx capture model.gguf --prompts pos=pos.jsonl --prompts neg=neg.jsonl \
 `gmlx capture`, `gmlx kld` and inference load the GGUF directly, including
 MoE models whose experts stream from disk (`--stream-experts` and
 `--stream-cpu`). `gmlx cvec` works offline on the capture and vector files
-without loading a base model.
+without loading a base model. For choosing among prompting, activation
+steering, SFT, preference tuning, RL and distillation, see
+[Choose a training command](rl.md#choose-a-training-command).
 
 - [Choose what to capture](#choose-what-to-capture)
 - [Key terms](#key-terms)
@@ -461,12 +463,17 @@ gmlx kld model.gguf --control-vector mood.gguf:1.0 --control-vector mood.gguf:2.
 ```
 
 Each `--text` file and adapter or control-vector strength prints its own
-`mean_kld`, standard error and `same_top_p` (one table section per text file,
-or one JSON result record per `(text, point)` pair with `--json`), all in one
-model load. Keeping KLD below roughly `0.005` to `0.01` on reference text
-preserves base fluency and knowledge while letting stronger edits shift
-target behavior. See [gmlx kld](cli.md#gmlx-kld) for the full option list
-and parity details against `llama-perplexity`.
+`mean_kld`, standard error and `same_top_p` (percentage in CLI tables, `0..1`
+in `--json`, where `90%+` shows minimal general-text drift). One table
+section prints per text file, or one JSON result record per `(text, point)`
+pair with `--json`, all in one model load. Keeping KLD below roughly
+`0.005` to `0.01` on reference text is the rule of thumb for zero-training
+activation steering (`gmlx cvec make` and closed-form LoRA edits), whereas
+gradient-trained RL and DPO adapters typically run in the few hundredths up
+to about `0.1` (see
+[A ten-minute smoke run](rl.md#a-ten-minute-smoke-run)). See
+[gmlx kld](cli.md#gmlx-kld) for the full option list and parity details
+against `llama-perplexity`.
 
 ## Example notebooks
 

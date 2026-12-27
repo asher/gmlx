@@ -20,11 +20,15 @@ over rejected ones.
 
 ## Choose a training command
 
-| Command | Best for | What you supply |
-|---|---|---|
-| [`gmlx train`](lora.md) | Imitating a style, format, or target answers you already have. | Conversations, prompt-completion pairs, or plain text. |
-| [`gmlx distill`](distill.md) | Teaching a smaller student model from a larger teacher model. | A document, prompts, and a teacher GGUF. |
-| `gmlx rl` | Verifiable tasks (math, code tests, tool loops) or preference tuning. | Prompts plus a checker or environment, or chosen/rejected pairs. |
+Start with the cheapest method that fixes the behavior:
+
+| Step | Method | Best for | What you supply |
+|---|---|---|---|
+| 1 | Prompt, system prompt, or `/v1/systemone` criteria | Clear instructions the base model can already follow. | Text edits only (no files trained). |
+| 2 | [Activation steering](capture.md) (`gmlx capture`, `gmlx cvec make`, closed-form LoRA) | Seconds-long, gradient-free edits to tone, brevity, or thinking length. | Contrasting prompt sets. |
+| 3 | [Supervised fine-tuning](lora.md) (`gmlx train`) | Imitating a style, format, or target answers you already have. | Conversations, prompt-completion pairs, or plain text. |
+| 4 | [Preference optimization](rl-preference.md) (`gmlx rl --algo dpo` or `simpo`) | Pushing chosen replies or decision options above plausible rejected ones while staying close to the base model. | `(prompt, chosen, rejected)` pairs, or prompts plus a checker. |
+| 5 | Verifier or environment RL (`gmlx rl --algo dr_grpo`, `dapo`, or `es`), or [distillation](distill.md) (`gmlx distill`) | Learning from unit tests, math/format checkers, or multi-turn feedback, or compressing a larger teacher into a smaller student. | Prompts plus a checker or environment, or a teacher GGUF and prompts. |
 
 If you already trained a starter adapter with `gmlx train`, pass it to
 `gmlx rl` with `--init-adapter` as described in
@@ -126,6 +130,12 @@ gmlx run Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --thinking off --temp 0 \
 gmlx kld Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --text sample.txt
 ```
 
+Training uses `--temperature 0.9` (or `1.0`) because RLVR needs diverse
+replies across `--group-size` tries so some score higher than others
+(`--temperature 0` makes every try identical, giving `novar=1.00` and zero
+learning). Evaluation uses `--temp 0` (greedy) to test the model's single
+best reply deterministically.
+
 What passing looks like:
 
 - `novar` is below `1.00` on at least one step, meaning replies in at
@@ -136,9 +146,13 @@ What passing looks like:
   to `1.0000` at step 4 on this single eval prompt).
 - `gmlx rl` prints `[gmlx] wrote ...-module LoRA adapter -> .../math-rl.gguf`
   and `gmlx kld` completes on `sample.txt` with small positive drift.
-  `gmlx kld` prints `Mean KLD` (in nats) and `Same top p`. A few
-  hundredths to about `0.1` is typical small drift, while values climbing
-  toward `0.5` or higher warrant checking general replies with `gmlx run`.
+  `gmlx kld` prints `Mean KLD` (in nats) and `Same top p` (percentage in
+  CLI tables, `0..1` in `--json`). A few hundredths to about `0.1` (with
+  `Same top p` above `90%`) is typical small drift for gradient-trained RL
+  and DPO LoRA adapters, whereas zero-training activation steering in
+  [Measure drift with gmlx kld](capture.md#measure-drift-with-gmlx-kld)
+  aims tighter (`0.005` to `0.01`). Values climbing toward `0.5` or higher
+  warrant checking general replies with `gmlx run`.
 
 Rerunning the same command refuses the existing `./rl-ckpt` folder once
 at least one step finished. Pass `--resume`, `--no-ckpt`, or a new
@@ -387,8 +401,8 @@ finished, and exits with code `130`.
 
 ## Example notebooks
 
-Three self-contained Jupyter notebooks under `examples/rl/` run end to end
-on any Apple Silicon Mac with a local GGUF (no external dataset downloads
+Four self-contained Jupyter notebooks under `examples/rl/` run end to end
+on Apple Silicon with a local GGUF (no external dataset downloads
 required):
 
 - [`examples/rl/rlvr-and-dpo.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
@@ -407,6 +421,12 @@ required):
   types (`lora`, `vera`, `tinylora`, and `cvec`) on the same preference task,
   scores them together with `gmlx kld`, inspects learned vector norms with
   `gmlx cvec inspect`, and trains a control vector with RLVR.
+- [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb):
+  trains offline DPO LoRA adapters (`triage` and `autonomy`) for
+  `POST /v1/systemone`, compares against 30-shot prompting, evaluates and
+  sweeps runtime strength in one model load, and checks drift with
+  `gmlx kld`. Targets `Qwen4-35B-A3B-Q8_0` or `Qwen3.5-9B-Q4_K_M` on
+  smaller Macs.
 
 ## Where to go next
 
@@ -426,4 +446,4 @@ required):
 - [Example notebooks](#example-notebooks): runnable walkthroughs under
   [`examples/rl/`](https://github.com/asher/gmlx/blob/main/examples/rl/README.md)
   covering single-turn RLVR, preference optimization, multi-turn
-  environments, and all four adapter types.
+  environments, all four adapter types, and decision-steering LoRA.

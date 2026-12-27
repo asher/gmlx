@@ -24,6 +24,7 @@ passes of many questions into one forward. ``ar_reader`` runs the passes."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import random
@@ -260,16 +261,50 @@ def _probs(scores: list[float]) -> list[float]:
 
 
 def _orders(n: int, orderings: int) -> list[list[int]]:
-    """Each lettering of ``n`` options as indices: the given order alone, or
-    ``orderings`` shuffles seeded 0, 1 and so on."""
+    """Each lettering of ``n`` options as indices: the given order alone,
+    evenly spaced rotations for ``orderings <= n`` so no option repeats a
+    letter, all ``n`` forward rotations plus evenly spaced reversed rotations
+    up to ``2 * n`` (for ``n >= 3``), then distinct seeded shuffles up to
+    ``n!`` and cycling past ``n!``."""
     if orderings <= 1:
         return [list(range(n))]
-    out = []
-    for j in range(orderings):
-        order = list(range(n))
-        random.Random(j).shuffle(order)
-        out.append(order)
-    return out
+    if n <= 1:
+        return [list(range(n)) for _ in range(orderings)]
+    if orderings <= n:
+        return [
+            [(i + (j * n) // orderings) % n for i in range(n)]
+            for j in range(orderings)
+        ]
+    pool = [[(i + s) % n for i in range(n)] for s in range(n)]
+    if n >= 3:
+        if orderings <= 2 * n:
+            rem = orderings - n
+            pool.extend([
+                [(n - 1 - i + (j * n) // rem) % n for i in range(n)]
+                for j in range(rem)
+            ])
+        else:
+            pool.extend([[(n - 1 - i + s) % n for i in range(n)] for s in range(n)])
+            limit = min(orderings, math.factorial(n))
+            if len(pool) < limit:
+                used = {tuple(order) for order in pool}
+                if n <= 5:
+                    rest = [
+                        list(p) for p in itertools.permutations(range(n))
+                        if p not in used
+                    ]
+                    random.Random(0).shuffle(rest)
+                    pool.extend(rest)
+                else:
+                    rng = random.Random(0)
+                    while len(pool) < limit:
+                        order = list(range(n))
+                        rng.shuffle(order)
+                        key = tuple(order)
+                        if key not in used:
+                            used.add(key)
+                            pool.append(order)
+    return [list(pool[j % len(pool)]) for j in range(orderings)]
 
 
 def _chunks(options, most: int = 52) -> list:

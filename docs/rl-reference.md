@@ -354,14 +354,15 @@ Key RLVR and LoRA options:
   ramps a linear penalty over `--overlong-buffer` tokens near the cap,
   while logged `reward` stays raw on backprop RLVR and reflects
   overlong-adjusted valid pair means on `es`), or `keep`.
-- `--kl-beta` (default `0.0`): Schulman k3 KL penalty against the frozen
-  reference model (`0.0` skips the reference pass, refused on `dpo` and
-  `simpo`).
+- `--kl-beta` (default `0.0`): Schulman k3 KL penalty (a non-negative,
+  lower-variance KL divergence estimator) against the frozen reference
+  model (`0.0` skips the reference pass, refused on `dpo` and `simpo`).
 - `--mu-steps` (default `1`): optimizer updates per rollout batch. In
   RLVR, values above `1` apply ratio clipping via `--clip-low` (`0.2`) and
   `--clip-high` (`0.28`).
 - `--tis-cap` (default `2.0`): caps truncated importance sampling weights
-  (`0` disables).
+  (reweighting updates when rollout and training log-probabilities drift
+  apart so outliers do not spike gradients, `0` disables).
 - `--entropy-coef` (default `0.0`): entropy bonus weight (refused on
   `dpo` and `simpo`).
 - `--temperature` (default `1.0`): rollout sampling and RLVR policy
@@ -372,14 +373,19 @@ Key RLVR and LoRA options:
   `self_attn.v_proj`, `self_attn.o_proj`, `mlp.gate_proj`, `mlp.up_proj`,
   `mlp.down_proj`): layer-relative Python module paths to adapt. These 7
   defaults skip [GDN](glossary.md#gdn) `linear_attn.*` projections on
-  Qwen3.5, 3.6, 3.8, and 4 and routed MoE expert stacks. Output head keys
-  are refused.
+  Qwen3.5, 3.6, 3.8, and 4 and routed MoE expert stacks. On these Qwen
+  hybrid GDN and MoE models, add
+  `mlp.shared_expert.gate_proj,mlp.shared_expert.up_proj,mlp.shared_expert.down_proj,linear_attn.out_proj`
+  to `--keys` so the non-attention and shared-expert layers receive
+  adapters. Output head keys are refused.
 - `--num-layers` (default: all layers): adapt only the top N decoder
   layers.
-- `--rslora` and `--lora-plus-ratio`: enable `--rslora` (`alpha / sqrt(rank)`)
-  when experimenting with higher ranks (`32` and above) so update scale
-  stays steady, and raise `--lora-plus-ratio` (for example `4.0` to `8.0`)
-  to give `lora_b` a faster learning rate than `lora_a`.
+- `--rslora` and `--lora-plus-ratio`: see
+  [Adapter and LoRA](glossary.md#adapter-and-lora) for `rank`, `alpha`,
+  `lora_a`, and `lora_b`. Enable `--rslora` (`alpha / sqrt(rank)`) when
+  experimenting with higher ranks (`32` and above) so update scale stays
+  steady, and raise `--lora-plus-ratio` (for example `4.0` to `8.0`) to
+  give `lora_b` a faster learning rate than `lora_a`.
 - `--init-adapter`: external GGUF adapters from llama.cpp with merged
   shared-input pairs (such as `ssm_beta_alpha` and `attn_qkv_gate`) and
   3D `ffn_down_exps` expert pairs are unpacked automatically. Pass
@@ -393,8 +399,8 @@ Key RLVR and LoRA options:
 ### Evolution Strategies (`es`)
 
 `--algo es` runs forward-only (zeroth-order) antithetic Randomized
-Gradient Estimation (RGE), estimating weight updates from opposite-sign
-(`+noise` and `-noise`) perturbation pairs without any backward pass or
+Gradient Estimation (RGE, estimating the update direction from matched
+`+noise` and `-noise` weight perturbations) without any backward pass or
 optimizer state. It holds an exact float32 master copy of all trainable
 parameters, respects TinyLoRA tie groups (`--tinylora-tie`) so tied
 modules always receive identical perturbations and updates, and clears
@@ -491,9 +497,10 @@ Three practical notes when picking `vera`, `tinylora`, or `cvec`:
   memory during training, but the exported GGUF expands to a standard
   rank-64 LoRA file (roughly 8x larger on disk than rank-8 LoRA unless
   you pass a smaller `--rank`).
-- `tinylora` perturbs the top singular directions (principal components
-  of each weight matrix, computed via SVD), so check drift with
-  `gmlx kld` and lower `--learning-rate` if KLD climbs.
+- `tinylora` perturbs the frozen top-r SVD directions (the top `r`
+  singular vectors of each weight matrix, computed via singular value
+  decomposition), so check drift with `gmlx kld` and lower
+  `--learning-rate` if KLD climbs.
 - `cvec` trains one float32 vector per steered layer (block `0` is never
   steered in llama.cpp's format) at fixed steering strength `1.0` (no
   `--scale` flag) and exports the raw trained vectors without scaling
@@ -758,17 +765,19 @@ for runnable Python API notebooks.
   `--init-adapter`, `--expert-lora`, `--lora-alpha`, `--rslora`, or
   `--lora-plus-ratio`.
 - `--adapter-type cvec` trains only verified text architectures on the
-  control-vector allowlist (for backprop algorithms, all
+  control-vector allowlist. For backprop algorithms, this covers all
   [inference control-vector families](capture.md#limitations) except Kimi
-  K3, while `--algo es` unlocks Kimi K3 as well; multi-stream
-  hyper-connection families such as Qwen4, DeepSeek-V4/V4.1, Hy4,
-  Hy4-flash, and NemoChonk remain unsupported for `cvec`) and refuses
-  LoRA-only flags (`--init-adapter`, `--stack-init-adapter`,
+  K3, while `--algo es` unlocks Kimi K3 as well. Multi-stream
+  hyper-connection families (Qwen4, DeepSeek-V4/V4.1, Hy4, Hy4-flash, and
+  NemoChonk) are unsupported for `cvec` because they pass multiple
+  parallel residual streams between layers rather than a single vector
+  that a `controlvector` GGUF can steer. `cvec` refuses LoRA-only flags (`--init-adapter`, `--stack-init-adapter`,
   `--export-delta-only`, `--rescale-init-scale`, `--expert-lora`,
   `--expert-rank`, `--rank`, `--lora-alpha`, `--scale`, `--rslora`,
   `--lora-plus-ratio`, `--num-layers`, `--keys`, `--vera-d-init`,
   `--tinylora-u`, and `--tinylora-tie`). Block `0` cannot be steered in
-  llama.cpp's format.
+  llama.cpp's format. For a worked LoRA alternative on `qwen4exp`, see
+  [`examples/rl/decision-steering-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/decision-steering-lora.ipynb).
 - Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk are
   refused on backprop algorithms even with `--no-grad-checkpoint`, and
   require `--algo es` for RL post-training.

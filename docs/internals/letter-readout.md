@@ -35,7 +35,8 @@ learns the model's kind only after it reads the body.
 ## One question
 
 Each question becomes the only user message of a chat prompt, rendered
-with the model's template, thinking off and the generation prompt on:
+with the model's template, thinking off and the generation prompt on. General
+chat and MoE models use the default plain-letter form (`PLAIN`):
 
 ```text
 State:
@@ -43,11 +44,15 @@ State:
 
 Question: {instructions}
 Options:
-[A] {name}: {description}
-[B] {name}: {description}
+A) {name}: {description}
+B) {name}: {description}
 
 Answer with the letter of the best option only.
 ```
+
+A model whose file name or id contains `OpenJev` uses the bracket form
+(`BRACKET`) it was trained on instead, with `[A] {name}: {description}` and
+`[B] {name}: {description}`.
 
 An object state is its JSON with the characters kept, and a list or number
 is its Python string. Instructions that are not a string also take their
@@ -68,9 +73,12 @@ The letters run from `A` to `Z` and then `a` to `z`, so one prompt holds 52
 options. A question with more is read in near-equal chunks of at most 52,
 then once more over the chunk winners, and the two reads compose as
 `p(i) = p_final(chunk of i) * p_chunk(i) / p_chunk(winner of that chunk)`.
-With `samples: N`, each chunk is read in N orders, shuffled by
-`random.Random(j)` for order `j`, and the probabilities are averaged by
-option.
+With `samples: N`, each chunk is read in N orders and the probabilities are
+averaged by option. For `N <= n`, `_orders` picks evenly spaced forward
+rotations (shift `j * n // N` for order `j`), so no option repeats a letter.
+Past `n` (with `n >= 3`), it takes all `n` forward rotations followed by
+evenly spaced reversed rotations up to `2 * n`, then distinct shuffles from
+`random.Random(0)` up to `n!`, cycling through that pool past `n!`.
 
 ## The shared prefix
 
@@ -180,12 +188,17 @@ route of the same name does.
 `tests/systemone/_openjev_helper_ref.py`, and the letter decision on the
 same scripted letter scores. Both must send the same prompts and return
 the same answers for each question type, object and list states, string,
-object and list instructions, 52, 60 and 120 options and several orders.
+object and list instructions, and 52, 60 and 120 options. For `samples > 1`,
+the parity test swaps in the helper's legacy `random.Random(j)` order loop
+to compare multi-pass averaging and chunk composition, while separate tests
+check gmlx's `_orders`.
 
-The intended differences are few. The helper rounds its answers to four
-decimals and gmlx does not. `confidence` is the official Jev value, as on
-DiffusionGemma. The route refuses a state that holds an image, which the
-helper would send to a vision model. `ask` and `ask_if` apply, and a
+The intended differences are few. For `samples > 1`, gmlx uses the rotation
+scheme described in [One question](#one-question) instead of the helper's
+`random.Random(j)` shuffle. The helper rounds its answers
+to four decimals and gmlx does not. `confidence` is the official Jev value,
+as on DiffusionGemma. The route refuses a state that holds an image, which
+the helper would send to a vision model. `ask` and `ask_if` apply, and a
 question with `ask_if` is read in a later stage than the questions it
 names, although its prompt does not carry their answers.
 
