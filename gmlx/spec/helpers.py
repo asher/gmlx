@@ -290,6 +290,11 @@ def _buffer_mtp_target_cache(
         if isinstance(entry, CacheList):
             entry.caches = tuple(buffer_entry(child) for child in entry.caches)
             return entry
+        if getattr(entry, "is_paged_window", False):
+            # Paged window caches trim in O(1) without BufferedRotatingKVCache
+            # copies; decode loops arm explicit_commit=True after prefill so
+            # prefill chunks still slide front pages normally.
+            return entry
         if (isinstance(entry, BatchRotatingKVCache) and entry.keys is not None
                 and int(entry.keys.shape[0]) == 1):
             # A warm batch of one row from the stock admission (an exact
@@ -434,6 +439,7 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
         if (
             isinstance(layer_cache, RotatingKVCache)
             and not isinstance(layer_cache, BufferedRotatingKVCache)
+            and not getattr(layer_cache, "is_paged_window", False)
             and hasattr(layer_cache, "_temporal_order")
         ):
             keys = layer_cache._temporal_order(keys)

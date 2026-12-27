@@ -81,9 +81,13 @@ def _get_spec_prefix_cache(model):
         kv_pool = getattr(model, "_kq_kv_pool", None)
         if kv_pool is None and getattr(model, "language_model", None) is not None:
             kv_pool = getattr(model.language_model, "_kq_kv_pool", None)
-        reg_evict = getattr(kv_pool, "register_evict_callback", None)
-        if callable(reg_evict):
-            reg_evict(lambda want, sc=cache: int(sc.evict_bytes(want) or 0))
+        if kv_pool is not None:
+            from gmlx.cache.page_pool import iter_pools
+
+            for p in iter_pools(kv_pool):
+                reg_evict = getattr(p, "register_evict_callback", None)
+                if callable(reg_evict):
+                    reg_evict(lambda want, sc=cache: int(sc.evict_bytes(want) or 0))
     return cache
 
 

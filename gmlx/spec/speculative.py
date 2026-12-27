@@ -1905,11 +1905,15 @@ def _owned_decode_rounds(
 ) -> Iterator[int]:
     """Owned MTP decode loop, shared by the CLI prefill+decode path and the
     serve decode-only path."""
+    from gmlx.cache.paged_kv import mark_explicit_commit
+
+    mark_explicit_commit(prompt_cache, True)
     try:
         yield from _owned_decode_rounds_body(
             model, drafter, lm, prompt_cache, **kwargs
         )
     finally:
+        mark_explicit_commit(prompt_cache, False)
         _release_drafter_shared_kv(drafter)
 
 
@@ -2255,7 +2259,7 @@ def _owned_decode_rounds_body(
                             _keep = _k if _bonus_del else max(_k - 1, 0)
                             if callable(_t_rollback) and _keep < _width - 1:
                                 _t_rollback(prompt_cache, _sink, _keep, _width)
-                                commit_prompt_cache(prompt_cache, stream=generation_stream)
+                            commit_prompt_cache(prompt_cache, stream=generation_stream)
                             drafter.append_context(drafter._captures(_vh[:, :_nk]))
                             if hasattr(drafter, "note_bonus"):
                                 drafter.note_bonus(_t_toks[:_nk])
@@ -2441,11 +2445,11 @@ def _owned_decode_rounds_body(
         keep = k if bonus_delivered else max(k - 1, 0)
         width = bs if width is None else width
         if _has_rollback and keep < width - 1:
-            from gmlx.cache.paged_kv import commit_prompt_cache
-
             with mx.stream(generation_stream):
                 _rollback_fn(prompt_cache, verify.gdn_states, keep, width)
-            commit_prompt_cache(prompt_cache, stream=generation_stream)
+        from gmlx.cache.paged_kv import commit_prompt_cache
+
+        commit_prompt_cache(prompt_cache, stream=generation_stream)
         if _has_accept and delivered > 0:
             _accept_fn(verify.hidden, draft_tokens, k,
                        new_tokens[:delivered] if bonus_delivered else [],
@@ -2582,7 +2586,7 @@ def _owned_decode_rounds_body(
             if held[3] is not None:
                 with mx.stream(generation_stream):
                     _rollback_fn(prompt_cache, *held[3])
-                commit_prompt_cache(prompt_cache, stream=generation_stream)
+            commit_prompt_cache(prompt_cache, stream=generation_stream)
             _assume_stats["prebuilt_miss"] += 1
 
     if _SESSION_SEED >= 0 and round_keys is None:
@@ -3142,6 +3146,12 @@ def _owned_decode_rounds_body(
                                                      accepted, bs)
                                         _commit_paged(prompt_cache,
                                                       stream=generation_stream)
+                            elif pre_verify[0] is None:
+                                _commit_paged(prompt_cache,
+                                              stream=generation_stream)
+                        elif hit and pre_verify[0] is None:
+                            _commit_paged(prompt_cache,
+                                          stream=generation_stream)
                         if hit and not drafter.note_bonus(new_tokens):
                             # The commit stands; the block is drafted again
                             # from the known bonus.
@@ -3283,8 +3293,7 @@ def _owned_decode_rounds_body(
                         if accepted < bs - 1:
                             _rollback_fn(prompt_cache, verify.gdn_states,
                                          accepted, bs)
-                            _commit_paged(prompt_cache,
-                                          stream=generation_stream)
+                        _commit_paged(prompt_cache, stream=generation_stream)
                     b = new_tokens[-1]
                     kv_offset += accepted + 1
                     due = (emitted + n_new - _last_clear >= _CLEAR_TOKENS
@@ -3344,10 +3353,11 @@ def _owned_decode_rounds_body(
                                 else [])
                         capture_lp.extend(tail + [None] * (
                             n_new - delivered - len(tail)))
-                    if early is None and _has_rollback and accepted < bs - 1:
-                        with mx.stream(generation_stream):
-                            _rollback_fn(prompt_cache, verify.gdn_states,
-                                         accepted, bs)
+                    if early is None:
+                        if _has_rollback and accepted < bs - 1:
+                            with mx.stream(generation_stream):
+                                _rollback_fn(prompt_cache, verify.gdn_states,
+                                             accepted, bs)
                         _commit_paged(prompt_cache, stream=generation_stream)
                     slot = getattr(model, "_kq_preempt_handoff", None)
                     keeps_row = ((_mtp_width_cap(drafter, lm) == 1
@@ -3469,7 +3479,19 @@ def _owned_decode_rounds_body(
             if _needs_shared_kv:
                 rejected = bs - (accepted + 1)
                 kv_offset += accepted + 1
-                if rejected > 0:
+                if _is_paged_target:
+                    # Commit first so expired front pages pop (and audit-fill)
+                    # before re-reading the canonical trailing window K/V.
+                    _commit_paged(prompt_cache, stream=generation_stream)
+                    reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
+                    if reread:
+                        next_shared_kv = reread
+                    else:
+                        next_shared_kv = _slice_shared_kv_after_reject(
+                            verify.shared_kv_states, rejected
+                        )
+                    verify.shared_kv_states = {}
+                elif rejected > 0:
                     reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
                     if reread:
                         next_shared_kv = reread
@@ -3477,7 +3499,6 @@ def _owned_decode_rounds_body(
                         next_shared_kv = _slice_shared_kv_after_reject(
                             verify.shared_kv_states, rejected)
                     verify.shared_kv_states = {}
-                    _commit_paged(prompt_cache, stream=generation_stream)
                 else:
                     next_shared_kv = verify.shared_kv_states
                 drafter.set_shared_kv(next_shared_kv, kv_offset,
@@ -3485,6 +3506,8 @@ def _owned_decode_rounds_body(
                                       kv_valid_len=kv_offset)
             else:
                 kv_offset += accepted + 1
+                if not (accepted < bs - 1 and _has_rollback):
+                    _commit_paged(prompt_cache, stream=generation_stream)
             due = emitted - _last_clear >= _CLEAR_TOKENS and not _KEEP_BUFFERS
             _clear_held = _book_clear(_clear_held, due)
             if due:
@@ -4928,6 +4951,9 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
 
         ingested_inj = ingest_dense_stack_for_paged_batch(prompt_cache, inj_cache)
     src_inj = ingested_inj if ingested_inj is not None else inj_cache
+    from gmlx.cache.paged_kv import mark_explicit_commit
+
+    mark_explicit_commit(src_inj, True)
     try:
         for i, cache in enumerate(prompt_cache):
             done_idx = i
@@ -5509,11 +5535,15 @@ def _owned_decode_rounds_batch(
     **kwargs,
 ) -> Iterator[tuple[list[int | None], Any]]:
     """Owned batched MTP decode loop (B >= 1 under continuous batching)."""
+    from gmlx.cache.paged_kv import mark_explicit_commit
+
+    mark_explicit_commit(prompt_cache, True)
     try:
         yield from _owned_decode_rounds_batch_body(
             model, drafter, lm, prompt_cache, **kwargs
         )
     finally:
+        mark_explicit_commit(prompt_cache, False)
         _release_drafter_shared_kv(drafter)
 
 
@@ -6835,13 +6865,25 @@ def _owned_decode_rounds_batch_body(
                 _rollback_fn(prompt_cache, verify.gdn_states, acc, bs)
             did_rollback = True
 
+        from gmlx.cache.paged_kv import commit_prompt_cache, has_paged_layers
+
+        _has_paged_batch = has_paged_layers(prompt_cache)
         if _needs_shared_kv and not gated:
             rejected_global = bs - (max_a + 1)
-            from gmlx.cache.paged_kv import has_paged_layers
-
-            if (did_rollback and has_paged_layers(prompt_cache)) or (
-                rejected_global > 0 and n_active == 1
-            ):
+            if _has_paged_batch:
+                # Commit first so expired front pages pop (and audit-fill)
+                # before re-reading canonical window K/V from prompt_cache.
+                commit_prompt_cache(prompt_cache, stream=generation_stream)
+                reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
+                if reread:
+                    next_shared_kv = reread
+                else:
+                    next_shared_kv = _slice_shared_kv_batch(
+                        verify.shared_kv_states, rejected_global,
+                        accepted_list, max_a,
+                        already_rolled_back=did_rollback)
+                verify.shared_kv_states = {}
+            elif rejected_global > 0 and n_active == 1:
                 reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
                 if reread:
                     next_shared_kv = reread
@@ -6863,9 +6905,7 @@ def _owned_decode_rounds_batch_body(
         else:
             next_shared_kv = shared_kv
 
-        if did_rollback:
-            from gmlx.cache.paged_kv import commit_prompt_cache
-
+        if not (_needs_shared_kv and not gated and _has_paged_batch):
             commit_prompt_cache(prompt_cache, stream=generation_stream)
 
         # Retire finished rows into the shared APC while their KV is still in

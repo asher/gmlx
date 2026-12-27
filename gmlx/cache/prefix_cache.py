@@ -219,7 +219,9 @@ def _restore_entry(c: Any, snap: Any) -> None:
         materialize = getattr(span, "materialize", None)
         if callable(materialize):
             keys, values, offset = materialize()
-            _restore_dense_kv(c, keys, values, int(offset))
+            _restore_dense_kv(
+                c, keys, values, int(offset), _idx=int(keys.shape[2])
+            )
             return
         raise TypeError(
             f"cannot restore L0 span {type(span).__name__} into "

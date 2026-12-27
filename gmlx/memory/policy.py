@@ -281,23 +281,26 @@ def cover_admission_shortfall(
     kv_pool = getattr(gen, "kv_pool", None)
     pool_avail = 0
     if kv_pool is not None:
-        try:
-            os_rec = (
-                max(0, int(kv_pool.os_reclaimable_bytes() or 0))
-                if callable(getattr(kv_pool, "os_reclaimable_bytes", None))
-                else 0
-            )
-            os_ev = (
-                max(0, int(kv_pool.os_evictable_bytes() or 0))
-                if callable(getattr(kv_pool, "os_evictable_bytes", None))
-                else 0
-            )
-            # Only count whole extents droppable back to the OS (never free
-            # slots trapped inside live extents); apc_avail excludes paged
-            # spans/handles when kv_pool is attached.
-            pool_avail = max(os_rec, os_ev)
-        except Exception:
-            pool_avail = 0
+        from gmlx.cache.page_pool import iter_pools
+
+        for p in iter_pools(kv_pool):
+            try:
+                os_rec = (
+                    max(0, int(p.os_reclaimable_bytes() or 0))
+                    if callable(getattr(p, "os_reclaimable_bytes", None))
+                    else 0
+                )
+                os_ev = (
+                    max(0, int(p.os_evictable_bytes() or 0))
+                    if callable(getattr(p, "os_evictable_bytes", None))
+                    else 0
+                )
+                # Only count whole extents droppable back to the OS (never free
+                # slots trapped inside live extents); apc_avail excludes paged
+                # spans/handles when kv_pool is attached.
+                pool_avail += max(os_rec, os_ev)
+            except Exception:
+                continue
 
     if mlx_avail + audio_avail + peer_recl + apc_avail + spec_avail + pool_avail < need_more:
         return False, pending_peer > 0
@@ -352,12 +355,20 @@ def cover_admission_shortfall(
             left = max(0, left - got)
         except Exception:
             _log.debug("[memory] direct spec_prefix evict_bytes failed", exc_info=True)
-    if left > 0 and kv_pool is not None and callable(getattr(kv_pool, "evict_bytes", None)):
-        try:
-            got = max(0, int(kv_pool.evict_bytes(left) or 0))
-            direct += got
-        except Exception:
-            _log.debug("[memory] direct kv_pool evict_bytes failed", exc_info=True)
+    if left > 0 and kv_pool is not None:
+        from gmlx.cache.page_pool import iter_pools
+
+        for p in iter_pools(kv_pool):
+            if left <= 0:
+                break
+            if not callable(getattr(p, "evict_bytes", None)):
+                continue
+            try:
+                got = max(0, int(p.evict_bytes(left) or 0))
+                direct += got
+                left = max(0, left - got)
+            except Exception:
+                _log.debug("[memory] direct kv_pool evict_bytes failed", exc_info=True)
     if direct > 0:
         _clear_cache()
     total = freed_sync + freed_d + direct
@@ -2066,11 +2077,15 @@ def project_admission(gen, candidates):
     if head is None:
         return None
     kv_pool = getattr(gen, "kv_pool", None)
-    if kv_pool is not None and callable(getattr(kv_pool, "os_reclaimable_bytes", None)):
-        try:
-            head = head + max(0, int(kv_pool.os_reclaimable_bytes() or 0))
-        except Exception:  # noqa: S110 - best-effort paged OS-droppable room
-            pass
+    if kv_pool is not None:
+        from gmlx.cache.page_pool import iter_pools
+
+        for p in iter_pools(kv_pool):
+            if callable(getattr(p, "os_reclaimable_bytes", None)):
+                try:
+                    head = head + max(0, int(p.os_reclaimable_bytes() or 0))
+                except Exception:  # noqa: S110 - best-effort paged OS-droppable room
+                    pass
     cand_tokens = []
     prompts = []
     for s in candidates:

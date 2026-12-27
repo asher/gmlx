@@ -1541,12 +1541,16 @@ def _drop_engine(gen, st: _TickState, e: BaseException, leave=(),
             _log.warning("[tick-guard] APC window eviction failed",
                          exc_info=True)
     kv_pool = getattr(gen, "kv_pool", None)
-    drain = getattr(kv_pool, "drain", None)
-    if callable(drain):
-        try:
-            drain()
-        except Exception:
-            _log.warning("[tick-guard] kv_pool drain failed", exc_info=True)
+    if kv_pool is not None:
+        from gmlx.cache.page_pool import iter_pools
+
+        for p in iter_pools(kv_pool):
+            drain = getattr(p, "drain", None)
+            if callable(drain):
+                try:
+                    drain()
+                except Exception:
+                    _log.warning("[tick-guard] kv_pool drain failed", exc_info=True)
     uids = [u for u in dict.fromkeys(uids + list(also)) if u not in leave]
     st.prefill_step_caps.clear()
     st.prefill_peer_reclaim_stage.clear()

@@ -2703,6 +2703,7 @@ class DiskBlockStore:
         paged: bool = False,
         page_span: Optional[Any] = None,  # gmlx: PageSpan-pinned chunked write
         layer_indices: Optional[Sequence[int]] = None,  # gmlx: paged layer indices
+        page_span_row_offset: int = 0,  # gmlx: local row offset inside page_span
     ) -> None:
         """Schedule a layer-major shard write directly from a KV cache.
 
@@ -2742,7 +2743,10 @@ class DiskBlockStore:
                     v_parts = []
                     for r0, r1 in ranges:
                         gk, gv = pool.gather_pages_layer(
-                            li, page_span.pages, r0 * bs, (r1 - r0) * bs
+                            li,
+                            page_span.pages,
+                            int(page_span_row_offset) + r0 * bs,
+                            (r1 - r0) * bs,
                         )
                         k_parts.append(gk)
                         v_parts.append(gv)

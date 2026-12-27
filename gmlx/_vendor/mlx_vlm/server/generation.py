@@ -2286,11 +2286,14 @@ class ResponseGenerator:
                 # gmlx: flush deferred off-thread paged KV pool evictions while
                 # idle so another loaded model can reclaim this model's extents.
                 kv_pool = getattr(self, "kv_pool", None)
-                if kv_pool is not None and callable(
-                    getattr(kv_pool, "has_pending_evict", None)
-                ):
-                    if kv_pool.has_pending_evict():
-                        kv_pool.flush_pending_evict()
+                if kv_pool is not None:
+                    from gmlx.cache.page_pool import iter_pools
+
+                    for _p in iter_pools(kv_pool):
+                        if callable(
+                            getattr(_p, "has_pending_evict", None)
+                        ) and _p.has_pending_evict():
+                            _p.flush_pending_evict()
                 if (held and not new_items and not active
                         and getattr(self, "_kq_arriving", 0) <= 0):
                     spec.run_held_stores("idle")

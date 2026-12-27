@@ -18,6 +18,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   routing (`sdpa_decode_gqa_pool`, `sdpa_fa_verify_pool`), per-row ends
   and cascade metadata, batch speculative commit, and per-route zero-copy
   prefix mapping (`GMLX_KV_PAGED_HIT_POLICY`).
+- Opt-in paged sliding-window KV cache (`GMLX_KV_PAGED=window` and
+  `GMLX_KV_PAGED=all`) sharing one unified free-RAM budget with the
+  full-attention pool across exact, checkpoint, L0, and disk tiers.
 
 ### Fixed
 

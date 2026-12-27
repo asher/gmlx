@@ -71,13 +71,41 @@ def paged_kv_modes(env: dict[str, Any] | None = None) -> frozenset[str]:
         return frozenset()
     if val in ("1", "true", "yes", "on"):
         return frozenset(("dense",))
-    parts = [p.strip() for p in val.split(",") if p.strip()]
-    return frozenset(p for p in parts if p not in ("0", "false", "no", "off"))
+    modes: set[str] = set()
+    for part in val.split(","):
+        p = part.strip()
+        if not p or p in ("0", "false", "no", "off"):
+            continue
+        if p == "all":
+            modes.update(("dense", "window"))
+        else:
+            modes.add(p)
+    return frozenset(modes)
 
 
 def paged_dense_enabled(env: dict[str, Any] | None = None) -> bool:
-    """True when GMLX_KV_PAGED enables Milestone 2 dense paging."""
+    """True when GMLX_KV_PAGED enables Milestone 2/3 dense paging."""
     return "dense" in paged_kv_modes(env)
+
+
+def paged_window_enabled(env: dict[str, Any] | None = None) -> bool:
+    """True when GMLX_KV_PAGED enables Milestone 4 window paging."""
+    return "window" in paged_kv_modes(env)
+
+
+def paged_any_enabled(env: dict[str, Any] | None = None) -> bool:
+    """True when GMLX_KV_PAGED enables any paged KV pool mode."""
+    return bool(paged_kv_modes(env) & {"dense", "window"})
+
+
+def iter_pools(kv_pool: Any) -> tuple["PagePool", ...]:
+    """Yield every PagePool attached to a served model (dense and/or window)."""
+    if kv_pool is None:
+        return ()
+    wp = getattr(kv_pool, "window_pool", None)
+    if wp is not None and wp is not kv_pool:
+        return (kv_pool, wp)
+    return (kv_pool,)
 
 
 def paged_audit_enabled() -> bool:
@@ -324,6 +352,9 @@ class PageSpan:
         "salted_page_hashes",
         "layout_sig",
         "layer_indices",
+        "window_start_pos",
+        "window_offset",
+        "window_size",
         "_holder_refs",
         "_pins",
         "_released",
@@ -343,6 +374,9 @@ class PageSpan:
         layout_sig: tuple[Any, ...] = (),
         layer_indices: Sequence[int] | None = None,
         holder_refs: int = 1,
+        window_start_pos: int = 0,
+        window_offset: int = 0,
+        window_size: int = 0,
     ) -> None:
         self.pool = pool
         self.pages: list[int] = list(pages)
@@ -359,6 +393,13 @@ class PageSpan:
             if layer_indices is not None
             else None
         )
+        self.window_start_pos = max(0, int(window_start_pos))
+        self.window_offset = (
+            int(window_offset)
+            if window_offset > 0
+            else self.window_start_pos + self.length
+        )
+        self.window_size = max(0, int(window_size))
         self._holder_refs = max(1, int(holder_refs))
         self._pins = 0
         self._released = False
@@ -451,9 +492,16 @@ class PageSpan:
                 self.soft_tail[i] = new_pid
 
     def materialize_layer(self, layer_idx: int) -> tuple[mx.array, mx.array, int]:
-        """Gather (keys, values, length) for one layer out of this span."""
+        """Gather (keys, values, offset) for one layer out of this span."""
         if self._released:
             raise RuntimeError("cannot materialize a released PageSpan")
+        if self.window_size > 0:
+            win_len = min(self.length, self.window_size)
+            start = max(0, self.length - win_len)
+            k, v = self.pool.gather_pages_layer(
+                layer_idx, self.pages, start, win_len
+            )
+            return k, v, self.window_offset
         k, v = self.pool.gather_pages_layer(
             layer_idx, self.pages, 0, self.length
         )
@@ -570,6 +618,8 @@ class RowLease:
         self,
         pool: "PagePool",
         layer_indices: Sequence[int] | None = None,
+        *,
+        window_size: int = 0,
     ) -> None:
         self.pool = pool
         self.layer_indices: list[int] = (
@@ -580,11 +630,16 @@ class RowLease:
         self.retired = False
         self.table_row: int = -1
         self.pages: list[int] = []  # all reserved pages (live + live soft tail)
-        self.offset: int = 0  # logical token length
+        self.offset: int = 0  # logical absolute token length
         self.committed: int = 0
         self.max_written: int = 0  # high-water mark before trim (for audit)
         self.trimmed: bool = False
         self.no_grow: int = 0  # nesting depth of paged_no_grow guard
+        # Sliding-window tail-sliding state (0 / False for full-attention leases).
+        self.window_size: int = max(0, int(window_size))
+        self.dropped_pages: int = 0
+        self.valid_start_pos: int = 0
+        self.explicit_commit: bool = False
         # Contiguous single-run fast-path metadata.
         self.single_run: bool = False
         self.extent_id: int = -1
@@ -635,6 +690,14 @@ class RowLease:
         box[3] = self.pending_span
         box[4] = list(self.pending_blocks) if self.pending_blocks is not None else None
         box[5] = int(self.shared_prefix_pages)
+
+    @property
+    def start_pos(self) -> int:
+        return self.dropped_pages * self.pool.page_size
+
+    @property
+    def local_len(self) -> int:
+        return max(0, self.offset - self.start_pos)
 
     @property
     def capacity_rows(self) -> int:
@@ -728,9 +791,13 @@ class PagePool:
         layout_sig: tuple[Any, ...] = (),
         name: str = "kvpool",
         supports_paged_view: bool = True,
+        pool_kind: str = "dense",
     ) -> None:
         self._kq = _kq_module()
         self.supports_paged_view: bool = bool(supports_paged_view)
+        self.pool_kind: str = str(pool_kind or "dense")
+        self.window_pool: PagePool | None = None
+        self._budget_peers: list[PagePool] = [self]
         # Bound lazily on first engine-thread operation so building a pool on
         # the HTTP/load thread does not mis-tag the engine worker as off-thread.
         self._owner_thread_id: int | None = None
@@ -941,6 +1008,9 @@ class PagePool:
 
     def close(self) -> None:
         """Tear down pool: drain, unregister governor and Metal residency, drop slabs."""
+        wp = self.window_pool
+        if wp is not None and wp is not self:
+            wp.close()
         if self._closed:
             return
         self._closed = True
@@ -1082,10 +1152,36 @@ class PagePool:
                 limit = min(limit, _stream_max_pages(s, self.page_size))
         return max(1, limit)
 
+    def attach_budget_peer(self, other: "PagePool") -> None:
+        """Share one unified 0.65 free-RAM idle budget across ``self`` and ``other``."""
+        if other is self:
+            return
+        merged: list[PagePool] = []
+        seen: set[int] = set()
+        for p in (*self._budget_peers, *other._budget_peers):
+            if id(p) not in seen:
+                seen.add(id(p))
+                merged.append(p)
+        for p in merged:
+            p._budget_peers = merged
+
+    def budget_peers(self) -> tuple["PagePool", ...]:
+        return tuple(self._budget_peers)
+
+    def combined_pool_bytes(self) -> int:
+        return sum(p.pool_bytes() for p in self._budget_peers)
+
+    def combined_slab_bytes(self) -> int:
+        return sum(p.slab_bytes() for p in self._budget_peers)
+
     def idle_budget_bytes(self) -> int:
-        """Q4 idle budget: explicit override or 0.65 of free RAM room."""
+        """Q4 idle budget: explicit override or 0.65 of free RAM room (shared
+        across all peers in this model's budget group)."""
         if self._budget_bytes_override is not None:
             return max(0, self._budget_bytes_override)
+        for peer in self._budget_peers:
+            if peer is not self and peer._budget_bytes_override is not None:
+                return max(0, peer._budget_bytes_override)
         try:
             from gmlx.cache.apc_manager import _cache_room_bytes
             from gmlx.memory.ceiling import working_budget_bytes
@@ -1101,7 +1197,12 @@ class PagePool:
         if self._headroom_fn is not None:
             return max(0, int(self._headroom_fn()))
         if self._budget_bytes_override is not None:
-            return max(0, self._budget_bytes_override - self.slab_bytes())
+            return max(0, self._budget_bytes_override - self.combined_slab_bytes())
+        for peer in self._budget_peers:
+            if peer is not self and peer._budget_bytes_override is not None:
+                return max(
+                    0, peer._budget_bytes_override - self.combined_slab_bytes()
+                )
         try:
             from gmlx.memory.ceiling import split_headroom_bytes
 
@@ -1110,7 +1211,7 @@ class PagePool:
                 return max(0, int(h))
         except Exception:
             _log.debug("[paged-kv] split_headroom_bytes unavailable", exc_info=True)
-        return max(0, self.idle_budget_bytes() - self.slab_bytes())
+        return max(0, self.idle_budget_bytes() - self.combined_slab_bytes())
 
     def extent_schedule(self) -> list[int]:
         bpp = max(1, self.bytes_per_page)
@@ -1608,25 +1709,68 @@ class PagePool:
         return self.evict_bytes_result(want_bytes)[0]
 
     def enforce_idle_budget(self) -> int:
-        """Enforce Q4 0.65 free-RAM idle budget (soft tails -> dedup -> evict)."""
-        budget = self.idle_budget_bytes()
-        idle = self.pool_bytes()
-        if idle <= budget:
+        """Enforce unified Q4 0.65 free-RAM idle budget across all peer pools
+        (soft tails -> dedup -> evict)."""
+        peers = [p for p in self._budget_peers if not p._closed]
+        if not peers:
             return 0
-        excess = idle - budget
-        self.reclaim_retired_soft_tails(
-            max_pages=math.ceil(excess / max(1, self.bytes_per_page))
-        )
-        self.dedup_idle_entries(
-            max_pages=math.ceil(excess / max(1, self.bytes_per_page))
-        )
-        self.drain()
-        idle = self.pool_bytes()
-        if idle > budget:
-            self.evict_bytes(idle - budget)
-        else:
-            self.drop_empty_extents()
-        return max(0, idle - self.pool_bytes())
+        budget = self.idle_budget_bytes()
+        before = sum(p.pool_bytes() for p in peers)
+        if before <= budget:
+            return 0
+        # Step 1: reclaim retired soft tails across peers.
+        for peer in peers:
+            cur = sum(p.pool_bytes() for p in peers)
+            if cur <= budget:
+                break
+            excess = cur - budget
+            if peer.reclaim_retired_soft_tails(
+                max_pages=math.ceil(excess / max(1, peer.bytes_per_page))
+            ) > 0:
+                peer.drain()
+                peer.drop_empty_extents()
+        # Step 2: Q14(a) dedup idle entries across peers.
+        for peer in peers:
+            cur = sum(p.pool_bytes() for p in peers)
+            if cur <= budget:
+                break
+            excess = cur - budget
+            if peer.dedup_idle_entries(
+                max_pages=math.ceil(excess / max(1, peer.bytes_per_page))
+            ) > 0:
+                peer.drain()
+                peer.drop_empty_extents()
+        # Step 3: evict across peers (largest idle pool first) until combined
+        # idle bytes fit under the shared budget or no peer makes progress.
+        for _ in range(max(1, len(peers) * 2)):
+            cur = sum(p.pool_bytes() for p in peers)
+            if cur <= budget:
+                break
+            ordered = sorted(peers, key=lambda p: p.pool_bytes(), reverse=True)
+            progressed = False
+            for peer in ordered:
+                cur = sum(p.pool_bytes() for p in peers)
+                if cur <= budget:
+                    break
+                if peer.pool_bytes() <= 0:
+                    continue
+                prev_total = cur
+                peer.evict_bytes(cur - budget)
+                for sib in peers:
+                    if sib is not peer:
+                        sib.drain()
+                        sib.compact_idle()
+                        sib.drop_empty_extents()
+                if sum(p.pool_bytes() for p in peers) < prev_total:
+                    progressed = True
+            if not progressed:
+                break
+        for peer in peers:
+            peer.drain()
+            peer.compact_idle()
+            peer.drop_empty_extents()
+        after = sum(p.pool_bytes() for p in peers)
+        return max(0, before - after)
 
     # ---- Page metadata helpers & unified reverse holder map -----------------
 
@@ -2053,18 +2197,22 @@ class PagePool:
         self._epoch += 1
         self.pool_drain_count += 1
 
-        # Materialize any live lazy slab appends before synchronizing and
-        # clearing _last_write_deps so a shortfall drain mid-graph never drops
-        # an unevaluated write.
-        if self._last_write_deps:
-            pending_deps = [
-                a
-                for bucket in self._last_write_deps.values()
-                for deps in bucket.values()
-                for a in deps
-            ]
-            if pending_deps:
-                mx.eval(*pending_deps)
+        # Materialize live lazy slab writes across this pool and its budget
+        # peers (both single-run _last_write_deps and batched ext.slabs chains)
+        # before synchronizing and recycling quarantined pages or table rows so
+        # unevaluated ops never read recycled or audit-filled pages.
+        pending_deps: list[mx.array] = []
+        for peer in self._budget_peers:
+            for bucket in list(peer._last_write_deps.values()):
+                for deps in list(bucket.values()):
+                    pending_deps.extend(deps)
+            for ext in list(peer._extents):
+                if ext is not None:
+                    for slab in list(ext.slabs):
+                        if slab is not None:
+                            pending_deps.append(slab)
+        if pending_deps:
+            mx.eval(*pending_deps)
 
         # Synchronize default stream, writer streams owned by this thread, and
         # generation_stream if speculative decoding initialized one.
@@ -2388,9 +2536,14 @@ class PagePool:
     # ---- Lease admission, adoption, growth, trim, commit, retirement --------
 
     def create_lease(
-        self, layer_indices: Sequence[int] | None = None
+        self,
+        layer_indices: Sequence[int] | None = None,
+        *,
+        window_size: int = 0,
     ) -> RowLease:
-        return RowLease(self, layer_indices=layer_indices)
+        return RowLease(
+            self, layer_indices=layer_indices, window_size=window_size
+        )
 
     def admit_lease(
         self,
@@ -2441,8 +2594,13 @@ class PagePool:
                 b.release()
             return
 
-        # Cold admission: Rule 1 prompt_pages + soft_tail_pages.
+        # Cold admission: Rule 1 prompt_pages + soft_tail_pages (capped around
+        # W + slack for sliding-window leases).
         prompt_toks = max(int(need_rows), lease.prompt_tokens_hint)
+        if lease.window_size > 0 and lease.prompt_tokens_hint > int(need_rows):
+            # Prefill chunks for a sliding window never need the whole prompt
+            # at once; cap the hint to max(need_rows, W + P).
+            prompt_toks = max(int(need_rows), min(lease.prompt_tokens_hint, lease.window_size + p))
         prompt_pages = max(1, math.ceil(prompt_toks / p))
         if prompt_pages > self.max_pages_per_row:
             raise ValueError(
@@ -2453,7 +2611,13 @@ class PagePool:
         tail_pages = compute_soft_tail_pages(
             prompt_pages, lease.max_tokens_hint, p
         )
-        total_pages = min(prompt_pages + tail_pages, self.max_pages_per_row)
+        if lease.window_size > 0:
+            w_pages = math.ceil(lease.window_size / p)
+            win_slack = 2 if lease.hit_route in ("batch", "branch") else 4
+            win_cap = max(prompt_pages + 2, w_pages + win_slack)
+            total_pages = min(prompt_pages + tail_pages, win_cap, self.max_pages_per_row)
+        else:
+            total_pages = min(prompt_pages + tail_pages, self.max_pages_per_row)
         pages, is_single = self._alloc_contiguous_run_with_shortfall(total_pages)
         with self._lock:
             try:
@@ -2473,10 +2637,12 @@ class PagePool:
         committed: int,
         already_owned_refs: set[int] | None = None,
         prealloc_row: int | None = None,
+        dropped_pages: int = 0,
     ) -> None:
         row = self._alloc_table_row() if prealloc_row is None else int(prealloc_row)
         lease.table_row = row
         lease.pages = list(pages)
+        lease.dropped_pages = max(0, int(dropped_pages))
         lease.offset = int(offset)
         lease.committed = int(committed)
         lease.max_written = int(offset)
@@ -2494,13 +2660,14 @@ class PagePool:
             lease.run_pages = 0
 
         p = self.page_size
+        local_off = max(0, int(offset) - lease.start_pos)
         for i, pid in enumerate(pages):
             ext, slot = self._ext_slot(pid)
             ext.set_owner(slot, lease)
             if already_owned_refs is not None and pid in already_owned_refs:
                 # Adopting an existing live page adds the owner's refcount.
                 ext.refcount[slot] += 1
-            rows_here = max(0, min(p, offset - i * p))
+            rows_here = max(0, min(p, local_off - i * p))
             if rows_here > ext.fill_mark[slot]:
                 ext.fill_mark[slot] = rows_here
 
@@ -2545,28 +2712,48 @@ class PagePool:
         cur_stream: Any,
     ) -> None:
         p = self.page_size
-        total_need = max(match_len, int(need_rows), lease.prompt_tokens_hint)
-        need_pages = max(1, math.ceil(total_need / p))
+        sp_start = int(span.window_start_pos)
+        dropped_p = sp_start // p
+        match_local = int(match_len) - sp_start
+        if match_local < 0:
+            raise ValueError(
+                f"match_len {match_len} precedes span window_start_pos {sp_start}"
+            )
+        prompt_hint = lease.prompt_tokens_hint
+        if lease.window_size > 0 and prompt_hint > int(need_rows):
+            prompt_hint = max(int(need_rows), min(prompt_hint, sp_start + lease.window_size + p))
+        total_need = max(match_len, int(need_rows), prompt_hint)
+        need_local = max(match_local, total_need - sp_start)
+        need_pages = max(1, math.ceil(max(1, need_local) / p))
         if need_pages > self.max_pages_per_row:
             raise ValueError(
-                f"row needs {need_pages} pages ({total_need} tokens), "
+                f"row needs {need_pages} pages ({need_local} local tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
             )
         tail_pages = compute_soft_tail_pages(
             need_pages, lease.max_tokens_hint, p
         )
-        want_pages = min(need_pages + tail_pages, self.max_pages_per_row)
+        if lease.window_size > 0:
+            w_pages = math.ceil(lease.window_size / p)
+            win_slack = 2 if lease.hit_route in ("batch", "branch") else 4
+            want_pages = min(
+                need_pages + tail_pages,
+                max(need_pages + 2, w_pages + win_slack),
+                self.max_pages_per_row,
+            )
+        else:
+            want_pages = min(need_pages + tail_pages, self.max_pages_per_row)
 
         with self._lock:
             self._drain_release_queue()
-            if self._can_adopt_span(span, match_len):
-                n_used = math.ceil(match_len / p)
+            if match_local > 0 and self._can_adopt_span(span, match_local):
+                n_used = math.ceil(match_local / p)
                 adopted = list(span.pages[:n_used])
                 adopted_set = set(adopted)
 
                 # Check candidate contiguous tail WITHOUT mutating span.soft_tail or
-                # ext.state until we know the combined run satisfies total_need.
+                # ext.state until we know the combined run satisfies need_local.
                 eid, last_slot = decode_page_id(adopted[-1])
                 ext = self._extents[eid]
                 assert ext is not None
@@ -2597,7 +2784,7 @@ class PagePool:
                     cur_slot += 1
 
                 total_cand = len(adopted) + len(cand_soft_tail) + len(cand_free_slots)
-                if total_cand * p >= total_need:
+                if total_cand * p >= need_local:
                     # Allocate table row BEFORE mutating span.soft_tail or ext.state
                     # so table-row exhaustion leaves pool state untouched.
                     pre_row = self._alloc_table_row()
@@ -2639,14 +2826,15 @@ class PagePool:
                         committed=match_len,
                         already_owned_refs=adopted_set,
                         prealloc_row=pre_row,
+                        dropped_pages=dropped_p,
                     )
                     self.pool_hit_adopts += 1
                     return
 
         # Q12(b): decide whether to map full shared prefix pages zero-copy or
         # copy into a fresh contiguous run.
-        full_pages = match_len // p
-        rem_len = match_len - full_pages * p
+        full_pages = match_local // p
+        rem_len = match_local - full_pages * p
         if full_pages >= 1 and self._should_map_prefix_hit(
             lease, match_len, total_need
         ):
@@ -2681,6 +2869,7 @@ class PagePool:
                         match_len,
                         rem_len,
                         cur_stream,
+                        dropped_pages=dropped_p,
                     )
                     self.pool_hit_maps += 1
                     return
@@ -2696,11 +2885,19 @@ class PagePool:
         pages, is_single = self._alloc_contiguous_run_with_shortfall(want_pages)
         with self._lock:
             try:
-                self._copy_pages_prefix(span.pages, pages, match_len, stream=cur_stream)
+                if match_local > 0:
+                    self._copy_pages_prefix(
+                        span.pages, pages, match_local, stream=cur_stream
+                    )
                 lease.adopted_from = weakref.ref(span)
                 lease.shared_prefix_pages = 0
                 self._bind_lease_pages(
-                    lease, pages, is_single, offset=match_len, committed=match_len
+                    lease,
+                    pages,
+                    is_single,
+                    offset=match_len,
+                    committed=match_len,
+                    dropped_pages=dropped_p,
                 )
                 self.pool_hit_copies += 1
             except BaseException:
@@ -2740,6 +2937,8 @@ class PagePool:
         match_len: int,
         rem_len: int,
         cur_stream: Any,
+        *,
+        dropped_pages: int = 0,
     ) -> None:
         """Bind ``lease`` to ``shared_pages`` (read-only mapped, live_readers +1,
         registered in _holders with bound P) followed by ``owned_pages``."""
@@ -2759,6 +2958,7 @@ class PagePool:
             ext.last_stream[slot] = cur_stream
         lease.table_row = row
         lease.pages = all_pages
+        lease.dropped_pages = max(0, int(dropped_pages))
         lease.shared_prefix_pages = len(shared_pages)
         lease.admitted = True
         lease.offset = int(match_len)
@@ -3143,14 +3343,19 @@ class PagePool:
     def would_overwrite_shared(
         self, lease: RowLease, start_row: int, end_row: int
     ) -> bool:
-        """True if writing [start_row, end_row) would touch a non-owned mapped
-        prefix page or any row below shared_bound on a page pinned by a
-        non-owner APC/L0 holder."""
+        """True if writing [start_row, end_row) (absolute token offsets) would
+        touch a non-owned mapped prefix page or any row below shared_bound on a
+        page pinned by a non-owner APC/L0 holder."""
         if not lease.admitted or end_row <= start_row:
             return False
         p = self.page_size
-        first_pg = max(0, int(start_row)) // p
-        last_pg = (int(end_row) - 1) // p
+        sp = lease.start_pos
+        s_loc = max(0, int(start_row) - sp)
+        e_loc = int(end_row) - sp
+        if e_loc <= s_loc:
+            return False
+        first_pg = s_loc // p
+        last_pg = (e_loc - 1) // p
         for i in range(first_pg, min(last_pg + 1, len(lease.pages))):
             ext, slot = self._ext_slot(lease.pages[i])
             if ext.owner_of(slot) is not lease:
@@ -3158,7 +3363,7 @@ class PagePool:
             sb = ext.shared_bound[slot]
             if sb <= 0:
                 continue
-            r0 = max(int(start_row) - i * p, 0)
+            r0 = max(s_loc - i * p, 0)
             if r0 < sb:
                 return True
         return False
@@ -3173,10 +3378,11 @@ class PagePool:
         force_move: bool = False,
         prefer_single_run: bool = True,
     ) -> None:
-        """Ensure ``lease`` can hold ``need_rows`` (moving to a larger run if needed).
+        """Ensure ``lease`` can hold up to absolute offset ``need_rows``
+        (extending in place or moving to a larger run if needed).
 
         Raises RuntimeError if a move or pool mutation is attempted inside
-        ``paged_no_grow``. Raises ValueError if ``need_rows`` exceeds the pool's
+        ``paged_no_grow``. Raises ValueError if local rows exceed the pool's
         ``max_pages_per_row``.
         """
         with self._lock:
@@ -3190,31 +3396,90 @@ class PagePool:
                 )
             self.admit_lease(lease, need_rows, stream=stream)
         need = int(need_rows)
+        sp = lease.start_pos
+        need_local = max(0, need - sp)
         must_move = bool(for_rollback or force_move)
-        if not must_move and need <= lease.capacity_rows:
+        if not must_move and need_local <= lease.capacity_rows:
             return
         if lease.no_grow > 0:
             raise RuntimeError(
                 f"paged_no_grow violation: row growth ({lease.capacity_rows} -> "
-                f"{need}) attempted inside guarded droppable build"
+                f"{need_local}) attempted inside guarded droppable build"
             )
         p = self.page_size
         cur_pages = len(lease.pages)
-        need_pages = max(1, math.ceil(need / p))
+        need_pages = max(1, math.ceil(max(1, need_local) / p))
         if need_pages > self.max_pages_per_row:
             raise ValueError(
-                f"row needs {need_pages} pages ({need} tokens), "
+                f"row needs {need_pages} pages ({need_local} local tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
             )
         if must_move:
             target_pages = max(cur_pages, need_pages)
+        elif lease.window_size > 0:
+            w_pages = math.ceil(lease.window_size / p)
+            win_slack = 4 if lease.single_run else 2
+            target_pages = max(need_pages, w_pages + win_slack)
         else:
             # Rule 5: current_pages + min(current_pages, remaining_need)
             rem_need = max(need_pages - cur_pages, 1)
             grow_by = min(max(1, cur_pages), max(rem_need, 1))
             target_pages = max(need_pages, cur_pages + grow_by)
         target_pages = min(target_pages, self.max_pages_per_row)
+
+        # Zero-copy contiguous tail extension for single-run window leases when
+        # slots immediately after the run are already FREE.
+        if (
+            not must_move
+            and lease.single_run
+            and lease.window_size > 0
+            and lease.extent_id >= 0
+            and target_pages > cur_pages
+        ):
+            cur_stream = (
+                stream if stream is not None else mx.default_stream(mx.default_device())
+            )
+            with self._lock:
+                ext = self._extents[lease.extent_id]
+                if ext is not None:
+                    end_slot = lease.start_slot + lease.run_pages
+                    need_extra = max(1, need_pages - cur_pages)
+                    want_extra = target_pages - cur_pages
+                    avail = 0
+                    while (
+                        avail < want_extra
+                        and end_slot + avail < ext.num_pages
+                        and ext.state[end_slot + avail] == PAGE_FREE
+                    ):
+                        avail += 1
+                    if avail < need_extra and self._quarantine_pages:
+                        self._drain_locked()
+                        avail = 0
+                        while (
+                            avail < want_extra
+                            and end_slot + avail < ext.num_pages
+                            and ext.state[end_slot + avail] == PAGE_FREE
+                        ):
+                            avail += 1
+                    if avail >= need_extra:
+                        extra_pids = self._claim_run(
+                            lease.extent_id, end_slot, avail
+                        )
+                        old_n = len(lease.pages)
+                        for j, pid in enumerate(extra_pids):
+                            ex_e, ex_s = self._ext_slot(pid)
+                            ex_e.set_owner(ex_s, lease)
+                            ex_e.fill_mark[ex_s] = 0
+                            ex_e.last_stream[ex_s] = cur_stream
+                            self._write_table_entry(
+                                lease.table_row, old_n + j, pid
+                            )
+                        lease.pages.extend(extra_pids)
+                        lease.run_pages += len(extra_pids)
+                        lease._sync_leak_box()
+                        lease._invalidate_layer_views()
+                        return
 
         # Split-row zero-copy tail growth: when a row is already split (for
         # example Q12(b) mapped prefix pages + owned tail) and growing at its
@@ -3259,7 +3524,7 @@ class PagePool:
             stream if stream is not None else mx.default_stream(mx.default_device())
         )
         with self._lock:
-            copy_rows = lease.offset
+            copy_rows = lease.local_len
             try:
                 if copy_rows > 0:
                     self._copy_pages_prefix(
@@ -3323,9 +3588,154 @@ class PagePool:
                     math.ceil(max(0, copy_rows) / p) * self.bytes_per_page
                 )
                 lease.trimmed = False
-                lease.max_written = copy_rows
+                lease.max_written = lease.offset
             lease._sync_leak_box()
             lease._invalidate_layer_views()
+
+    def pop_window_front_pages(
+        self,
+        lease: RowLease,
+        *,
+        target_committed: int | None = None,
+        stream: Any = None,
+    ) -> int:
+        """Evict leading pages strictly behind ``committed - window_size``.
+
+        Allocates a fresh page-table row and quarantines the old row so in-flight
+        GPU kernels reading the prior page table never race the shift. Returns
+        the number of leading pages dropped.
+        """
+        with self._lock:
+            return self._evict_window_front_pages_locked(
+                lease,
+                target_committed=target_committed,
+                audit_now=False,
+                stream=stream,
+            )
+
+    def _sync_streams_for_audit_locked(self, stream: Any = None) -> None:
+        """Materialize pending graphs across budget peers and synchronize
+        default stream, active writer streams, generation_stream, and bound
+        command buffers before issuing audit NaN fills."""
+        pending_deps: list[mx.array] = []
+        for peer in self._budget_peers:
+            for bucket in list(peer._last_write_deps.values()):
+                for deps in list(bucket.values()):
+                    pending_deps.extend(deps)
+            for ext in list(peer._extents):
+                if ext is not None:
+                    for slab in list(ext.slabs):
+                        if slab is not None:
+                            pending_deps.append(slab)
+        if pending_deps:
+            mx.eval(*pending_deps)
+        cur_tid = threading.get_ident()
+        streams_to_sync: list[Any] = [mx.default_stream(mx.default_device())]
+        if stream is not None and stream not in streams_to_sync:
+            streams_to_sync.append(stream)
+        for s, owner_tid in list(self._writer_streams.items()):
+            if owner_tid == cur_tid and s not in streams_to_sync:
+                streams_to_sync.append(s)
+        try:
+            from gmlx.spec import helpers as _spec_helpers
+
+            gs = getattr(_spec_helpers, "generation_stream", None)
+            if gs is not None and gs not in streams_to_sync:
+                streams_to_sync.append(gs)
+        except Exception:  # noqa: S110 - optional spec stream
+            pass
+        for s in streams_to_sync:
+            mx.synchronize(s)
+        bound_wait = getattr(self._kq, "bound_wait", None)
+        if callable(bound_wait):
+            for sid in list(self._bound_sessions):
+                bound_wait(sid)
+
+    def _evict_window_front_pages_locked(
+        self,
+        lease: RowLease,
+        *,
+        target_committed: int | None = None,
+        audit_now: bool = False,
+        stream: Any = None,
+    ) -> int:
+        if (
+            not lease.admitted
+            or lease.window_size <= 0
+            or lease.no_grow > 0
+            or len(lease.pages) <= 1
+        ):
+            return 0
+        p = self.page_size
+        comm = (
+            lease.committed
+            if target_committed is None
+            else min(lease.offset, max(lease.committed, int(target_committed)))
+        )
+        if target_committed is not None and comm > lease.committed:
+            lease.committed = comm
+        if comm < lease.window_size:
+            return 0
+        want_dropped = (comm - lease.window_size) // p
+        drop = want_dropped - lease.dropped_pages
+        if drop <= 0:
+            return 0
+        drop = min(drop, len(lease.pages) - 1)
+        if drop <= 0:
+            return 0
+
+        old_row = lease.table_row
+        old_pages = lease.pages
+        new_pages = list(old_pages[drop:])
+        new_row = self._alloc_table_row()
+        self._write_table_row(new_row, new_pages)
+        if old_row >= 0:
+            self._quarantine_rows.append((self._epoch, old_row))
+
+        old_shared = int(lease.shared_prefix_pages)
+        lease.table_row = new_row
+        lease.pages = new_pages
+        lease.dropped_pages += drop
+        lease.shared_prefix_pages = max(0, old_shared - drop)
+        if lease.single_run:
+            lease.start_slot += drop
+            lease.run_pages -= drop
+            if lease.run_pages <= 0:
+                lease.single_run = False
+                lease.extent_id = -1
+                lease.start_slot = 0
+                lease.run_pages = 0
+
+        quarantined_popped: list[int] = []
+        for i, pid in enumerate(old_pages[:drop]):
+            eid, slot = decode_page_id(pid)
+            ext = self._extents[eid]
+            if ext is None or slot >= ext.num_pages:
+                continue
+            if i < old_shared and ext.owner_of(slot) is not lease:
+                if ext.live_readers[slot] > 0:
+                    ext.live_readers[slot] -= 1
+                self._remove_holder(pid, lease)
+            else:
+                if ext.owner_of(slot) is lease:
+                    ext.set_owner(slot, None)
+                    ext.fill_mark[slot] = ext.shared_bound[slot]
+                if ext.refcount[slot] > 0:
+                    ext.refcount[slot] -= 1
+                if ext.refcount[slot] == 0 and ext.owner_of(slot) is None:
+                    self._quarantine_page(pid)
+            if ext.state[slot] == PAGE_QUARANTINE:
+                quarantined_popped.append(pid)
+
+        if audit_now and quarantined_popped:
+            self._sync_streams_for_audit_locked(stream)
+            self._audit_fill_pages(
+                [(pid, 0, self.page_size) for pid in quarantined_popped]
+            )
+
+        lease._sync_leak_box()
+        lease._invalidate_layer_views()
+        return drop
 
     def note_layer_appended(
         self,
@@ -3348,14 +3758,17 @@ class PagePool:
                 lease.offset = no
             if no > lease.max_written:
                 lease.max_written = no
-            if no <= 0 or not lease.pages:
+            sp = lease.start_pos
+            no_loc = no - sp
+            if no_loc <= 0 or not lease.pages:
                 return
             p = self.page_size
-            first_pg = max(0, int(prev_offset)) // p
-            last_pg = min((no - 1) // p, len(lease.pages) - 1)
+            prev_loc = max(0, int(prev_offset) - sp)
+            first_pg = prev_loc // p
+            last_pg = min((no_loc - 1) // p, len(lease.pages) - 1)
             for i in range(first_pg, last_pg + 1):
                 pid = lease.pages[i]
-                rows_here = min(p, no - i * p)
+                rows_here = min(p, no_loc - i * p)
                 ext, slot = self._ext_slot(pid)
                 if ext.owner_of(slot) is lease:
                     if rows_here > ext.fill_mark[slot]:
@@ -3365,7 +3778,7 @@ class PagePool:
     def note_layer_trimmed(self, lease: RowLease, target_offset: int) -> None:
         """Idempotently record a layer trim to ``target_offset`` across sibling layers."""
         with self._lock:
-            new_off = max(0, int(target_offset))
+            new_off = max(lease.start_pos, int(target_offset))
             if not lease.admitted:
                 if lease.pending_len > new_off:
                     lease.pending_len = new_off
@@ -3374,13 +3787,16 @@ class PagePool:
             if new_off >= old_off:
                 return
             p = self.page_size
-            first_pg = new_off // p
-            last_pg = min((old_off - 1) // p, len(lease.pages) - 1) if old_off > 0 else -1
+            sp = lease.start_pos
+            new_loc = max(0, new_off - sp)
+            old_loc = max(0, old_off - sp)
+            first_pg = new_loc // p
+            last_pg = min((old_loc - 1) // p, len(lease.pages) - 1) if old_loc > 0 else -1
             for i in range(first_pg, last_pg + 1):
                 pid = lease.pages[i]
                 ext, slot = self._ext_slot(pid)
                 if ext.owner_of(slot) is lease:
-                    rows_here = max(0, min(p, new_off - i * p))
+                    rows_here = max(0, min(p, new_loc - i * p))
                     ext.fill_mark[slot] = max(ext.shared_bound[slot], rows_here)
             lease.offset = new_off
             lease.trimmed = True
@@ -3391,55 +3807,52 @@ class PagePool:
             drop = max(0, int(n))
             if not lease.admitted:
                 if lease.pending_len > 0:
-                    actual = min(drop, lease.pending_len)
+                    sp = lease.start_pos
+                    max_drop = max(0, lease.pending_len - sp)
+                    actual = min(drop, max_drop)
                     lease.pending_len -= actual
                     return actual
                 return 0
             old_off = lease.offset
-            actual = min(drop, old_off)
+            sp = lease.start_pos
+            actual = min(drop, max(0, old_off - sp))
             if actual <= 0:
                 return 0
             new_off = old_off - actual
             p = self.page_size
-            first_pg = new_off // p
-            last_pg = min((old_off - 1) // p, len(lease.pages) - 1)
+            new_loc = max(0, new_off - sp)
+            old_loc = max(0, old_off - sp)
+            first_pg = new_loc // p
+            last_pg = min((old_loc - 1) // p, len(lease.pages) - 1) if old_loc > 0 else -1
             for i in range(first_pg, last_pg + 1):
                 pid = lease.pages[i]
                 ext, slot = self._ext_slot(pid)
                 if ext.owner_of(slot) is lease:
-                    rows_here = max(0, min(p, new_off - i * p))
+                    rows_here = max(0, min(p, new_loc - i * p))
                     ext.fill_mark[slot] = max(ext.shared_bound[slot], rows_here)
             lease.offset = new_off
             lease.trimmed = True
             return actual
 
     def commit_lease(self, lease: RowLease, *, stream: Any = None) -> None:
-        """Authorize in-place overwrite after trim() once rejected views are dropped."""
+        """Authorize in-place overwrite after trim() once rejected views are dropped,
+        and evict expired leading pages on sliding-window leases."""
         with self._lock:
             self._commit_lease_locked(lease, stream=stream)
 
     def _commit_lease_locked(self, lease: RowLease, *, stream: Any = None) -> None:
         if not lease.admitted:
             return
-        if lease.trimmed and paged_audit_enabled():
-            # Drain writer stream (including generation_stream) and NaN-fill
-            # rolled-back rows [offset, max_written) on owned pages >= shared_bound.
-            if stream is not None:
-                mx.synchronize(stream)
-            else:
-                mx.synchronize()
-            try:
-                from gmlx.spec import helpers as _spec_helpers
-
-                gs = getattr(_spec_helpers, "generation_stream", None)
-                if gs is not None:
-                    mx.synchronize(gs)
-            except Exception:  # noqa: S110 - optional spec stream
-                pass
+        audit = paged_audit_enabled()
+        if lease.trimmed and audit:
+            # Drain all writer streams and NaN-fill rolled-back rows
+            # [offset, max_written) on owned pages >= shared_bound.
+            self._sync_streams_for_audit_locked(stream)
             p = self.page_size
+            sp = lease.start_pos
             ranges: list[tuple[int, int, int]] = []
-            lo = lease.offset
-            hi = lease.max_written
+            lo = max(0, lease.offset - sp)
+            hi = max(0, lease.max_written - sp)
             if hi > lo:
                 for i, pid in enumerate(lease.pages):
                     ext, slot = self._ext_slot(pid)
@@ -3458,6 +3871,10 @@ class PagePool:
         lease.trimmed = False
         lease.committed = lease.offset
         lease.max_written = lease.offset
+        if lease.window_size > 0 and lease.no_grow == 0:
+            self._evict_window_front_pages_locked(
+                lease, audit_now=audit, stream=stream
+            )
 
     def _release_lease_now(self, lease: RowLease) -> None:
         with self._lock:
@@ -3509,6 +3926,8 @@ class PagePool:
                 self._quarantine_rows.append((self._epoch, lease.table_row))
                 lease.table_row = -1
             lease.pages = []
+            lease.dropped_pages = 0
+            lease.valid_start_pos = 0
             lease.shared_prefix_pages = 0
             lease.admitted = False
             lease.retired = False
@@ -3575,20 +3994,83 @@ class PagePool:
         layer_indices: Sequence[int] | None = None,
         holder_refs: int = 1,
     ) -> PageSpan | None:
-        if not lease.admitted or not lease.pages:
+        p = self.page_size
+        # Zero-copy re-capture from an unadmitted pending_span (for example a
+        # decode_ckpt_tick snapshot assembled into ckpt_store without admitting).
+        if not lease.admitted:
+            src = lease.pending_span
+            if src is None or src.is_released or not src.pages:
+                return None
+            b = lease.pending_len if length is None else min(int(length), lease.pending_len)
+            src_start = int(src.window_start_pos)
+            if b <= src_start:
+                return None
+            win_sz = int(lease.window_size or src.window_size)
+            if win_sz > 0 and src_start > 0 and b < src_start + win_sz:
+                return None
+            skip_pages = (
+                max(0, (b - win_sz) // p - (src_start // p))
+                if win_sz > 0 and b >= win_sz
+                else 0
+            )
+            span_start = src_start + skip_pages * p
+            local_b = b - span_start
+            n_used = math.ceil(local_b / p)
+            if skip_pages + n_used > len(src.pages):
+                return None
+            used_pages = list(src.pages[skip_pages : skip_pages + n_used])
+            lsig = self.layout_sig if layout_sig is None else tuple(layout_sig)
+            l_idx = (
+                tuple(int(i) for i in layer_indices)
+                if layer_indices is not None
+                else src.layer_indices
+            )
+            hashes = (
+                tuple(int(h) for h in salted_page_hashes)
+                if salted_page_hashes is not None and span_start == 0
+                else None
+            )
+            span = PageSpan(
+                self,
+                used_pages,
+                local_b,
+                soft_tail=None,
+                salted_page_hashes=hashes,
+                layout_sig=lsig,
+                layer_indices=l_idx,
+                holder_refs=holder_refs,
+                window_start_pos=span_start,
+                window_offset=b,
+                window_size=win_sz,
+            )
+            for i, pid in enumerate(used_pages):
+                self._add_holder(pid, span, span.page_bound(i))
+            return span
+
+        if not lease.pages:
             return None
         b = lease.offset if length is None else min(int(length), lease.offset)
-        if b <= 0:
+        sp = lease.start_pos
+        if b <= sp:
             return None
-        p = self.page_size
-        n_used = math.ceil(b / p)
-        if n_used > len(lease.pages):
+        win_sz = int(lease.window_size)
+        if win_sz > 0 and sp > 0 and b < sp + win_sz:
             return None
-        used_pages = list(lease.pages[:n_used])
+        skip_pages = (
+            max(0, (b - win_sz) // p - lease.dropped_pages)
+            if win_sz > 0 and b >= win_sz
+            else 0
+        )
+        span_start = (lease.dropped_pages + skip_pages) * p
+        local_b = b - span_start
+        n_used = math.ceil(local_b / p)
+        if skip_pages + n_used > len(lease.pages):
+            return None
+        used_pages = list(lease.pages[skip_pages : skip_pages + n_used])
         soft_tail: list[int] = []
-        if retire and lease.single_run and n_used < len(lease.pages):
+        if retire and lease.single_run and skip_pages + n_used < len(lease.pages):
             # Transfer owned pages strictly above b as the retired span's soft tail.
-            for pid in lease.pages[n_used:]:
+            for pid in lease.pages[skip_pages + n_used :]:
                 ext, slot = self._ext_slot(pid)
                 if (
                     ext.owner_of(slot) is lease
@@ -3605,19 +4087,23 @@ class PagePool:
             if layer_indices is not None
             else (tuple(lease.layer_indices) if lease.layer_indices else None)
         )
+        hashes = (
+            tuple(int(h) for h in salted_page_hashes)
+            if salted_page_hashes is not None and span_start == 0
+            else None
+        )
         span = PageSpan(
             self,
             used_pages,
-            b,
+            local_b,
             soft_tail=soft_tail,
-            salted_page_hashes=(
-                tuple(int(h) for h in salted_page_hashes)
-                if salted_page_hashes is not None
-                else None
-            ),
+            salted_page_hashes=hashes,
             layout_sig=lsig,
             layer_indices=l_idx,
             holder_refs=holder_refs,
+            window_start_pos=span_start,
+            window_offset=b,
+            window_size=win_sz,
         )
         for i, pid in enumerate(used_pages):
             bound = span.page_bound(i)
@@ -3983,7 +4469,7 @@ class PagePool:
         streams = self._layer_streams[li]
         assert streams is not None and len(streams) == 2
         slabs, ext_pages, reg_offsets = self._kq_slabs_for_layer(li)
-        params = mx.array([lease.table_row, lease.offset], dtype=mx.int32)
+        params = mx.array([lease.table_row, lease.local_len], dtype=mx.int32)
         mx.eval(params)
         ref = self._kq.KVPoolRef(
             slabs,
@@ -4304,15 +4790,18 @@ class PagePool:
     def wrap_prompt_cache(
         self, caches: list[Any], *, model: Any = None
     ) -> list[Any]:
-        """Swap top-level exact-type empty KVCache entries for PagedKVCache.
+        """Swap top-level empty KVCache (dense pool) and/or RotatingKVCache with
+        keep == 0 (window pool) entries for their paged counterparts.
 
         Copies custom instance flags (such as inkling2's kv_quant_unsupported).
-        Refuses MLA models up front for the whole model. Leaves refused MLA
-        layers, RotatingKVCache, ArraysCache, CacheList, etc. untouched.
+        Refuses MLA models up front for the whole model and refuses window
+        wrapping on models declaring reads_paged_kv = False.
         """
-        from gmlx.cache.kv_cache import KVCache
+        from gmlx.cache.kv_cache import KVCache, RotatingKVCache
         from gmlx.cache.paged_kv import (
             PagedKVCache,
+            PagedWindowKVCache,
+            model_has_explicit_no_paged_kv,
             model_is_mla,
             model_supports_paged_view,
         )
@@ -4323,23 +4812,51 @@ class PagePool:
             if not model_supports_paged_view(model):
                 self.supports_paged_view = False
 
-        # Count eligible top-level KVCache layers.
+        out = list(caches)
+        if self.pool_kind == "window":
+            if model is not None and model_has_explicit_no_paged_kv(model):
+                return out
+            eligible_win: list[int] = []
+            for idx, c in enumerate(out):
+                if (
+                    type(c) is RotatingKVCache
+                    and c.empty()
+                    and int(getattr(c, "keep", 0) or 0) == 0
+                    and int(getattr(c, "max_size", 0) or 0) > 0
+                ):
+                    eligible_win.append(idx)
+            if not eligible_win:
+                return out
+            max_w = max(int(out[idx].max_size) for idx in eligible_win)
+            self.ensure_num_layers(len(eligible_win))
+            lease = self.create_lease(window_size=max_w)
+            for paged_li, list_idx in enumerate(eligible_win):
+                if self.is_layer_refused(paged_li):
+                    continue
+                orig = out[list_idx]
+                out[list_idx] = PagedWindowKVCache.create(
+                    self, lease, paged_li, int(orig.max_size), template=orig
+                )
+            return out
+
+        # Dense pool: wrap top-level empty KVCache entries, then delegate
+        # rotating layers to an attached window_pool if present.
         eligible_indices: list[int] = []
-        for idx, c in enumerate(caches):
+        for idx, c in enumerate(out):
             if type(c) is KVCache and c.empty():
                 eligible_indices.append(idx)
-        if not eligible_indices:
-            return caches
-
-        self.ensure_num_layers(len(eligible_indices))
-        lease = self.create_lease()
-        out = list(caches)
-        for paged_li, list_idx in enumerate(eligible_indices):
-            if self.is_layer_refused(paged_li):
-                continue
-            orig = caches[list_idx]
-            pc = PagedKVCache.create(self, lease, paged_li, template=orig)
-            out[list_idx] = pc
+        if eligible_indices:
+            self.ensure_num_layers(len(eligible_indices))
+            lease = self.create_lease()
+            for paged_li, list_idx in enumerate(eligible_indices):
+                if self.is_layer_refused(paged_li):
+                    continue
+                orig = out[list_idx]
+                out[list_idx] = PagedKVCache.create(
+                    self, lease, paged_li, template=orig
+                )
+        if self.window_pool is not None:
+            out = self.window_pool.wrap_prompt_cache(out, model=model)
         return out
 
     def wrap_batch_prompt_cache(
@@ -4349,19 +4866,18 @@ class PagePool:
         *,
         model: Any = None,
     ) -> list[Any]:
-        """Swap top-level exact-type empty BatchKVCache entries for
-        PagedBatchKVCache when Milestone 3 kq batch pool ops are available and
-        the model's attention routes through paged-aware SDPA.
-
-        Each row b gets its own RowLease shared across all paged layers of the
-        batch. MLA models and models with custom attention scoring (for example
-        gemma2 softcap) stay dense for the whole model.
-        """
-        from gmlx.cache.kv_cache import BatchKVCache
+        """Swap top-level empty BatchKVCache (dense pool) and/or
+        BatchRotatingKVCache (window pool) entries for their paged batch
+        counterparts when Milestone 3 kq batch pool ops are available and the
+        model's attention routes through paged-aware SDPA."""
+        from gmlx.cache.kv_cache import BatchKVCache, BatchRotatingKVCache
         from gmlx.cache.paged_kv import (
             PagedBatchKVCache,
+            PagedBatchWindowKVCache,
             PagedKVCache,
+            PagedWindowKVCache,
             kq_has_paged_batch_ops,
+            model_has_explicit_no_paged_kv,
             model_is_mla,
             model_supports_paged_view,
         )
@@ -4378,37 +4894,83 @@ class PagePool:
         if not pads:
             return caches
 
+        out = list(caches)
+        if self.pool_kind == "window":
+            if model is not None and model_has_explicit_no_paged_kv(model):
+                return out
+            eligible_win: list[int] = []
+            for idx, c in enumerate(out):
+                if (
+                    type(c) is BatchRotatingKVCache
+                    and c.empty()
+                    and int(getattr(c, "max_size", 0) or 0) > 0
+                ):
+                    eligible_win.append(idx)
+            if not eligible_win:
+                return out
+            max_w = max(int(out[idx].max_size) for idx in eligible_win)
+            self.ensure_num_layers(len(eligible_win))
+            leases = [self.create_lease(window_size=max_w) for _ in pads]
+            if len(pads) > 1:
+                for lease in leases:
+                    lease.set_hit_route("batch")
+            wrapped_any = False
+            for paged_li, list_idx in enumerate(eligible_win):
+                orig = out[list_idx]
+                if self.is_layer_refused(paged_li) or getattr(
+                    orig, "kv_quant_unsupported", False
+                ):
+                    continue
+                rows = [
+                    PagedWindowKVCache.create(
+                        self, lease, paged_li, int(orig.max_size), template=orig
+                    )
+                    for lease in leases
+                ]
+                out[list_idx] = PagedBatchWindowKVCache(
+                    self,
+                    paged_li,
+                    rows,
+                    int(orig.max_size),
+                    left_padding=pads,
+                    template=orig,
+                )
+                wrapped_any = True
+            if not wrapped_any:
+                for lease in leases:
+                    lease.release()
+            return out
+
         # Enumerate all top-level empty BatchKVCache layers so paged_li matches
         # wrap_prompt_cache's numbering even on mixed kv_quant_unsupported stacks.
         eligible_indices: list[int] = []
-        for idx, c in enumerate(caches):
+        for idx, c in enumerate(out):
             if type(c) is BatchKVCache and c.empty():
                 eligible_indices.append(idx)
-        if not eligible_indices:
-            return caches
-
-        self.ensure_num_layers(len(eligible_indices))
-        leases = [self.create_lease() for _ in pads]
-        if len(pads) > 1:
-            for lease in leases:
-                lease.set_hit_route("batch")
-        out = list(caches)
-        wrapped_any = False
-        for paged_li, list_idx in enumerate(eligible_indices):
-            orig = caches[list_idx]
-            if self.is_layer_refused(paged_li) or getattr(
-                orig, "kv_quant_unsupported", False
-            ):
-                continue
-            rows = [
-                PagedKVCache.create(self, lease, paged_li, template=orig)
-                for lease in leases
-            ]
-            out[list_idx] = PagedBatchKVCache(
-                self, paged_li, rows, left_padding=pads, template=orig
-            )
-            wrapped_any = True
-        if not wrapped_any:
-            for lease in leases:
-                lease.release()
+        if eligible_indices:
+            self.ensure_num_layers(len(eligible_indices))
+            leases = [self.create_lease() for _ in pads]
+            if len(pads) > 1:
+                for lease in leases:
+                    lease.set_hit_route("batch")
+            wrapped_any = False
+            for paged_li, list_idx in enumerate(eligible_indices):
+                orig = out[list_idx]
+                if self.is_layer_refused(paged_li) or getattr(
+                    orig, "kv_quant_unsupported", False
+                ):
+                    continue
+                rows = [
+                    PagedKVCache.create(self, lease, paged_li, template=orig)
+                    for lease in leases
+                ]
+                out[list_idx] = PagedBatchKVCache(
+                    self, paged_li, rows, left_padding=pads, template=orig
+                )
+                wrapped_any = True
+            if not wrapped_any:
+                for lease in leases:
+                    lease.release()
+        if self.window_pool is not None:
+            out = self.window_pool.wrap_batch_prompt_cache(out, pads, model=model)
         return out

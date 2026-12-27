@@ -1243,9 +1243,16 @@ def _evict_apc_tier(method: str, want: int) -> int:
         kv_pool = getattr(mgr, "kv_pool", None)
         allow_paged = True
         if kv_pool is not None:
+            from gmlx.cache.page_pool import iter_pools
+
             rec_fn = getattr(mgr, "reclaimable_bytes", None)
-            os_ev_fn = getattr(kv_pool, "os_evictable_bytes", None)
-            if callable(os_ev_fn) and int(os_ev_fn() or 0) == 0:
+            pools = iter_pools(kv_pool)
+            any_evictable = any(
+                callable(getattr(p, "os_evictable_bytes", None))
+                and int(p.os_evictable_bytes() or 0) > 0
+                for p in pools
+            )
+            if pools and not any_evictable:
                 allow_paged = False
                 if callable(rec_fn) and int(rec_fn() or 0) == 0:
                     continue
@@ -1394,6 +1401,7 @@ def run_step_d(want_bytes: int) -> tuple[int, int]:
         f, p = _evict_kinds(("decode_snaps",), _rem())
         freed += f
         pending += p
+        _flush_kvpools()
     if _rem() > 0:
         freed += _evict_apc_tier("evict_exact_bytes", _rem())
         _flush_kvpools()

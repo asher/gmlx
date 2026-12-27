@@ -108,6 +108,9 @@ class PagedKVView:
         else:
             b = 1
             t = int(c.offset)
+        w = int(getattr(c, "window_size", 0) or 0)
+        if w > 0:
+            t = min(t, w)
         return (b, heads, t, width)
 
     def materialize(self) -> mx.array:
@@ -160,8 +163,37 @@ def _is_standard_causal_mask(mask: Any, q_len: int, cache: Any) -> bool:
     return False
 
 
-def _row_kv_for_fallback(row_cache: Any) -> tuple[mx.array, mx.array]:
-    """Zero-copy single-run view or gather for one PagedKVCache row."""
+def _row_kv_for_fallback(
+    row_cache: Any, q_len: int = 1
+) -> tuple[mx.array, mx.array]:
+    """Zero-copy single-run view or gather for one paged row cache."""
+    from gmlx.cache.paged_kv import PagedWindowKVCache
+
+    if isinstance(row_cache, PagedWindowKVCache) or getattr(
+        row_cache, "is_paged_window", False
+    ):
+        if getattr(row_cache, "_dense_fallback", False):
+            d = row_cache._dense
+            if d.keys is None or d.values is None:
+                raise RuntimeError("dense fallback RotatingKVCache has no keys")
+            if int(d.keys.shape[2]) > int(d.max_size):
+                return d.keys, d.values
+            if int(d.offset) < int(d.max_size) and int(d._idx) < int(
+                d.keys.shape[2]
+            ):
+                return d.keys[..., : int(d._idx), :], d.values[..., : int(d._idx), :]
+            return d._temporal_order(d.keys), d._temporal_order(d.values)
+        lease = row_cache.lease
+        loc = int(row_cache.local_len)
+        w = int(row_cache.max_size)
+        need = min(loc, max(0, w - 1) + max(1, int(q_len)))
+        start = max(0, loc - need)
+        if lease.single_run:
+            rk, rv = row_cache._ensure_run_views()
+            return rk[..., start:loc, :], rv[..., start:loc, :]
+        return row_cache.pool.gather_lease_layer(
+            lease, row_cache.layer_idx, start, need
+        )
     off = int(row_cache.offset)
     if getattr(row_cache, "_dense_fallback", False):
         return row_cache.keys[..., :off, :], row_cache.values[..., :off, :]
@@ -178,6 +210,7 @@ def _slice_custom_row_mask(
     pad: int,
     real_q: int,
     row_len: int,
+    row_off: int,
     row_pad: int,
     shadow_idx: int,
 ) -> mx.array:
@@ -192,30 +225,54 @@ def _slice_custom_row_mask(
     k_w = int(m.shape[-1])
     if k_w == row_len:
         return m
-    if shadow_idx > 0 and k_w >= row_pad + row_len and k_w == shadow_idx:
-        return m[..., row_pad : row_pad + row_len]
+    if shadow_idx > 0:
+        r_slack = max(0, shadow_idx - (row_pad + row_off))
+        end_col = k_w - r_slack
+        start_col = end_col - row_len
+        if start_col >= 0 and end_col <= k_w:
+            return m[..., start_col:end_col]
     if k_w > row_len:
         return m[..., k_w - row_len : k_w]
     return m
 
 
 def _combine_row_mask_with_window(
-    row_mask: Any, real_q: int, row_len: int, window: int, dtype: mx.Dtype
+    row_mask: Any,
+    real_q: int,
+    row_len: int,
+    window: int,
+    dtype: mx.Dtype,
+    *,
+    is_window_cache: bool = False,
 ) -> Any:
     if window <= 0 or row_len <= window:
         return row_mask
-    from gmlx.cache.kv_cache import create_causal_mask
-
-    win_mask = create_causal_mask(
-        real_q, offset=row_len - real_q, window_size=window
-    )
-    if row_mask is None or (isinstance(row_mask, str) and row_mask == "causal"):
-        return win_mask
     if isinstance(row_mask, mx.array):
+        if is_window_cache:
+            # Custom array masks on sliding-window caches (for example Gemma-4
+            # VLM bidirectional vision overlays) may allow upper-triangular
+            # attention inside an image block: enforce only the left window
+            # bound (rinds > linds - window) without forcing linds >= rinds.
+            off = row_len - real_q
+            linds = mx.arange(off, off + real_q)[:, None]
+            rinds = mx.arange(row_len)[None, :]
+            left_ok = linds < (rinds + window)
+            if row_mask.dtype == mx.bool_:
+                return row_mask & left_ok
+            return mx.where(left_ok, row_mask, mx.array(-mx.inf, dtype=dtype))
+        from gmlx.cache.kv_cache import create_causal_mask
+
+        win_mask = create_causal_mask(
+            real_q, offset=row_len - real_q, window_size=window
+        )
         if row_mask.dtype == mx.bool_:
             return row_mask & win_mask
         return mx.where(win_mask, row_mask, mx.array(-mx.inf, dtype=dtype))
-    return win_mask
+    from gmlx.cache.kv_cache import create_causal_mask
+
+    return create_causal_mask(
+        real_q, offset=row_len - real_q, window_size=window
+    )
 
 
 def _per_row_fallback_attention(
@@ -238,14 +295,15 @@ def _per_row_fallback_attention(
     outs: list[mx.array] = []
     for b in range(b_size):
         row_c = rows[b]
-        row_len = int(row_c.offset)
+        row_off = int(row_c.offset)
         pad = int(query_pads[b]) if query_pads is not None and b < len(query_pads) else 0
         pad = min(max(pad, 0), q_len)
         real_q = q_len - pad
-        if row_len <= 0 or real_q <= 0:
+        if row_off <= 0 or real_q <= 0:
             outs.append(mx.zeros((1, queries.shape[1], q_len, queries.shape[3]), dtype=queries.dtype))
             continue
-        k_b, v_b = _row_kv_for_fallback(row_c)
+        k_b, v_b = _row_kv_for_fallback(row_c, real_q)
+        row_len = int(k_b.shape[2])
         if k_b.dtype != queries.dtype:
             k_b = k_b.astype(queries.dtype)
         if v_b.dtype != queries.dtype:
@@ -254,7 +312,7 @@ def _per_row_fallback_attention(
         if isinstance(mask, mx.array) and not is_std_mask:
             r_pad = int(shadow_pads[b]) if b < len(shadow_pads) else 0
             row_mask: Any = _slice_custom_row_mask(
-                mask, b, pad, real_q, row_len, r_pad, shadow_idx
+                mask, b, pad, real_q, row_len, row_off, r_pad, shadow_idx
             )
         elif mask is None:
             row_mask = None
@@ -263,7 +321,12 @@ def _per_row_fallback_attention(
         else:
             row_mask = "causal"
         row_mask = _combine_row_mask_with_window(
-            row_mask, real_q, row_len, window, queries.dtype
+            row_mask,
+            real_q,
+            row_len,
+            window,
+            queries.dtype,
+            is_window_cache=bool(getattr(cache, "is_paged_window", False)),
         )
         out_b = mx.fast.scaled_dot_product_attention(
             q_b, k_b, v_b, scale=scale, mask=row_mask, sinks=sinks
@@ -294,6 +357,8 @@ def paged_attention(
     to exact per-row attention for prefill chunks, left-padded cold chunks,
     custom array masks, or unsupported head dims/dtypes.
     """
+    if window <= 0:
+        window = int(getattr(cache, "window_size", 0) or 0)
     is_batch = bool(getattr(cache, "is_paged_batch", False))
     rows = list(cache.rows) if is_batch else [cache]
     b_size, hq, q_len, d = queries.shape
@@ -321,7 +386,7 @@ def paged_attention(
     pool = cache.pool
     li = int(cache.layer_idx)
     streams = pool.layer_streams(li)
-    lengths = [int(r.offset) for r in rows]
+    lengths = [int(r.local_len) for r in rows]
     leases = [r.lease for r in rows]
 
     # Check pool kernel eligibility.
@@ -347,10 +412,12 @@ def paged_attention(
     gqa = hq // n_kv_heads
     kq = pool._kq
     max_fa_rows = 32 if d == 512 else 64
+    pre_wrap = (window <= 0) or all(length <= window for length in lengths)
 
-    # Decode (qL == 1): sdpa_decode_gqa_pool handles sinks and gqa <= 16.
+    # Decode (qL == 1) and narrow pre-wrap verify: sdpa_decode_gqa_pool handles
+    # sinks and gqa <= 16 when no key falls outside the sliding window.
     can_decode_pool = (
-        window == 0
+        pre_wrap
         and 1 <= q_len <= 4
         and gqa <= 16
         and (q_len == 1 or gqa * ((q_len + 1) // 2) <= 32)
