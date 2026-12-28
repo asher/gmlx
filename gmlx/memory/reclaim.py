@@ -1223,6 +1223,26 @@ def run_step_c(
     return freed, pending
 
 
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    """True if ``fn`` explicitly accepts keyword argument ``kw`` (or ``**kwargs``)."""
+    import inspect
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    p = sig.parameters.get(kw)
+    if p is not None and p.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
+
+
 def _evict_apc_tier(method: str, want: int) -> int:
     """Evict a specific APC tier across live registered APC managers."""
     rem = max(0, int(want))
@@ -1261,17 +1281,18 @@ def _evict_apc_tier(method: str, want: int) -> int:
                         continue
         try:
             if not allow_paged:
-                try:
-                    got = int(fn(rem, include_paged=False) or 0)
-                except TypeError:
-                    got = 0
+                got = (
+                    int(fn(rem, include_paged=False) or 0)
+                    if _accepts_kwarg(fn, "include_paged")
+                    else 0
+                )
             elif evictable_pools is not None:
-                try:
+                if _accepts_kwarg(fn, "evictable_pools"):
                     got = int(
                         fn(rem, include_paged=True, evictable_pools=evictable_pools)
                         or 0
                     )
-                except TypeError:
+                else:
                     got = (
                         int(fn(rem) or 0)
                         if len(evictable_pools) == len(pools)
@@ -1334,12 +1355,13 @@ def _evict_spec_prefix_tier(want: int) -> tuple[int, int]:
                 gb_fn = getattr(sc, "governor_bytes", None)
                 if callable(gb_fn) and int(gb_fn() or 0) == 0:
                     continue
-                try:
-                    got = int(ev_fn(left, include_paged=False) or 0)
-                except TypeError:
-                    got = 0
+                got = (
+                    int(ev_fn(left, include_paged=False) or 0)
+                    if _accepts_kwarg(ev_fn, "include_paged")
+                    else 0
+                )
             elif evictable_pools is not None:
-                try:
+                if _accepts_kwarg(ev_fn, "evictable_pools"):
                     got = int(
                         ev_fn(
                             left,
@@ -1348,7 +1370,7 @@ def _evict_spec_prefix_tier(want: int) -> tuple[int, int]:
                         )
                         or 0
                     )
-                except TypeError:
+                else:
                     got = (
                         int(ev_fn(left) or 0)
                         if len(evictable_pools) == len(live_pools)
@@ -1436,7 +1458,7 @@ def _evict_fallback_apc_participants(want: int) -> tuple[int, int]:
 
 def run_step_d(want_bytes: int) -> tuple[int, int]:
     """Step d (costly to rebuild): non-evicting PagePool reclaim (soft tails,
-    Q14(a) dedup, empty extents) first, then local prompt caches in coldest-
+    idle dedup, empty extents) first, then local prompt caches in coldest-
     first order: APC idle blocks -> decode_snaps -> APC exact clones ->
     sidecars -> spec_prefix -> anchors -> APC ckpt records -> kvpool."""
     want = max(0, int(want_bytes))

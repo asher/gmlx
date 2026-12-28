@@ -332,10 +332,16 @@ def _span_nbytes(snaps: list[Any], seen: set[int] | None = None) -> int:
     return total
 
 
-def _pin_snaps(snaps: list[Any], seen: set[int] | None = None) -> bool:
+def _pin_snaps(
+    snaps: list[Any],
+    seen: set[int] | None = None,
+    pinned: list[Any] | None = None,
+) -> bool:
     if seen is None:
         seen = set()
-    pinned: list[Any] = []
+    is_root = pinned is None
+    if pinned is None:
+        pinned = []
     for snap in snaps:
         if isinstance(snap, tuple) and len(snap) >= 2:
             if snap[0] == _SPAN_TAG:
@@ -346,18 +352,20 @@ def _pin_snaps(snaps: list[Any], seen: set[int] | None = None) -> bool:
                     pin = getattr(span, "pin", None)
                     if callable(pin):
                         if not pin():
-                            for prev in pinned:
-                                unpin = getattr(prev, "unpin", None)
-                                if callable(unpin):
-                                    unpin()
+                            if is_root:
+                                for prev in pinned:
+                                    unpin = getattr(prev, "unpin", None)
+                                    if callable(unpin):
+                                        unpin()
                             return False
                         pinned.append(span)
             elif snap[0] == _CACHELIST_TAG:
-                if not _pin_snaps(snap[1], seen):
-                    for prev in pinned:
-                        unpin = getattr(prev, "unpin", None)
-                        if callable(unpin):
-                            unpin()
+                if not _pin_snaps(snap[1], seen, pinned):
+                    if is_root:
+                        for prev in pinned:
+                            unpin = getattr(prev, "unpin", None)
+                            if callable(unpin):
+                                unpin()
                     return False
     return True
 

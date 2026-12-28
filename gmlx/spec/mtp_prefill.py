@@ -993,20 +993,33 @@ def install_full_prompt_mtp_prefill() -> None:
         # Whether the chunk waited for its forward: its clear then runs with
         # the GPU idle unless it is held for the next submit.
         waited = False
+        def _eval_cache_items(caches_seq) -> list:
+            out_items = []
+            for c in caches_seq:
+                if callable(getattr(c, "lazy_arrays", None)):
+                    out_items.append(c.lazy_arrays())
+                elif getattr(c, "is_pooled", False) and callable(
+                    getattr(c, "pool_eval_arrays", None)
+                ):
+                    out_items.append(c.pool_eval_arrays())
+                else:
+                    out_items.append(c.state)
+            return out_items
+
         if _CKPT_ASYNC:
             from gmlx.serve.cb_phase import one_buffer
             with one_buffer():
-                mx.async_eval((hidden or [c.state for c in self.prompt_cache])
+                mx.async_eval((hidden or _eval_cache_items(self.prompt_cache))
                               + last_arrays
                               + [self._finished_prompt_logits[i]
                                  for i in finished])
         elif quiet and _QUIET_CHUNKS:
-            mx.async_eval([c.state for c in self.prompt_cache] + hidden)
+            mx.async_eval(_eval_cache_items(self.prompt_cache) + hidden)
         else:
-            mx.eval([c.state for c in self.prompt_cache] + hidden
+            mx.eval(_eval_cache_items(self.prompt_cache) + hidden
                     + last_arrays
                     + [self._finished_prompt_logits[i] for i in finished]
-                    + ([c.state for c in seed_ctx["kv"]] if streamed else []))
+                    + (_eval_cache_items(seed_ctx["kv"]) if streamed else []))
             waited = True
         # Each branch submits the chunk's reads of a held table, with the
         # cache states or the hidden that reads them (the draft heads read
@@ -1035,10 +1048,10 @@ def install_full_prompt_mtp_prefill() -> None:
         # Nor does a chunk that ran neither the prompt's last column nor a
         # row's end wait at all: the next chunk queues behind its work.
         if _CKPT_ASYNC and (last_in or finished or streamed):
-            mx.eval([c.state for c in self.prompt_cache] + hidden
+            mx.eval(_eval_cache_items(self.prompt_cache) + hidden
                     + last_arrays
                     + [self._finished_prompt_logits[i] for i in finished]
-                    + ([c.state for c in seed_ctx["kv"]] if streamed else []))
+                    + (_eval_cache_items(seed_ctx["kv"]) if streamed else []))
             waited = True
         _trim_prompt_columns(self, nb)
         # What the process held before the clear prices the next count of

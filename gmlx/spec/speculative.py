@@ -2588,7 +2588,7 @@ def _owned_decode_rounds_body(
             return most
         return max(1, min(most, pred_cut[0] + _ahead_predict - 1))
 
-    def _drop_prebuilt() -> None:
+    def _drop_prebuilt(*, commit: bool = True) -> None:
         held = pre_verify[0]
         if held is not None:
             from gmlx.cache.paged_kv import commit_prompt_cache
@@ -2598,7 +2598,8 @@ def _owned_decode_rounds_body(
             if held[3] is not None:
                 with mx.stream(generation_stream):
                     _rollback_fn(prompt_cache, *held[3])
-            commit_prompt_cache(prompt_cache, stream=generation_stream)
+            if commit:
+                commit_prompt_cache(prompt_cache, stream=generation_stream)
             _assume_stats["prebuilt_miss"] += 1
 
     if _SESSION_SEED >= 0 and round_keys is None:
@@ -2628,6 +2629,7 @@ def _owned_decode_rounds_body(
         if round_keys is not None:
             round_keys.resume()
         from gmlx.cache.paged_kv import (
+            _walk_paged_leases as _walk_leases,
             commit_prompt_cache as _commit_paged,
             has_paged_layers as _has_paged_layers,
             paged_no_grow as _paged_no_grow,
@@ -2635,13 +2637,37 @@ def _owned_decode_rounds_body(
         )
         _is_paged_target = _has_paged_layers(prompt_cache)
         while emitted < max_tokens:
-            if _is_paged_target:
+            if _is_paged_target and pre_verify[0] is None:
+                _leases_before = (
+                    [
+                        (id(lease), lease.layout_version, lease.released)
+                        for lease in _walk_leases(prompt_cache)
+                    ]
+                    if _needs_shared_kv
+                    else None
+                )
                 _prep_mult = 2 if _VERIFY_PREBUILT else 1
                 _prepare_paged_capacity(
                     prompt_cache,
                     _prep_mult * max(block_total, 2),
                     stream=generation_stream,
                 )
+                if _needs_shared_kv and emitted > 0:
+                    _leases_after = [
+                        (id(lease), lease.layout_version, lease.released)
+                        for lease in _walk_leases(prompt_cache)
+                    ]
+                    if _leases_after != _leases_before:
+                        _reread_prep = _mtp_shared_kv_from_prompt_cache(
+                            lm, prompt_cache
+                        )
+                        if _reread_prep:
+                            drafter.set_shared_kv(
+                                _reread_prep,
+                                kv_offset,
+                                position=_mtp_draft_position(kv_offset),
+                                kv_valid_len=kv_offset,
+                            )
             _t0 = time.perf_counter()
             _spans.clear()
             _gap = (_t0 - _prev_end) * 1e3 if _prev_end else 0.0
@@ -3046,6 +3072,11 @@ def _owned_decode_rounds_body(
                         pre_cut = (pre if n_pre >= int(pre.shape[1])
                                    else _cut_drafts(pre, n_pre))
                         if _is_paged_target:
+                            _commit_paged(
+                                prompt_cache,
+                                stream=generation_stream,
+                                committed_offset=kv_offset,
+                            )
                             _prepare_paged_capacity(
                                 prompt_cache,
                                 max(int(pre_cut.shape[1]) + 1, 2),
@@ -3164,19 +3195,11 @@ def _owned_decode_rounds_body(
                                         _rollback_fn(prompt_cache,
                                                      verify.gdn_states,
                                                      accepted, bs)
-                                        _commit_paged(prompt_cache,
-                                                      stream=generation_stream)
-                            elif pre_verify[0] is None:
-                                _commit_paged(prompt_cache,
-                                              stream=generation_stream)
-                        elif hit and pre_verify[0] is None:
-                            _commit_paged(prompt_cache,
-                                          stream=generation_stream)
                         if hit and not drafter.note_bonus(new_tokens):
                             # The commit stands; the block is drafted again
                             # from the known bonus.
                             _assume_stats["skip"] += 1
-                            _drop_prebuilt()
+                            _drop_prebuilt(commit=False)
                             stoch_stash.clear()
                             drafter.discard_block()
                             if rng_mark is not None:
@@ -3190,7 +3213,7 @@ def _owned_decode_rounds_body(
                             assumed = (mark, rng_mark, pre, nxt_hidden)
                         else:
                             _assume_stats["miss"] += 1
-                            _drop_prebuilt()
+                            _drop_prebuilt(commit=False)
                             stoch_stash.clear()
                             drafter.discard_block()
                             if rng_mark is not None:
@@ -3313,7 +3336,6 @@ def _owned_decode_rounds_body(
                         if accepted < bs - 1:
                             _rollback_fn(prompt_cache, verify.gdn_states,
                                          accepted, bs)
-                        _commit_paged(prompt_cache, stream=generation_stream)
                     b = new_tokens[-1]
                     kv_offset += accepted + 1
                     due = (emitted + n_new - _last_clear >= _CLEAR_TOKENS
@@ -3344,7 +3366,7 @@ def _owned_decode_rounds_body(
                         thinking_hook.observe(tok)
                     yield tok
             except GeneratorExit:
-                _drop_prebuilt()
+                _drop_prebuilt(commit=False)
                 if early is not None:
                     # The draft made ahead is dropped. Its draws are not
                     # given back: another request may have drawn since, and
@@ -3373,12 +3395,11 @@ def _owned_decode_rounds_body(
                                 else [])
                         capture_lp.extend(tail + [None] * (
                             n_new - delivered - len(tail)))
-                    if early is None:
-                        if _has_rollback and accepted < bs - 1:
-                            with mx.stream(generation_stream):
-                                _rollback_fn(prompt_cache, verify.gdn_states,
-                                             accepted, bs)
-                        _commit_paged(prompt_cache, stream=generation_stream)
+                    if early is None and _has_rollback and accepted < bs - 1:
+                        with mx.stream(generation_stream):
+                            _rollback_fn(prompt_cache, verify.gdn_states,
+                                         accepted, bs)
+                    _commit_paged(prompt_cache, stream=generation_stream)
                     slot = getattr(model, "_kq_preempt_handoff", None)
                     keeps_row = ((_mtp_width_cap(drafter, lm) == 1
                                   and _mixed_policy(drafter, lm, 1))
@@ -3422,6 +3443,8 @@ def _owned_decode_rounds_body(
                     # row, the close takes the delivered ones.
                     drafter.accept_undo(early[0])
                     _finish_round(delivered, accepted + 1)
+                else:
+                    _commit_paged(prompt_cache, stream=generation_stream)
                 if _round_log_state["path"]:
                     # The round a stop closed is a round of the log too.
                     _round_log_note(
@@ -3440,7 +3463,7 @@ def _owned_decode_rounds_body(
             if emitted >= max_tokens:
                 # Budget exhausted: the same finish-seam contract as the
                 # mid-round close above.
-                _drop_prebuilt()
+                _drop_prebuilt(commit=False)
                 _finish_round(delivered)
                 if _round_log_state["path"]:
                     _round_log_note(
@@ -3471,6 +3494,8 @@ def _owned_decode_rounds_body(
                 _mem_seen[0] = max(_mem_seen[0], mx.get_active_memory())
                 _mem_seen[1] = max(_mem_seen[1], mx.get_cache_memory())
             if early is not None:
+                if pre_verify[0] is None:
+                    _commit_paged(prompt_cache, stream=generation_stream)
                 _round_log((_t1 - _t0) * 1e3, (_t2 - _t1) * 1e3, 0.0,
                            accepted, bs, gap_ms=_gap, copied=0, rows=1)
                 _prev_end = time.perf_counter()
@@ -3745,8 +3770,28 @@ def stream_speculative(
                 if i == take:
                     _reserve_prompt_kv(prompt_cache, n - i)
                     _reserve_prompt_kv(seed_kv, n - i)
-                mx.eval([c.state for c in prompt_cache] + [ch]
-                        + ([c.state for c in seed_kv] if streamed else []))
+                _eval_targets = [
+                    c.lazy_arrays()
+                    if callable(getattr(c, "lazy_arrays", None))
+                    else (
+                        c.pool_eval_arrays()
+                        if getattr(c, "is_pooled", False)
+                        else c.state
+                    )
+                    for c in prompt_cache
+                ] + [ch]
+                if streamed:
+                    _eval_targets.extend(
+                        c.lazy_arrays()
+                        if callable(getattr(c, "lazy_arrays", None))
+                        else (
+                            c.pool_eval_arrays()
+                            if getattr(c, "is_pooled", False)
+                            else c.state
+                        )
+                        for c in seed_kv
+                    )
+                mx.eval(_eval_targets)
                 mx.clear_cache()
         if split_last:
             rows = ({} if prompt_rows is None
@@ -3932,7 +3977,10 @@ def owned_server_rounds(
             generated.append(tok)
             if retire_ctx is not None and retire_ctx.get("mode") == "ckpt":
                 from gmlx.cache.snapshot import decode_ckpt_tick
-                decode_ckpt_tick(retire_ctx, prompt_cache, generated)
+                # generated[-1] is the just-emitted token not yet forwarded into
+                # prompt_cache; passing generated[:-1] prevents capturing an
+                # unrolled-back rejected draft slot before rounds closes/rolls back.
+                decode_ckpt_tick(retire_ctx, prompt_cache, generated[:-1])
             # Finish eagerly on the token that ends the request: the server
             # abandons finished generators (close fires only at GC, often
             # after the next request has prefilled), so (a) a deferred
@@ -3999,6 +4047,11 @@ def owned_server_rounds(
             # Preempt close: the cache keeps the captured round tail past
             # `generated`, so a snapshot here would disagree with the
             # delivered stream. The rebuilt row drops retirement by design.
+            snaps = retire_ctx.get("snaps") if isinstance(retire_ctx, dict) else None
+            if snaps:
+                from gmlx.cache.snapshot import release_decode_snaps
+
+                release_decode_snaps(snaps)
             retire_ctx = None
         if retire_ctx is not None:
             _retire_b1(model, prompt_cache, generated, retire_ctx,
@@ -4631,6 +4684,12 @@ def _retire_b1(model, prompt_cache: list, generated: list[int],
                 _log.info("APC sidecar store (retire): tokens=%d", len(seq))
     except Exception:
         _log.warning("APC retire failed; continuing", exc_info=True)
+    finally:
+        snaps = retire.get("snaps") if isinstance(retire, dict) else None
+        if snaps:
+            from gmlx.cache.snapshot import release_decode_snaps
+
+            release_decode_snaps(snaps)
 
 
 def _filter_batch_rows(prompt_cache: list, keep: mx.array) -> None:
@@ -4747,6 +4806,12 @@ def _retire_batch_row(model, prompt_cache: list, slot: int,
             _log.info("APC retire store (row): tokens=%d", ok)
     except Exception:
         _log.warning("APC retire failed; continuing", exc_info=True)
+    finally:
+        snaps = retire.get("snaps") if isinstance(retire, dict) else None
+        if snaps:
+            from gmlx.cache.snapshot import release_decode_snaps
+
+            release_decode_snaps(snaps)
 
 
 def _retire_batch_row_exact(manager, prompt_cache: list, slot: int,

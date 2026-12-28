@@ -65,7 +65,8 @@ _INSTALLED_FLAG = "_kq_gguf_tick_guard"
 _MEM_MARKS = ("metal::malloc", "Insufficient Memory",
               "Attempting to allocate",
               "kIOGPUCommandBufferCallbackErrorOutOfMemory",
-              "PagePool out of memory")
+              "PagePool out of memory",
+              "PagePool exhausted")
 
 _GPU_MARKS = ("Command buffer execution failed", "kIOGPUCommand")
 

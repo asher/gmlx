@@ -72,6 +72,12 @@ def iter_leaf_caches(caches: Iterable[Any]):
         if isinstance(cache, CacheList):
             yield from iter_leaf_caches(cache.caches)
         else:
+            # gmlx: unwrap dense-fallback paged caches so rollback transactions
+            # wrap the underlying RotatingKVCache/BufferedRotatingKVCache directly.
+            if getattr(cache, "_dense_fallback", False) and getattr(
+                cache, "_dense", None
+            ) is not None:
+                cache = cache._dense
             yield cache
 
 
@@ -163,7 +169,11 @@ def start_speculative_cache(
     transaction = SpeculativeCacheTransaction(entries, positions, leaves, length)
     try:
         for cache in leaves:
-            if isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)):
+            # gmlx: paged window caches subclass RotatingKVCache but manage
+            # rollback via RowLease.trim; never snapshot/restore __dict__.
+            if isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)) and not getattr(
+                cache, "is_paged", False
+            ):
                 # A block append may evict or rotate the serving window. Merely
                 # decrementing its cursor exposes rejected keys on the next
                 # decode. Retain the bounded window and replay accepted KV only.

@@ -125,6 +125,7 @@ class SpecHooks:
 
         need_undo = bool(prompt_cache) and any(
             type(c) in (BatchRotatingKVCache, RotatingKVCache)
+            or getattr(c, "_dense_fallback", False)
             for c in prompt_cache
         )
         if need_undo:

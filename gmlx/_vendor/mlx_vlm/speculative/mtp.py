@@ -570,6 +570,9 @@ def _buffer_mtp_target_cache(
         if isinstance(entry, cache.CacheList):
             entry.caches = tuple(buffer_entry(child) for child in entry.caches)
             return entry
+        # gmlx: paged window caches trim in O(1) without replacing the entry.
+        if getattr(entry, "is_paged_window", False):
+            return entry
         if isinstance(entry, cache.BufferedRotatingKVCache):
             entry.buffer_size = max(entry.buffer_size, buffer_size)
         elif (

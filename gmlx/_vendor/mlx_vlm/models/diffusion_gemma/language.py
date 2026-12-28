@@ -54,7 +54,13 @@ def _cache_state(cache):
         return cache.decoder_state
     if hasattr(cache, "_temporal_order"):
         return cache._temporal_order(cache.keys), cache._temporal_order(cache.values)
-    return cache.state
+    # gmlx: batch caches return a 4-tuple (keys, values, offset, left_padding).
+    st = cache.state
+    if isinstance(st, tuple):
+        if len(st) >= 2:
+            return (st[0], st[1])
+        return None
+    return st
 
 
 class MLP(nn.Module):

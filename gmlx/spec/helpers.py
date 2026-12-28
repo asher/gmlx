@@ -516,10 +516,17 @@ def _mtp_shared_kv_from_prompt_cache(
         # release rotating-ring ownership so the next 1-token append copies
         # rather than overwriting the drafter's view in place.
         release_ring(layer_cache)
-        if prefix_align_paged_batch and getattr(
-            layer_cache, "is_paged_batch", False
-        ):
-            keys, values = layer_cache._materialize_padded_kv(left_align=True)
+        if getattr(layer_cache, "is_paged_batch", False):
+            rows = layer_cache.rows
+            if len(rows) == 1 and not getattr(rows[0], "_dense_fallback", False):
+                st0 = rows[0].state
+                keys, values = (
+                    st0[:2] if st0 is not None and len(st0) >= 2 else (None, None)
+                )
+            elif prefix_align_paged_batch:
+                keys, values = layer_cache._materialize_padded_kv(left_align=True)
+            else:
+                keys, values = layer_cache._materialize_padded_kv()
             if keys is None or values is None:
                 continue
             shared_kv_states[lt] = (keys, values)

@@ -53,6 +53,9 @@ def _on_gpu() -> bool:
 
 
 def _cache_in_order(cache) -> bool:
+    if getattr(cache, "_dense_fallback", False):
+        dense = getattr(cache, "_dense", None)
+        return dense is not None and _cache_in_order(dense)
     if type(cache) in (RotatingKVCache, BufferedRotatingKVCache):
         return cache.keep == 0
     if getattr(cache, "is_paged_window", False):

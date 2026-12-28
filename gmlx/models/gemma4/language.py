@@ -618,11 +618,23 @@ class Gemma4TextModel(nn.Module):
         # gmlx: from the trim on, each layer takes the last keep_last rows
         # of its mask. One sliced mask per mask object, so the layers of a
         # type still share one. A string mask is end aligned and stands.
+        from gmlx.cache.paged_sdpa import (
+            is_registered_paged_mask,
+            register_paged_mask,
+        )
+
         rows = {}
         kept = []
         for m in masks[trim:]:
             if isinstance(m, mx.array):
-                m = rows.setdefault(id(m), m[..., -keep_last:, :])
+                mid = id(m)
+                sliced = rows.get(mid)
+                if sliced is None:
+                    sliced = m[..., -keep_last:, :]
+                    if is_registered_paged_mask(m):
+                        register_paged_mask(sliced)
+                    rows[mid] = sliced
+                m = sliced
             kept.append(m)
         return masks[:trim] + kept
 
@@ -822,7 +834,15 @@ class Gemma4TextModel(nn.Module):
                 if pli is not None and pli.shape[1] != h.shape[1]:
                     pli = pli[:, -h.shape[1] :, :]
                 if isinstance(m, mx.array) and m.shape[-2] != h.shape[1]:
+                    from gmlx.cache.paged_sdpa import (
+                        is_registered_paged_mask,
+                        register_paged_mask,
+                    )
+
+                    _was_paged_mask = is_registered_paged_mask(m)
                     m = m[..., -h.shape[1] :, :]
+                    if _was_paged_mask:
+                        register_paged_mask(m)
             if trimmed_prefix:
                 offset = offset + trimmed_prefix
             h, kvs, offset = layer(
@@ -1079,7 +1099,19 @@ class LanguageModel(nn.Module):
                 continue
 
             if trim > 0 and hasattr(c, "trim"):
-                c.trim(trim)
+                dropped = c.trim(trim)
+                if dropped != trim:
+                    off_c = getattr(c, "offset", None)
+                    min_off = (
+                        int(off_c.min().item())
+                        if isinstance(off_c, mx.array) and off_c.size > 0
+                        else (int(off_c) if isinstance(off_c, int) else 0)
+                    )
+                    if min_off > 0:
+                        raise RuntimeError(
+                            f"Gemma 4 speculative rollback: {type(c).__name__}.trim({trim}) "
+                            f"returned {dropped}; cache layers are now desynchronized"
+                        )
             if is_batch and hasattr(c, "_idx") and max_a > 0:
                 has_kv = (
                     not c.empty()

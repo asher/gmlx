@@ -107,7 +107,13 @@ class PagedKVView:
             t = int(c._idx)
         else:
             b = 1
-            t = int(c.offset)
+            vsp = (
+                int(getattr(c, "valid_start_pos", c.lease.valid_start_pos))
+                if getattr(c, "is_paged_window", False)
+                and not getattr(c, "_dense_fallback", False)
+                else 0
+            )
+            t = max(0, int(c.offset) - vsp)
         w = int(getattr(c, "window_size", 0) or 0)
         if w > 0:
             last_n = max(1, int(getattr(c, "_last_step_len", 1) or 1))
@@ -177,18 +183,13 @@ def _row_kv_for_fallback(
             d = row_cache._dense
             if d.keys is None or d.values is None:
                 raise RuntimeError("dense fallback RotatingKVCache has no keys")
-            if int(d.keys.shape[2]) > int(d.max_size):
-                return d.keys, d.values
-            if int(d.offset) < int(d.max_size) and int(d._idx) < int(
-                d.keys.shape[2]
-            ):
-                return d.keys[..., : int(d._idx), :], d.values[..., : int(d._idx), :]
             return d._temporal_order(d.keys), d._temporal_order(d.values)
         lease = row_cache.lease
         loc = int(row_cache.local_len)
         w = int(row_cache.max_size)
         need = min(loc, max(0, w - 1) + max(1, int(q_len)))
-        valid_local = max(0, int(lease.valid_start_pos) - lease.start_pos)
+        valid_pos = int(getattr(row_cache, "valid_start_pos", lease.valid_start_pos))
+        valid_local = max(0, valid_pos - lease.start_pos)
         start = max(valid_local, loc - need)
         take = max(0, loc - start)
         if lease.single_run:
@@ -216,6 +217,9 @@ def _slice_custom_row_mask(
     row_off: int,
     row_pad: int,
     shadow_idx: int,
+    *,
+    rpad: int = 0,
+    is_row_ends_dense: bool = False,
 ) -> mx.array:
     """Slice a 2D/3D/4D custom array mask to row ``b``'s real query and key spans."""
     m = mask
@@ -228,13 +232,14 @@ def _slice_custom_row_mask(
     k_w = int(m.shape[-1])
     if k_w == row_len:
         return m
-    if shadow_idx > 0:
-        r_slack = max(0, shadow_idx - (row_pad + row_off))
-        end_col = k_w - r_slack
-        start_col = end_col - row_len
-        if start_col >= 0 and end_col <= k_w:
-            return m[..., start_col:end_col]
     if k_w > row_len:
+        if rpad > 0 and k_w - rpad >= row_len:
+            end_k = k_w - rpad
+            return m[..., end_k - row_len : end_k]
+        if is_row_ends_dense and k_w == shadow_idx:
+            end_k = min(k_w, row_pad + row_off)
+            if end_k >= row_len:
+                return m[..., end_k - row_len : end_k]
         return m[..., k_w - row_len : k_w]
     return m
 
@@ -294,13 +299,19 @@ def _per_row_fallback_attention(
     sinks: mx.array | None,
     query_pads: list[int] | None,
     window: int,
+    query_rpads: list[int] | None = None,
 ) -> mx.array:
-    """Exact per-row attention fallback for prefill chunks, left-padded cold
+    """Exact per-row attention fallback for prefill chunks, left/right-padded
     chunks, unsupported shapes, or arbitrary custom masks."""
     b_size, _hq, q_len, _d = queries.shape
     is_batch = bool(getattr(cache, "is_paged_batch", False))
     shadow_pads = list(getattr(cache, "_pads", ())) if is_batch else [0] * b_size
     shadow_idx = int(getattr(cache, "_idx", 0)) if is_batch else 0
+    is_row_ends_dense = bool(
+        is_batch
+        and getattr(cache, "_row_ends", None) is not None
+        and not getattr(cache, "is_paged_window", False)
+    )
     is_std_mask = _is_standard_causal_mask(mask, q_len, cache)
     outs: list[mx.array] = []
     for b in range(b_size):
@@ -308,7 +319,13 @@ def _per_row_fallback_attention(
         row_off = int(row_c.offset)
         pad = int(query_pads[b]) if query_pads is not None and b < len(query_pads) else 0
         pad = min(max(pad, 0), q_len)
-        real_q = q_len - pad
+        rpad = (
+            int(query_rpads[b])
+            if query_rpads is not None and b < len(query_rpads)
+            else 0
+        )
+        rpad = min(max(rpad, 0), max(0, q_len - pad))
+        real_q = q_len - pad - rpad
         if row_off <= 0 or real_q <= 0:
             outs.append(mx.zeros((1, queries.shape[1], q_len, queries.shape[3]), dtype=queries.dtype))
             continue
@@ -318,11 +335,20 @@ def _per_row_fallback_attention(
             k_b = k_b.astype(queries.dtype)
         if v_b.dtype != queries.dtype:
             v_b = v_b.astype(queries.dtype)
-        q_b = queries[b : b + 1, :, pad:, :]
+        q_b = queries[b : b + 1, :, pad : pad + real_q, :]
         if isinstance(mask, mx.array) and not is_std_mask:
             r_pad = int(shadow_pads[b]) if b < len(shadow_pads) else 0
             row_mask: Any = _slice_custom_row_mask(
-                mask, b, pad, real_q, row_len, row_off, r_pad, shadow_idx
+                mask,
+                b,
+                pad,
+                real_q,
+                row_len,
+                row_off,
+                r_pad,
+                shadow_idx,
+                rpad=rpad,
+                is_row_ends_dense=is_row_ends_dense,
             )
             if (
                 isinstance(row_mask, mx.array)
@@ -353,9 +379,24 @@ def _per_row_fallback_attention(
         out_b = mx.fast.scaled_dot_product_attention(
             q_b, k_b, v_b, scale=scale, mask=row_mask, sinks=sinks
         )
-        if pad > 0:
-            z = mx.zeros((1, out_b.shape[1], pad, out_b.shape[3]), dtype=out_b.dtype)
-            out_b = mx.concatenate([z, out_b], axis=2)
+        if pad > 0 or rpad > 0:
+            parts: list[mx.array] = []
+            if pad > 0:
+                parts.append(
+                    mx.zeros(
+                        (1, out_b.shape[1], pad, out_b.shape[3]),
+                        dtype=out_b.dtype,
+                    )
+                )
+            parts.append(out_b)
+            if rpad > 0:
+                parts.append(
+                    mx.zeros(
+                        (1, out_b.shape[1], rpad, out_b.shape[3]),
+                        dtype=out_b.dtype,
+                    )
+                )
+            out_b = mx.concatenate(parts, axis=2)
         outs.append(out_b)
     if len(outs) == 1:
         return outs[0]
@@ -376,7 +417,7 @@ def paged_attention(
     Dispatches ``kq.sdpa_decode_gqa_pool`` (decode and narrow/sink verify) or
     ``kq.sdpa_fa_verify_pool`` (wider batched speculative verify with single-
     dispatch ``q_chunks``), passing an explicit hard ``max_kv_len``. Falls back
-    to exact per-row attention for prefill chunks, left-padded cold chunks,
+    to exact per-row attention for prefill chunks, left/right-padded chunks,
     custom array masks, or unsupported head dims/dtypes.
     """
     if window <= 0:
@@ -385,6 +426,9 @@ def paged_attention(
     rows = list(cache.rows) if is_batch else [cache]
     b_size, hq, q_len, d = queries.shape
     raw_query_pads = getattr(cache, "_last_step_query_pads", None) if is_batch else None
+    raw_query_rpads = (
+        getattr(cache, "_last_step_query_right_pads", None) if is_batch else None
+    )
     last_step_len = int(getattr(cache, "_last_step_len", 0)) if is_batch else 0
     if raw_query_pads is not None and last_step_len > q_len > 0:
         # Gemma-4 keep_last: cache updated with all last_step_len columns while
@@ -393,17 +437,23 @@ def paged_attention(
         query_pads: list[int] | None = [max(0, int(p) - shift) for p in raw_query_pads]
     else:
         query_pads = list(raw_query_pads) if raw_query_pads is not None else None
+    query_rpads = list(raw_query_rpads) if raw_query_rpads is not None else None
     has_qpad = bool(query_pads and any(p > 0 for p in query_pads))
+    has_qrpad = bool(query_rpads and any(r > 0 for r in query_rpads))
 
-    # Any dense-fallback row, active query left-padding, or unmasked
+    # Any dense-fallback row, active query left/right-padding, or unmasked
     # page-alignment zero-pad ([start_pos, valid_start_pos)) uses exact
     # per-row fallback (which clips every row at valid_start_pos).
     has_unmasked_pad = any(
         not getattr(r, "_dense_fallback", False)
-        and int(r.lease.valid_start_pos) > int(r.lease.start_pos)
+        and int(getattr(r, "valid_start_pos", r.lease.valid_start_pos))
+        > int(r.lease.start_pos)
         and (
             window <= 0
-            or (int(r.offset) - int(r.lease.valid_start_pos))
+            or (
+                int(r.offset)
+                - int(getattr(r, "valid_start_pos", r.lease.valid_start_pos))
+            )
             < window + max(0, q_len - 1)
             or int(r.local_len) <= window
         )
@@ -412,11 +462,12 @@ def paged_attention(
     if (
         len(rows) != b_size
         or has_qpad
+        or has_qrpad
         or has_unmasked_pad
         or any(getattr(r, "_dense_fallback", False) for r in rows)
     ):
         return _per_row_fallback_attention(
-            queries, rows, cache, scale, mask, sinks, query_pads, window
+            queries, rows, cache, scale, mask, sinks, query_pads, window, query_rpads
         )
 
     pool = cache.pool

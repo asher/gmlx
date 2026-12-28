@@ -5049,10 +5049,12 @@ def _prompt_cache_is_batch_shaped(caches: Sequence[Any]) -> bool:
     """True when every entry can row-extract (Batch* / ArraysCache layout)."""
 
     def can_extract_row(cache: Any) -> bool:
-        # gmlx: PagedKVCache is single-row plain KV (subclasses KVCache) even
-        # though it provides extract(0) for generic callers; never classify it
-        # as batch-shaped or lone exact/disk/ckpt restores and stores copy dense.
-        if getattr(cache, "is_plain_kv", False):
+        # gmlx: single-row paged caches (PagedKVCache, PagedWindowKVCache,
+        # including after dense fallback) provide extract(0) for generic callers
+        # but must never be classified as batch-shaped.
+        if getattr(cache, "is_plain_kv", False) or getattr(
+            cache, "_is_single_row_cache", False
+        ):
             return False
         if not callable(getattr(cache, "extract", None)):
             return False
@@ -5186,6 +5188,7 @@ def harvest_blocks_from_batch_cache(
         and batch_caches
         and all(
             getattr(c, "is_paged", False)
+            and not getattr(c, "is_paged_window", False)
             and not getattr(c, "_dense_fallback", False)
             and hasattr(c, "pool")
             and hasattr(c, "lease")
@@ -5293,12 +5296,15 @@ def apc_lookup_plan(
     if not ids_list or n < 2:
         return None
 
+    from gmlx.cache.kv_cache import release_prompt_cache as _release_cache  # gmlx:
+
     if apc_mode == "exact":
         exact_cache, exact_prefix_len = manager.lookup_exact_cache(
             ids_list, extra_hash=extra_hash, min_prefix_tokens=safe_lookup_min
         )
         if exact_cache is not None and 0 < exact_prefix_len < n:
             if not suffix_is_text_only(exact_prefix_len):
+                _release_cache(exact_cache)  # gmlx: release discarded paged leases
                 return None
             return {
                 "matched_blocks": [],
@@ -5307,6 +5313,8 @@ def apc_lookup_plan(
                 "extra_hash": extra_hash,
                 "full_input_ids": list(ids_list),
             }
+        if exact_cache is not None:
+            _release_cache(exact_cache)  # gmlx:
         return None
 
     matched, prefix_len = manager.lookup_prefix(ids_list, extra_hash=extra_hash)
@@ -5334,7 +5342,11 @@ def apc_lookup_plan(
     if disk_prefix_len > max(prefix_len, exact_prefix_len) and disk_prefix_len < n:
         if matched:
             manager.release(matched)
+        if exact_cache is not None:
+            _release_cache(exact_cache, exclude=warm_cache)  # gmlx:
         if not suffix_is_text_only(disk_prefix_len):
+            if warm_cache is not None:
+                _release_cache(warm_cache)  # gmlx:
             return None
         return {
             "matched_blocks": [],
@@ -5343,10 +5355,14 @@ def apc_lookup_plan(
             "extra_hash": extra_hash,
             "full_input_ids": list(ids_list),
         }
+    if warm_cache is not None:
+        _release_cache(warm_cache, exclude=exact_cache)  # gmlx:
     if exact_prefix_len > prefix_len and exact_prefix_len < n:
         if matched:
             manager.release(matched)
         if not suffix_is_text_only(exact_prefix_len):
+            if exact_cache is not None:
+                _release_cache(exact_cache)  # gmlx:
             return None
         return {
             "matched_blocks": [],
@@ -5355,6 +5371,8 @@ def apc_lookup_plan(
             "extra_hash": extra_hash,
             "full_input_ids": list(ids_list),
         }
+    if exact_cache is not None:
+        _release_cache(exact_cache)  # gmlx:
     if 0 < prefix_len < n:
         if not suffix_is_text_only(prefix_len):
             manager.release(matched)

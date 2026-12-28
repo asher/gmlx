@@ -291,7 +291,7 @@ class _Teardown:
         entry.response_generator = None
         entry.apc_manager = None
         del scratch, owner, close, _prefetcher, _feeder, _decode_feeder
-        del _weights_pin
+        del _weights_pin, _kv_pool
         m = None
         del m, _resident_holders
         import gc

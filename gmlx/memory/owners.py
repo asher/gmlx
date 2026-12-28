@@ -22,6 +22,7 @@ _log = logging.getLogger(__name__)
 _IN_ACTIVE = (
     "weights",
     "live_kv",
+    "kv_pool",
     "prompt_cache",
     "prompt_anchors",
     "drafter_prefix",
@@ -36,6 +37,7 @@ _IN_ACTIVE = (
 )
 
 _KIND = {
+    "kv_pool": "kvpool",
     "prompt_cache": "apc",
     "prompt_anchors": "anchors",
     "drafter_prefix": "spec_prefix",
@@ -222,6 +224,27 @@ def _held_tables_row() -> tuple[int, None]:
         return 0, None
 
 
+def _kvpool_row(kv_pools) -> tuple[int, int | None]:
+    """Resident slab bytes and deduplicated peer-group idle budget across PagePools."""
+    if not kv_pools:
+        return 0, None
+    slab_total = 0
+    room_total = 0
+    seen_groups: set[int] = set()
+    for p in kv_pools:
+        try:
+            slab_total += max(0, int(p.slab_bytes() or 0))
+            gid = id(getattr(p, "_lock", p))
+            if gid not in seen_groups:
+                seen_groups.add(gid)
+                ib = getattr(p, "idle_budget_bytes", None)
+                if callable(ib):
+                    room_total += max(0, int(ib() or 0))
+        except Exception:
+            _log.debug("owner row: kvpool could not be read", exc_info=True)
+    return slab_total, room_total if seen_groups else None
+
+
 def _held() -> dict[str, tuple[int | float | None, int | None]]:
     import mlx.core as mx
 
@@ -230,6 +253,7 @@ def _held() -> dict[str, tuple[int | float | None, int | None]]:
     from gmlx.stream.installs import live_arenas, live_rings
 
     pools = _reclaim.registered_holders("apc")
+    kv_pools = _reclaim.registered_holders("kvpool")
     layers = _reclaim.registered_holders("spec_prefix")
     arenas = live_arenas()
     rings = live_rings()
@@ -241,6 +265,7 @@ def _held() -> dict[str, tuple[int | float | None, int | None]]:
     return {
         "weights": (_ceiling.tracked_weight_bytes(), None),
         "live_kv": (_policy.live_kv_bytes(), None),
+        "kv_pool": _kvpool_row(kv_pools),
         "prompt_cache": (
             _cached(pools) if known else None,
             _total(pools, lambda m: m.memory_max_bytes),

@@ -567,7 +567,14 @@ def generate_step(
                     speculative_prefill.append(chunk_output)
                     del chunk_output
                     quantize_cache_fn(prompt_cache)
-                    mx.eval([c.state for c in prompt_cache])
+                    # gmlx: use lazy_arrays() when present so paged caches
+                    # do not materialize dense copies per prefill chunk.
+                    mx.eval([
+                        c.lazy_arrays()
+                        if callable(getattr(c, "lazy_arrays", None))
+                        else c.state
+                        for c in prompt_cache
+                    ])
                     # gmlx: the chunk's reads of a held table have run, so
                     # the checkpoint store's room making may drop it.
                     _pass_submitted()
@@ -625,7 +632,14 @@ def generate_step(
             break
 
         if (n + 1) % DEFAULT_CACHE_EVAL_INTERVAL == 0:
-            mx.eval([c.state for c in prompt_cache])
+            # gmlx: use lazy_arrays() when present so paged caches do not
+            # materialize dense copies on periodic decode eval.
+            mx.eval([
+                c.lazy_arrays()
+                if callable(getattr(c, "lazy_arrays", None))
+                else c.state
+                for c in prompt_cache
+            ])
 
         yield y.item(), logprobs
         if n % 256 == 0:
@@ -1560,13 +1574,19 @@ class GenerationBatch:
         return len(self.uids)
 
     def cache_states(self):
-        # gmlx: pooled ArraysCache returns its backing pools directly so
-        # periodic async_eval does not materialize gathered copies.
-        return [
-            c.pool_eval_arrays() if getattr(c, "is_pooled", False) else c.state
-            for c in self.prompt_cache
-            if hasattr(c, "state")
-        ]
+        # gmlx: check is_pooled / lazy_arrays before hasattr(c, "state") so
+        # paged caches never trigger @property def state materializations.
+        out = []
+        for c in self.prompt_cache:
+            if getattr(c, "is_pooled", False) and callable(
+                getattr(c, "pool_eval_arrays", None)
+            ):
+                out.append(c.pool_eval_arrays())
+            elif callable(getattr(c, "lazy_arrays", None)):
+                out.append(c.lazy_arrays())
+            elif hasattr(type(c), "state") or "state" in getattr(c, "__dict__", ()):
+                out.append(c.state)
+        return out
 
     def _ensure_logits_processor_slots(self, *, force: bool = False):
         if not (force or (self.logits_processors and any(self.logits_processors))):
@@ -2718,13 +2738,19 @@ class SpeculativeGenerationBatch:
             self.prompt_cache = []
 
     def cache_states(self):
-        # gmlx: pooled ArraysCache returns its backing pools directly so
-        # periodic async_eval does not materialize gathered copies.
-        return [
-            c.pool_eval_arrays() if getattr(c, "is_pooled", False) else c.state
-            for c in self.prompt_cache
-            if hasattr(c, "state")
-        ]
+        # gmlx: check is_pooled / lazy_arrays before hasattr(c, "state") so
+        # paged caches never trigger @property def state materializations.
+        out = []
+        for c in self.prompt_cache:
+            if getattr(c, "is_pooled", False) and callable(
+                getattr(c, "pool_eval_arrays", None)
+            ):
+                out.append(c.pool_eval_arrays())
+            elif callable(getattr(c, "lazy_arrays", None)):
+                out.append(c.lazy_arrays())
+            elif hasattr(type(c), "state") or "state" in getattr(c, "__dict__", ()):
+                out.append(c.state)
+        return out
 
     def _finish_reason(self, row: int, token: int) -> Optional[str]:
         if self.stop_criteria(token):
@@ -3040,6 +3066,8 @@ class PromptProcessingBatch:
             self._cached_tokens_per_row.append(prefix_len)
 
         # gmlx: paging applies only when kv quant is off (Q15a).
+        # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not commit
+        # paged leases, so keep them on dense caches.
         active_kv_pool = (
             kv_pool
             if kv_pool is not None
@@ -3047,6 +3075,7 @@ class PromptProcessingBatch:
             and kv_key_bits is None
             and kv_value_bits is None
             and kv_quant_scheme != "kvarn"
+            and (draft_model is None or draft_kind is None or draft_kind == "mtp")
             else None
         )
         if warm_cache is not None:
@@ -4100,13 +4129,17 @@ class BatchGenerator:
         self, picks, prefix_lens: List[int]
     ) -> Optional[List[Any]]:
         """Build a multi-row paged warm batch cache directly from per-row
-        paged block/exact hits (setting Q12(b) hit_route='batch' so shared
-        prefix pages map zero-copy) when kv_pool and M3 batch ops are active."""
+        paged block/exact hits (setting hit_route='batch' so shared prefix
+        pages map zero-copy) when kv_pool and paged batch ops are active."""
         kv_pool = getattr(self, "kv_pool", None)
         if (
             kv_pool is None
             or not getattr(kv_pool, "supports_paged_view", True)
             or len(picks) <= 1
+            or (
+                getattr(self, "draft_model", None) is not None
+                and getattr(self, "draft_kind", None) not in (None, "mtp")
+            )
             or self.kv_bits is not None
             or getattr(self, "kv_key_bits", None) is not None
             or getattr(self, "kv_value_bits", None) is not None
@@ -4171,7 +4204,8 @@ class BatchGenerator:
                 return None
             if not any(
                 getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
-                for c in row_stacks[0]
+                for s in row_stacks
+                for c in s
             ):
                 return None
             out: List[Any] = []
@@ -4823,12 +4857,16 @@ class BatchGenerator:
                 if callable(cache_states):
                     mx.async_eval(cache_states())
                 else:
-                    # gmlx: avoid gather copies on pooled ArraysCache.
+                    # gmlx: avoid gather copies on pooled/paged caches.
                     mx.async_eval(
                         [
                             c.pool_eval_arrays()
                             if getattr(c, "is_pooled", False)
-                            else c.state
+                            else (
+                                c.lazy_arrays()
+                                if callable(getattr(c, "lazy_arrays", None))
+                                else c.state
+                            )
                             for c in self._generation_batch.prompt_cache
                         ]
                     )

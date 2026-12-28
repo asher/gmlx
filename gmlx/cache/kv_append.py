@@ -91,6 +91,10 @@ def release_ring(cache) -> None:
     """Drop exclusive ring-buffer ownership for ``cache``."""
     if cache is not None:
         _RING_OWN.pop(cache, None)
+        if getattr(cache, "_dense_fallback", False):
+            dense = getattr(cache, "_dense", None)
+            if dense is not None:
+                _RING_OWN.pop(dense, None)
 
 try:
     import mlx_kquant as _kq

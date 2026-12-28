@@ -73,6 +73,7 @@ def install_apc_lone_harvest() -> None:
                 and all(
                     getattr(c, "is_paged", False)
                     and not getattr(c, "is_paged_batch", False)
+                    and not getattr(c, "is_paged_window", False)
                     and not getattr(c, "_dense_fallback", False)
                     and hasattr(c, "pool")
                     and hasattr(c, "lease")
@@ -84,6 +85,7 @@ def install_apc_lone_harvest() -> None:
                 paged_row_caches = batch_caches
             elif all(
                 getattr(c, "is_paged_batch", False)
+                and not getattr(c, "is_paged_window", False)
                 and 0 <= row < len(getattr(c, "rows", ()))
                 for c in batch_caches
             ):
@@ -91,6 +93,7 @@ def install_apc_lone_harvest() -> None:
                 if (
                     all(
                         getattr(r, "is_paged", False)
+                        and not getattr(r, "is_paged_window", False)
                         and not getattr(r, "_dense_fallback", False)
                         for r in rc
                     )

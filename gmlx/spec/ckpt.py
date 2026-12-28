@@ -169,6 +169,10 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
         if (pick is not None and not pick.get("matched_blocks")
                 and 0 < int(pick.get("prefix_len") or 0)
                 < int(manager.block_size)):
+            if pick.get("warm_cache") is not None:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(pick["warm_cache"])
             pick = None
         if pick is not None:
             warm = pick.get("warm_cache")
@@ -1503,6 +1507,10 @@ def _install_exact_anchor_pick() -> None:
             if (pick is not None and not pick.get("matched_blocks")
                     and 0 < int(pick.get("prefix_len") or 0)
                     < int(manager.block_size)):
+                if pick.get("warm_cache") is not None:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(pick["warm_cache"])
                 pick = None
             have = int((pick or {}).get("prefix_len") or 0)
             extra_hash = self._apc_extra_hash(prompt_kwargs or {})
@@ -1512,11 +1520,22 @@ def _install_exact_anchor_pick() -> None:
                 manager, ids_list, extra_hash=extra_hash,
                 min_prefix_tokens=floor)
             if warm is None or ap <= have or ap >= len(ids_list):
+                if warm is not None:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(warm)
                 return pick
             if not self._apc_suffix_is_text_only(ids_list, ap):
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(warm)
                 return pick
             if pick and pick.get("matched_blocks"):
                 manager.release(pick["matched_blocks"])
+            if pick and pick.get("warm_cache") is not None:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(pick["warm_cache"], exclude=warm)
             _log.info("APC L1 hit: prefix=%d suffix=%d tier=anchor",
                       ap, len(ids_list) - ap)
             return {
@@ -1608,7 +1627,11 @@ def _plain_step_tick(gb, out) -> None:
             # A spoken reply's token ids do not describe its KV: a frame
             # fed its codes, not its token. It leaves no decode snapshot
             # and no retirement entry.
-            reg.pop(uid, None)
+            dropped = reg.pop(uid, None)
+            if isinstance(dropped, dict) and dropped.get("snaps"):
+                from gmlx.cache.snapshot import release_decode_snaps
+
+                release_decode_snaps(dropped.get("snaps"))
             continue
         tok = rows[i] if i < len(rows) else None
         if tok is None:
@@ -1678,6 +1701,12 @@ def _plain_retire(stash: dict, prompt_cache: list) -> None:
             _log.info("APC retire store: tokens=%d", ok)
     except Exception:
         _log.warning("APC retire failed; continuing", exc_info=True)
+    finally:
+        snaps = stash.get("snaps") if isinstance(stash, dict) else None
+        if snaps:
+            from gmlx.cache.snapshot import release_decode_snaps
+
+            release_decode_snaps(snaps)
 
 
 def _batched_ckpt_retire_suppressed(
@@ -1696,6 +1725,11 @@ def _batched_ckpt_retire_suppressed(
             return False
         gen = [int(t) for t in stash.get("gen") or ()]
         if not gen:
+            snaps = stash.get("snaps")
+            if snaps:
+                from gmlx.cache.snapshot import release_decode_snaps
+
+                release_decode_snaps(snaps)
             return True
         seq = [int(t) for t in stash["full_ids"]] + gen
         from gmlx.cache.snapshot import retirement_store, row_kv_len
@@ -1723,6 +1757,10 @@ def _batched_ckpt_retire_suppressed(
             row=0,
             extra_hash=as_salt(stash.get("extra_hash", 0)), max_len=lcp,
             decode_snaps=snaps, layout=stash.get("layout"))
+        if snaps:
+            from gmlx.cache.snapshot import release_decode_snaps
+
+            release_decode_snaps(snaps)
         return True
     except Exception:
         _log.debug("APC batched ckpt suppression check failed; falling back", exc_info=True)
@@ -1784,9 +1822,17 @@ def _install_plain_ckpt_decode() -> None:
                     if i in keep_set:
                         continue
                     stash = reg.pop(uid, None)
-                    if stash is None or retirement_is_blocked():
+                    if stash is None:
+                        continue
+                    if retirement_is_blocked():
                         # A blocked retirement stores nothing, so the row
-                        # is neither extracted nor offered.
+                        # is neither extracted nor offered; still release any
+                        # decode snapshot spans it pinned.
+                        snaps = stash.get("snaps")
+                        if snaps:
+                            from gmlx.cache.snapshot import release_decode_snaps
+
+                            release_decode_snaps(snaps)
                         continue
                     if solo and _retires_live(stash, self.prompt_cache):
                         _plain_retire(stash, self.prompt_cache)
@@ -1831,11 +1877,21 @@ def _install_plain_ckpt_decode() -> None:
                         if rows is None:
                             _log.info("APC retire skipped: row %d "
                                       "extract unavailable", i)
+                            snaps = stash.get("snaps")
+                            if snaps:
+                                from gmlx.cache.snapshot import release_decode_snaps
+
+                                release_decode_snaps(snaps)
                         else:
                             _plain_retire(stash, rows)
                     else:
                         _log.info("APC retire skipped: row %d needs a row "
                                   "extract, GMLX_APC_RETIRE_BATCH=0", i)
+                        snaps = stash.get("snaps")
+                        if snaps:
+                            from gmlx.cache.snapshot import release_decode_snaps
+
+                            release_decode_snaps(snaps)
         except Exception:
             _log.warning("APC plain retire hook failed; continuing", exc_info=True)
         _orig_filter(self, keep)
