@@ -3090,7 +3090,14 @@ class TestM4ReviewRegressions:
             out_b = lm(
                 batch_ids, cache=bc, return_hidden=True, return_shared_kv=True
             )
-            assert isinstance(out_b.shared_kv_states["sliding_attention"][0], PagedKVView)
+            # Gemma4TextModel.__call__ materializes PagedKVView into real mx.arrays
+            # for every return_shared_kv=True caller.
+            assert not isinstance(
+                out_b.shared_kv_states["sliding_attention"][0], PagedKVView
+            )
+            assert isinstance(
+                out_b.shared_kv_states["sliding_attention"][0], mx.array
+            )
 
             # Verify drafter receives prefix-aligned non-zero Row 1 sliding KV
             # matching solo Row 1 exactly at both loop entry AND after rounds.
@@ -4242,3 +4249,548 @@ class TestM4ReviewRegressions:
         finally:
             p_e.close()
             p_ew.close()
+
+    def test_r8_cold_filter_gemma4_shared_kv_verify_cost_and_hybrid_round2(
+        self, monkeypatch
+    ):
+        """Regression suite for round-8 findings:
+        1. PagedBatchKVCache.filter preserves cold rows' _query_left_pad and
+           left_padding when dropping an active row, and skips pad tokens on append.
+        2. Gemma4 LanguageModel(return_shared_kv=True) materializes PagedKVView
+           into right-aligned mx.arrays across batch and split-row paged caches.
+        3. _mtp_shared_kv_from_prompt_cache walks in reverse and reads only the
+           winning layer per layer_type (at most 2 layers, not N_layers).
+        4. _mtp_verify_target(..., need_shared_kv=False) performs zero owned_copy
+           and zero _materialize_padded_kv calls during verify on paged E2B/E4B.
+        5. Dense hybrid Gemma-4 batch (prompts 200 and 40, window 16) keeps the
+           shorter row's full-attention K/V unpadded on rounds 2 and 3.
+        6. _unwrap_shared_kv_pair returns right-aligned arrays so trailing
+           _slice_shared_kv_after_reject trims rejected tokens on shorter rows.
+        7. P2 guards: attach_budget_peer override reconciliation, keep != 0
+           rejection in prefix_cache_restore, and post-wrap PagedKVView.shape.
+        """
+        from types import SimpleNamespace
+
+        from gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks import (
+            normalize_batched_shared_kv_states,
+        )
+        from gmlx.cache import page_pool as _pp_mod
+        from gmlx.cache.kv_cache import BatchKVCache, BatchRotatingKVCache
+        from gmlx.cache.page_pool import PagePool
+        from gmlx.cache.paged_kv import (
+            PagedBatchKVCache,
+            PagedBatchWindowKVCache,
+            PagedKVCache,
+            PagedWindowKVCache,
+            commit_prompt_cache,
+        )
+        from gmlx.cache.paged_sdpa import PagedKVView
+        from gmlx.models.gemma4.language import (
+            LanguageModel as Gemma4LM,
+            TextConfig as Gemma4TextConfig,
+        )
+        from gmlx.spec.helpers import (
+            _mtp_shared_kv_from_prompt_cache,
+            _mtp_verify_target,
+            _slice_shared_kv_after_reject,
+            _unwrap_shared_kv_pair,
+        )
+        from gmlx.spec.speculative import owned_server_rounds_batch
+
+        # 1) Cold-row filter preserving _query_left_pad for 1 and 2 cold rows.
+        p_cf = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=16 * 1024 * 1024,
+            supports_paged_view=True,
+        )
+        try:
+            k40, v40 = _rand_kv(1, 2, 40, 64, seed=1801)
+            k10, v10 = _rand_kv(2, 2, 10, 64, seed=1802)
+            # Single cold row [5] after dropping active row (offset=40).
+            r_act = PagedKVCache.create(p_cf, p_cf.create_lease(), 0)
+            r_c1 = PagedKVCache.create(p_cf, p_cf.create_lease(), 0)
+            r_act.update_and_fetch(k40, v40)
+            bc1 = PagedBatchKVCache(p_cf, 0, [r_act, r_c1], left_padding=[0, 45])
+            object.__setattr__(bc1, "_query_left_pad", [0, 5])
+            bc1.filter([1])
+            assert bc1._idx == 0
+            assert bc1._query_left_pad == [5]
+            assert [int(x) for x in bc1.left_padding.tolist()] == [5]
+            assert [int(x) for x in bc1.offset.tolist()] == [-5]
+            bc1.update_and_fetch(k10[:1], v10[:1])
+            assert int(bc1.rows[0].offset) == 5
+            assert bc1._idx == 10
+            assert [int(x) for x in bc1.left_padding.tolist()] == [5]
+            assert [int(x) for x in bc1.offset.tolist()] == [5]
+            got_k1 = bc1.rows[0].keys
+            assert got_k1 is not None
+            mx.eval(got_k1)
+            assert mx.allclose(got_k1, k10[:1, :, 5:, :], atol=1e-3, rtol=1e-3)
+            release_prompt_cache([bc1])
+
+            # Two cold rows [5, 8] after dropping active row (offset=40).
+            r_act2 = PagedKVCache.create(p_cf, p_cf.create_lease(), 0)
+            r_c2a = PagedKVCache.create(p_cf, p_cf.create_lease(), 0)
+            r_c2b = PagedKVCache.create(p_cf, p_cf.create_lease(), 0)
+            r_act2.update_and_fetch(k40, v40)
+            bc2 = PagedBatchKVCache(
+                p_cf, 0, [r_act2, r_c2a, r_c2b], left_padding=[0, 45, 48]
+            )
+            object.__setattr__(bc2, "_query_left_pad", [0, 5, 8])
+            bc2.filter([1, 2])
+            assert bc2._idx == 0
+            assert bc2._query_left_pad == [5, 8]
+            assert [int(x) for x in bc2.left_padding.tolist()] == [5, 8]
+            assert [int(x) for x in bc2.offset.tolist()] == [-5, -8]
+            bc2.update_and_fetch(k10, v10)
+            assert [int(r.offset) for r in bc2.rows] == [5, 2]
+            assert bc2._idx == 10
+            assert [int(x) for x in bc2.offset.tolist()] == [5, 2]
+            rk_a, rk_b = bc2.rows[0].keys, bc2.rows[1].keys
+            assert rk_a is not None and rk_b is not None
+            mx.eval(rk_a, rk_b)
+            assert mx.allclose(rk_a, k10[0:1, :, 5:, :], atol=1e-3, rtol=1e-3)
+            assert mx.allclose(rk_b, k10[1:2, :, 8:, :], atol=1e-3, rtol=1e-3)
+            release_prompt_cache([bc2])
+            p_cf.drain()
+            assert p_cf.live_page_count() == 0
+        finally:
+            p_cf.close()
+
+        # 2, 3, 4) Gemma4 return_shared_kv unwraps PagedKVView, reverse walk
+        # reads only winning 2 layers, and need_shared_kv=False skips copies.
+        cfg = Gemma4TextConfig(
+            model_type="gemma4_text",
+            hidden_size=128,
+            num_hidden_layers=8,
+            intermediate_size=256,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            num_global_key_value_heads=2,
+            head_dim=64,
+            global_head_dim=64,
+            vocab_size=64,
+            sliding_window=16,
+            layer_types=[
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+            num_kv_shared_layers=2,
+            hidden_size_per_layer_input=0,
+            rope_parameters={
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                "full_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+            },
+        )
+        lm = Gemma4LM(cfg)
+        lm.set_dtype(mx.float16)
+        mx.eval(lm.parameters())
+
+        pool_g = build_page_pool_for_model(
+            lm,
+            env={"GMLX_KV_PAGED": "all"},
+            context_length=512,
+        )
+        assert pool_g is not None and pool_g.window_pool is not None
+        try:
+            # 2a) return_shared_kv=True on B=2 PagedBatch + PagedBatchWindow.
+            rows_b = [
+                make_prompt_cache(lm, kv_pool=pool_g),
+                make_prompt_cache(lm, kv_pool=pool_g),
+            ]
+            # Merge into B=2 paged batch (6 cache layers for E2B/E4B shared-KV).
+            batch_c = [
+                type(rows_b[0][li]).merge([rows_b[0][li], rows_b[1][li]])
+                for li in range(len(rows_b[0]))
+            ]
+            assert len(batch_c) == 6
+            assert isinstance(batch_c[0], PagedBatchWindowKVCache)
+            assert isinstance(batch_c[2], PagedBatchKVCache)
+            inp_b = mx.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=mx.int32)
+            out_b = lm(inp_b, cache=batch_c, return_shared_kv=True)
+            assert out_b.shared_kv_states is not None
+            assert set(out_b.shared_kv_states.keys()) == {
+                "sliding_attention",
+                "full_attention",
+            }
+            for lt, (sk, sv) in out_b.shared_kv_states.items():
+                assert not isinstance(sk, PagedKVView) and not hasattr(sk, "materialize")
+                assert not isinstance(sv, PagedKVView) and not hasattr(sv, "materialize")
+                mx.eval(sk, sv)
+                assert sk.shape[0] == 2 and sk.shape[2] == 4
+                # Indexing must succeed (raw PagedKVView raises RuntimeError).
+                _ = sk[..., :2, :]
+            commit_prompt_cache(batch_c)
+
+            # 3) _mtp_shared_kv_from_prompt_cache reverse walk touches only 2 layers.
+            mat_calls: list[int] = []
+            for li, c in enumerate(batch_c):
+                orig_mat = c._materialize_padded_kv
+
+                def _spy(
+                    *args, _li=li, _orig=orig_mat, **kwargs
+                ):
+                    mat_calls.append(_li)
+                    return _orig(*args, **kwargs)
+
+                object.__setattr__(c, "_materialize_padded_kv", _spy)
+            reread = _mtp_shared_kv_from_prompt_cache(
+                lm, batch_c, prefix_align_paged_batch=True
+            )
+            assert set(reread.keys()) == {"sliding_attention", "full_attention"}
+            assert sorted(mat_calls) == [4, 5], f"expected only layers [4, 5], got {mat_calls}"
+
+            # 4) _mtp_verify_target(..., need_shared_kv=False) does 0 copies /
+            # 0 materializations on both B=2 and B=1 paged E2B/E4B.
+            mat_calls.clear()
+            owned_copy_calls = [0]
+            orig_oc = _pp_mod.owned_copy
+
+            def _spy_oc(arr):
+                owned_copy_calls[0] += 1
+                return orig_oc(arr)
+
+            monkeypatch.setattr(_pp_mod, "owned_copy", _spy_oc)
+            v_in = mx.array([[9, 10], [11, 12]], dtype=mx.int32)
+            vres = _mtp_verify_target(
+                lm,
+                v_in,
+                batch_c,
+                lambda x: mx.argmax(x, axis=-1),
+                sample_target_tokens=True,
+                need_shared_kv=False,
+            )
+            mx.eval(vres.hidden)
+            assert vres.shared_kv_states == {}
+            assert mat_calls == [], f"unexpected verify materializations: {mat_calls}"
+            assert owned_copy_calls[0] == 0
+
+            # Also verify B=1 single-run paged E2B/E4B skips owned_copy on verify.
+            c_b1 = make_prompt_cache(lm, kv_pool=pool_g)
+            lm(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=c_b1)
+            owned_copy_calls[0] = 0
+            vres1 = _mtp_verify_target(
+                lm,
+                mx.array([[5, 6]], dtype=mx.int32),
+                c_b1,
+                lambda x: mx.argmax(x, axis=-1),
+                sample_target_tokens=True,
+                need_shared_kv=False,
+            )
+            mx.eval(vres1.hidden)
+            assert vres1.shared_kv_states == {}
+            assert owned_copy_calls[0] == 0
+            release_prompt_cache(c_b1)
+            release_prompt_cache(batch_c)
+            for p in (pool_g, pool_g.window_pool):
+                p.drain()
+                assert p.live_page_count() == 0
+        finally:
+            pool_g.window_pool.close()
+            pool_g.close()
+
+        # 5) Dense hybrid Gemma-4 batch (prompts 200 and 40, window 16) keeps
+        # shorter row's full-attention K/V unpadded across rounds 2 and 3.
+        seen_drafter_calls: list[dict] = []
+
+        class _SpyGemmaDrafter:
+            uses_shared_kv = True
+            requires_uniform_batch_acceptance = True
+            prefer_requested_block_size = True
+            block_size = 2
+            config = SimpleNamespace(block_size=2)
+
+            def __init__(self):
+                self.accept_lens: list[float] = []
+                self.speculative_rounds = 0
+                self.speculative_accepted = 0.0
+                self.speculative_drafted = 0
+
+            def reset(self, *args, **kwargs):
+                pass
+
+            def set_shared_kv(
+                self, shared_kv, kv_offset, *, position=None, kv_valid_len=None,
+                left_padding=None,
+            ):
+                fk, _ = shared_kv["full_attention"]
+                mx.eval(fk)
+                pos_l = (
+                    [int(x) for x in position.tolist()]
+                    if isinstance(position, mx.array)
+                    else [int(position)]
+                )
+                seen_drafter_calls.append(
+                    {
+                        "pos": pos_l,
+                        "lp": left_padding,
+                        "row1_k": mx.array(fk[1]),
+                    }
+                )
+
+            def draft_block(
+                self, bonus, hidden, prompt_cache, bs, sampler, token_dtype=mx.int32, *a, **kw
+            ):
+                b_n = int(bonus.shape[0])
+                return mx.ones((b_n, max(1, int(bs) - 1)), dtype=token_dtype)
+
+            def filter_batch(self, keep):
+                pass
+
+        # Build dense hybrid batch cache: 200 tokens on row 0, 40 on row 1.
+        dense_c = []
+        for lt in cfg.layer_types[: lm.model.first_kv_shared_layer_idx]:
+            if lt == "full_attention":
+                dense_c.append(BatchKVCache([0, 160]))
+            else:
+                dense_c.append(BatchRotatingKVCache(16, [0, 160]))
+        p_long = [int(i % 50 + 1) for i in range(200)]
+        p_short = [int((i * 3 + 7) % 50 + 1) for i in range(40)]
+        p_batch = mx.array([p_long, [0] * 160 + p_short], dtype=mx.int32)
+        out_p = lm(p_batch, cache=dense_c, return_hidden=True, return_shared_kv=True)
+        mx.eval(out_p.logits)
+        batch_r1_ref = mx.array(dense_c[5].keys[1, :, 160:200, :])
+        # Reference solo forward for row 1 so we know its exact real full-attn KV.
+        solo_c = lm.make_cache()
+        lm(mx.array([p_short], dtype=mx.int32), cache=solo_c)
+        ref_full_k = solo_c[5].keys[0, :, :40, :]  # shape [H, 40, D]
+        mx.eval(batch_r1_ref, ref_full_k)
+
+        drafter_spy = _SpyGemmaDrafter()
+        wrapper = SimpleNamespace(language_model=lm)
+        first_b = mx.argmax(out_p.logits[:, -1, :], axis=-1)
+        gen_rounds = owned_server_rounds_batch(
+            wrapper,
+            drafter_spy,
+            dense_c,
+            out_p.hidden_states[-1][:, -1:, :],
+            first_bonus=first_b,
+            max_tokens=4,
+            sampler=None,
+            shared_kv_states=out_p.shared_kv_states,
+            prompt_tokens=p_batch,
+        )
+        for _ in range(4):
+            try:
+                next(gen_rounds)
+            except StopIteration:
+                break
+        gen_rounds.close()
+        assert len(seen_drafter_calls) >= 3
+        for r_idx, call in enumerate(seen_drafter_calls):
+            assert call["lp"] is None
+            # Row 1 position starts at 39 (kv_valid_len - 1 for 40 tokens) and grows.
+            assert call["pos"][1] >= 39
+            # Row 1's first 40 full-attention K positions must match row 1's
+            # real unpadded prefill K (exact match to batch prefill and close
+            # to solo prefill, never left-padding zeros on round 2+).
+            got_r1_40 = call["row1_k"][:, :40, :]
+            mx.eval(got_r1_40)
+            assert bool(mx.array_equal(got_r1_40, batch_r1_ref).item()), (
+                f"round {r_idx}: shorter row full-attn K mismatch (left-pad leak)"
+            )
+            assert bool(mx.allclose(got_r1_40, ref_full_k, atol=5e-2, rtol=5e-2).item())
+
+        # 6) _unwrap_shared_kv_pair right-aligned slicing on mixed-depth B=2.
+        p_uw = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=16 * 1024 * 1024,
+            supports_paged_view=True,
+        )
+        try:
+            r0 = PagedKVCache.create(p_uw, p_uw.create_lease(), 0)
+            r1 = PagedKVCache.create(p_uw, p_uw.create_lease(), 0)
+            # Tag each token position t with scalar value (t + 1) so any off-by-one
+            # or double-roll is immediately obvious.
+            k23 = mx.broadcast_to(
+                mx.arange(1, 24, dtype=mx.float16)[None, None, :, None],
+                (1, 2, 23, 64),
+            )
+            k13 = mx.broadcast_to(
+                mx.arange(101, 114, dtype=mx.float16)[None, None, :, None],
+                (1, 2, 13, 64),
+            )
+            r0.update_and_fetch(k23, k23)
+            r1.update_and_fetch(k13, k13)
+            bc_uw = PagedBatchKVCache.merge([r0, r1])
+            view_pair = (PagedKVView(bc_uw, "k"), PagedKVView(bc_uw, "v"))
+            uk, uv = _unwrap_shared_kv_pair(view_pair)
+            mx.eval(uk, uv)
+            # Right-aligned: row 1 sits at [10:23] with left_padding=10.
+            assert float(uk[1, 0, 0, 0].item()) == 0.0
+            assert float(uk[1, 0, 10, 0].item()) == 101.0
+            assert float(uk[1, 0, 22, 0].item()) == 113.0
+            sliced = _slice_shared_kv_after_reject(
+                {"full_attention": view_pair},
+                rejected=2,
+                already_rolled_back=False,
+            )
+            sk_s, _ = sliced["full_attention"]
+            mx.eval(sk_s)
+            assert sk_s.shape[2] == 21
+            # Both rows lost their 2 trailing rejected tokens (22,23 and 112,113).
+            assert float(sk_s[0, 0, 20, 0].item()) == 21.0
+            assert float(sk_s[1, 0, 20, 0].item()) == 111.0
+            # Normalizing once with left_padding=[0, 10] aligns row 1 cleanly to [0:11].
+            normed = normalize_batched_shared_kv_states(
+                sliced,
+                kv_valid_len=mx.array([21, 11], dtype=mx.int32),
+                left_padding=bc_uw.left_padding,
+            )
+            nk, _ = normed["full_attention"]
+            mx.eval(nk)
+            assert float(nk[1, 0, 0, 0].item()) == 101.0
+            assert float(nk[1, 0, 10, 0].item()) == 111.0
+            assert float(nk[1, 0, 11, 0].item()) == 0.0
+            release_prompt_cache([bc_uw])
+            p_uw.drain()
+            assert p_uw.live_page_count() == 0
+        finally:
+            p_uw.close()
+
+        # 7) P2 guards: attach_budget_peer override reconciliation, keep != 0
+        # rejection in prefix_cache_restore, and post-wrap PagedKVView.shape.
+        pa = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=16 * 1024 * 1024,
+            supports_paged_view=True,
+        )
+        pb = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=16 * 1024 * 1024,
+            supports_paged_view=True,
+        )
+        try:
+            pa._budget_bytes_override = 16 * 1024 * 1024
+            pb._budget_bytes_override = 8 * 1024 * 1024
+            pa.attach_budget_peer(pb)
+            assert pa._budget_bytes_override == 8 * 1024 * 1024
+            assert pb._budget_bytes_override == 8 * 1024 * 1024
+        finally:
+            pa.close()
+            pb.close()
+
+        pw = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+        try:
+            cw = PagedWindowKVCache.create(pw, pw.create_lease(window_size=16), 0, max_size=16)
+            k_snap, v_snap = _rand_kv(1, 2, 16, 64, seed=1809)
+            with pytest.raises(ValueError, match="keep=2"):
+                cw.prefix_cache_restore(
+                    {"state": (k_snap, v_snap), "meta_state": (2, 16, 20, 4)}
+                )
+            # Post-wrap verify width n=4 on window cache: update_and_fetch sets
+            # _last_step_len natively so shape[2] == min(offset, w + 4 - 1) == 19.
+            k20, v20 = _rand_kv(1, 2, 20, 64, seed=1810)
+            k4, v4 = _rand_kv(1, 2, 4, 64, seed=1811)
+            cw.update_and_fetch(k20, v20)
+            cw.update_and_fetch(k4, v4)
+            vw = PagedKVView(cw, "k")
+            assert vw.shape == (1, 2, 19, 64)
+            release_prompt_cache([cw])
+            pw.drain()
+            assert pw.live_page_count() == 0
+        finally:
+            pw.close()
+
+        # 8) All-cold PagedBatch chunk with return_shared_kv=True must not pass
+        # (None, None) to mx.async_eval, and mid-verify OOM fallback in
+        # owned_server_rounds_batch still re-reads valid shared_kv.
+        pool_e8 = build_page_pool_for_model(
+            lm, env={"GMLX_KV_PAGED": "all"}, context_length=512
+        )
+        assert pool_e8 is not None and pool_e8.window_pool is not None
+        try:
+            cold_rows = [make_prompt_cache(lm, kv_pool=pool_e8)]
+            cold_bc = [
+                PagedBatchWindowKVCache(pool_e8.window_pool, c.layer_idx, [c], 16, left_padding=[5])
+                if isinstance(c, PagedWindowKVCache)
+                else PagedBatchKVCache(pool_e8, c.layer_idx, [c], left_padding=[5])
+                for c in cold_rows[0]
+            ]
+            out_cold = lm(
+                mx.array([[0, 0, 0]], dtype=mx.int32),
+                cache=cold_bc,
+                return_shared_kv=True,
+            )
+            assert out_cold.shared_kv_states == {}
+            release_prompt_cache(cold_bc)
+
+            # Mid-verify OOM fallback on B=1 paged cache inside batch rounds:
+            # verify runs with need_shared_kv=False, cache flips to dense during
+            # verify, and round 2 drafter still receives valid non-empty KV.
+            c_oom = make_prompt_cache(lm, kv_pool=pool_e8)
+            bc_oom = [
+                type(c).merge([c]) for c in c_oom
+            ]
+            out_o = lm(
+                mx.array([[1, 2, 3, 4]], dtype=mx.int32),
+                cache=bc_oom,
+                return_hidden=True,
+                return_shared_kv=True,
+            )
+            mx.eval(out_o.logits)
+            orig_upd0 = bc_oom[0].update_and_fetch
+            flipped = [False]
+
+            def _oom_on_verify(k, v):
+                out_kv = orig_upd0(k, v)
+                if not flipped[0]:
+                    flipped[0] = True
+                    for layer_c in bc_oom:
+                        for row_c in layer_c.rows:
+                            if not row_c._dense_fallback:
+                                row_c._switch_lease_to_dense()
+                return out_kv
+
+            object.__setattr__(bc_oom[0], "update_and_fetch", _oom_on_verify)
+            seen_oom: list[dict] = []
+
+            class _OomSpyDrafter(_SpyGemmaDrafter):
+                def set_shared_kv(
+                    self, shared_kv, kv_offset, *, position=None,
+                    kv_valid_len=None, left_padding=None,
+                ):
+                    assert "full_attention" in shared_kv
+                    assert "sliding_attention" in shared_kv
+                    seen_oom.append(dict(shared_kv))
+
+            gen_oom = owned_server_rounds_batch(
+                wrapper,
+                _OomSpyDrafter(),
+                bc_oom,
+                out_o.hidden_states[-1][:, -1:, :],
+                first_bonus=mx.argmax(out_o.logits[:, -1, :], axis=-1),
+                max_tokens=3,
+                sampler=None,
+                shared_kv_states=out_o.shared_kv_states,
+                prompt_tokens=mx.array([[1, 2, 3, 4]], dtype=mx.int32),
+            )
+            for _ in range(3):
+                try:
+                    next(gen_oom)
+                except StopIteration:
+                    break
+            gen_oom.close()
+            assert flipped[0] is True
+            assert len(seen_oom) >= 2
+            release_prompt_cache(bc_oom)
+            for p in (pool_e8, pool_e8.window_pool):
+                p.drain()
+                assert p.live_page_count() == 0
+        finally:
+            pool_e8.window_pool.close()
+            pool_e8.close()

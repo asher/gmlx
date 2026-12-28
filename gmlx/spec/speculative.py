@@ -60,6 +60,7 @@ from .helpers import (
     _restore_rng_state,
     _rng_state_is,
     _buffer_mtp_target_cache,
+    _can_reread_shared_kv,
     _resolve_block_total,
     _mtp_cache_offset_max,
     _mtp_draft_hidden,
@@ -2392,11 +2393,18 @@ def _owned_decode_rounds_body(
                  else contextlib.nullcontext()):
             if verify_input is None:
                 verify_input = _verify_input(drafts, first)
+            need_skv = bool(
+                _needs_shared_kv
+                and not (
+                    _is_paged_target and _can_reread_shared_kv(lm, prompt_cache)
+                )
+            )
             return _mtp_verify_target(
                 lm, verify_input, prompt_cache, sampler,
                 sample_target_tokens=(greedy and row_procs is None
                                       and not want_lp),
-                rope_deltas=rope_deltas)
+                rope_deltas=rope_deltas,
+                need_shared_kv=need_skv)
 
     _head_start = (getattr(lm, "speculative_head_start", None)
                    if _HEAD_START is not None and _ONE_STREAM else None)
@@ -2672,10 +2680,18 @@ def _owned_decode_rounds_body(
                     verify_input = mx.concatenate(
                         [mx.array([[b]], dtype=token_dtype), draft_tokens],
                         axis=1)
+                    need_skv = bool(
+                        _needs_shared_kv
+                        and not (
+                            _is_paged_target
+                            and _can_reread_shared_kv(lm, prompt_cache)
+                        )
+                    )
                     verify = _mtp_verify_target(lm, verify_input, prompt_cache,
                                                 sampler,
                                                 sample_target_tokens=greedy and not want_lp,
-                                                rope_deltas=rope_deltas)
+                                                rope_deltas=rope_deltas,
+                                                need_shared_kv=need_skv)
                     if want_lp:
                         verify.logits = _verify_logits(lm, verify)
                         round_rl = RoundLogprobs(verify.logits, lp_k,
@@ -3482,10 +3498,11 @@ def _owned_decode_rounds_body(
             if _needs_shared_kv:
                 rejected = bs - (accepted + 1)
                 kv_offset += accepted + 1
-                if _is_paged_target:
-                    # Commit first so expired front pages pop (and audit-fill)
-                    # before re-reading the canonical trailing window K/V.
-                    _commit_paged(prompt_cache, stream=generation_stream)
+                if _is_paged_target or not verify.shared_kv_states:
+                    if _is_paged_target:
+                        # Commit first so expired front pages pop (and audit-fill)
+                        # before re-reading the canonical trailing window K/V.
+                        _commit_paged(prompt_cache, stream=generation_stream)
                     reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
                     if reread:
                         next_shared_kv = reread
@@ -6022,7 +6039,10 @@ def _owned_decode_rounds_batch_body(
             shared_kv
             and entry_lp is not None
             and len(set(positions)) > 1
-            and any(hasattr(c, "rotated") for c in prompt_cache)
+            and any(
+                hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+                for c in prompt_cache
+            )
         ):
             # Dense hybrid batch with mixed prompt lengths: re-read through
             # per-layer normalization so rotating and full layers each use
@@ -6332,6 +6352,18 @@ def _owned_decode_rounds_batch_body(
         return all(max_tok[i] - emitted[i] >= _RESUME_MIN_REMAINING
                    for i in active_idx)
 
+    def _batch_need_shared_kv() -> bool:
+        if not _needs_shared_kv or gated:
+            return False
+        will_reread = has_paged_layers(prompt_cache) or (
+            len(active_idx) > 1
+            and any(
+                hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+                for c in prompt_cache
+            )
+        )
+        return not (will_reread and _can_reread_shared_kv(lm, prompt_cache))
+
     def _arm_capture(want, k):
         """Capture round: an S=1 verify of the pending bonus tokens with
         hidden/shared-KV capture on, then the drafter cold start from that
@@ -6346,7 +6378,8 @@ def _owned_decode_rounds_batch_body(
             verify = _mtp_verify_target(
                 lm, b_arr[:, None], prompt_cache, verify_sampler,
                 sample_target_tokens=greedy and not has_procs and not want,
-                rope_deltas=row_deltas)
+                rope_deltas=row_deltas,
+                need_shared_kv=_batch_need_shared_kv())
         if not greedy and row_sampler is not None:
             verify.target_tokens = None
         rl = _round_logprobs(verify, want, k, None)
@@ -6461,8 +6494,16 @@ def _owned_decode_rounds_batch_body(
                 )
                 if inj_offs is not None and not any(o > 0 for o in inj_offs):
                     inj_offs = None
+                inj_has_dense_hybrid = B_new > 1 and any(
+                    hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+                    for c in inj_cache
+                )
                 if _needs_shared_kv and not gated and inj_skv is not None:
-                    if inj_has_paged or _shared_kv_has_paged_view(inj_skv):
+                    if (
+                        inj_has_paged
+                        or inj_has_dense_hybrid
+                        or _shared_kv_has_paged_view(inj_skv)
+                    ):
                         inj_reread = _mtp_shared_kv_from_prompt_cache(
                             lm, inj_cache, prefix_align_paged_batch=True
                         )
@@ -6772,7 +6813,8 @@ def _owned_decode_rounds_batch_body(
                 verify = _mtp_verify_target(
                     lm, verify_input, prompt_cache, verify_sampler,
                     sample_target_tokens=greedy and not want,
-                    rope_deltas=row_deltas)
+                    rope_deltas=row_deltas,
+                    need_shared_kv=_batch_need_shared_kv())
             round_rl = _round_logprobs(verify, want, round_k, draft_tokens)
             rl_rows = list(want)
             if _ROUND_PROFILE:
@@ -6841,7 +6883,8 @@ def _owned_decode_rounds_batch_body(
                 verify = _mtp_verify_target(
                     lm, verify_input, prompt_cache, verify_sampler,
                     sample_target_tokens=greedy and not has_procs and not want,
-                    rope_deltas=row_deltas)
+                    rope_deltas=row_deltas,
+                    need_shared_kv=_batch_need_shared_kv())
             if not greedy and row_sampler is not None:
                 verify.target_tokens = None
             round_rl = _round_logprobs(verify, want, round_k, draft_tokens)
@@ -6954,7 +6997,8 @@ def _owned_decode_rounds_batch_body(
                 verify = _mtp_verify_target(
                     lm, verify_input, prompt_cache, verify_sampler,
                     sample_target_tokens=greedy and not has_procs and not want,
-                    rope_deltas=row_deltas)
+                    rope_deltas=row_deltas,
+                    need_shared_kv=_batch_need_shared_kv())
             if not greedy and row_sampler is not None:
                 verify.target_tokens = None
             round_rl = _round_logprobs(verify, want, round_k, draft_tokens)
@@ -7066,13 +7110,22 @@ def _owned_decode_rounds_batch_body(
         from gmlx.cache.paged_kv import commit_prompt_cache, has_paged_layers
 
         _has_paged_batch = has_paged_layers(prompt_cache)
+        _has_dense_hybrid_batch = n_active > 1 and any(
+            hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+            for c in prompt_cache
+        )
         _shared_kv_pre_aligned = False
         if _needs_shared_kv and not gated:
             rejected_global = bs - (max_a + 1)
-            if _has_paged_batch:
-                # Commit first so expired front pages pop (and audit-fill)
-                # before re-reading per-layer prefix-aligned K/V from cache.
-                commit_prompt_cache(prompt_cache, stream=generation_stream)
+            if (
+                _has_paged_batch
+                or _has_dense_hybrid_batch
+                or not verify.shared_kv_states
+            ):
+                if _has_paged_batch:
+                    # Commit first so expired front pages pop (and audit-fill)
+                    # before re-reading per-layer prefix-aligned K/V from cache.
+                    commit_prompt_cache(prompt_cache, stream=generation_stream)
                 reread = _mtp_shared_kv_from_prompt_cache(
                     lm, prompt_cache, prefix_align_paged_batch=True
                 )

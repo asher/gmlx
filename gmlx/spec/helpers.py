@@ -341,14 +341,31 @@ def _mtp_draft_position(kv_valid_len: Any) -> Any:
     return mx.maximum(mx.array(kv_valid_len, dtype=mx.int32) - 1, 0)
 
 
+def _has_state_attr(c: Any) -> bool:
+    """Check whether ``c`` exposes ``state`` without invoking a ``@property``."""
+    return c is not None and (
+        hasattr(type(c), "state") or "state" in getattr(c, "__dict__", ())
+    )
+
+
 def _unwrap_shared_kv_pair(kv: tuple) -> tuple[mx.array, mx.array]:
     K, V = kv
-    if hasattr(K, "materialize") and getattr(
-        getattr(K, "cache", None), "is_paged_batch", False
-    ):
-        km, vm = K.cache._materialize_padded_kv(left_align=True)
-        if km is not None and vm is not None:
-            return km, vm
+    k_cache = getattr(K, "cache", None) if hasattr(K, "materialize") else None
+    v_cache = getattr(V, "cache", None) if hasattr(V, "materialize") else None
+    if k_cache is not None and k_cache is v_cache:
+        if getattr(k_cache, "is_paged_batch", False):
+            km, vm = k_cache._materialize_padded_kv(left_align=False)
+            if km is not None and vm is not None:
+                return km, vm
+        elif _has_state_attr(k_cache):
+            st = k_cache.state
+            if (
+                st is not None
+                and len(st) >= 2
+                and st[0] is not None
+                and st[1] is not None
+            ):
+                return st[0], st[1]
     if hasattr(K, "materialize"):
         K = K.materialize()
     if hasattr(V, "materialize"):
@@ -428,6 +445,30 @@ def _mtp_draft_hidden(lm: nn.Module, hidden: mx.array) -> mx.array:
 _WARNED_KVARN_READBACK = [False]
 
 
+def _can_reread_shared_kv(lm: nn.Module, prompt_cache: list[Any]) -> bool:
+    """True when ``_mtp_shared_kv_from_prompt_cache`` can read shared K/V
+    directly from ``prompt_cache`` after rollback."""
+    model = getattr(lm, "model", None)
+    layers = getattr(model, "layers", [])
+    n_cache = len(prompt_cache)
+    if n_cache <= 0:
+        return False
+    first_shared = getattr(model, "first_kv_shared_layer_idx", None)
+    if n_cache != len(layers) and not (
+        isinstance(first_shared, int)
+        and 0 < first_shared <= len(layers)
+        and n_cache == first_shared
+    ):
+        return False
+    if any(getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache):
+        return False
+    return any(
+        _has_state_attr(c)
+        and getattr(layer, "layer_type", None) is not None
+        for layer, c in zip(layers[:n_cache], prompt_cache)
+    )
+
+
 def _mtp_shared_kv_from_prompt_cache(
     lm: nn.Module,
     prompt_cache: list[Any],
@@ -457,8 +498,11 @@ def _mtp_shared_kv_from_prompt_cache(
         return {}
 
     shared_kv_states = {}
-    for layer, layer_cache in zip(layers[:n_cache], prompt_cache):
-        if layer_cache is None or not hasattr(layer_cache, "state"):
+    for layer, layer_cache in reversed(list(zip(layers[:n_cache], prompt_cache))):
+        lt = getattr(layer, "layer_type", None)
+        if lt is None or lt in shared_kv_states:
+            continue
+        if not _has_state_attr(layer_cache):
             continue
         # Handing layer_cache.state to the drafter creates a live alias;
         # release rotating-ring ownership so the next 1-token append copies
@@ -470,7 +514,7 @@ def _mtp_shared_kv_from_prompt_cache(
             keys, values = layer_cache._materialize_padded_kv(left_align=True)
             if keys is None or values is None:
                 continue
-            shared_kv_states[layer.layer_type] = (keys, values)
+            shared_kv_states[lt] = (keys, values)
             continue
         state = layer_cache.state
         if state is None or len(state) < 2:
@@ -509,7 +553,7 @@ def _mtp_shared_kv_from_prompt_cache(
             off_c = getattr(layer_cache, "offset", keys.shape[2])
             keys = _normalize_shared_kv_tensor(keys, off_c, lp_c)
             values = _normalize_shared_kv_tensor(values, off_c, lp_c)
-        shared_kv_states[layer.layer_type] = (keys, values)
+        shared_kv_states[lt] = (keys, values)
     return shared_kv_states
 
 
@@ -517,6 +561,8 @@ def _mtp_verify_without_logits(
     lm: nn.Module,
     verify_input: mx.array,
     prompt_cache: list[Any],
+    *,
+    need_shared_kv: bool = True,
     **fwd_kw: Any,
 ) -> _MTPVerifyResult | None:
     verify_hidden: Callable[..., Any] | None = getattr(
@@ -545,6 +591,16 @@ def _mtp_verify_without_logits(
             shared_kv_states=shared_kv_states or {},
             gdn_states=gdn_states,
         )
+
+    if not need_shared_kv and not fwd_kw:
+        _note_verify_branch("inner-model-forward", lm)
+        try:
+            hidden = lm.model(
+                verify_input, cache=prompt_cache, skip_final_norm=True
+            )
+        except TypeError:
+            return None
+        return _MTPVerifyResult(hidden=hidden, shared_kv_states={})
 
     layers = getattr(getattr(lm, "model", None), "layers", [])
     if len(prompt_cache) == len(layers):
@@ -606,6 +662,7 @@ def _mtp_verify_target(
     *,
     sample_target_tokens: bool = True,
     rope_deltas: mx.array | None = None,
+    need_shared_kv: bool = True,
 ) -> _MTPVerifyResult:
     # The rounds loop owns each row's mrope delta. Targets without deltas
     # never get the kwarg, so their hooks keep the two-argument form.
@@ -615,7 +672,12 @@ def _mtp_verify_target(
             lm, "speculative_argmax_from_hidden", None)
         if callable(argmax_from_hidden):
             result = _mtp_verify_without_logits(
-                lm, verify_input, prompt_cache, **fwd_kw)
+                lm,
+                verify_input,
+                prompt_cache,
+                need_shared_kv=need_shared_kv,
+                **fwd_kw,
+            )
             if result is not None:
                 target_tokens = argmax_from_hidden(result.hidden)
                 if target_tokens is not None:
@@ -629,7 +691,12 @@ def _mtp_verify_target(
 
     if hasattr(lm, "speculative_logits_from_hidden"):
         result = _mtp_verify_without_logits(
-            lm, verify_input, prompt_cache, **fwd_kw)
+            lm,
+            verify_input,
+            prompt_cache,
+            need_shared_kv=need_shared_kv,
+            **fwd_kw,
+        )
         if result is not None:
             return result
 
@@ -638,12 +705,12 @@ def _mtp_verify_target(
         verify_input,
         cache=prompt_cache,
         return_hidden=True,
-        return_shared_kv=True,
+        return_shared_kv=need_shared_kv,
         **fwd_kw,
     )
     return _MTPVerifyResult(
         hidden=verify_out.hidden_states[-1],
-        shared_kv_states=verify_out.shared_kv_states,
+        shared_kv_states=verify_out.shared_kv_states or {},
         # Greedy callers pass sampler=None; argmax instead of calling None
         # (mirrors the hooked path in speculative.py).
         target_tokens=(mx.argmax(verify_out.logits, axis=-1)

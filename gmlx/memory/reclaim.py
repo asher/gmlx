@@ -1272,7 +1272,11 @@ def _evict_apc_tier(method: str, want: int) -> int:
                         or 0
                     )
                 except TypeError:
-                    got = int(fn(rem) or 0)
+                    got = (
+                        int(fn(rem) or 0)
+                        if len(evictable_pools) == len(pools)
+                        else 0
+                    )
             else:
                 got = int(fn(rem) or 0)
         except Exception:
@@ -1345,7 +1349,11 @@ def _evict_spec_prefix_tier(want: int) -> tuple[int, int]:
                         or 0
                     )
                 except TypeError:
-                    got = int(ev_fn(left) or 0)
+                    got = (
+                        int(ev_fn(left) or 0)
+                        if len(evictable_pools) == len(live_pools)
+                        else 0
+                    )
             else:
                 got = int(ev_fn(left) or 0)
         except Exception:

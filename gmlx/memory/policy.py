@@ -370,7 +370,11 @@ def cover_admission_shortfall(
                             ),
                         )
                     except TypeError:
-                        got = max(0, int(apc_mgr.evict_bytes(left) or 0))
+                        got = (
+                            max(0, int(apc_mgr.evict_bytes(left) or 0))
+                            if len(evictable_pools) == len(pools)
+                            else 0
+                        )
                 else:
                     rec_fn = getattr(apc_mgr, "reclaimable_bytes", None)
                     if callable(rec_fn):
@@ -461,7 +465,11 @@ def cover_admission_shortfall(
                             ),
                         )
                     except TypeError:
-                        got = max(0, int(spec_cache.evict_bytes(left) or 0))
+                        got = (
+                            max(0, int(spec_cache.evict_bytes(left) or 0))
+                            if len(evictable_pools) == len(pools)
+                            else 0
+                        )
                 else:
                     try:
                         got = max(

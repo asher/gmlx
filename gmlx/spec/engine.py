@@ -95,7 +95,7 @@ def _get_spec_prefix_cache(model):
                         or 0
                     )
                 except TypeError:
-                    return int(sc.evict_bytes(want) or 0)
+                    return 0
 
             for p in iter_pools(kv_pool):
                 reg_evict = getattr(p, "register_evict_callback", None)

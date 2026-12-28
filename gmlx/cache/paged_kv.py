@@ -1254,13 +1254,7 @@ class PagedBatchKVCache(_BaseCache):
             return
         min_pad = min(new_pads)
         if all(int(r.offset) == 0 for r in self.rows):
-            if min_pad > 0:
-                new_pads = [p - min_pad for p in new_pads]
-                object.__setattr__(
-                    self,
-                    "_query_left_pad",
-                    [max(0, qp - min_pad) for qp in self._query_left_pad],
-                )
+            new_pads = list(new_qpad)
             object.__setattr__(self, "_idx", 0)
             ends = None
             self._clear_row_ends()
@@ -1853,6 +1847,7 @@ class PagedWindowKVCache(RotatingKVCache):
         valid_local = max(0, int(lease.valid_start_pos) - sp)
         ret_len = min(max(0, prev - int(lease.valid_start_pos)), self.max_size - 1) + n
         ret_start = max(valid_local, new_local - ret_len)
+        object.__setattr__(self, "_last_step_len", n)
 
         if lease.single_run:
             rk, rv = self._ensure_run_views()
@@ -2469,21 +2464,15 @@ class PagedWindowKVCache(RotatingKVCache):
     def prefix_cache_restore(self, snapshot: dict[str, Any]) -> None:
         k, v = snapshot["state"]
         keep, max_sz, off, idx = (int(x) for x in snapshot["meta_state"])
+        if keep != 0:
+            raise ValueError(
+                f"PagedWindowKVCache does not support keep={keep}; only keep=0 is supported"
+            )
         if k is not None and v is not None and off > 0:
             t_len = int(k.shape[2])
             if off > max_sz and 0 < idx < t_len:
-                if keep > 0:
-                    k = mx.concatenate(
-                        [k[..., :keep, :], k[..., idx:, :], k[..., keep:idx, :]],
-                        axis=2,
-                    )
-                    v = mx.concatenate(
-                        [v[..., :keep, :], v[..., idx:, :], v[..., keep:idx, :]],
-                        axis=2,
-                    )
-                else:
-                    k = mx.concatenate([k[..., idx:, :], k[..., :idx, :]], axis=2)
-                    v = mx.concatenate([v[..., idx:, :], v[..., :idx, :]], axis=2)
+                k = mx.concatenate([k[..., idx:, :], k[..., :idx, :]], axis=2)
+                v = mx.concatenate([v[..., idx:, :], v[..., :idx, :]], axis=2)
             elif off < t_len and 0 < idx < t_len:
                 k = k[..., :idx, :]
                 v = v[..., :idx, :]
@@ -3956,7 +3945,7 @@ def build_page_pool_for_model(
                 or 0
             )
         except TypeError:
-            return int(mgr.evict_bytes(want) or 0)
+            return 0
 
     def _evict_pool_spec(sc: Any, want: int, pid: int) -> int:
         try:
@@ -3967,7 +3956,7 @@ def build_page_pool_for_model(
                 or 0
             )
         except TypeError:
-            return int(sc.evict_bytes(want) or 0)
+            return 0
 
     for pool in iter_pools(primary):
         pool.register_governor()

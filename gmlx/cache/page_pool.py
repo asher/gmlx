@@ -1206,20 +1206,18 @@ class PagePool:
                 (p._owner_thread_id for p in merged if p._owner_thread_id is not None),
                 None,
             )
-            budget_ov = next(
-                (
-                    p._budget_bytes_override
-                    for p in merged
-                    if p._budget_bytes_override is not None
-                ),
-                None,
-            )
+            budget_ovs = [
+                p._budget_bytes_override
+                for p in merged
+                if p._budget_bytes_override is not None
+            ]
+            budget_ov = min(budget_ovs) if budget_ovs else None
             for p in merged:
                 p._lock = shared_lock
                 p._budget_peers = merged
                 if owner_tid is not None and p._owner_thread_id is None:
                     p._owner_thread_id = owner_tid
-                if budget_ov is not None and p._budget_bytes_override is None:
+                if budget_ov is not None:
                     p._budget_bytes_override = budget_ov
 
     def budget_peers(self) -> tuple["PagePool", ...]:

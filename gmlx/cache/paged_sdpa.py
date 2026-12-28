@@ -110,7 +110,8 @@ class PagedKVView:
             t = int(c.offset)
         w = int(getattr(c, "window_size", 0) or 0)
         if w > 0:
-            t = min(t, w)
+            last_n = max(1, int(getattr(c, "_last_step_len", 1) or 1))
+            t = min(t, w + last_n - 1)
         return (b, heads, t, width)
 
     def materialize(self) -> mx.array:
