@@ -4998,7 +4998,14 @@ def make_warm_batch_exact_cache_multi(
 
     eval_targets: List[mx.array] = []
     for c in out:
-        _collect_mx_arrays(c.state, eval_targets)
+        # gmlx: avoid triggering @property state on pooled caches.
+        if getattr(c, "is_pooled", False):
+            pea = getattr(c, "pool_eval_arrays", None)
+            la = getattr(c, "lazy_arrays", None)
+            arrs = pea() if callable(pea) else (la() if callable(la) else ())
+            _collect_mx_arrays(arrs, eval_targets)
+        else:
+            _collect_mx_arrays(c.state, eval_targets)
     if eval_targets:
         mx.eval(eval_targets)
     return out, max(prefix_lens) if prefix_lens else 0
@@ -5181,6 +5188,16 @@ def harvest_blocks_from_batch_cache(
     (continuous-batching prefill). With ``batch_idx`` unset, harvests a
     single-request cache. Either way, adds the new prefix to APC.
     """
+    # gmlx: sliding-window caches are not prefix-causal and must never be
+    # harvested into block-mode APC.
+    from .models.cache import BatchRotatingKVCache, RotatingKVCache
+
+    if any(
+        getattr(c, "is_paged_window", False)
+        or isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
+        for c in (batch_caches or ())
+    ):
+        return []
     # gmlx: zero-copy paged block harvest directly into PagedBlockHandles
     # (BatchGenerator passes batch_idx=0 even for lone paged stacks).
     if (

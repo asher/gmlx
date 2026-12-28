@@ -52,7 +52,9 @@ def _cache_state(cache):
         return None
     if hasattr(cache, "decoder_state"):
         return cache.decoder_state
-    if hasattr(cache, "_temporal_order"):
+    # gmlx: single-row RotatingKVCache._temporal_order(v) takes one array,
+    # whereas BatchRotatingKVCache._temporal_order() takes zero args in place.
+    if hasattr(cache, "_temporal_order") and not hasattr(cache, "rotated"):
         return cache._temporal_order(cache.keys), cache._temporal_order(cache.values)
     # gmlx: batch caches return a 4-tuple (keys, values, offset, left_padding).
     st = cache.state

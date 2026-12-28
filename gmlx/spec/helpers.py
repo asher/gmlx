@@ -294,8 +294,43 @@ def _buffer_mtp_target_cache(
         if getattr(entry, "is_paged_window", False):
             # Paged window caches trim in O(1) without BufferedRotatingKVCache
             # copies; decode loops arm explicit_commit=True after prefill so
-            # prefill chunks still slide front pages normally.
+            # prefill chunks still slide front pages normally. If any row fell
+            # back to plain RotatingKVCache during prefill OOM, upgrade that
+            # dense fallback to BufferedRotatingKVCache for rollback support.
+            if getattr(entry, "is_paged_batch", False):
+                for row_c in getattr(entry, "rows", ()):
+                    if getattr(row_c, "_dense_fallback", False):
+                        d_r = getattr(row_c, "_dense", None)
+                        if isinstance(d_r, BufferedRotatingKVCache):
+                            d_r.buffer_size = max(d_r.buffer_size, buffer_size)
+                        elif (
+                            isinstance(d_r, RotatingKVCache)
+                            and getattr(d_r, "keep", 0) == 0
+                        ):
+                            object.__setattr__(
+                                row_c,
+                                "_dense",
+                                BufferedRotatingKVCache.from_cache(
+                                    d_r, buffer_size=buffer_size
+                                ),
+                            )
             return entry
+        if getattr(entry, "_is_single_row_cache", False) and getattr(
+            entry, "_dense_fallback", False
+        ):
+            d_s = getattr(entry, "_dense", None)
+            if isinstance(d_s, BufferedRotatingKVCache):
+                d_s.buffer_size = max(d_s.buffer_size, buffer_size)
+                return entry
+            if isinstance(d_s, RotatingKVCache) and getattr(d_s, "keep", 0) == 0:
+                object.__setattr__(
+                    entry,
+                    "_dense",
+                    BufferedRotatingKVCache.from_cache(
+                        d_s, buffer_size=buffer_size
+                    ),
+                )
+                return entry
         if (isinstance(entry, BatchRotatingKVCache) and entry.keys is not None
                 and int(entry.keys.shape[0]) == 1):
             # A warm batch of one row from the stock admission (an exact
@@ -620,6 +655,21 @@ def _mtp_verify_without_logits(
         hidden = lm.model(verify_input, cache=prompt_cache, skip_final_norm=True)
         shared_kv_states = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
         if shared_kv_states:
+            if any(
+                getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
+                for c in prompt_cache
+            ):
+                from gmlx.cache.page_pool import owned_copy
+
+                detached_arrs: list[mx.array] = []
+                detached_map: dict[Any, tuple[mx.array, mx.array]] = {}
+                for k_lt, (sk, sv) in shared_kv_states.items():
+                    dk, dv = owned_copy(sk), owned_copy(sv)
+                    detached_map[k_lt] = (dk, dv)
+                    detached_arrs.extend((dk, dv))
+                if detached_arrs:
+                    mx.async_eval(*detached_arrs)
+                shared_kv_states = detached_map
             return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_states)
 
     shared_kv_sink: dict = {}

@@ -48,6 +48,14 @@ def _layer_has_content(snap: Any) -> bool:
         return snap.size() > 0 or getattr(snap, "remainder", 0) > 0
     if getattr(snap, "kv_quant_scheme", None) == "kvarn":  # no `keys` either
         return snap.size() > 0
+    if getattr(snap, "is_paged", False) and not getattr(snap, "_dense_fallback", False):
+        off = int(getattr(snap, "offset", 0) or 0)
+        lease = getattr(snap, "lease", None)
+        return off > 0 and (
+            bool(getattr(lease, "admitted", False))
+            or getattr(lease, "pending_span", None) is not None
+            or getattr(lease, "pending_blocks", None) is not None
+        )
     off = getattr(snap, "offset", None)
     if isinstance(off, int):
         return off > 0 and getattr(snap, "keys", None) is not None
@@ -1308,6 +1316,8 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
     store runs unless the boundary makes it redundant."""
     if manager is None or token_ids is None:
         return False
+    pinned_kv_span = None
+    pinned_rot_span = None
     try:
         ids = tuple(int(t) for t in token_ids)[:-1]
         p = len(ids)
@@ -1329,8 +1339,6 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
             promote = "arr" in rec.layout
             # Pin paged spans before mutating idx if promotion will run a
             # disk write; if a pin fails, decline promotion cleanly.
-            pinned_kv_span = None
-            pinned_rot_span = None
             rot_span_off_grid = (
                 rec.rot_span is not None
                 and rec.rot_meta is not None
@@ -1341,6 +1349,7 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                 promote
                 and prompt_cache is not None
                 and rec.states is not None
+                and getattr(manager, "disk", None) is not None
                 and not rec.rot_tails
                 and not rot_span_off_grid
             )
@@ -1350,8 +1359,6 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                 pinned_kv_span = rec.kv_span
             if want_disk_write and rec.rot_span is not None:
                 if not rec.rot_span.pin():
-                    if pinned_kv_span is not None:
-                        pinned_kv_span.unpin()
                     return False
                 pinned_rot_span = rec.rot_span
             if promote:
@@ -1382,167 +1389,166 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                     manager._acquire_existing(b)
         _log.info("APC ckpt post-prefill store skipped: the replay at %d "
                   "stands in%s", p, " as a boundary" if promote else "")
-        try:
-            if win:
-                _window_to_disk(manager, snap, win)
-            if want_disk_write:
-                disk_b_full = snap.b_full
-                disk_tail_len = snap.p - snap.b_full
-                disk_tails = snap.tails
-                if getattr(snap, "kv_span", None) is not None:
-                    if pinned_kv_span is None:
-                        return False
-                    bs = int(manager.block_size)
-                    disk_b_full = _ckpt_block_prefix(snap.p, bs)
-                    disk_tail_len = snap.p - disk_b_full
-                    sp = pinned_kv_span
-                    n_kv = sum(1 for t in snap.layout if _is_chain(t))
-                    layer_ids = (
-                        sp.layer_indices
-                        if getattr(sp, "layer_indices", None)
-                        else tuple(range(n_kv))
-                    )
-                    if getattr(manager, "disk", None) is not None and disk_b_full > 0:
-                        try:
-                            from gmlx._vendor.mlx_vlm import apc as _apc
-
-                            salted_main = int(ckpt_extra_hash(snap.extra_hash))
-                            disk_blocks = []
-                            parent = _apc.SEED_PARENT_HASH
-                            for bi in range(disk_b_full // bs):
-                                chunk = tuple(
-                                    int(t)
-                                    for t in snap.ids[bi * bs : (bi + 1) * bs]
-                                )
-                                h2 = _apc._hash_tokens(parent, chunk, salted_main)
-                                if not manager.disk.has(h2):
-                                    if hasattr(manager, "kq_record"):
-                                        manager.kq_record("disk", int(h2))
-                                    disk_blocks.append(
-                                        _apc._DiskLayerMajorBlock(
-                                            block_hash=int(h2),
-                                            parent_hash=int(parent),
-                                            extra_hash=salted_main,
-                                            token_ids=chunk,
-                                            source_block_idx=bi,
-                                        )
-                                    )
-                                parent = h2
-                            if disk_blocks:
-                                manager.disk.save_layer_major_blocks(
-                                    disk_blocks,
-                                    [],
-                                    [],
-                                    bs,
-                                    paged=True,
-                                    page_span=sp,
-                                    layer_indices=list(layer_ids),
-                                )
-                        except Exception:
-                            _log.debug(
-                                "APC paged ckpt replay stand-in disk main save failed",
-                                exc_info=True,
-                            )
-                    if disk_tail_len > 0:
-                        from .kv_cache import KVCache
-
-                        disk_tails = []
-                        for li in layer_ids:
-                            tk, tv = sp.pool.gather_pages_layer(
-                                li, sp.pages, disk_b_full, disk_tail_len
-                            )
-                            kc = KVCache()
-                            kc.keys = tk
-                            kc.values = tv
-                            kc.offset = disk_tail_len
-                            disk_tails.append(kc)
-                        from gmlx.eval_guard import guard
-
-                        guard.eval(
-                            *(a for t in disk_tails for a in (t.keys, t.values)),
-                            site="ckpt-replay-standin-tails",
-                            owner="scratch",
-                        )
-                if (
-                    pinned_rot_span is not None
-                    and getattr(manager, "disk", None) is not None
-                    and snap.rot_meta is not None
-                ):
+        if win:
+            _window_to_disk(manager, snap, win)
+        if want_disk_write:
+            disk_b_full = snap.b_full
+            disk_tail_len = snap.p - snap.b_full
+            disk_tails = snap.tails
+            if getattr(snap, "kv_span", None) is not None:
+                if pinned_kv_span is None:
+                    return False
+                bs = int(manager.block_size)
+                disk_b_full = _ckpt_block_prefix(snap.p, bs)
+                disk_tail_len = snap.p - disk_b_full
+                sp = pinned_kv_span
+                n_kv = sum(1 for t in snap.layout if _is_chain(t))
+                layer_ids = (
+                    sp.layer_indices
+                    if getattr(sp, "layer_indices", None)
+                    else tuple(range(n_kv))
+                )
+                if getattr(manager, "disk", None) is not None and disk_b_full > 0:
                     try:
                         from gmlx._vendor.mlx_vlm import apc as _apc
 
-                        bs = int(manager.block_size)
-                        _sink, _rw, _roff, rot_L = snap.rot_meta
-                        if rot_L > 0 and rot_L % bs == 0:
-                            canon_ids = snap.ids[snap.p - rot_L : snap.p]
-                            bsalt_w = bounded_extra_hash(snap.extra_hash, snap.p)
-                            disk_win_blocks = []
-                            parent_w = _apc.SEED_PARENT_HASH
-                            for bi in range(rot_L // bs):
-                                chunk = tuple(
-                                    int(t)
-                                    for t in canon_ids[bi * bs : (bi + 1) * bs]
-                                )
-                                h2 = _apc._hash_tokens(parent_w, chunk, bsalt_w)
-                                if not manager.disk.has(h2):
-                                    if hasattr(manager, "kq_record"):
-                                        manager.kq_record("disk", int(h2))
-                                    disk_win_blocks.append(
-                                        _apc._DiskLayerMajorBlock(
-                                            block_hash=int(h2),
-                                            parent_hash=int(parent_w),
-                                            extra_hash=int(bsalt_w),
-                                            token_ids=chunk,
-                                            source_block_idx=bi,
-                                        )
+                        salted_main = int(ckpt_extra_hash(snap.extra_hash))
+                        disk_blocks = []
+                        parent = _apc.SEED_PARENT_HASH
+                        for bi in range(disk_b_full // bs):
+                            chunk = tuple(
+                                int(t)
+                                for t in snap.ids[bi * bs : (bi + 1) * bs]
+                            )
+                            h2 = _apc._hash_tokens(parent, chunk, salted_main)
+                            if not manager.disk.has(h2):
+                                if hasattr(manager, "kq_record"):
+                                    manager.kq_record("disk", int(h2))
+                                disk_blocks.append(
+                                    _apc._DiskLayerMajorBlock(
+                                        block_hash=int(h2),
+                                        parent_hash=int(parent),
+                                        extra_hash=salted_main,
+                                        token_ids=chunk,
+                                        source_block_idx=bi,
                                     )
-                                parent_w = h2
-                            if disk_win_blocks:
-                                n_rot = sum(
-                                    1 for t in snap.layout if _is_rot(t)
                                 )
-                                r_layer_ids = (
-                                    pinned_rot_span.layer_indices
-                                    if getattr(
-                                        pinned_rot_span, "layer_indices", None
-                                    )
-                                    else tuple(range(n_rot))
-                                )
-                                row_off = max(
-                                    0,
-                                    (snap.p - rot_L)
-                                    - int(pinned_rot_span.window_start_pos),
-                                )
-                                manager.disk.save_layer_major_blocks(
-                                    disk_win_blocks,
-                                    [],
-                                    [],
-                                    bs,
-                                    paged=True,
-                                    page_span=pinned_rot_span,
-                                    layer_indices=list(r_layer_ids),
-                                    page_span_row_offset=row_off,
-                                )
+                            parent = h2
+                        if disk_blocks:
+                            manager.disk.save_layer_major_blocks(
+                                disk_blocks,
+                                [],
+                                [],
+                                bs,
+                                paged=True,
+                                page_span=sp,
+                                layer_indices=list(layer_ids),
+                            )
                     except Exception:
                         _log.debug(
-                            "APC paged window replay stand-in disk save failed",
+                            "APC paged ckpt replay stand-in disk main save failed",
                             exc_info=True,
                         )
-                _ckpt_disk_write(manager, list(snap.ids), prompt_cache,
-                                 snap.layout, snap.p, disk_b_full,
-                                 disk_tail_len, snap.states, disk_tails,
-                                 ckpt_extra_hash(snap.extra_hash),
-                                 qsa_streams=snap.qsa)
-        finally:
-            if pinned_kv_span is not None:
-                pinned_kv_span.unpin()
-            if pinned_rot_span is not None:
-                pinned_rot_span.unpin()
+                if disk_tail_len > 0:
+                    from .kv_cache import KVCache
+
+                    disk_tails = []
+                    for li in layer_ids:
+                        tk, tv = sp.pool.gather_pages_layer(
+                            li, sp.pages, disk_b_full, disk_tail_len
+                        )
+                        kc = KVCache()
+                        kc.keys = tk
+                        kc.values = tv
+                        kc.offset = disk_tail_len
+                        disk_tails.append(kc)
+                    from gmlx.eval_guard import guard
+
+                    guard.eval(
+                        *(a for t in disk_tails for a in (t.keys, t.values)),
+                        site="ckpt-replay-standin-tails",
+                        owner="scratch",
+                    )
+            if (
+                pinned_rot_span is not None
+                and getattr(manager, "disk", None) is not None
+                and snap.rot_meta is not None
+            ):
+                try:
+                    from gmlx._vendor.mlx_vlm import apc as _apc
+
+                    bs = int(manager.block_size)
+                    _sink, _rw, _roff, rot_L = snap.rot_meta
+                    if rot_L > 0 and rot_L % bs == 0:
+                        canon_ids = snap.ids[snap.p - rot_L : snap.p]
+                        bsalt_w = bounded_extra_hash(snap.extra_hash, snap.p)
+                        disk_win_blocks = []
+                        parent_w = _apc.SEED_PARENT_HASH
+                        for bi in range(rot_L // bs):
+                            chunk = tuple(
+                                int(t)
+                                for t in canon_ids[bi * bs : (bi + 1) * bs]
+                            )
+                            h2 = _apc._hash_tokens(parent_w, chunk, bsalt_w)
+                            if not manager.disk.has(h2):
+                                if hasattr(manager, "kq_record"):
+                                    manager.kq_record("disk", int(h2))
+                                disk_win_blocks.append(
+                                    _apc._DiskLayerMajorBlock(
+                                        block_hash=int(h2),
+                                        parent_hash=int(parent_w),
+                                        extra_hash=int(bsalt_w),
+                                        token_ids=chunk,
+                                        source_block_idx=bi,
+                                    )
+                                )
+                            parent_w = h2
+                        if disk_win_blocks:
+                            n_rot = sum(
+                                1 for t in snap.layout if _is_rot(t)
+                            )
+                            r_layer_ids = (
+                                pinned_rot_span.layer_indices
+                                if getattr(
+                                    pinned_rot_span, "layer_indices", None
+                                )
+                                else tuple(range(n_rot))
+                            )
+                            row_off = max(
+                                0,
+                                (snap.p - rot_L)
+                                - int(pinned_rot_span.window_start_pos),
+                            )
+                            manager.disk.save_layer_major_blocks(
+                                disk_win_blocks,
+                                [],
+                                [],
+                                bs,
+                                paged=True,
+                                page_span=pinned_rot_span,
+                                layer_indices=list(r_layer_ids),
+                                page_span_row_offset=row_off,
+                            )
+                except Exception:
+                    _log.debug(
+                        "APC paged window replay stand-in disk save failed",
+                        exc_info=True,
+                    )
+            _ckpt_disk_write(manager, list(snap.ids), prompt_cache,
+                             snap.layout, snap.p, disk_b_full,
+                             disk_tail_len, snap.states, disk_tails,
+                             ckpt_extra_hash(snap.extra_hash),
+                             qsa_streams=snap.qsa)
         return True
     except Exception:
         _log.warning("APC ckpt replay stand-in failed; storing p=N",
                      exc_info=True)
         return False
+    finally:
+        if pinned_kv_span is not None:
+            pinned_kv_span.unpin()
+        if pinned_rot_span is not None:
+            pinned_rot_span.unpin()
 
 
 def _window_to_disk(manager, rec, held) -> None:
@@ -4186,7 +4192,13 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
                         tick_spans[lid] = sp
                     else:
                         sp.add_holder_ref()
-                    states.append(LayerPageSpan(sp, c_src.layer_idx))
+                    states.append(
+                        LayerPageSpan(
+                            sp,
+                            c_src.layer_idx,
+                            max_size=int(getattr(c_src, "max_size", 0) or 0),
+                        )
+                    )
                     continue
                 if isinstance(c, BatchKVCache) or getattr(
                         c, "holds_row_caches", False) or (
@@ -4428,7 +4440,7 @@ def _ckpt_retirement(manager, ids, prompt_cache, *, extra_hash,
                         for sp in pinned_here:
                             sp.unpin()
                         continue
-                    pinned_cands.append((p_s, states_s, pinned_here))
+                    pinned_cands.append((p_s, list(states_s or ()), pinned_here))
         try:
             for p, states, _ in pinned_cands:
                 assembled = _snap_assemble(prompt_cache, states, p)
@@ -4633,11 +4645,22 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
             paged_target = cand
 
     if paged_target is not None:
+        if not all(_layer_has_content(c) for c in paged_target):
+            return 0
         covered = _cache_offset_max(paged_target)
-        if covered and covered != len(ids):
+        if covered != len(ids):
             _log.warning("APC retirement skipped: row covers %d tokens, key %d",
                          covered, len(ids))
             return 0
+        for c in paged_target:
+            off = getattr(c, "offset", None)
+            if isinstance(off, int) and off != len(ids):
+                _log.warning(
+                    "APC retirement skipped: layer covers %d tokens, key %d",
+                    off,
+                    len(ids),
+                )
+                return 0
         if max_len is not None and max_len < len(ids):
             from .kv_cache import is_plain_kv_cache
 

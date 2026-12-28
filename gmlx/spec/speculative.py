@@ -2809,6 +2809,36 @@ def _owned_decode_rounds_body(
                                              and held[2] is draft_tokens):
                     _drop_prebuilt()
                     held = None
+                    if _is_paged_target:
+                        _leases_before_d = (
+                            [
+                                (id(ls), ls.layout_version, ls.released)
+                                for ls in _walk_leases(prompt_cache)
+                            ]
+                            if _needs_shared_kv
+                            else None
+                        )
+                        _prepare_paged_capacity(
+                            prompt_cache,
+                            max(bs, block_total, 2),
+                            stream=generation_stream,
+                        )
+                        if _needs_shared_kv:
+                            _leases_after_d = [
+                                (id(ls), ls.layout_version, ls.released)
+                                for ls in _walk_leases(prompt_cache)
+                            ]
+                            if _leases_after_d != _leases_before_d:
+                                _reread_d = _mtp_shared_kv_from_prompt_cache(
+                                    lm, prompt_cache
+                                )
+                                if _reread_d:
+                                    drafter.set_shared_kv(
+                                        _reread_d,
+                                        kv_offset,
+                                        position=_mtp_draft_position(kv_offset),
+                                        kv_valid_len=kv_offset,
+                                    )
                 if go_ahead:
                     keep_late = drafter.pending_row_cut_array()
                     draft_src = draft_tokens
@@ -3792,6 +3822,7 @@ def stream_speculative(
                         for c in seed_kv
                     )
                 mx.eval(_eval_targets)
+                del _eval_targets
                 mx.clear_cache()
         if split_last:
             rows = ({} if prompt_rows is None
@@ -4439,6 +4470,12 @@ def _drop_held_stores(fraction: float) -> int:
             dropped.append(h)
     for h in dropped:
         _set_deferred_retire(h.prompt_cache, False)
+        job_args = getattr(h.job, "args", ())
+        retire_arg = job_args[3] if len(job_args) > 3 else None
+        if isinstance(retire_arg, dict) and retire_arg.get("snaps"):
+            from gmlx.cache.snapshot import release_decode_snaps
+
+            release_decode_snaps(retire_arg.get("snaps"))
         if has_paged_layers(h.prompt_cache):
             queue_release_prompt_cache(h.prompt_cache)
         else:
@@ -6617,6 +6654,25 @@ def _owned_decode_rounds_batch_body(
                                 kv_valid_len=inj_valid,
                                 detach=True,
                             )
+                if _needs_shared_kv and not gated and has_paged_layers(prompt_cache):
+                    # Detach live shared_kv and drafter._shared_kv before
+                    # _join_injected_caches lifts/converts prompt_cache and
+                    # releases surviving rows' slab pages.
+                    cur_d_skv = getattr(drafter, "_shared_kv", None)
+                    if isinstance(cur_d_skv, dict) and cur_d_skv:
+                        detached_live = _materialize_shared_kv(
+                            cur_d_skv, detach=True
+                        )
+                        if isinstance(shared_kv, dict):
+                            shared_kv.clear()
+                            shared_kv.update(detached_live)
+                        drafter._shared_kv = detached_live
+                    elif isinstance(shared_kv, dict) and shared_kv:
+                        detached_live = _materialize_shared_kv(
+                            shared_kv, detach=True
+                        )
+                        shared_kv.clear()
+                        shared_kv.update(detached_live)
                 row_deltas = _join_deltas(
                     row_deltas, len(active_idx),
                     _row_deltas(inj.get("rope_deltas"), B_new), B_new)
@@ -7068,6 +7124,59 @@ def _owned_decode_rounds_batch_body(
                 b_draft_kwargs["stash"] = DraftStash(q=batch_q)
                 b_draft_sampler = eff
 
+            if has_paged_layers(prompt_cache):
+                from gmlx.cache.paged_kv import (
+                    _walk_paged_leases as _walk_leases_b,
+                    prepare_paged_capacity as _prepare_paged_capacity_b,
+                )
+
+                _leases_before_b = (
+                    [
+                        (id(ls), ls.layout_version, ls.released)
+                        for ls in _walk_leases_b(prompt_cache)
+                    ]
+                    if _needs_shared_kv
+                    else None
+                )
+                _prepare_paged_capacity_b(
+                    prompt_cache, max(bs, 2), stream=generation_stream
+                )
+                if _needs_shared_kv:
+                    _leases_after_b = [
+                        (id(ls), ls.layout_version, ls.released)
+                        for ls in _walk_leases_b(prompt_cache)
+                    ]
+                    if _leases_after_b != _leases_before_b:
+                        _reread_pb = _mtp_shared_kv_from_prompt_cache(
+                            lm,
+                            prompt_cache,
+                            prefix_align_paged_batch=True,
+                        )
+                        if _reread_pb:
+                            if isinstance(shared_kv, dict):
+                                shared_kv.clear()
+                                shared_kv.update(_reread_pb)
+                            positions_active_b = [
+                                positions[i] for i in active_idx
+                            ]
+                            if len(active_idx) > 1:
+                                pos_b: Any = _mtp_draft_position(
+                                    mx.array(positions_active_b)
+                                )
+                                vlen_b: Any = mx.array(positions_active_b)
+                            else:
+                                pos_b = _mtp_draft_position(
+                                    positions_active_b[0]
+                                )
+                                vlen_b = positions_active_b[0]
+                            drafter.set_shared_kv(
+                                _reread_pb,
+                                kv_offset=max(positions_active_b),
+                                position=pos_b,
+                                kv_valid_len=vlen_b,
+                                left_padding=None,
+                            )
+
             draft_tokens = sampler_rng.draft_tokens(
                 _draft_block, b_arr, hidden, None, bs, b_draft_sampler,
                 token_dtype, **b_draft_kwargs)
@@ -7076,6 +7185,14 @@ def _owned_decode_rounds_batch_body(
             bs = int(draft_tokens.shape[1]) + 1
             if _ROUND_PROFILE:
                 mx.eval(draft_tokens)
+            elif (
+                _needs_shared_kv
+                and len(active_idx) == 1
+                and has_paged_layers(prompt_cache)
+            ):
+                # Submit lazy draft graph before verify mutates B=1 slabs so
+                # any emergency fallback drain synchronizes past draft reads.
+                mx.async_eval(draft_tokens)
             _td = time.perf_counter()
 
             has_procs = _has_row_procs()

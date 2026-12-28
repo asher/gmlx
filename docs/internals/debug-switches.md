@@ -268,7 +268,8 @@ log the attention route.
 | `GMLX_SDPA_DEBUG=1` | Log the attention route of the first long calls, so a wrong route on a new architecture shows in the log. |
 | `GMLX_KV_APPEND_INPLACE=0` | Append decode rows with a slice write, which copies the whole KV cache while a step still reads it, instead of writing them in place. |
 | `GMLX_KV_PAGED` | Enable the paged KV slab pool when KV quant is off: `off` (default), `dense`, `window` (keep 0) or `all` (shared 65 percent idle budget). |
-| `GMLX_KV_PAGED_AUDIT=1` | Fill quarantined and rolled-back paged KV rows with `0xFF` (NaN) after stream sync so stale readers surface as NaN, and count unclosed leases. |
+| `GMLX_KV_PAGED_HIT_POLICY` | Override paged prefix-hit restore: `copy` (private pages) or `map` (shared prefix pages). Unset copies lone rows and maps batches. |
+| `GMLX_KV_PAGED_AUDIT=1` | Fill quarantined and rolled-back paged KV rows with `0xFF` (NaN) after stream sync so stale readers surface as NaN. |
 | `GMLX_KV_GROW_DIV` | The KV cache grows by this fraction of its size, rounded to 256 rows. The default is `8`, and `0` grows by 256 rows. |
 | `GMLX_KV_GROW_CAP` | The largest KV cache growth step, in rows. The default is `8192`, and `0` means no cap. |
 | `GMLX_ROUTE_LOG=1` | Print per-route attention call counts at process exit. Models that build their own bias add their own names, such as `inkling2_dense_sliding`. |

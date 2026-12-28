@@ -1094,6 +1094,39 @@ class LanguageModel(nn.Module):
         is_batch = accepted.size > 1
         valid_ends = accepted + 1
 
+        if trim > 0:
+            from gmlx.cache.kv_cache import (
+                BatchRotatingKVCache,
+                BufferedRotatingKVCache,
+                RotatingKVCache,
+            )
+
+            for c in caches:
+                if c is None or not hasattr(c, "trim"):
+                    continue
+                # Stock dense RotatingKVCache / BatchRotatingKVCache without
+                # _mtp_undo still execute trim() on Gemma 4's uniform batch
+                # path; only pre-check caches whose trim() enforces _can_trim.
+                if (
+                    isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
+                    and not isinstance(c, BufferedRotatingKVCache)
+                    and not getattr(c, "is_paged", False)
+                    and not getattr(c, "is_paged_batch", False)
+                    and not getattr(c, "_dense_fallback", False)
+                ):
+                    continue
+                off_c = getattr(c, "offset", None)
+                max_off = (
+                    int(off_c.max().item())
+                    if isinstance(off_c, mx.array) and off_c.size > 0
+                    else (int(off_c) if isinstance(off_c, int) else 0)
+                )
+                can_trim = getattr(c, "_can_trim", None)
+                if max_off > 0 and callable(can_trim) and not can_trim(trim):
+                    raise RuntimeError(
+                        f"Gemma 4 speculative rollback: {type(c).__name__} cannot "
+                        f"trim {trim} tokens at offset {max_off}"
+                    )
         for c in caches:
             if c is None:
                 continue
@@ -1102,12 +1135,12 @@ class LanguageModel(nn.Module):
                 dropped = c.trim(trim)
                 if dropped != trim:
                     off_c = getattr(c, "offset", None)
-                    min_off = (
-                        int(off_c.min().item())
+                    max_off = (
+                        int(off_c.max().item())
                         if isinstance(off_c, mx.array) and off_c.size > 0
                         else (int(off_c) if isinstance(off_c, int) else 0)
                     )
-                    if min_off > 0:
+                    if max_off > 0:
                         raise RuntimeError(
                             f"Gemma 4 speculative rollback: {type(c).__name__}.trim({trim}) "
                             f"returned {dropped}; cache layers are now desynchronized"

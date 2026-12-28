@@ -1112,7 +1112,7 @@ class GmlxAPCManager(_apc.APCManager):
                             len(entry.token_ids)
                             > int(getattr(c, "max_size", 0) or c.span.window_size)
                             or int(c.span.window_start_pos) > 0
-                            or int(c.span.valid_start_pos) > 0
+                            or int(c.span.layer_valid_start_pos(c.layer_idx)) > 0
                         )
                     )
                     for c in entry.prompt_cache
@@ -1271,6 +1271,21 @@ class GmlxAPCManager(_apc.APCManager):
         if not groups:
             return False
         token_tuple = tuple(int(t) for t in token_ids)
+        plen = len(token_tuple)
+        from .kv_cache import is_plain_kv_cache
+
+        all_plain_kv = all(is_plain_kv_cache(c) for c in prompt_cache)
+        for _pid, (_pool, _lease, layers) in groups.items():
+            offsets = {int(getattr(c, "offset", 0) or 0) for c in layers}
+            if len(offsets) != 1:
+                return False
+            layer_off = next(iter(offsets))
+            if _lease.window_size > 0:
+                if layer_off != plen:
+                    return False
+            else:
+                if layer_off < plen or (layer_off > plen and not all_plain_kv):
+                    return False
         spans_by_pool: dict[int, Any] = {}
         retire_undos: list[tuple[Any, Any]] = []
         stored_items: list = []

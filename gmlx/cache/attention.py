@@ -321,7 +321,8 @@ def _turboquant_attention_applies(cache) -> bool:
     no left padding (padded rows would be attended to as real tokens).
     """
     tq = sys.modules.get("gmlx._vendor.mlx_vlm.turboquant")
-    if tq is None or not isinstance(cache, tq.BatchTurboQuantKVCache):
+    btq = getattr(tq, "BatchTurboQuantKVCache", None) if tq is not None else None
+    if btq is None or not isinstance(cache, btq):
         return True
     if not cache.is_single_row():
         return False
@@ -352,9 +353,19 @@ def scaled_dot_product_attention(
         return paged.paged_attention(queries, keys.cache, scale, mask, sinks)
 
     tq = sys.modules.get("gmlx._vendor.mlx_vlm.turboquant")
-    if tq is not None and isinstance(
-        cache, (tq.TurboQuantKVCache, tq.BatchTurboQuantKVCache)
-    ):
+    tq_types = (
+        tuple(
+            cls
+            for cls in (
+                getattr(tq, "TurboQuantKVCache", None),
+                getattr(tq, "BatchTurboQuantKVCache", None),
+            )
+            if cls is not None
+        )
+        if tq is not None
+        else ()
+    )
+    if tq_types and isinstance(cache, tq_types):
         # The fused kernels have no sink term, and the batch cache only shares
         # them when it holds a single unpadded row. Anything else dequantizes,
         # which is also the only path that can apply sinks.

@@ -44,6 +44,7 @@ import gc
 import itertools
 import logging
 import os
+import sys
 import threading
 import time
 import weakref
@@ -113,13 +114,26 @@ def _peer_out_of_memory(e: BaseException) -> bool:
     return isinstance(e, ClusterMemoryError)
 
 
+def _paged_pool_out_of_memory(e: BaseException) -> bool:
+    """A paged KV pool exhausted its memory budget or table capacity."""
+    pp = sys.modules.get("gmlx.cache.page_pool")
+    if pp is None:
+        return False
+    err_cls = getattr(pp, "PagePoolOutOfMemoryError", None)
+    return err_cls is not None and isinstance(e, err_cls)
+
+
 def is_memory_error(e: BaseException) -> bool:
     """The allocator refused, Metal reported it ran out of memory, the
     prefill chunk guard stopped a prompt, or a split model's follower did."""
-    return isinstance(e, RuntimeError) and (
-        any(m in str(e) for m in _MEM_MARKS)
-        or _peer_out_of_memory(e)
-        or bool(getattr(e, "_kq_prefill_fail", False)))
+    return _paged_pool_out_of_memory(e) or (
+        isinstance(e, RuntimeError)
+        and (
+            any(m in str(e) for m in _MEM_MARKS)
+            or _peer_out_of_memory(e)
+            or bool(getattr(e, "_kq_prefill_fail", False))
+        )
+    )
 
 
 def _peer_command_buffer(e: BaseException) -> bool:

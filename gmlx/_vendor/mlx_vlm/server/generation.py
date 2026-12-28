@@ -2182,11 +2182,17 @@ class ResponseGenerator:
                 spec = sys.modules.get("gmlx.spec.speculative")
                 if spec is not None and spec.has_held_stores():
                     spec.run_held_stores("shutdown")
+            except Exception:
+                logger.exception("Error running held stores after generation worker shutdown")
+            try:
                 # The worker can outlive stop_and_join's timeout. Retire its
                 # disk writer only after its final request/store has finished.
                 manager = getattr(self, "apc_manager", None)
                 if manager is not None:
                     manager.close()
+            except Exception:
+                logger.exception("Error closing APC after generation worker shutdown")
+            try:
                 # gmlx: drain and close paged KV pools on the engine thread
                 # before thread-local streams and command-buffer caps clear.
                 kv_pool = getattr(self, "kv_pool", None)
@@ -2196,9 +2202,10 @@ class ResponseGenerator:
                     for _p in iter_pools(kv_pool):
                         _close_fn = getattr(_p, "close", None)
                         if callable(_close_fn):
-                            _close_fn()
-            except Exception:
-                logger.exception("Error closing APC after generation worker shutdown")
+                            try:
+                                _close_fn()
+                            except Exception:
+                                logger.exception("Error closing paged KV pool")
             finally:
                 # gmlx: the thread's own command buffer caps go with it.
                 from gmlx.serve.cb_phase import clear_thread

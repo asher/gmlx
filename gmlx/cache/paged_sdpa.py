@@ -183,7 +183,14 @@ def _row_kv_for_fallback(
             d = row_cache._dense
             if d.keys is None or d.values is None:
                 raise RuntimeError("dense fallback RotatingKVCache has no keys")
-            return d._temporal_order(d.keys), d._temporal_order(d.values)
+            tk, tv = d._temporal_order(d.keys), d._temporal_order(d.values)
+            w_cap = int(getattr(row_cache, "max_size", 0) or 0)
+            if w_cap > 0:
+                need_cap = max(0, w_cap - 1) + max(1, int(q_len))
+                if int(tk.shape[2]) > need_cap:
+                    tk = tk[..., -need_cap:, :]
+                    tv = tv[..., -need_cap:, :]
+            return tk, tv
         lease = row_cache.lease
         loc = int(row_cache.local_len)
         w = int(row_cache.max_size)
@@ -219,7 +226,7 @@ def _slice_custom_row_mask(
     shadow_idx: int,
     *,
     rpad: int = 0,
-    is_row_ends_dense: bool = False,
+    is_row_ends_decode: bool = False,
 ) -> mx.array:
     """Slice a 2D/3D/4D custom array mask to row ``b``'s real query and key spans."""
     m = mask
@@ -230,13 +237,13 @@ def _slice_custom_row_mask(
     if m.shape[-2] > real_q:
         m = m[..., pad : pad + real_q, :]
     k_w = int(m.shape[-1])
+    if rpad > 0 and k_w > rpad:
+        m = m[..., : k_w - rpad]
+        k_w = int(m.shape[-1])
     if k_w == row_len:
         return m
     if k_w > row_len:
-        if rpad > 0 and k_w - rpad >= row_len:
-            end_k = k_w - rpad
-            return m[..., end_k - row_len : end_k]
-        if is_row_ends_dense and k_w == shadow_idx:
+        if is_row_ends_decode and real_q == 1 and k_w == shadow_idx:
             end_k = min(k_w, row_pad + row_off)
             if end_k >= row_len:
                 return m[..., end_k - row_len : end_k]
@@ -307,10 +314,10 @@ def _per_row_fallback_attention(
     is_batch = bool(getattr(cache, "is_paged_batch", False))
     shadow_pads = list(getattr(cache, "_pads", ())) if is_batch else [0] * b_size
     shadow_idx = int(getattr(cache, "_idx", 0)) if is_batch else 0
-    is_row_ends_dense = bool(
+    is_row_ends_decode = bool(
         is_batch
         and getattr(cache, "_row_ends", None) is not None
-        and not getattr(cache, "is_paged_window", False)
+        and q_len == 1
     )
     is_std_mask = _is_standard_causal_mask(mask, q_len, cache)
     outs: list[mx.array] = []
@@ -348,16 +355,15 @@ def _per_row_fallback_attention(
                 r_pad,
                 shadow_idx,
                 rpad=rpad,
-                is_row_ends_dense=is_row_ends_dense,
+                is_row_ends_decode=is_row_ends_decode,
             )
             if (
                 isinstance(row_mask, mx.array)
                 and int(row_mask.shape[-1]) < row_len
-                and getattr(row_c, "_dense_fallback", False)
+                and (rpad > 0 or getattr(row_c, "_dense_fallback", False))
             ):
-                # Dense-fallback RotatingKVCache with _update_concat can carry
-                # > max_size keys alongside a W-bounded custom mask: align to
-                # the mask's trailing key width.
+                # Align trailing key width when right-padding or dense fallback
+                # produced a wider key slice than the custom mask.
                 mw = int(row_mask.shape[-1])
                 k_b = k_b[..., row_len - mw :, :]
                 v_b = v_b[..., row_len - mw :, :]

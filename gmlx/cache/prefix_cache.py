@@ -645,6 +645,29 @@ class SpecPrefixCache:
             committed = True
             if old2 is not None:
                 old2.release()
+            # Schedule idle-budget enforcement for any PagePool whose pages
+            # were pinned by this L0 snapshot.
+            seen_pools: set[int] = set()
+            for item in kv_snaps:
+                sub_items = (
+                    item[1]
+                    if isinstance(item, tuple)
+                    and len(item) == 2
+                    and item[0] == _CACHELIST_TAG
+                    else (item,)
+                )
+                for sub in sub_items:
+                    if (
+                        isinstance(sub, tuple)
+                        and len(sub) == 2
+                        and sub[0] == _SPAN_TAG
+                    ):
+                        sp = getattr(sub[1], "span", None)
+                        pl = getattr(sp, "pool", None)
+                        if pl is not None and id(pl) not in seen_pools:
+                            seen_pools.add(id(pl))
+                            with pl._lock:
+                                pl._pending_idle_budget = True
         finally:
             if not committed:
                 _release_snaps(kv_snaps)

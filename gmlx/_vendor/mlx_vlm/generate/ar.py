@@ -1338,8 +1338,8 @@ def _make_cache(
             ]
         else:
             out_caches = [cache.BatchKVCache(left_padding) for _ in model.layers]
-    # gmlx: wrap empty top-level BatchKVCache layers into PagedBatchKVCache
-    # when a PagePool is active and kv quant is off (Q15a / M3).
+    # gmlx: wrap empty top-level BatchKVCache layers into paged batch caches
+    # when a PagePool is active and kv quant is off.
     if (
         kv_pool is not None
         and kv_bits is None
@@ -3065,7 +3065,7 @@ class PromptProcessingBatch:
             )
             self._cached_tokens_per_row.append(prefix_len)
 
-        # gmlx: paging applies only when kv quant is off (Q15a).
+        # gmlx: paging applies only when kv quant is off.
         # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not commit
         # paged leases, so keep them on dense caches.
         active_kv_pool = (
@@ -4399,8 +4399,8 @@ class BatchGenerator:
                 )
             warm_cache = lone
         elif batch_paged_warm is not None:
-            # gmlx: multi-row paged warm batch merges per-row PagedKVCache hits
-            # directly into PagedBatchKVCache (Q12(b) zero-copy shared prefix).
+            # gmlx: multi-row paged warm batch merges per-row paged hits
+            # directly into paged batch caches with zero-copy shared prefixes.
             if coordinator is not None:
                 coordinator.prepare_prefill(
                     [len(ids) for ids in full_ids],
@@ -4438,10 +4438,14 @@ class BatchGenerator:
                 kv_quant_config=_quant_cfg,
             )
         if warm_cache is None:
-            # gmlx: release any unmerged warm caches before falling back cold.
+            # gmlx: release any unmerged warm caches and pinned prefix blocks
+            # before falling back cold.
             for p in picks:
-                if p is not None and p.get("warm_cache") is not None:
-                    cache.release_prompt_cache(p["warm_cache"])
+                if p is not None:
+                    if p.get("warm_cache") is not None:
+                        cache.release_prompt_cache(p["warm_cache"])
+                    if p.get("matched_blocks"):
+                        manager.release(p["matched_blocks"])
             # gmlx: the rows' caches do not merge into a batch, so the hits
             # are dropped and every row prefills cold. Count and say so.
             _apc_hits_dropped(manager, picks)
@@ -4453,6 +4457,24 @@ class BatchGenerator:
                     pw = p.get("warm_cache")
                     if pw is not None and pw is not warm_cache:
                         cache.release_prompt_cache(pw, exclude=warm_cache)
+        # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not commit
+        # paged leases, so detach any paged warm layers to dense caches.
+        if (
+            getattr(self, "draft_model", None) is not None
+            and getattr(self, "draft_kind", None) not in (None, "mtp")
+            and any(getattr(c, "is_paged", False) for c in warm_cache)
+        ):
+            old_warm = warm_cache
+            dense_warm: List[Any] = []
+            for c in old_warm:
+                if getattr(c, "is_paged_batch", False):
+                    dense_warm.append(c.to_dense_batch())
+                elif getattr(c, "is_paged", False):
+                    dense_warm.append(c._detached_dense_copy())
+                else:
+                    dense_warm.append(c)
+            cache.release_prompt_cache(old_warm, exclude=dense_warm)
+            warm_cache = dense_warm
 
         apc_meta = [
             {
@@ -4576,8 +4598,10 @@ class BatchGenerator:
         # gmlx: flush a deferred prompt clear on close so teardown or errors
         # do not leak a pending clear into the next generator or engine.
         _dc = sys.modules.get("gmlx.gen.deferred_clear")
-        if _dc is not None and _dc.pending():
-            _dc.run()
+        _dc_pending = getattr(_dc, "pending", None) if _dc is not None else None
+        _dc_run = getattr(_dc, "run", None) if _dc is not None else None
+        if callable(_dc_pending) and callable(_dc_run) and _dc_pending():
+            _dc_run()
 
     def __del__(self):
         # gmlx: at interpreter exit the modules close() calls are torn down.
@@ -5072,7 +5096,7 @@ class BatchGenerator:
             )
             # gmlx: tag concurrent or joining prefill rows (including ckpt/L1
             # restores installed inside PromptProcessingBatch.__init__) for
-            # Q12(b) zero-copy shared-prefix mapping before first admit_lease.
+            # zero-copy shared-prefix mapping before first admit_lease.
             if (
                 (
                     num_active > 0

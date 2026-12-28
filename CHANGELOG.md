@@ -8,19 +8,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Opt-in dense paged KV cache (`GMLX_KV_PAGED=dense`, plus
-  `GMLX_KV_PAGED_AUDIT=1` NaN-fill audit) for serve prompt batches with
-  zero-copy single-run slab views, span-backed APC tiers and L0 prefix
-  spans, salted-hash prefix deduplication, and disk-tier span pinning.
+- Opt-in paged KV cache (`GMLX_KV_PAGED=dense`, `window`, or `all`, plus
+  `GMLX_KV_PAGED_HIT_POLICY` and `GMLX_KV_PAGED_AUDIT=1`) for full-attention
+  and sliding-window serve caches with shared prefix pages and a unified
+  free-RAM budget across prompt cache tiers.
 - `gmlx rl` and `gmlx.tune.rl.train_rl` accept `--reasoning-effort`
   (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
-- Unpadded batched paged KV cache (`PagedBatchKVCache`) with pool SDPA
-  routing (`sdpa_decode_gqa_pool`, `sdpa_fa_verify_pool`), per-row ends
-  and cascade metadata, batch speculative commit, and per-route zero-copy
-  prefix mapping (`GMLX_KV_PAGED_HIT_POLICY`).
-- Opt-in paged sliding-window KV cache (`GMLX_KV_PAGED=window` and
-  `GMLX_KV_PAGED=all`) sharing one unified free-RAM budget with the
-  full-attention pool across exact, checkpoint, L0, and disk tiers.
 
 ### Fixed
 
@@ -35,6 +28,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   window.
 - Exiting with an open batch generator no longer prints an ignored
   exception or hangs.
+- Speculative decode checkpoints now key against committed target tokens
+  (`generated[:-1]`) rather than including the unforwarded bonus token.
 
 ## [0.6.0] - 2026-12-25
 

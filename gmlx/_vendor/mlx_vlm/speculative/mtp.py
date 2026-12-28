@@ -110,6 +110,22 @@ def _mtp_verify_without_logits(
         )
         shared_kv_states = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
         if shared_kv_states:
+            # gmlx: detach paged slab views before subsequent commit pops pages.
+            if any(
+                getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
+                for c in prompt_cache
+            ):
+                from gmlx.cache.page_pool import owned_copy
+
+                detached_arrs: List[mx.array] = []
+                detached_map: dict = {}
+                for k_lt, (sk, sv) in shared_kv_states.items():
+                    dk, dv = owned_copy(sk), owned_copy(sv)
+                    detached_map[k_lt] = (dk, dv)
+                    detached_arrs.extend((dk, dv))
+                if detached_arrs:
+                    mx.async_eval(*detached_arrs)
+                shared_kv_states = detached_map
             return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_states)
 
     shared_kv_sink: dict = {}
@@ -121,6 +137,13 @@ def _mtp_verify_without_logits(
     )
     if not shared_kv_sink:
         return None
+    # gmlx: unwrap PagedKVView pairs so callers receive materialized arrays.
+    if any(hasattr(v[0], "materialize") for v in shared_kv_sink.values()):
+        from gmlx.spec.helpers import _unwrap_shared_kv_pair
+
+        shared_kv_sink = {
+            k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_sink.items()
+        }
     return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_sink)
 
 
@@ -570,9 +593,46 @@ def _buffer_mtp_target_cache(
         if isinstance(entry, cache.CacheList):
             entry.caches = tuple(buffer_entry(child) for child in entry.caches)
             return entry
-        # gmlx: paged window caches trim in O(1) without replacing the entry.
+        # gmlx: paged window caches trim in O(1) without replacing the entry;
+        # upgrade any prefill-OOM dense fallback RotatingKVCache in place.
         if getattr(entry, "is_paged_window", False):
+            if getattr(entry, "is_paged_batch", False):
+                for row_c in getattr(entry, "rows", ()):
+                    if getattr(row_c, "_dense_fallback", False):
+                        d_r = getattr(row_c, "_dense", None)
+                        if isinstance(d_r, cache.BufferedRotatingKVCache):
+                            d_r.buffer_size = max(d_r.buffer_size, buffer_size)
+                        elif (
+                            isinstance(d_r, cache.RotatingKVCache)
+                            and getattr(d_r, "keep", 0) == 0
+                        ):
+                            object.__setattr__(
+                                row_c,
+                                "_dense",
+                                cache.BufferedRotatingKVCache.from_cache(
+                                    d_r, buffer_size=buffer_size
+                                ),
+                            )
             return entry
+        if getattr(entry, "_is_single_row_cache", False) and getattr(
+            entry, "_dense_fallback", False
+        ):
+            d_s = getattr(entry, "_dense", None)
+            if isinstance(d_s, cache.BufferedRotatingKVCache):
+                d_s.buffer_size = max(d_s.buffer_size, buffer_size)
+                return entry
+            if (
+                isinstance(d_s, cache.RotatingKVCache)
+                and getattr(d_s, "keep", 0) == 0
+            ):
+                object.__setattr__(
+                    entry,
+                    "_dense",
+                    cache.BufferedRotatingKVCache.from_cache(
+                        d_s, buffer_size=buffer_size
+                    ),
+                )
+                return entry
         if isinstance(entry, cache.BufferedRotatingKVCache):
             entry.buffer_size = max(entry.buffer_size, buffer_size)
         elif (
@@ -639,109 +699,143 @@ def _mtp_rounds(
     hidden = _mtp_draft_hidden(lm, hidden)
 
     kv_offset = _mtp_cache_offset_max(prompt_cache)
-    draft_model.set_shared_kv(
-        shared_kv_states,
-        kv_offset,
-        position=_mtp_draft_position(kv_offset),
-        kv_valid_len=kv_offset,
+    # gmlx: arm explicit_commit for paged window caches and unwrap PagedKVView.
+    from gmlx.cache.paged_kv import (
+        commit_prompt_cache as _commit_paged_cache,
+        has_paged_layers as _has_paged_layers,
+        mark_explicit_commit as _mark_explicit_commit,
     )
+    from gmlx.spec.helpers import _unwrap_shared_kv_pair
 
-    b = first_bonus
-    emitted = 1  # caller already yielded the first bonus
-
-    while emitted < max_tokens:
-        bs = _mtp_next_block_size(
-            draft_model,
-            block_total,
-            configured_block_total,
-            max_tokens - emitted + 1,
-        )
-        if bs <= 1:
-            break
-
-        verify = None
-        try:
-            draft_tokens = sampler_rng.draft_tokens(
-                draft_model.draft_block,
-                b,
-                hidden,
-                None,
-                bs,
-                sampler,
-                token_dtype,
-                **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
-            )
-
-            with mx.stream(generation_stream):
-                verify_input = mx.concatenate(
-                    [mx.array([[b]], dtype=token_dtype), draft_tokens], axis=1
-                )
-                verify = _mtp_verify_target(
-                    lm,
-                    verify_input,
-                    prompt_cache,
-                    sampler,
-                    sample_target_tokens=greedy_sampling,
-                )
-            accepted, new_tokens = _mtp_acceptance_walk(
-                lm,
-                verify,
-                draft_tokens,
-                sampler,
-                max_tokens - emitted,
-                row_id=0,
-                base_position=emitted,
-            )
-            sampler_rng.target_sampled(
-                sync_draft=not _sampler_supports_positioned_target(sampler)
-            )
-            _record_speculative_round(draft_model, accepted, bs - 1)
-
-            accept_verified = getattr(draft_model, "accept_verified_tokens", None)
-            if callable(accept_verified):
-                sampler_rng.draft_call(
-                    accept_verified,
-                    verify.hidden,
-                    draft_tokens,
-                    accepted,
-                    new_tokens,
-                    sampler,
-                    token_dtype,
-                    **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
-                )
-
-            verify.commit(lm, prompt_cache, accepted, bs)
-        except BaseException:
-            if verify is not None:
-                verify.abort()
-            abort_draft = getattr(draft_model, "abort_draft_round", None)
-            if callable(abort_draft):
-                abort_draft()
-            raise
-
-        for tok in new_tokens:
-            yield tok, None
-            emitted += 1
-            if emitted >= max_tokens:
-                return
-
-        # Hidden for next round: pick the slot of the newly accepted bonus.
-        hidden = _mtp_draft_hidden(lm, verify.hidden[:, accepted : accepted + 1, :])
-        b = new_tokens[-1] if new_tokens else b
-
-        next_shared_kv = _slice_shared_kv_after_reject(
-            verify.shared_kv_states, bs - (accepted + 1)
-        )
-        kv_offset += accepted + 1
+    if any(hasattr(v[0], "materialize") for v in shared_kv_states.values()):
+        shared_kv_states = {
+            k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_states.items()
+        }
+    _paged_mtp = _has_paged_layers(prompt_cache)
+    if _paged_mtp:
+        _mark_explicit_commit(prompt_cache, True)
+    try:
         draft_model.set_shared_kv(
-            next_shared_kv,
+            shared_kv_states,
             kv_offset,
             position=_mtp_draft_position(kv_offset),
             kv_valid_len=kv_offset,
         )
 
-        if emitted % 256 == 0:
-            mx.clear_cache()
+        b = first_bonus
+        emitted = 1  # caller already yielded the first bonus
+
+        while emitted < max_tokens:
+            bs = _mtp_next_block_size(
+                draft_model,
+                block_total,
+                configured_block_total,
+                max_tokens - emitted + 1,
+            )
+            if bs <= 1:
+                break
+
+            verify = None
+            try:
+                draft_tokens = sampler_rng.draft_tokens(
+                    draft_model.draft_block,
+                    b,
+                    hidden,
+                    None,
+                    bs,
+                    sampler,
+                    token_dtype,
+                    **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                )
+
+                with mx.stream(generation_stream):
+                    verify_input = mx.concatenate(
+                        [mx.array([[b]], dtype=token_dtype), draft_tokens], axis=1
+                    )
+                    verify = _mtp_verify_target(
+                        lm,
+                        verify_input,
+                        prompt_cache,
+                        sampler,
+                        sample_target_tokens=greedy_sampling,
+                    )
+                accepted, new_tokens = _mtp_acceptance_walk(
+                    lm,
+                    verify,
+                    draft_tokens,
+                    sampler,
+                    max_tokens - emitted,
+                    row_id=0,
+                    base_position=emitted,
+                )
+                sampler_rng.target_sampled(
+                    sync_draft=not _sampler_supports_positioned_target(sampler)
+                )
+                _record_speculative_round(draft_model, accepted, bs - 1)
+
+                accept_verified = getattr(draft_model, "accept_verified_tokens", None)
+                if callable(accept_verified):
+                    sampler_rng.draft_call(
+                        accept_verified,
+                        verify.hidden,
+                        draft_tokens,
+                        accepted,
+                        new_tokens,
+                        sampler,
+                        token_dtype,
+                        **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                    )
+
+                verify.commit(lm, prompt_cache, accepted, bs)
+                # gmlx: unwrap any remaining PagedKVView pairs before commit
+                # pops window front pages, then commit paged leases.
+                if _paged_mtp:
+                    if verify.shared_kv_states and any(
+                        hasattr(v[0], "materialize")
+                        for v in verify.shared_kv_states.values()
+                    ):
+                        verify.shared_kv_states = {
+                            k: _unwrap_shared_kv_pair(v)
+                            for k, v in verify.shared_kv_states.items()
+                        }
+                    _commit_paged_cache(prompt_cache, stream=generation_stream)
+            except BaseException:
+                if verify is not None:
+                    verify.abort()
+                abort_draft = getattr(draft_model, "abort_draft_round", None)
+                if callable(abort_draft):
+                    abort_draft()
+                raise
+
+            for tok in new_tokens:
+                yield tok, None
+                emitted += 1
+                if emitted >= max_tokens:
+                    return
+
+            # Hidden for next round: pick the slot of the newly accepted bonus.
+            hidden = _mtp_draft_hidden(
+                lm, verify.hidden[:, accepted : accepted + 1, :]
+            )
+            b = new_tokens[-1] if new_tokens else b
+
+            next_shared_kv = _slice_shared_kv_after_reject(
+                verify.shared_kv_states, bs - (accepted + 1)
+            )
+            kv_offset += accepted + 1
+            draft_model.set_shared_kv(
+                next_shared_kv,
+                kv_offset,
+                position=_mtp_draft_position(kv_offset),
+                kv_valid_len=kv_offset,
+            )
+
+            if emitted % 256 == 0:
+                mx.clear_cache()
+    finally:
+        # gmlx: always clear explicit_commit on exit, GeneratorExit, or error.
+        if _paged_mtp:
+            _mark_explicit_commit(prompt_cache, False)
 
 
 def _mtp_cache_offset(prompt_cache: List[Any]) -> Any:

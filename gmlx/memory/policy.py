@@ -389,6 +389,8 @@ def cover_admission_shortfall(
     if need_d <= 0:
         return freed_sync > 0, (pending_peer + pending_new) > 0
 
+    pool_pending_seen: dict[int, int] = {}
+
     def _flush_pools_direct(pools_to_flush) -> None:
         nonlocal direct, left, pending_new
         for p in pools_to_flush:
@@ -408,8 +410,13 @@ def cover_admission_shortfall(
                         direct += ff_i
                         left = max(0, left - ff_i)
                     if fp_i > 0:
-                        pending_new += fp_i
-                        left = max(0, left - fp_i)
+                        pid = id(p)
+                        prev_p = pool_pending_seen.get(pid, 0)
+                        dp = max(0, fp_i - prev_p)
+                        pool_pending_seen[pid] = max(prev_p, fp_i)
+                        if dp > 0:
+                            pending_new += dp
+                            left = max(0, left - dp)
                 else:
                     before_p = int(p.slab_bytes() or 0)
                     p.drain()
@@ -424,8 +431,23 @@ def cover_admission_shortfall(
 
     _reclaim._maybe_register_apc(gen)
     fd, pd_b = _reclaim.run_step_d(need_d)
-    freed_d = fd + pd_b
-    left = max(0, need_d - freed_d)
+    freed_d = fd
+    pending_new += pd_b
+    left = max(0, need_d - fd - pd_b)
+    if kv_pool is not None and pd_b > 0:
+        from gmlx.cache.page_pool import iter_pools
+
+        for p in iter_pools(kv_pool):
+            try:
+                pend_fn: Any = getattr(p, "_estimate_pending_drop_bytes_locked", None)
+                if callable(pend_fn):
+                    with p._lock:
+                        cur_raw: Any = pend_fn()
+                        cur_p = max(0, int(cur_raw or 0))
+                    if cur_p > 0:
+                        pool_pending_seen[id(p)] = cur_p
+            except Exception:
+                continue
     direct = 0
     if left > 0 and apc_mgr is not None and callable(getattr(apc_mgr, "evict_bytes", None)):
         try:
@@ -547,12 +569,16 @@ def cover_admission_shortfall(
                 continue
             try:
                 if ev_res is not None and callable(ev_res):
-                    res_ev: Any = ev_res(left)
+                    pid = id(p)
+                    prev_p = pool_pending_seen.get(pid, 0)
+                    res_ev: Any = ev_res(left + prev_p)
                     got_f = max(0, int(res_ev[0] or 0))
                     got_p = max(0, int(res_ev[1] or 0))
+                    dp = max(0, got_p - prev_p)
+                    pool_pending_seen[pid] = max(prev_p, got_p)
                     direct += got_f
-                    pending_new += got_p
-                    left = max(0, left - got_f - got_p)
+                    pending_new += dp
+                    left = max(0, left - got_f - dp)
                 elif ev_fn is not None and callable(ev_fn):
                     raw_got: Any = ev_fn(left)
                     got = max(0, int(raw_got or 0))

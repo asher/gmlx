@@ -1006,13 +1006,37 @@ def stream_generate(
                 _quant_cfg = (
                     _quant_policy.to_config() if _quant_policy is not None else None
                 )
-                kwargs["prompt_cache"] = apc_coordinator.materialize_single(
+                mat = apc_coordinator.materialize_single(
                     plan,
                     min_capacity_tokens=plen + input_ids.shape[1] + 1,
                     kv_quant_config=_quant_cfg,
                 )
-            elif warm_cache is None and matched_blocks:
-                apc_coordinator.release_hit(plan)
+                # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not
+                # commit paged leases, so detach any paged layers to dense.
+                if (
+                    kwargs.get("draft_model") is not None
+                    and kwargs.get("draft_kind") not in (None, "mtp")
+                    and mat
+                    and any(getattr(c, "is_paged", False) for c in mat)
+                ):
+                    dense_mat = []
+                    for c in mat:
+                        if getattr(c, "is_paged_batch", False):
+                            dense_mat.append(c.to_dense_batch())
+                        elif getattr(c, "is_paged", False):
+                            dense_mat.append(c._detached_dense_copy())
+                        else:
+                            dense_mat.append(c)
+                    cache.release_prompt_cache(mat, exclude=dense_mat)
+                    mat = dense_mat
+                kwargs["prompt_cache"] = mat
+            else:
+                # gmlx: release both warm_cache leases and any pinned blocks
+                # when RoPE priming declines the hit.
+                if warm_cache is not None:
+                    cache.release_prompt_cache(warm_cache)
+                if matched_blocks:
+                    apc_coordinator.release_hit(plan)
 
     # gmlx: a budget below 0 sets no budget, as on the text path.
     if thinking_budget is not None and thinking_budget >= 0:
