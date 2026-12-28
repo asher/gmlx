@@ -339,15 +339,16 @@ def scaled_dot_product_attention(
 ) -> mx.array:
     # A KVarN cache hands out views, not arrays, and its own attention
     # reads the cache regions. A process that never built one has no
-    # kvarn_cache module and pays one dict lookup here.
+    # kvarn_cache module and pays one dict lookup here. While another
+    # thread imports the module it has no view class yet, and no view.
     kvarn = sys.modules.get("gmlx.cache.kvarn_cache")
-    if kvarn is not None and isinstance(keys, kvarn.KVarNView):
+    if kvarn is not None and isinstance(keys, getattr(kvarn, "KVarNView", ())):
         from gmlx.cache.kvarn_sdpa import kvarn_attention
 
         return kvarn_attention(queries, keys.cache, scale, mask, sinks)
 
     paged = sys.modules.get("gmlx.cache.paged_sdpa")
-    if paged is not None and isinstance(keys, paged.PagedKVView):
+    if paged is not None and isinstance(keys, getattr(paged, "PagedKVView", ())):
         return paged.paged_attention(queries, keys.cache, scale, mask, sinks)
 
     tq = sys.modules.get("gmlx._vendor.mlx_vlm.turboquant")

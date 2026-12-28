@@ -102,7 +102,7 @@ def row_ends_attention(queries, keys, values, cache, scale):
     import sys
 
     paged = sys.modules.get("gmlx.cache.paged_sdpa")
-    if paged is not None and isinstance(keys, paged.PagedKVView):
+    if paged is not None and isinstance(keys, getattr(paged, "PagedKVView", ())):
         return paged.paged_attention(queries, keys.cache, scale, mask="causal")
     if _kq_route_ok(queries, keys):
         import mlx_kquant as kq

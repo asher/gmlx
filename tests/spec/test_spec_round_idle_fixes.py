@@ -228,3 +228,30 @@ def test_gemma4_assistant_draft_block_builds_masks_once(monkeypatch):
     mx.eval(toks_b)
     assert toks_b.shape == (2, 3)
     assert len(mask_calls) == 1
+
+
+@pytest.mark.parametrize("valid", [20, "array"])
+def test_gemma4_drafter_sees_every_key_a_trimmed_window_kept(valid):
+    """A window of 8 that dropped its first 12 positions masks the keys it
+    kept as the untrimmed K/V masks the same positions."""
+    from gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks import (
+        make_drafter_masks,
+    )
+
+    def visible(kv_len, offset, valid_len):
+        K = mx.zeros((1, 1, kv_len, 4))
+        mask = make_drafter_masks(
+            {"sliding_attention": (K, K)}, query_len=1, query_offset=offset,
+            sliding_window=8, kv_valid_len=valid_len)["sliding_attention"]
+        if mask is None:
+            return [[True] * kv_len]
+        return (mask[:, 0, 0] == 0).tolist()
+
+    if valid == "array":
+        valid = mx.array([20], dtype=mx.int32)
+    full = visible(20, 19, valid)
+    assert visible(8, 19, valid) == [full[0][12:]] == [[True] * 8]
+
+    # A batch with a second row that is still shorter than its window.
+    rows = visible(8, mx.array([19, 5]), mx.array([20, 6]))
+    assert rows == [[True] * 8, [True] * 6 + [False] * 2]

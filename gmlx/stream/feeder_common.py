@@ -9,13 +9,14 @@ from __future__ import annotations
 import mmap
 import os
 import queue
-import sys
 import threading
 from concurrent.futures import Future
 from contextlib import contextmanager
 from typing import NamedTuple
 
 import numpy as np
+
+from gmlx.loaded_modules import loaded
 
 KINDS = ("gate", "up", "down")
 ATTRS = {k: f"{k}_proj" for k in KINDS}
@@ -361,13 +362,13 @@ def swapped_weights(entry: dict, views: dict, slot_owner=None):
     the whole stack in expert order) leaves the ids as they are."""
     saved = []
     marked = []
-    q4 = sys.modules.get("gmlx.models.qwen4_exp.model")
+    q4 = loaded("gmlx.models.qwen4_exp.model")
     if q4 is not None and not q4._VERIFY_BLOCKED:
         # A compiled verify body would freeze the weights bound here.
         q4.invalidate_verify_compile(block=True)
     for name in ("gmlx.models.inkling2.records",
                  "gmlx.models.hy_v4_flash.records"):
-        recs = sys.modules.get(name)
+        recs = loaded(name)
         if recs is not None and not recs._BLOCKED[0]:
             # Recorded layers would freeze them too.
             recs.invalidate(block=True)

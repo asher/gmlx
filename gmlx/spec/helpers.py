@@ -11,6 +11,7 @@ path); keep it in sync when mlx-vlm's round changes in a way we want to track.
 """
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 from dataclasses import dataclass
@@ -469,6 +470,13 @@ def _can_reread_shared_kv(lm: nn.Module, prompt_cache: list[Any]) -> bool:
     )
 
 
+def _shared_kv_normalizer() -> Callable:
+    """The Gemma 4 drafter's own front-alignment of one shared-KV tensor."""
+    return importlib.import_module(
+        "gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks"
+    )._normalize_shared_kv_tensor
+
+
 def _mtp_shared_kv_from_prompt_cache(
     lm: nn.Module,
     prompt_cache: list[Any],
@@ -545,14 +553,11 @@ def _mtp_shared_kv_from_prompt_cache(
             # Mixed paged + dense batch: normalize dense batch layers using
             # each layer's own left_padding and offset so every layer type
             # enters set_shared_kv(..., left_padding=None) prefix-aligned.
-            from gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks import (
-                _normalize_shared_kv_tensor,
-            )
-
+            front_align = _shared_kv_normalizer()
             lp_c = layer_cache.left_padding
             off_c = getattr(layer_cache, "offset", keys.shape[2])
-            keys = _normalize_shared_kv_tensor(keys, off_c, lp_c)
-            values = _normalize_shared_kv_tensor(values, off_c, lp_c)
+            keys = front_align(keys, off_c, lp_c)
+            values = front_align(values, off_c, lp_c)
         shared_kv_states[lt] = (keys, values)
     return shared_kv_states
 

@@ -1672,7 +1672,7 @@ class Qwen3_5Attention(nn.Module):
         import sys as _sys
 
         _paged_mod = _sys.modules.get("gmlx.cache.paged_sdpa")
-        if _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):
+        if _paged_mod is not None and isinstance(keys, getattr(_paged_mod, "PagedKVView", ())):
             _std_mask = (
                 orig_mask is None
                 or isinstance(orig_mask, str)

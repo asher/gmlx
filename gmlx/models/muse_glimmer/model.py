@@ -475,7 +475,7 @@ class Attention(nn.Module):
         import sys as _sys
 
         _paged_mod = _sys.modules.get("gmlx.cache.paged_sdpa")
-        if _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):
+        if _paged_mod is not None and isinstance(keys, getattr(_paged_mod, "PagedKVView", ())):
             p_mask = None if mask is _SKIPPED_MASK else mask
             output = _paged_mod.paged_attention(
                 queries,

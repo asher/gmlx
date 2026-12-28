@@ -1440,6 +1440,26 @@ def _qsa_disk_restart(tmp_path, monkeypatch, p, write_bs, read_bs):
     return cache, warm, got
 
 
+def test_disk_store_of_another_model_imports_no_qwen4_exp(tmp_path,
+                                                          monkeypatch):
+    """The disk writer runs beside decode, which looks the qwen4_exp
+    modules up, so storing any other model's caches leaves them out."""
+    from gmlx.cache.apc_qsa import install_qsa_apc_support
+
+    apc = pin_apc_arms(monkeypatch)
+    monkeypatch.setattr(apc, "_kq_qsa_apc", False, raising=False)
+    install_qsa_apc_support()
+    name = "gmlx.models.qwen4_exp.model"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    cache = make_hybrid_cache(33)
+    ids = list(range(7, 40))
+    _qsa_store(tmp_path, cache, ids, 16)
+    assert name not in sys.modules
+    warm, got = _qsa_restart_lookup(tmp_path, cache, ids, 16)
+    assert got == 33
+    assert_warm_matches(warm, cache, 33)
+
+
 @pytest.mark.parametrize("p", [33, 32])
 def test_qsa_disk_restart_roundtrip(tmp_path, monkeypatch, p):
     """A QSA skeleton restores at its own p after a restart. The restore

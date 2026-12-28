@@ -76,6 +76,7 @@ from gmlx.serve import speech_rows as _speech_rows
 from gmlx.serve import short_rows as _short_rows
 # gmlx: GMLX_SPEC_KEEP_BUFFERS reads as gmlx.spec.speculative reads it.
 from gmlx.envflags import env_bool as _env_bool
+from gmlx.loaded_modules import loaded as _loaded_module
 # gmlx: a streamed lookup table's rows for the chunk are read into the page
 # cache beside its forward.
 from gmlx.stream.table_readahead import plan_rows_ahead as _plan_rows_ahead
@@ -1830,7 +1831,7 @@ class GenerationBatch:
             )
             self._kq_owed = None
             # gmlx: settle completed bound-decode buffers before final emit.
-            _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+            _vb_mod = _loaded_module("gmlx.models.qwen4_exp.verify_bound")
             if _vb_mod is not None:
                 try:
                     _vb_mod.check()
@@ -1900,7 +1901,7 @@ class GenerationBatch:
             out = self._emit(inputs, None, None, None, None)
             self._kq_owed = None
             # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
-            _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+            _vb_mod = _loaded_module("gmlx.models.qwen4_exp.verify_bound")
             if _vb_mod is not None:
                 try:
                     _vb_mod.poll()
@@ -1941,7 +1942,7 @@ class GenerationBatch:
         self._kq_owed = None
         self._kq_owed_lazy_quiet = None
         # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
-        _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+        _vb_mod = _loaded_module("gmlx.models.qwen4_exp.verify_bound")
         if _vb_mod is not None:
             try:
                 _vb_mod.poll()
@@ -4545,6 +4546,9 @@ class BatchGenerator:
             _dc.run()
 
     def __del__(self):
+        # gmlx: at interpreter exit the modules close() calls are torn down.
+        if sys is None or sys.is_finalizing():
+            return
         self.close()
 
     def insert(

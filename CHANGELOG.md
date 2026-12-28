@@ -27,6 +27,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `POST /v1/systemone` letter and template readouts with `samples > 1` now
   use evenly spaced option rotations at every option count, so `samples <= n`
   never places an option on the same letter twice.
+- A reply no longer fails with `partially initialized module ... has no
+  attribute 'poll'` while the disk prompt cache writes its first entry.
+- Batched Gemma 4 drafting reads each row's own keys when prompts differ in
+  length and when a chat joins the batch.
+- The Gemma 4 drafter no longer drops the oldest key of a full sliding
+  window.
+- Exiting with an open batch generator no longer prints an ignored
+  exception or hangs.
 
 ## [0.6.0] - 2026-12-25
 

@@ -69,6 +69,7 @@ from .helpers import (
     _mtp_shared_kv_from_prompt_cache,
     _mtp_verify_target,
     _record_speculative_round,
+    _shared_kv_normalizer,
     _slice_shared_kv_after_reject,
     generation_stream,
 )
@@ -5512,6 +5513,28 @@ def _pad_shared_kv_seq(arr, seq_len: int):
     return mlx_guards.concatenate([arr, pad], axis=2)
 
 
+def _widen_shared_kv_rows(arr, seq_len: int, positions):
+    """Widen a front-aligned (B, H, S, D) shared-KV tensor to seq_len.
+    The drafter takes a row's valid length as min(position, seq_len). A
+    windowed row past its own width S holds only its newest S positions, so
+    its zeros go in front; every other row is tail-padded."""
+    width = int(arr.shape[2])
+    if width == seq_len:
+        return arr
+    fronts = [max(0, min(int(p), seq_len) - width) for p in positions or ()]
+    if not any(fronts):
+        return _pad_shared_kv_seq(arr, seq_len)
+    rows = []
+    for i, front in enumerate(fronts):
+        row = arr[i:i + 1]
+        if front:
+            zeros = mx.zeros(
+                (1, arr.shape[1], front, arr.shape[3]), dtype=arr.dtype)
+            row = mlx_guards.concatenate([zeros, row], axis=2)
+        rows.append(_pad_shared_kv_seq(row, seq_len))
+    return mlx_guards.concatenate(rows, axis=0)
+
+
 def _join_deltas(old, n_old: int, new, n_new: int):
     """Row deltas of a batch after ``n_new`` rows join ``n_old``. A side
     without deltas is text rows, delta 0."""
@@ -5545,11 +5568,7 @@ def _materialize_shared_kv(
     detach_arrays: list[mx.array] = []
     norm_fn = None
     if left_align and left_padding is not None:
-        from gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks import (
-            _normalize_shared_kv_tensor,
-        )
-
-        norm_fn = _normalize_shared_kv_tensor
+        norm_fn = _shared_kv_normalizer()
     if detach:
         from gmlx.cache.page_pool import owned_copy as _owned_copy
     else:
@@ -5602,7 +5621,8 @@ def _materialize_shared_kv(
     return out
 
 
-def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
+def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new,
+                              positions=None):
     """Widen the shared-KV dict by n_new injected rows, in place.
 
     Shared-KV drafters (gemma4 assistant) replace their stored view on
@@ -5615,7 +5635,8 @@ def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
     snapshot, or the 0-row dict of the all-finished adoption path.
     Injected rows come from a solo prefill (left padding 0), already
     front-aligned. Seq lengths are ragged across sources (windowed shared
-    layers cap S per prefill), so rows are tail-padded to the max; a
+    layers cap S per prefill), so rows are widened to the max, by
+    ``positions`` (every row's, the injected ones last) where given; a
     missing capture is zero-filled to keep widths consistent, costing
     draft quality on those rows for one round, never correctness."""
     if _shared_kv_has_paged_view(inj_states):
@@ -5633,6 +5654,9 @@ def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
             break
     keys = list(base.keys()) if base is not None else list(
         (inj_states or {}).keys())
+    pos_old = pos_new = None
+    if positions is not None:
+        pos_old, pos_new = positions[:n_old], positions[n_old:]
     for k in keys:
         pair_new = (inj_states or {}).get(k)
         if base is not None:
@@ -5653,11 +5677,11 @@ def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
         seq_len = max(K_old.shape[2], K_new.shape[2])
         shared_kv[k] = (
             mx.concatenate(
-                [_pad_shared_kv_seq(K_old, seq_len),
-                 _pad_shared_kv_seq(K_new, seq_len)], axis=0),
+                [_widen_shared_kv_rows(K_old, seq_len, pos_old),
+                 _widen_shared_kv_rows(K_new, seq_len, pos_new)], axis=0),
             mx.concatenate(
-                [_pad_shared_kv_seq(V_old, seq_len),
-                 _pad_shared_kv_seq(V_new, seq_len)], axis=0))
+                [_widen_shared_kv_rows(V_old, seq_len, pos_old),
+                 _widen_shared_kv_rows(V_new, seq_len, pos_new)], axis=0))
 
 
 def _owned_decode_rounds_batch(
@@ -6621,10 +6645,10 @@ def _owned_decode_rounds_batch_body(
                     # never reached the drafter anyway -- whose stored
                     # view, position, and kv_valid_len all stay at the
                     # old width until re-set.
+                    positions_active = [positions[i] for i in active_idx]
                     _merge_injected_shared_kv(
                         drafter, shared_kv, inj_skv,
-                        len(active_idx) - B_new, B_new)
-                    positions_active = [positions[i] for i in active_idx]
+                        len(active_idx) - B_new, B_new, positions_active)
                     drafter.set_shared_kv(
                         shared_kv, kv_offset=max(positions_active),
                         position=_mtp_draft_position(

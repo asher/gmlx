@@ -59,6 +59,7 @@ from gmlx import mlx_guards
 from .dtypes import activation_dtype
 from gmlx.envflags import (env_auto_bool, env_bool, env_choice, env_float,
                            env_int)
+from gmlx.loaded_modules import loaded
 from .transforms import qk_permute_wire
 from . import router_one as _router_one
 
@@ -4111,9 +4112,7 @@ class PreparedLoraSlot:
 def invalidate_recorded_graphs() -> None:
     """Drop cached recorded and compiled decode/verify graphs without blocking
     future recording."""
-    import sys
-
-    q4 = sys.modules.get("gmlx.models.qwen4_exp.model")
+    q4 = loaded("gmlx.models.qwen4_exp.model")
     if q4 is not None:
         # Recorded verify graphs were taken over the previous module weights.
         q4.invalidate_verify_compile()
@@ -4121,7 +4120,7 @@ def invalidate_recorded_graphs() -> None:
                  "gmlx.models.hy_v4_flash.records",
                  "gmlx.models.deepseek_v41.records",
                  "gmlx.models.muse_glimmer.records"):
-        recs = sys.modules.get(name)
+        recs = loaded(name)
         if recs is not None:
             recs.invalidate()
 

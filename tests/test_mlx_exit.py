@@ -47,6 +47,16 @@ print("threads done", flush=True)
 os._exit(0)
 """
 
+# A batch generator a caller never closed, still referenced at exit.
+GENERATOR_EXIT = """\
+import mlx.core as mx
+mx.set_default_device(mx.cpu)
+from gmlx._vendor.mlx_vlm.generate import ar
+gen = object.__new__(ar.BatchGenerator)
+gen._unprocessed_sequences = []
+gen._prompt_batch = gen._generation_batch = gen._wire_stack = None
+"""
+
 
 def _child(code):
     return subprocess.run([sys.executable, "-c", code], capture_output=True)
@@ -61,6 +71,16 @@ def test_thread_exit_after_compile_exits_clean():
     r = _child(THREAD_EXIT)
     assert r.returncode == 0, (r.returncode, r.stderr.decode()[-500:])
     assert b"threads done" in r.stdout
+
+
+def test_an_open_batch_generator_exits_quietly():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    r = subprocess.run([sys.executable, "-c", GENERATOR_EXIT],
+                       capture_output=True, env=env)
+    err = r.stderr.decode()
+    assert r.returncode == 0, err[-500:]
+    assert "Exception ignored" not in err, err[-800:]
 
 
 def test_cli_entry_exits_clean():

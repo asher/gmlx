@@ -46,7 +46,9 @@ def install_qsa_apc_support() -> None:
         return QSAKVCache
 
     def snap_entry(self, c, prefix, arrays, metadata):
-        if not isinstance(c, _qsa_cls()):
+        # Checked without the class: this runs on the disk writer thread for
+        # every model, and must not import the qwen4_exp model there.
+        if not hasattr(c, "update_and_fetch_qsa"):
             return stock_snap(self, c, prefix, arrays, metadata)
         off = int(getattr(c, "offset", 0) or 0)
         metadata[f"{prefix}_kind"] = "kq_qsa"
