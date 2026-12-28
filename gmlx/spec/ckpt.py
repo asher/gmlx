@@ -1748,8 +1748,15 @@ def _batched_ckpt_retire_suppressed(
         if lcp is None or lcp >= len(seq):
             return False
         snaps = stash.get("snaps")
-        if any(2 <= p <= lcp for p, _ in (snaps or ())):
-            return False
+        if snaps:
+            from gmlx.cache.snapshot import _RING_LOCK
+
+            with _RING_LOCK:
+                live_snaps = [
+                    s for s in snaps if not getattr(s, "_released", False)
+                ]
+            if any(2 <= s[0] <= lcp for s in live_snaps):
+                return False
         _log.info("APC retire: seq=%d ctx=True lcp=%s cap=%s",
                   len(seq), lcp, lcp)
         retirement_store(

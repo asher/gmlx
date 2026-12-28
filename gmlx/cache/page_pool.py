@@ -494,14 +494,19 @@ class PageSpan:
     def release(self, *, _direct: bool = False) -> None:
         """Release one holder reference (idempotent once all refs drop)."""
         should_free = False
+        dropped_ref = False
         with self._lock:
             if self._released:
                 return
             if self._holder_refs > 0:
                 self._holder_refs -= 1
+                dropped_ref = True
             if self._holder_refs <= 0 and self._pins == 0:
                 self._released = True
                 should_free = True
+        if dropped_ref:
+            with self.pool._lock:
+                self.pool._span_release_seq += 1
         if should_free:
             if _direct:
                 self.pool._release_span_pages(self)
@@ -958,6 +963,7 @@ class PagePool:
 
         # Optional idle-entry eviction callbacks (APC manager, L0 SpecPrefixCache).
         self._evict_callbacks: list[Callable[[int], int]] = []
+        self._span_release_seq: int = 0
         self._closed = False
         self._governor_name: str | None = None
 
@@ -1071,7 +1077,10 @@ class PagePool:
         Metal residency, drop slabs."""
         wp = self.window_pool
         if wp is not None and wp is not self:
-            wp.close()
+            try:
+                wp.close()
+            except Exception:
+                _log.debug("[paged-kv] window pool close failed", exc_info=True)
         with self._lock:
             if self._closed:
                 return
@@ -1639,7 +1648,6 @@ class PagePool:
                 self._quarantine_pages
                 or self._release_deque
                 or self._pending_evict_bytes > 0
-                or self._pending_idle_budget
             )
 
     def _estimate_pending_drop_bytes_locked(self) -> int:
@@ -1738,6 +1746,8 @@ class PagePool:
                         self._pending_evict_bytes, max(pending, self.bytes_per_page)
                     )
             return 0, pending
+        with self._lock:
+            self._pending_evict_bytes = 0
         self.drain()
         self.compact_idle()
         self.drop_empty_extents()
@@ -1857,6 +1867,7 @@ class PagePool:
                 prev_live = self.live_page_count()
                 prev_pending = pending
                 prev_refs = self._total_pin_refs()
+                prev_rel_seq = self._peers_span_release_seq()
                 cb_rem = max(self.bytes_per_page, want - pending)
                 for cb in cbs:
                     if cb_rem <= 0:
@@ -1876,6 +1887,7 @@ class PagePool:
                     pending <= prev_pending
                     and self.live_page_count() >= prev_live
                     and self._total_pin_refs() >= prev_refs
+                    and self._peers_span_release_seq() == prev_rel_seq
                 ):
                     break
             with self._lock:
@@ -1921,15 +1933,20 @@ class PagePool:
         # held), stopping immediately if os_evictable_bytes() == 0 so cached
         # pages trapped inside live extents are never wiped for 0 OS bytes.
         cbs = list(self._evict_callbacks)
+        freed_peers = 0
         while (
-            before - self.slab_bytes() < want
+            before - self.slab_bytes() + freed_peers < want
             and self.os_evictable_bytes() > 0
             and cbs
         ):
             prev_slabs = self.slab_bytes()
             prev_live = self.live_page_count()
             prev_refs = self._total_pin_refs()
-            cb_rem = max(self.bytes_per_page, want - (before - prev_slabs))
+            prev_rel_seq = self._peers_span_release_seq()
+            prev_freed_peers = freed_peers
+            cb_rem = max(
+                self.bytes_per_page, want - (before - prev_slabs + freed_peers)
+            )
             for cb in cbs:
                 if cb_rem <= 0:
                     break
@@ -1945,18 +1962,29 @@ class PagePool:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
+            freed_peers += _flush_sibling_peers()
             if (
                 self.slab_bytes() >= prev_slabs
                 and self.live_page_count() >= prev_live
                 and self._total_pin_refs() >= prev_refs
+                and self._peers_span_release_seq() == prev_rel_seq
+                and freed_peers <= prev_freed_peers
             ):
                 break
-        return max(0, before - self.slab_bytes()) + _flush_sibling_peers(), 0
+        return max(0, before - self.slab_bytes()) + freed_peers + _flush_sibling_peers(), 0
 
     def evict_bytes(self, want_bytes: int) -> int:
         """Reclaim at least ``want_bytes`` of slab memory if possible.
         Returns exact slab bytes freed synchronously."""
         return self.evict_bytes_result(want_bytes)[0]
+
+    def _peers_span_release_seq(self) -> int:
+        total = 0
+        for p in list(self._budget_peers):
+            if not p._closed:
+                with p._lock:
+                    total += p._span_release_seq
+        return total
 
     def _evict_idle_pages(
         self, want_bytes: int, *, budget: int | None = None
@@ -1981,6 +2009,7 @@ class PagePool:
             prev_pool = self.pool_bytes()
             prev_combined = cur_combined
             prev_refs = self._total_pin_refs()
+            prev_rel_seq = self._peers_span_release_seq()
             rem_need = want - (combined_before - cur_combined)
             if budget is not None:
                 rem_need = min(rem_need, max(0, cur_combined - budget))
@@ -2011,6 +2040,7 @@ class PagePool:
                 self.pool_bytes() >= prev_pool
                 and self.combined_pool_bytes() >= prev_combined
                 and self._total_pin_refs() >= prev_refs
+                and self._peers_span_release_seq() == prev_rel_seq
             ):
                 break
         return max(0, combined_before - self.combined_pool_bytes())
@@ -2029,9 +2059,6 @@ class PagePool:
             return 0
         if self._is_off_owner_thread():
             with self._lock:
-                self._pending_evict_bytes = max(
-                    self._pending_evict_bytes, before - budget
-                )
                 self._pending_idle_budget = True
             return 0
         # Step 1: reclaim retired soft tails across peers.

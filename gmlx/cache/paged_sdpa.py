@@ -320,6 +320,9 @@ def _per_row_fallback_attention(
         and q_len == 1
     )
     is_std_mask = _is_standard_causal_mask(mask, q_len, cache)
+    last_step_dense_kv = (
+        getattr(cache, "_last_step_dense_kv", None) if is_batch else None
+    )
     outs: list[mx.array] = []
     for b in range(b_size):
         row_c = rows[b]
@@ -336,7 +339,20 @@ def _per_row_fallback_attention(
         if row_off <= 0 or real_q <= 0:
             outs.append(mx.zeros((1, queries.shape[1], q_len, queries.shape[3]), dtype=queries.dtype))
             continue
-        k_b, v_b = _row_kv_for_fallback(row_c, real_q)
+        if (
+            getattr(row_c, "_dense_fallback", False)
+            and last_step_dense_kv is not None
+            and b in last_step_dense_kv
+        ):
+            k_b, v_b = last_step_dense_kv[b]
+            w_cap = int(getattr(row_c, "max_size", 0) or 0)
+            if w_cap > 0:
+                need_cap = max(0, w_cap - 1) + max(1, int(real_q))
+                if int(k_b.shape[2]) > need_cap:
+                    k_b = k_b[..., -need_cap:, :]
+                    v_b = v_b[..., -need_cap:, :]
+        else:
+            k_b, v_b = _row_kv_for_fallback(row_c, real_q)
         row_len = int(k_b.shape[2])
         if k_b.dtype != queries.dtype:
             k_b = k_b.astype(queries.dtype)

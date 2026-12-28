@@ -5709,12 +5709,14 @@ def _materialize_shared_kv(
                 if kv_valid_len is None
                 else kv_valid_len
             )
+            orig_k, orig_v = K, V
             K = norm_fn(K, vlen, left_padding)
             V = norm_fn(V, vlen, left_padding)
-            fresh = True
-        if _owned_copy is not None and not fresh:
-            K = _owned_copy(K)
-            V = _owned_copy(V)
+            fresh = K is not orig_k and V is not orig_v
+        if _owned_copy is not None:
+            if not fresh:
+                K = _owned_copy(K)
+                V = _owned_copy(V)
             detach_arrays.append(K)
             detach_arrays.append(V)
         out[k] = (K, V)
@@ -6408,6 +6410,9 @@ def _owned_decode_rounds_batch_body(
         or (``why``) for a park."""
         nonlocal gated
         gated = True
+        rel_skv = getattr(drafter, "release_shared_kv", None)
+        if callable(rel_skv):
+            rel_skv()
         if why:
             if row_ends_on:
                 _row_ends.disarm(prompt_cache)
@@ -6613,6 +6618,9 @@ def _owned_decode_rounds_batch_body(
                 inj_ctx = _pop_retire_ctx(inj_cache) if B_new == 1 else None
                 _pop_drafter_warm(inj_cache)
                 inj_hook = _pop_thinking_hook(inj_cache)
+                _buffer_mtp_target_cache(
+                    inj_cache, drafter, draft_block_size, paged_fallback_only=True
+                )
                 inj_skv = inj.get("shared_kv_states")
                 inj_has_paged = has_paged_layers(inj_cache)
                 inj_offs = (
@@ -6677,6 +6685,9 @@ def _owned_decode_rounds_batch_body(
                     row_deltas, len(active_idx),
                     _row_deltas(inj.get("rope_deltas"), B_new), B_new)
                 _join_injected_caches(prompt_cache, inj_cache)
+                _buffer_mtp_target_cache(
+                    prompt_cache, drafter, draft_block_size, paged_fallback_only=True
+                )
                 if ring is not None and ring.cap is not None:
                     # A row joining a parked batch: its prompt's trailing
                     # positions start its ring.

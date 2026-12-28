@@ -1274,7 +1274,10 @@ class GmlxAPCManager(_apc.APCManager):
         plen = len(token_tuple)
         from .kv_cache import is_plain_kv_cache
 
-        all_plain_kv = all(is_plain_kv_cache(c) for c in prompt_cache)
+        all_plain_kv = all(
+            is_plain_kv_cache(c) or bool(getattr(c, "plain_kv", False))
+            for c in prompt_cache
+        )
         for _pid, (_pool, _lease, layers) in groups.items():
             offsets = {int(getattr(c, "offset", 0) or 0) for c in layers}
             if len(offsets) != 1:
@@ -1347,10 +1350,23 @@ class GmlxAPCManager(_apc.APCManager):
                     plen = len(token_tuple)
                     from .kv_cache import KVCache, RotatingKVCache
 
+                    def _exact_offset_ok(entry: Any) -> bool:
+                        subs = getattr(entry, "caches", None)
+                        if subs is not None:
+                            return all(_exact_offset_ok(sub) for sub in subs)
+                        off_e = getattr(entry, "offset", None)
+                        if isinstance(off_e, int):
+                            return off_e == plen
+                        return True
+
+                    is_trunc_plain = all_plain_kv and (
+                        is_plain_kv_cache(cloned)
+                        or bool(getattr(cloned, "plain_kv", False))
+                    )
                     if isinstance(cloned, RotatingKVCache):
                         if int(getattr(cloned, "offset", 0) or 0) != plen:
                             return False
-                    elif isinstance(cloned, KVCache):
+                    elif is_trunc_plain and isinstance(cloned, KVCache):
                         cl_off = int(getattr(cloned, "offset", 0) or 0)
                         if (
                             cl_off > plen
@@ -1367,6 +1383,8 @@ class GmlxAPCManager(_apc.APCManager):
                             pending_clones.extend((tk, tv))
                         elif cl_off != plen:
                             return False
+                    elif not _exact_offset_ok(cloned):
+                        return False
                     stored_items.append(cloned)
             if pending_clones:
                 import mlx.core as mx
@@ -1899,6 +1917,9 @@ class GmlxAPCManager(_apc.APCManager):
                     entry_salt = int(salt_at(extra_hash,
                                              layer_major_prefix_tokens))
                     key = _seq_hash(token_tuple, entry_salt, self.block_size)
+                    old = self._exact_cache.pop(key, None)
+                    if old is not None:
+                        _release_exact_entry(old)
                     self._exact_cache[key] = _entry_cls(
                         token_ids=token_tuple,
                         extra_hash=entry_salt,

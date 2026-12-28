@@ -4664,7 +4664,10 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
         if max_len is not None and max_len < len(ids):
             from .kv_cache import is_plain_kv_cache
 
-            if max_len < 2 or not all(is_plain_kv_cache(c) for c in paged_target):
+            if max_len < 2 or not all(
+                is_plain_kv_cache(c) or bool(getattr(c, "plain_kv", False))
+                for c in paged_target
+            ):
                 return 0
             ids = ids[:max_len]
         if len(ids) < getattr(manager, "exact_cache_min_tokens", 1):

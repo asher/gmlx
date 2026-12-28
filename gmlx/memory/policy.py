@@ -328,6 +328,8 @@ def cover_admission_shortfall(
         except Exception:
             spec_avail = 0
     kv_pool = getattr(gen, "kv_pool", None)
+    if kv_pool is None and apc_mgr is not None:
+        kv_pool = getattr(apc_mgr, "kv_pool", None)
     pool_avail = 0
     pool_os_rec = 0
     if kv_pool is not None:
@@ -2343,6 +2345,9 @@ def project_admission(gen, candidates):
     if head is None:
         return None
     kv_pool = getattr(gen, "kv_pool", None)
+    if kv_pool is None:
+        apc_mgr_p = getattr(gen, "apc_manager", None)
+        kv_pool = getattr(apc_mgr_p, "kv_pool", None) if apc_mgr_p is not None else None
     if kv_pool is not None:
         from gmlx.cache.page_pool import iter_pools
 

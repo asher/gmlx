@@ -4597,7 +4597,7 @@ class BatchGenerator:
             self._wire_stack = None
         # gmlx: flush a deferred prompt clear on close so teardown or errors
         # do not leak a pending clear into the next generator or engine.
-        _dc = sys.modules.get("gmlx.gen.deferred_clear")
+        _dc = _loaded_module("gmlx.gen.deferred_clear")
         _dc_pending = getattr(_dc, "pending", None) if _dc is not None else None
         _dc_run = getattr(_dc, "run", None) if _dc is not None else None
         if callable(_dc_pending) and callable(_dc_run) and _dc_pending():

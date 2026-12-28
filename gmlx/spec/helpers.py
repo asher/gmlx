@@ -282,6 +282,8 @@ def _buffer_mtp_target_cache(
     prompt_cache: list[Any],
     draft_model: nn.Module,
     draft_block_size: int | None,
+    *,
+    paged_fallback_only: bool = False,
 ) -> None:
     configured = int(getattr(draft_model.config, "block_size", draft_block_size or 1))
     requested = int(draft_block_size or configured)
@@ -331,6 +333,8 @@ def _buffer_mtp_target_cache(
                     ),
                 )
                 return entry
+        if paged_fallback_only:
+            return entry
         if (isinstance(entry, BatchRotatingKVCache) and entry.keys is not None
                 and int(entry.keys.shape[0]) == 1):
             # A warm batch of one row from the stock admission (an exact

@@ -1115,14 +1115,16 @@ class LanguageModel(nn.Module):
                     and not getattr(c, "_dense_fallback", False)
                 ):
                     continue
+                can_trim = getattr(c, "_can_trim", None)
+                if not callable(can_trim) or can_trim(trim):
+                    continue
                 off_c = getattr(c, "offset", None)
                 max_off = (
                     int(off_c.max().item())
                     if isinstance(off_c, mx.array) and off_c.size > 0
                     else (int(off_c) if isinstance(off_c, int) else 0)
                 )
-                can_trim = getattr(c, "_can_trim", None)
-                if max_off > 0 and callable(can_trim) and not can_trim(trim):
+                if max_off > 0:
                     raise RuntimeError(
                         f"Gemma 4 speculative rollback: {type(c).__name__} cannot "
                         f"trim {trim} tokens at offset {max_off}"

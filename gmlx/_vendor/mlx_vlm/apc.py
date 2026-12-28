@@ -4829,6 +4829,7 @@ def make_warm_batch_kv_cache_multi(
     dtype = sample_k.dtype
 
     out: List[Any] = []
+    eval_targets: List[mx.array] = []  # gmlx: submit merged copies before callers release paged warm caches.
     for layer_idx in range(num_layers):
         # Build per-row warm K/V tensors of shape [1, H, max_prefix, D]; rows
         # without a hit get zeros, rows with a shorter prefix get zero left-pad.
@@ -4861,16 +4862,18 @@ def make_warm_batch_kv_cache_multi(
         quantize = kv_quant_config is not None and should_quantize_kv_layer(
             layer_idx, num_layers
         )
-        out.append(
-            _fill_batch_layer_cache(
-                merged_k,
-                merged_v,
-                left_padding=left_padding,
-                offset=offset,
-                quantize=quantize,
-                kv_quant_config=kv_quant_config,
-            )
+        layer_cache = _fill_batch_layer_cache(
+            merged_k,
+            merged_v,
+            left_padding=left_padding,
+            offset=offset,
+            quantize=quantize,
+            kv_quant_config=kv_quant_config,
         )
+        out.append(layer_cache)
+        _collect_mx_arrays(layer_cache.state, eval_targets)  # gmlx: submit before source release
+    if eval_targets:
+        mx.async_eval(eval_targets)  # gmlx: submit merged copies before caller releases slabs
     return out, max_prefix
 
 
