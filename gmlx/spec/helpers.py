@@ -295,7 +295,7 @@ def _buffer_mtp_target_cache(
             return entry
         if getattr(entry, "is_paged_window", False):
             # Paged window caches trim in O(1) without BufferedRotatingKVCache
-            # copies; decode loops arm explicit_commit=True after prefill so
+            # copies, and decode loops arm explicit_commit=True after prefill so
             # prefill chunks still slide front pages normally. If any row fell
             # back to plain RotatingKVCache during prefill OOM, upgrade that
             # dense fallback to BufferedRotatingKVCache for rollback support.

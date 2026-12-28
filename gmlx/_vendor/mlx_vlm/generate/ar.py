@@ -3176,6 +3176,8 @@ class PromptProcessingBatch:
                     prefill_step_size=self.prefill_step_size,
                 )
         except BaseException:
+            # gmlx: release both paged caches and pinned prefix blocks on init failure.
+            self._release_apc_meta_blocks()
             cache.release_prompt_cache(self.prompt_cache)
             self.prompt_cache = []
             raise
@@ -3212,7 +3214,10 @@ class PromptProcessingBatch:
             return
         for meta in self._apc_meta:
             if meta is not None:
-                self._apc_manager.release(meta.get("apc_blocks", []))
+                blks = meta.get("apc_blocks")
+                if blks:
+                    self._apc_manager.release(blks)
+                    blks.clear()  # gmlx: idempotent release on error/close paths
 
     def _apc_uses_checkpoints(self) -> bool:
         coordinator = getattr(self, "_apc_coordinator", None)
@@ -4280,254 +4285,291 @@ class BatchGenerator:
         if not any_warm:
             return None  # caller falls back to cold-only path
 
-        uids = [s[0] for s in sequences]
-        full_ids = [list(s[1]) for s in sequences]
-        max_tokens_list = [s[2] for s in sequences]
-        prompt_kwargs_list = [s[3] for s in sequences]
-        logits_processors = [s[4] for s in sequences]
-        thinking_budget_criteria = [s[5] for s in sequences]
+        # gmlx: release unconsumed paged warm caches and pinned prefix blocks
+        # if mixed-batch construction raises before PromptProcessingBatch owns them.
+        warm_cache = None
+        batch_built = False
+        picks_warm_released = False
+        try:
+            uids = [s[0] for s in sequences]
+            full_ids = [list(s[1]) for s in sequences]
+            max_tokens_list = [s[2] for s in sequences]
+            prompt_kwargs_list = [s[3] for s in sequences]
+            logits_processors = [s[4] for s in sequences]
+            thinking_budget_criteria = [s[5] for s in sequences]
 
-        # Per-row prefix length and suffix tokens
-        prefix_lens = [p["prefix_len"] if p else 0 for p in picks]
-        suffix_ids_list = [full_ids[i][prefix_lens[i] :] for i in range(len(sequences))]
-        suffix_lens = [len(s) for s in suffix_ids_list]
-
-        max_suffix_len = max(suffix_lens)
-        right_pad_per_row = [max_suffix_len - s for s in suffix_lens]
-
-        # Source inputs_embeds: every row's prompt_kwargs holds the full-prompt
-        # embeddings. Slice to suffix per-row, right-pad to max_suffix_len, stack.
-        suffix_embeds_per_row: List[mx.array] = []
-        for i, kw in enumerate(prompt_kwargs_list):
-            if kw is None or kw.get("inputs_embeds") is None:
-                raise ValueError("APC mixed prefill requires precomputed inputs_embeds")
-            full = kw["inputs_embeds"]  # [1, full_len, D]
-            # gmlx: unbuilt rows (PromptRows) move past the prefix; a batch
-            # of several builds them.
-            suff = full[:, prefix_lens[i] :]
-            if len(prompt_kwargs_list) > 1:
-                suff = _built_rows(suff)
-            pad = right_pad_per_row[i]
-            if pad > 0:
-                pad_emb = mx.zeros(
-                    (suff.shape[0], pad, suff.shape[-1]), dtype=suff.dtype
-                )
-                suff = mx.concatenate([suff, pad_emb], axis=1)
-            suffix_embeds_per_row.append(suff)
-        inputs_embeds = (
-            suffix_embeds_per_row[0]
-            if len(suffix_embeds_per_row) == 1
-            else mx.concatenate(suffix_embeds_per_row, axis=0)
-        )
-
-        # Merge prompt-side kwargs (excluding inputs_embeds, which we've just
-        # rebuilt). Per-batch tensors get concatenated across rows; scalars
-        # take the first row's value (matches the existing cold-only path).
-        # APC-private keys (e.g. tenant salt) are dropped — they're consumed
-        # in _apc_extra_hash, never forwarded to the model.
-        merged_kwargs: dict = {}
-        per_row_keys: dict = {}
-        batch_size = len(prompt_kwargs_list)
-        for i, kw in enumerate(prompt_kwargs_list):
-            if not kw:
-                continue
-            full_len = len(full_ids[i])
-            prefix_len = prefix_lens[i]
-            right_pad = right_pad_per_row[i]
-            for k, v in kw.items():
-                if k == "inputs_embeds" or k in self._APC_PRIVATE_KEYS:
-                    continue
-                if isinstance(v, mx.array) and _prompt_kwarg_batch_size(k, v) >= 1:
-                    row_v = _prompt_kwarg_row(k, v, i, batch_size)
-                    if _is_sequence_aligned_prompt_kwarg(k, row_v, full_len):
-                        row_v = _slice_sequence_aligned_prompt_kwarg(
-                            k, row_v, start=prefix_len
-                        )
-                        row_v = _pad_sequence_aligned_prompt_kwarg(
-                            k,
-                            row_v,
-                            max_suffix_len,
-                            left=False,
-                        )
-                    per_row_keys.setdefault(k, []).append(row_v)
-                elif k not in merged_kwargs:
-                    merged_kwargs[k] = v
-        for k, vs in per_row_keys.items():
-            merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
-        # gmlx: every row's deepstack features past its prefix, in row order.
-        _apply_compact_deepstack(
-            merged_kwargs,
-            _merge_compact_deepstack(
-                prompt_kwargs_list,
-                [len(ids) for ids in full_ids],
-                max_suffix_len,
-                left=False,
-                starts=prefix_lens,
-            ),
-        )
-
-        apc_mode = getattr(self, "apc_mode", "block")
-        # bits + group_size + scheme so warm restore matches live _make_cache
-        # backend (uniform BatchQuantized vs BatchTurboQuant).
-        _quant_policy = kv_quant_from_legacy(
-            self.kv_bits,
-            self.kv_quant_scheme,
-            self.kv_group_size,
-            getattr(self, "kv_key_bits", None),
-            getattr(self, "kv_value_bits", None),
-            getattr(self, "kv_key_scheme", None),
-            getattr(self, "kv_value_scheme", None),
-        )
-        _quant_cfg = _quant_policy.to_config() if _quant_policy is not None else None
-        coordinator = getattr(self, "apc", None)
-        lone = self._kq_lone_warm_cache(picks)
-        batch_paged_warm = (
-            self._kq_batch_warm_cache(picks, prefix_lens)
-            if lone is None
-            else None
-        )
-        if lone is not None:
-            # gmlx: a lone warm request prefills its suffix on the hit's own
-            # single-row clone, as a lone fresh request prefills on the
-            # model's caches: no batch cache to build, and a cache class
-            # that does not merge keeps its hit.
-            if coordinator is not None:
-                coordinator.prepare_prefill(
-                    [len(ids) for ids in full_ids],
-                    prefill_step_size=self.prefill_step_size,
-                    prefix_lengths=prefix_lens,
-                )
-            warm_cache = lone
-        elif batch_paged_warm is not None:
-            # gmlx: multi-row paged warm batch merges per-row paged hits
-            # directly into paged batch caches with zero-copy shared prefixes.
-            if coordinator is not None:
-                coordinator.prepare_prefill(
-                    [len(ids) for ids in full_ids],
-                    prefill_step_size=self.prefill_step_size,
-                    prefix_lengths=prefix_lens,
-                )
-            warm_cache = batch_paged_warm
-        elif coordinator is not None:
-            warm_cache, _ = coordinator.merge_rows(
-                picks,
-                prefix_lens,
-                lengths=[len(ids) for ids in full_ids],
-                prefill_step_size=self.prefill_step_size,
-                kv_quant_config=_quant_cfg,
-            )
-        elif apc_mode == "exact":
-            row_caches = [
-                p["warm_cache"] if p is not None else self.model.make_cache()
-                for p in picks
+            # Per-row prefix length and suffix tokens
+            prefix_lens = [p["prefix_len"] if p else 0 for p in picks]
+            suffix_ids_list = [
+                full_ids[i][prefix_lens[i] :] for i in range(len(sequences))
             ]
-            warm_cache, _ = _apc.make_warm_batch_exact_cache_multi(
-                row_caches,
-                prefix_lens,
-                kv_quant_config=_quant_cfg,
-            )
-        else:
-            num_layers = (
-                len(self.model.make_cache())
-                if hasattr(self.model, "make_cache")
-                else len(self.model.layers)
-            )
-            warm_cache, _ = _apc.make_warm_batch_kv_cache_multi(
-                picks,
-                num_layers=num_layers,
-                kv_quant_config=_quant_cfg,
-            )
-        if warm_cache is None:
-            # gmlx: release any unmerged warm caches and pinned prefix blocks
-            # before falling back cold.
-            for p in picks:
-                if p is not None:
-                    if p.get("warm_cache") is not None:
-                        cache.release_prompt_cache(p["warm_cache"])
-                    if p.get("matched_blocks"):
-                        manager.release(p["matched_blocks"])
-            # gmlx: the rows' caches do not merge into a batch, so the hits
-            # are dropped and every row prefills cold. Count and say so.
-            _apc_hits_dropped(manager, picks)
-            return None
-        if lone is None:
-            # gmlx: release per-row warm caches copied into the merged batch.
-            for p in picks:
-                if p is not None:
-                    pw = p.get("warm_cache")
-                    if pw is not None and pw is not warm_cache:
-                        cache.release_prompt_cache(pw, exclude=warm_cache)
-        # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not commit
-        # paged leases, so detach any paged warm layers to dense caches.
-        if (
-            getattr(self, "draft_model", None) is not None
-            and getattr(self, "draft_kind", None) not in (None, "mtp")
-            and any(getattr(c, "is_paged", False) for c in warm_cache)
-        ):
-            old_warm = warm_cache
-            dense_warm: List[Any] = []
-            for c in old_warm:
-                if getattr(c, "is_paged_batch", False):
-                    dense_warm.append(c.to_dense_batch())
-                elif getattr(c, "is_paged", False):
-                    dense_warm.append(c._detached_dense_copy())
-                else:
-                    dense_warm.append(c)
-            cache.release_prompt_cache(old_warm, exclude=dense_warm)
-            warm_cache = dense_warm
+            suffix_lens = [len(s) for s in suffix_ids_list]
 
-        apc_meta = [
-            {
-                "full_input_ids": full_ids[i],
-                "prefix_len": prefix_lens[i],
-                "extra_hash": (
-                    picks[i]["extra_hash"]
-                    if picks[i]
-                    else self._apc_extra_hash(prompt_kwargs_list[i] or {})
+            max_suffix_len = max(suffix_lens)
+            right_pad_per_row = [max_suffix_len - s for s in suffix_lens]
+
+            # Source inputs_embeds: every row's prompt_kwargs holds the full-prompt
+            # embeddings. Slice to suffix per-row, right-pad to max_suffix_len, stack.
+            suffix_embeds_per_row: List[mx.array] = []
+            for i, kw in enumerate(prompt_kwargs_list):
+                if kw is None or kw.get("inputs_embeds") is None:
+                    raise ValueError(
+                        "APC mixed prefill requires precomputed inputs_embeds"
+                    )
+                full = kw["inputs_embeds"]  # [1, full_len, D]
+                # gmlx: unbuilt rows (PromptRows) move past the prefix; a batch
+                # of several builds them.
+                suff = full[:, prefix_lens[i] :]
+                if len(prompt_kwargs_list) > 1:
+                    suff = _built_rows(suff)
+                pad = right_pad_per_row[i]
+                if pad > 0:
+                    pad_emb = mx.zeros(
+                        (suff.shape[0], pad, suff.shape[-1]), dtype=suff.dtype
+                    )
+                    suff = mx.concatenate([suff, pad_emb], axis=1)
+                suffix_embeds_per_row.append(suff)
+            inputs_embeds = (
+                suffix_embeds_per_row[0]
+                if len(suffix_embeds_per_row) == 1
+                else mx.concatenate(suffix_embeds_per_row, axis=0)
+            )
+
+            # Merge prompt-side kwargs (excluding inputs_embeds, which we've just
+            # rebuilt). Per-batch tensors get concatenated across rows; scalars
+            # take the first row's value (matches the existing cold-only path).
+            # APC-private keys (e.g. tenant salt) are dropped — they're consumed
+            # in _apc_extra_hash, never forwarded to the model.
+            merged_kwargs: dict = {}
+            per_row_keys: dict = {}
+            batch_size = len(prompt_kwargs_list)
+            for i, kw in enumerate(prompt_kwargs_list):
+                if not kw:
+                    continue
+                full_len = len(full_ids[i])
+                prefix_len = prefix_lens[i]
+                right_pad = right_pad_per_row[i]
+                for k, v in kw.items():
+                    if k == "inputs_embeds" or k in self._APC_PRIVATE_KEYS:
+                        continue
+                    if isinstance(v, mx.array) and _prompt_kwarg_batch_size(k, v) >= 1:
+                        row_v = _prompt_kwarg_row(k, v, i, batch_size)
+                        if _is_sequence_aligned_prompt_kwarg(k, row_v, full_len):
+                            row_v = _slice_sequence_aligned_prompt_kwarg(
+                                k, row_v, start=prefix_len
+                            )
+                            row_v = _pad_sequence_aligned_prompt_kwarg(
+                                k,
+                                row_v,
+                                max_suffix_len,
+                                left=False,
+                            )
+                        per_row_keys.setdefault(k, []).append(row_v)
+                    elif k not in merged_kwargs:
+                        merged_kwargs[k] = v
+            for k, vs in per_row_keys.items():
+                merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+            # gmlx: every row's deepstack features past its prefix, in row order.
+            _apply_compact_deepstack(
+                merged_kwargs,
+                _merge_compact_deepstack(
+                    prompt_kwargs_list,
+                    [len(ids) for ids in full_ids],
+                    max_suffix_len,
+                    left=False,
+                    starts=prefix_lens,
                 ),
-                "apc_blocks": picks[i].get("matched_blocks", []) if picks[i] else [],
-                "checkpoint_len": self._apc_exact_checkpoint_len(full_ids[i]),
-                "checkpoint_lengths": self._apc_exact_checkpoint_lengths(full_ids[i]),
-            }
-            for i in range(len(sequences))
-        ]
+            )
 
-        prompt_batch_cls = _generate_module_override(
-            "PromptProcessingBatch", PromptProcessingBatch
-        )
-        return prompt_batch_cls(
-            model=self.model,
-            uids=uids,
-            input_ids=suffix_ids_list,
-            max_tokens=max_tokens_list,
-            inputs_embeds=inputs_embeds,
-            prompt_kwargs=merged_kwargs,
-            logits_processors=logits_processors,
-            thinking_budget_criteria=thinking_budget_criteria,
-            prefill_step_size=self.prefill_step_size,
-            kv_bits=self.kv_bits,
-            kv_key_bits=getattr(self, "kv_key_bits", None),
-            kv_value_bits=getattr(self, "kv_value_bits", None),
-            kv_key_scheme=getattr(self, "kv_key_scheme", None),
-            kv_value_scheme=getattr(self, "kv_value_scheme", None),
-            kv_group_size=self.kv_group_size,
-            kv_quant_scheme=self.kv_quant_scheme,
-            quantized_kv_start=getattr(
-                self, "quantized_kv_start", DEFAULT_QUANTIZED_KV_START
-            ),
-            warm_cache=warm_cache,
-            apc_meta=apc_meta,
-            apc_manager=self.apc_manager,
-            apc_coordinator=getattr(self, "apc", None),
-            right_pad_per_row=right_pad_per_row,
-            suffix_lens=suffix_lens,
-            apc_mode=apc_mode,
-            draft_model=getattr(self, "draft_model", None),
-            draft_kind=getattr(self, "draft_kind", None),
-            draft_block_size=getattr(self, "draft_block_size", None),
-            greedy_sampling=getattr(self, "greedy_sampling", False),
-            kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
-        )
+            apc_mode = getattr(self, "apc_mode", "block")
+            # bits + group_size + scheme so warm restore matches live _make_cache
+            # backend (uniform BatchQuantized vs BatchTurboQuant).
+            _quant_policy = kv_quant_from_legacy(
+                self.kv_bits,
+                self.kv_quant_scheme,
+                self.kv_group_size,
+                getattr(self, "kv_key_bits", None),
+                getattr(self, "kv_value_bits", None),
+                getattr(self, "kv_key_scheme", None),
+                getattr(self, "kv_value_scheme", None),
+            )
+            _quant_cfg = (
+                _quant_policy.to_config() if _quant_policy is not None else None
+            )
+            coordinator = getattr(self, "apc", None)
+            lone = self._kq_lone_warm_cache(picks)
+            batch_paged_warm = (
+                self._kq_batch_warm_cache(picks, prefix_lens)
+                if lone is None
+                else None
+            )
+            if lone is not None:
+                # gmlx: a lone warm request prefills its suffix on the hit's own
+                # single-row clone, as a lone fresh request prefills on the
+                # model's caches: no batch cache to build, and a cache class
+                # that does not merge keeps its hit.
+                warm_cache = lone
+                if coordinator is not None:
+                    coordinator.prepare_prefill(
+                        [len(ids) for ids in full_ids],
+                        prefill_step_size=self.prefill_step_size,
+                        prefix_lengths=prefix_lens,
+                    )
+            elif batch_paged_warm is not None:
+                # gmlx: multi-row paged warm batch merges per-row paged hits
+                # directly into paged batch caches with zero-copy shared prefixes.
+                warm_cache = batch_paged_warm
+                if coordinator is not None:
+                    coordinator.prepare_prefill(
+                        [len(ids) for ids in full_ids],
+                        prefill_step_size=self.prefill_step_size,
+                        prefix_lengths=prefix_lens,
+                    )
+            elif coordinator is not None:
+                warm_cache, _ = coordinator.merge_rows(
+                    picks,
+                    prefix_lens,
+                    lengths=[len(ids) for ids in full_ids],
+                    prefill_step_size=self.prefill_step_size,
+                    kv_quant_config=_quant_cfg,
+                )
+            elif apc_mode == "exact":
+                row_caches = [
+                    p["warm_cache"] if p is not None else self.model.make_cache()
+                    for p in picks
+                ]
+                warm_cache, _ = _apc.make_warm_batch_exact_cache_multi(
+                    row_caches,
+                    prefix_lens,
+                    kv_quant_config=_quant_cfg,
+                )
+            else:
+                num_layers = (
+                    len(self.model.make_cache())
+                    if hasattr(self.model, "make_cache")
+                    else len(self.model.layers)
+                )
+                warm_cache, _ = _apc.make_warm_batch_kv_cache_multi(
+                    picks,
+                    num_layers=num_layers,
+                    kv_quant_config=_quant_cfg,
+                )
+            if warm_cache is None:
+                # gmlx: release any unmerged warm caches and pinned prefix blocks
+                # before falling back cold.
+                for p in picks:
+                    if p is not None:
+                        if p.get("warm_cache") is not None:
+                            cache.release_prompt_cache(p["warm_cache"])
+                        blks = p.get("matched_blocks")
+                        if blks:
+                            manager.release(blks)
+                            blks.clear()
+                batch_built = True
+                # gmlx: the rows' caches do not merge into a batch, so the hits
+                # are dropped and every row prefills cold. Count and say so.
+                _apc_hits_dropped(manager, picks)
+                return None
+            if lone is None:
+                # gmlx: release per-row warm caches copied into the merged batch.
+                for p in picks:
+                    if p is not None:
+                        pw = p.get("warm_cache")
+                        if pw is not None and pw is not warm_cache:
+                            cache.release_prompt_cache(pw, exclude=warm_cache)
+                picks_warm_released = True
+            # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not commit
+            # paged leases, so detach any paged warm layers to dense caches.
+            if (
+                getattr(self, "draft_model", None) is not None
+                and getattr(self, "draft_kind", None) not in (None, "mtp")
+                and any(getattr(c, "is_paged", False) for c in warm_cache)
+            ):
+                old_warm = warm_cache
+                dense_warm: List[Any] = []
+                for c in old_warm:
+                    if getattr(c, "is_paged_batch", False):
+                        dense_warm.append(c.to_dense_batch())
+                    elif getattr(c, "is_paged", False):
+                        dense_warm.append(c._detached_dense_copy())
+                    else:
+                        dense_warm.append(c)
+                cache.release_prompt_cache(old_warm, exclude=dense_warm)
+                warm_cache = dense_warm
+
+            apc_meta = [
+                {
+                    "full_input_ids": full_ids[i],
+                    "prefix_len": prefix_lens[i],
+                    "extra_hash": (
+                        picks[i]["extra_hash"]
+                        if picks[i]
+                        else self._apc_extra_hash(prompt_kwargs_list[i] or {})
+                    ),
+                    "apc_blocks": (
+                        picks[i].get("matched_blocks", []) if picks[i] else []
+                    ),
+                    "checkpoint_len": self._apc_exact_checkpoint_len(full_ids[i]),
+                    "checkpoint_lengths": self._apc_exact_checkpoint_lengths(
+                        full_ids[i]
+                    ),
+                }
+                for i in range(len(sequences))
+            ]
+
+            prompt_batch_cls = _generate_module_override(
+                "PromptProcessingBatch", PromptProcessingBatch
+            )
+            pb_out = prompt_batch_cls(
+                model=self.model,
+                uids=uids,
+                input_ids=suffix_ids_list,
+                max_tokens=max_tokens_list,
+                inputs_embeds=inputs_embeds,
+                prompt_kwargs=merged_kwargs,
+                logits_processors=logits_processors,
+                thinking_budget_criteria=thinking_budget_criteria,
+                prefill_step_size=self.prefill_step_size,
+                kv_bits=self.kv_bits,
+                kv_key_bits=getattr(self, "kv_key_bits", None),
+                kv_value_bits=getattr(self, "kv_value_bits", None),
+                kv_key_scheme=getattr(self, "kv_key_scheme", None),
+                kv_value_scheme=getattr(self, "kv_value_scheme", None),
+                kv_group_size=self.kv_group_size,
+                kv_quant_scheme=self.kv_quant_scheme,
+                quantized_kv_start=getattr(
+                    self, "quantized_kv_start", DEFAULT_QUANTIZED_KV_START
+                ),
+                warm_cache=warm_cache,
+                apc_meta=apc_meta,
+                apc_manager=self.apc_manager,
+                apc_coordinator=getattr(self, "apc", None),
+                right_pad_per_row=right_pad_per_row,
+                suffix_lens=suffix_lens,
+                apc_mode=apc_mode,
+                draft_model=getattr(self, "draft_model", None),
+                draft_kind=getattr(self, "draft_kind", None),
+                draft_block_size=getattr(self, "draft_block_size", None),
+                greedy_sampling=getattr(self, "greedy_sampling", False),
+                kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
+            )
+            batch_built = True
+            return pb_out
+        except BaseException:
+            if not batch_built:
+                if warm_cache is not None:
+                    cache.release_prompt_cache(warm_cache)
+                for p in picks:
+                    if p is not None:
+                        if not picks_warm_released:
+                            pw = p.get("warm_cache")
+                            if pw is not None and pw is not warm_cache:
+                                cache.release_prompt_cache(pw)
+                        blks = p.get("matched_blocks")
+                        if blks:
+                            manager.release(blks)
+                            blks.clear()
+            raise
 
     def _build_apc_meta_for_cold(
         self,
@@ -4585,15 +4627,19 @@ class BatchGenerator:
             cache.release_prompt_cache(getattr(gb, "prompt_cache", None))
 
     def close(self):
-        # gmlx: release any active prompt and decode caches on generator close.
+        # gmlx: release any active prompt/decode caches and pinned prefix blocks.
         pb = getattr(self, "_prompt_batch", None)
         if pb is not None:
+            rel_blks = getattr(pb, "_release_apc_meta_blocks", None)
+            if callable(rel_blks):
+                rel_blks()
             cache.release_prompt_cache(getattr(pb, "prompt_cache", None))
             pb.prompt_cache = []
             self._prompt_batch = None
         self._release_generation_batch(getattr(self, "_generation_batch", None))
-        if self._wire_stack is not None:
-            self._wire_stack.close()
+        ws = getattr(self, "_wire_stack", None)
+        if ws is not None:
+            ws.close()
             self._wire_stack = None
         # gmlx: flush a deferred prompt clear on close so teardown or errors
         # do not leak a pending clear into the next generator or engine.

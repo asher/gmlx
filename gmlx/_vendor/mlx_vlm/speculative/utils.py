@@ -221,6 +221,11 @@ def run_speculative_server_rounds(
         return
 
     if draft_kind == "mtp":
+        # gmlx: upgrade any dense-fallback PagedBatchWindowKVCache rows to
+        # rollback-capable BufferedRotatingKVCache without altering dense batches.
+        _buffer_mtp_target_cache(
+            prompt_cache, draft_model, draft_block_size, paged_fallback_only=True
+        )
         yield from _mtp_rounds_batch(
             model,
             draft_model,
@@ -321,6 +326,11 @@ def run_speculative_rounds(
                 greedy_sampling=sampler_is_greedy,
             )
         else:
+            # gmlx: upgrade any dense-fallback PagedBatchWindowKVCache rows to
+            # rollback-capable BufferedRotatingKVCache without altering dense batches.
+            _buffer_mtp_target_cache(
+                prompt_cache, draft_model, draft_block_size, paged_fallback_only=True
+            )
             mx.eval(first_token)
             first_bonus = (
                 first_token if first_token.ndim == 1 else first_token.reshape(-1)

@@ -4808,6 +4808,7 @@ def make_warm_batch_kv_cache_multi(
 
     # gmlx: the written join (gmlx.cache.apc_blocks), once a pick.
     from gmlx.cache.apc_blocks import join_blocks
+    from gmlx.cache.page_pool import owned_copy
 
     joined: dict = {}
 
@@ -4854,8 +4855,14 @@ def make_warm_batch_kv_cache_multi(
                 warm_v = mx.concatenate([pad_v, warm_v], axis=2)
             row_keys.append(warm_k)
             row_values.append(warm_v)
-        merged_k = mx.concatenate(row_keys, axis=0)  # [B, H, max_prefix, D]
-        merged_v = mx.concatenate(row_values, axis=0)
+        if len(row_keys) == 1:
+            # gmlx: 1-element mx.concatenate returns its input unchanged; copy
+            # so single-row paged slab views detach before caller release.
+            merged_k = owned_copy(row_keys[0])
+            merged_v = owned_copy(row_values[0])
+        else:
+            merged_k = mx.concatenate(row_keys, axis=0)  # [B, H, max_prefix, D]
+            merged_v = mx.concatenate(row_values, axis=0)
 
         left_padding = [max_prefix - pl for pl in prefix_lens]
         offset = [pl for pl in prefix_lens]

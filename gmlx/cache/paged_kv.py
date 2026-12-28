@@ -502,15 +502,20 @@ class PagedKVCache(KVCache):
     def admit_bytes(self) -> tuple[float, int, float]:
         """Governor / update_kv_rates accounting: price the full dense
         per-token byte rate of all tokens [0, offset) in O(1), without walking
-        arrays or discounting shared checkpoint pages (M2 batch joins copy all
-        tokens into dense BatchKVCache)."""
+        arrays or discounting shared checkpoint pages."""
         if self._dense_fallback:
             d = self._dense
             off = int(d.offset)
-            nb = int(d.nbytes)
-            if off <= 0 or nb <= 0:
+            if off <= 0:
                 return 0.0, 0, 0.0
-            return nb / off, off, 0.0
+            mp = d.memory_profile(0)
+            bpt = float(mp.bytes_per_token)
+            if bpt <= 0.0:
+                nb = int(d.nbytes)
+                if nb <= 0:
+                    return 0.0, 0, 0.0
+                bpt = nb / off
+            return bpt, off, 0.0
         off = self.offset
         if off <= 0:
             return 0.0, 0, 0.0
@@ -1117,6 +1122,7 @@ class PagedBatchKVCache(_BaseCache):
         if (
             not has_qpad
             and not has_rpad_cap
+            and self.pool.supports_paged_view
             and kq_has_paged_batch_ops(self.pool._kq)
         ):
             object.__setattr__(self, "_last_step_query_pads", None)
@@ -1629,17 +1635,30 @@ class PagedBatchKVCache(_BaseCache):
     def lazy_arrays(self) -> list[mx.array]:
         return self.pool_eval_arrays()
 
+    def _row_bpt(self, r: Any) -> float:
+        if getattr(r, "_dense_fallback", False):
+            bpt = float(r._dense.memory_profile(0).bytes_per_token)
+            if bpt > 0.0:
+                return bpt
+        off = int(r.offset)
+        nb = int(r.nbytes)
+        if off > 0 and nb > 0:
+            return float(nb) / float(off)
+        return self._row_rate_bytes_per_tok()
+
     def memory_profile(self, token_count: int = 0) -> Any:
         from gmlx.cache.kv_cache import CacheMemory
 
         del token_count
-        tot = sum(int(r.offset) for r in self.rows)
         nb = int(self.nbytes)
-        if nb <= 0 or tot <= 0:
+        if nb <= 0 or not self.rows or all(int(r.offset) <= 0 for r in self.rows):
+            return CacheMemory()
+        per_tok_sum = sum(self._row_bpt(r) for r in self.rows)
+        if per_tok_sum <= 0.0:
             return CacheMemory()
         return CacheMemory(
             source_bytes=nb,
-            bytes_per_token=(nb / tot) * len(self.rows),
+            bytes_per_token=per_tok_sum,
             step=1,
         )
 
@@ -1684,7 +1703,7 @@ class PagedBatchKVCache(_BaseCache):
             off = int(r.offset)
             if off > 0:
                 max_depth = max(max_depth, off)
-                per_tok_sum += float(r.nbytes) / float(off)
+                per_tok_sum += self._row_bpt(r)
             else:
                 if fallback_rate is None:
                     fallback_rate = self._row_rate_bytes_per_tok()
@@ -2555,10 +2574,16 @@ class PagedWindowKVCache(RotatingKVCache):
         if self._dense_fallback:
             d = self._dense
             sz = int(d.size())
-            nb = int(d.nbytes)
-            if sz <= 0 or nb <= 0:
+            if sz <= 0:
                 return 0.0, 0, 0.0
-            return nb / sz, sz, 0.0
+            mp = d.memory_profile(0)
+            bpt = float(mp.bytes_per_token)
+            if bpt <= 0.0:
+                nb = int(d.nbytes)
+                if nb <= 0:
+                    return 0.0, 0, 0.0
+                bpt = nb / sz
+            return bpt, sz, 0.0
         sz = self.size()
         if sz <= 0:
             return 0.0, 0, 0.0
@@ -3252,6 +3277,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         if (
             not has_qpad
             and not has_rpad_cap
+            and self.pool.supports_paged_view
             and kq_has_paged_batch_ops(self.pool._kq)
         ):
             object.__setattr__(self, "_last_step_query_pads", None)
@@ -3366,6 +3392,28 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     step_kv.append((b, rk, rv, step_rpads[b]))
                     if row_c._dense_fallback and int(rk.shape[2]) > self.max_size:
                         step_dense_kv[b] = (rk, rv)
+                elif (
+                    row_c._dense_fallback
+                    and int(row_c.offset) > 0
+                    and (
+                        not self.pool.supports_paged_view
+                        or self.pool.layer_streams(self.layer_idx) is None
+                    )
+                ):
+                    rk_e, rv_e = row_c._read_window_kv()
+                    if rk_e is not None and rv_e is not None:
+                        step_kv.append((b, rk_e, rv_e, step_rpads[b]))
+            elif (
+                row_c._dense_fallback
+                and int(row_c.offset) > 0
+                and (
+                    not self.pool.supports_paged_view
+                    or self.pool.layer_streams(self.layer_idx) is None
+                )
+            ):
+                rk_e, rv_e = row_c._read_window_kv()
+                if rk_e is not None and rv_e is not None:
+                    step_kv.append((b, rk_e, rv_e, step_rpads[b]))
         object.__setattr__(
             self,
             "_last_step_query_right_pads",
@@ -3387,7 +3435,16 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         ):
             if step_kv:
                 return self._pad_step_kv(step_kv, step_width)
-            return self._materialize_padded_kv()
+            return (
+                mx.zeros(
+                    (b_size, int(keys.shape[1]), step_width, int(keys.shape[3])),
+                    dtype=keys.dtype,
+                ),
+                mx.zeros(
+                    (b_size, int(values.shape[1]), step_width, int(values.shape[3])),
+                    dtype=values.dtype,
+                ),
+            )
         if step_dense_kv:
             object.__setattr__(self, "_last_step_dense_kv", step_dense_kv)
         from gmlx.cache.paged_sdpa import PagedKVView
@@ -3479,7 +3536,8 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         any_dense_fb = any(getattr(r, "_dense_fallback", False) for r in self.rows)
         if (
             len(self.rows) == 1
-            and win_unpadded
+            and self._pads[0] == 0
+            and self._query_left_pad[0] == 0
             and self._row_ends is None
             and self._right_padding is None
             and not any(
@@ -3692,17 +3750,30 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
     def size(self) -> int:
         return min(int(self._idx), self.max_size)
 
+    def _win_row_bpt(self, r: Any) -> float:
+        if getattr(r, "_dense_fallback", False):
+            bpt = float(r._dense.memory_profile(0).bytes_per_token)
+            if bpt > 0.0:
+                return bpt
+        sz = int(r.size())
+        nb = int(r.nbytes)
+        if sz > 0 and nb > 0:
+            return float(nb) / float(sz)
+        return self._row_rate_bytes_per_tok()
+
     def memory_profile(self, token_count: int = 0) -> Any:
         from gmlx.cache.kv_cache import CacheMemory
 
         del token_count
-        tot = sum(int(r.size()) for r in self.rows)
         nb = int(self.nbytes)
-        if nb <= 0 or tot <= 0:
+        if nb <= 0 or not self.rows or all(int(r.size()) <= 0 for r in self.rows):
+            return CacheMemory()
+        per_tok_sum = sum(self._win_row_bpt(r) for r in self.rows)
+        if per_tok_sum <= 0.0:
             return CacheMemory()
         return CacheMemory(
             source_bytes=nb,
-            bytes_per_token=(nb / tot) * len(self.rows),
+            bytes_per_token=per_tok_sum,
             step=1,
             window_size=self.max_size,
         )
@@ -3715,7 +3786,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             sz = int(r.size())
             if sz > 0:
                 max_depth = max(max_depth, sz)
-                per_tok_sum += float(r.nbytes) / float(sz)
+                per_tok_sum += self._win_row_bpt(r)
             else:
                 if fallback_rate is None:
                     fallback_rate = self._row_rate_bytes_per_tok()

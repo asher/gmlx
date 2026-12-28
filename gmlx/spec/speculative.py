@@ -4497,6 +4497,11 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
     # next request reseeds.
     if drafter is not None and getattr(drafter, "_kq_head_covered", False):
         return False
+    from gmlx.cache.snapshot import _RING_LOCK
+
+    raw_snaps = retire.get("snaps") or ()
+    with _RING_LOCK:
+        live_snaps = [s for s in raw_snaps if not getattr(s, "_released", False)]
     try:
         from gmlx.cache.kv_cache import cache_nbytes
         from gmlx.memory.kernel import available_bytes
@@ -4507,7 +4512,7 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
             tail = tail.copy()
             sidecar_ctx = dict(sidecar_ctx, tail=tail)
         nbytes = (cache_nbytes(prompt_cache)
-                  + sum(getattr(s, "size", 0) for s in retire.get("snaps") or ())
+                  + sum(getattr(s, "size", 0) for s in live_snaps)
                   + (cache_nbytes([h for h, _ in tail.parts]) if tail else 0))
         avail = available_bytes()
         if avail is None or nbytes + _held_bytes() > _HOLD_SHARE * avail:
@@ -4526,7 +4531,7 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
     end = len(seq) - 1
     lcp = _retire_lcp(retire, seq, generated)
     first = min([end // bs * bs, end]
-                + [int(s[0]) for s in retire.get("snaps") or ()]
+                + [int(s[0]) for s in live_snaps]
                 + ([] if lcp is None else [lcp]))
     key = seq[:max(1, first)]
     job = functools.partial(_retire_b1, model, prompt_cache, generated,
@@ -6408,8 +6413,9 @@ def _owned_decode_rounds_batch_body(
     def _trip_width_gate(width: int, why: str = "") -> None:
         """Latch the batch into plain decode until it drains under the cap,
         or (``why``) for a park."""
-        nonlocal gated
+        nonlocal gated, shared_kv
         gated = True
+        shared_kv = None
         rel_skv = getattr(drafter, "release_shared_kv", None)
         if callable(rel_skv):
             rel_skv()

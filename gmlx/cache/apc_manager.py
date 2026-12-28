@@ -1199,14 +1199,6 @@ class GmlxAPCManager(_apc.APCManager):
         if any(getattr(c, "is_paged_batch", False) for c in prompt_cache):
             return False
         salt = salt_at(extra_hash, len(token_ids)) ^ self._exact_extra_salt
-        if materialize is None and any(
-            getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
-            for c in prompt_cache
-        ):
-            return self._store_exact_paged(
-                token_ids, prompt_cache, extra_hash=extra_hash, salt=salt,
-                retire=retire,
-            )
         has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
         if has_remote:
             if materialize is not None and any(
@@ -1219,6 +1211,30 @@ class GmlxAPCManager(_apc.APCManager):
             from gmlx.cluster.cache import watch_prefix_cache
 
             watch_prefix_cache(self, prompt_cache)
+        if materialize is None and any(
+            getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
+            for c in prompt_cache
+        ):
+            out = self._store_exact_paged(
+                token_ids, prompt_cache, extra_hash=extra_hash, salt=salt,
+                retire=retire, has_remote=has_remote,
+            )
+            if out and has_remote:
+                from gmlx.cluster.cache import drop_evicted_prefix_entries
+
+                key = _apc._sequence_hash(
+                    tuple(int(t) for t in token_ids), salt, self.block_size)
+                seen_segs_p: set[int] = set()
+                for c in prompt_cache:
+                    seg = getattr(c, "segment", None)
+                    if (getattr(c, "cluster_remote", False) and seg is not None
+                            and id(seg) not in seen_segs_p):
+                        seen_segs_p.add(id(seg))
+                        drop_evicted_prefix_entries(self, seg)
+                with self.lock:
+                    if key not in self._exact_cache:
+                        out = False
+            return out
         out = super().store_exact_cache(
             token_ids, prompt_cache, extra_hash=salt, materialize=materialize)
         if out:
@@ -1242,7 +1258,14 @@ class GmlxAPCManager(_apc.APCManager):
         return out
 
     def _store_exact_paged(
-        self, token_ids, prompt_cache, *, extra_hash, salt: int, retire: bool = False
+        self,
+        token_ids,
+        prompt_cache,
+        *,
+        extra_hash,
+        salt: int,
+        retire: bool = False,
+        has_remote: bool = False,
     ) -> bool:
         """Zero-copy exact-tier store holding one PageSpan per distinct
         (pool, lease) group (dense and/or window) and cloning remaining
@@ -1251,7 +1274,8 @@ class GmlxAPCManager(_apc.APCManager):
 
         if len(token_ids) < self.exact_cache_min_tokens:
             return False
-        if (self._exact_cache_max <= 0 and self.disk is None) or not token_ids:
+        can_disk = self.disk is not None and not has_remote
+        if (self._exact_cache_max <= 0 and not can_disk) or not token_ids:
             return False
         if any(getattr(c, "is_paged_batch", False) for c in prompt_cache):
             return False
@@ -1407,7 +1431,7 @@ class GmlxAPCManager(_apc.APCManager):
                     self.stats.exact_stores += 1
                     self.kq_record("exact", key)
                     stored_mem = True
-            if self.disk is not None:
+            if can_disk and self.disk is not None:
                 try:
                     from gmlx.eval_guard import guard
 

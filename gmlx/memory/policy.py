@@ -436,16 +436,21 @@ def cover_admission_shortfall(
     freed_d = fd
     pending_new += pd_b
     left = max(0, need_d - fd - pd_b)
-    if kv_pool is not None and pd_b > 0:
+    if kv_pool is not None and pd_b > 0 and left > 0:
         from gmlx.cache.page_pool import iter_pools
 
+        reg_pool_ids = {id(h) for h in _reclaim.registered_holders("kvpool")}
         for p in iter_pools(kv_pool):
+            if id(p) not in reg_pool_ids:
+                continue
             try:
-                pend_fn: Any = getattr(p, "_estimate_pending_drop_bytes_locked", None)
-                if callable(pend_fn):
+                pend_fn_post: Any = getattr(
+                    p, "_estimate_pending_drop_bytes_locked", None
+                )
+                if callable(pend_fn_post):
                     with p._lock:
-                        cur_raw: Any = pend_fn()
-                        cur_p = max(0, int(cur_raw or 0))
+                        cur_raw_p: Any = pend_fn_post()
+                        cur_p = max(0, int(cur_raw_p or 0))
                     if cur_p > 0:
                         pool_pending_seen[id(p)] = cur_p
             except Exception:

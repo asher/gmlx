@@ -1,5 +1,5 @@
-"""Milestone 4 tests: paged sliding-window KV pool (PagedWindowKVCache and
-PagedBatchWindowKVCache), unified 0.65 free-RAM budget peer group, commit-gated
+"""Paged sliding-window KV pool tests: PagedWindowKVCache and
+PagedBatchWindowKVCache, unified 0.65 free-RAM budget peer group, commit-gated
 front-page eviction, O(1) speculative trim/trim_rows, pool SDPA window routing
 (with and without sinks), window_sdpa prefill parity, multi-pool prompt-cache
 tiers (exact, ckpt, decode_ckpt_tick, L0, disk), and tiny_families parity.
@@ -54,13 +54,13 @@ from gmlx.cache.paged_sdpa import (
 
 pytestmark = pytest.mark.skipif(
     not kq_has_paged_pool_ops(),
-    reason="requires mlx-kquant with M1 paged KV pool ops",
+    reason="requires mlx-kquant with paged KV pool ops",
 )
 
 
 def _need_batch_ops():
     if not kq_has_paged_batch_ops():
-        pytest.skip("requires mlx-kquant with M3 batched pool SDPA ops")
+        pytest.skip("requires mlx-kquant with batched pool SDPA ops")
 
 
 def _make_win_pool(
@@ -93,7 +93,7 @@ def _max_abs_diff(a: mx.array, b: mx.array) -> float:
     return float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))).item())
 
 
-class TestM4ModesAndBudget:
+class TestPagedWindowModesAndBudget:
     def test_paged_kv_modes_window_and_all(self):
         assert paged_kv_modes({"GMLX_KV_PAGED": ""}) == frozenset()
         assert paged_kv_modes({"GMLX_KV_PAGED": "off"}) == frozenset()
@@ -7167,8 +7167,8 @@ class TestPagedWindowFallbackAndAccounting:
             class _StubPromptState:
                 cache = None
 
-                def find_common_prefix(self, _ids):
-                    return 0, None
+                def find_prefix_length(self, _ids):
+                    return 0
 
                 def update(self, *_a):
                     raise AssertionError("update must not run on 0-token exit")
@@ -7212,6 +7212,236 @@ class TestPagedWindowFallbackAndAccounting:
                 )
             assert len(out_sg) == 1 and out_sg[0].generation_tokens == 0
             assert gen_closed[0] is True
+            p_d.drain()
+            assert p_d.live_page_count() == 0
+
+            # 5) Single-row (len(picks) == 1) make_warm_batch_kv_cache_multi
+            # detaches single-run paged slab views via owned_copy before release.
+            c_one = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_one.update_and_fetch(k64, v64)
+            mx.eval(*c_one.pool_eval_arrays())
+            merged_one, mp_one = _apc.make_warm_batch_kv_cache_multi(
+                [{"warm_cache": [c_one], "prefix_len": 64}], num_layers=1
+            )
+            assert mp_one == 64
+            release_prompt_cache([c_one])
+            p_d.drain()
+            assert p_d.live_page_count() == 0
+            mx.eval(merged_one[0].keys, merged_one[0].values)
+            assert _max_abs_diff(merged_one[0].keys[0:1, :, :64, :], k64) == 0.0
+
+            # 6) PagedBatchWindowKVCache._pad_step_kv handles take == 0 rows
+            # (both all-zero offset and mixed offset > 0 with take == 0).
+            p_u2 = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+            try:
+                z0 = PagedWindowKVCache.create(p_u2, p_u2.create_lease(window_size=16), 0, 16)
+                z1 = PagedWindowKVCache.create(p_u2, p_u2.create_lease(window_size=16), 0, 16)
+                z0._switch_lease_to_dense()
+                z1._switch_lease_to_dense()
+                bc_z = PagedBatchWindowKVCache(p_u2, 0, [z0, z1], 16, left_padding=[10, 10])
+                k6_z, v6_z = _rand_kv(2, 2, 6, 64, seed=2720)
+                m6_z = bc_z.make_mask(6)
+                fk6_z, fv6_z = bc_z.update_and_fetch(k6_z, v6_z)
+                assert isinstance(fk6_z, mx.array) and int(fk6_z.shape[2]) == 6
+                q6_z, _ = _rand_kv(2, 2, 6, 64, seed=2721)
+                out6_z = mx.fast.scaled_dot_product_attention(
+                    q6_z, fk6_z, fv6_z, scale=64.0**-0.5, mask=m6_z
+                )
+                mx.eval(out6_z)
+                # Next step: row 0 writes 8 tokens, then row 1 stays at take == 0
+                # while row 0 has offset > 0 and take == 0 via valid_ends cap.
+                bc_z2 = PagedBatchWindowKVCache(p_u2, 0, [
+                    PagedWindowKVCache.create(p_u2, p_u2.create_lease(window_size=16), 0, 16),
+                    PagedWindowKVCache.create(p_u2, p_u2.create_lease(window_size=16), 0, 16),
+                ], 16)
+                bc_z2.rows[0]._switch_lease_to_dense()
+                bc_z2.rows[1]._switch_lease_to_dense()
+                bc_z2.update_and_fetch(k6_z, v6_z)
+                bc_z2._valid_ends = [6, 12]
+                fk6_m, fv6_m = bc_z2.update_and_fetch(k6_z, v6_z)
+                assert isinstance(fk6_m, mx.array) and int(fk6_m.shape[2]) == 12
+                mx.eval(fk6_m)
+                # Row 0 (take == 0, offset == 6) keeps its prior K instead of zeros.
+                assert _max_abs_diff(fk6_m[0:1, :, :6, :], k6_z[0:1]) == 0.0
+                release_prompt_cache([bc_z, bc_z2])
+            finally:
+                p_u2.close()
+
+            # 7) Surviving row after left-padded filter keeps _pads aligned
+            # with dense BatchKVCache and does not delegate 1-row make_mask
+            # to RotatingKVCache while _pads[0] > 0.
+            r_lp0 = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=16), 0, 16)
+            r_lp1 = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=16), 0, 16)
+            bc_lp = PagedBatchWindowKVCache(p_w, 0, [r_lp0, r_lp1], 16, left_padding=[20, 0])
+            k12_l, v12_l = _rand_kv(2, 2, 12, 64, seed=2722)
+            bc_lp.update_and_fetch(k12_l, v12_l)
+            bc_lp.filter([0])
+            assert bc_lp._query_left_pad == [8] and bc_lp._pads == [8]
+            k24_l, v24_l = _rand_kv(1, 2, 24, 64, seed=2726)
+            bc_lp.update_and_fetch(k24_l, v24_l)
+            assert bc_lp._query_left_pad == [0] and bc_lp._pads == [8]
+            # Past (max_size - 1) + _pads[0] = 23, sub-window mask must stay
+            # a 4D batch causal mask matching temporal K/V (not 1D RotatingKVCache).
+            m_sub = bc_lp.make_mask(1, window_size=8)
+            assert isinstance(m_sub, mx.array) and m_sub.ndim == 4
+            release_prompt_cache([bc_lp])
+
+            # 8) Dense-fallback memory_profile and admit_bytes do not inflate
+            # bytes_per_token by capacity / offset at short offsets.
+            c_df = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_df._switch_lease_to_dense()
+            k2_d, v2_d = _rand_kv(1, 2, 2, 64, seed=2723)
+            c_df.update_and_fetch(k2_d, v2_d)
+            bpt_df, depth_df, _ = c_df.admit_bytes()
+            assert depth_df == 2
+            # 2 heads * 64 dim * 2 bytes * 2 (K+V) = 512 B/tok (not 512 * 128).
+            assert abs(bpt_df - 512.0) < 1.0
+            pb_df = PagedBatchKVCache(p_d, 0, [c_df])
+            assert abs(pb_df.memory_profile(0).bytes_per_token - 512.0) < 1.0
+            release_prompt_cache([pb_df])
+
+            # 9) _evict_window_front_pages_locked arms _pending_idle_budget when
+            # popped front pages remain pinned by a mid-stream PageSpan.
+            l_ev = p_w.create_lease(window_size=128)
+            c_ev = PagedWindowKVCache.create(p_w, l_ev, 0, 128)
+            k200_w, v200_w = _rand_kv(1, 2, 200, 64, seed=2724)
+            c_ev.update_and_fetch(k200_w, v200_w)
+            sp_mid = p_w.capture_span(l_ev, 200, retire=False)
+            assert sp_mid is not None
+            p_w._pending_idle_budget = False
+            k128_w, v128_w = _rand_kv(1, 2, 128, 64, seed=2725)
+            c_ev.update_and_fetch(k128_w, v128_w)
+            # At prev=328, 328 - 128 = 200 >= window_size=128 pops front page 0.
+            c_ev.update_and_fetch(k128_w[:, :, :1, :], v128_w[:, :, :1, :])
+            assert p_w._pending_idle_budget is True
+            sp_mid.release()
+            release_prompt_cache([c_ev])
+
+            # 10) PromptCacheState.update releases displaced paged caches,
+            # drop_evicted_prefix_entries releases LayerPageSpans, and
+            # _trim_append_caches does not invoke PagedBatchKVCache.keys.
+            from gmlx._vendor.mlx_vlm.generate.common import PromptCacheState
+            from gmlx.cluster.cache import (
+                RemoteSegmentCache,
+                drop_evicted_prefix_entries,
+            )
+
+            pcs = PromptCacheState()
+            c_t1 = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_t1.update_and_fetch(k8, v8)
+            mx.eval(*c_t1.pool_eval_arrays())
+            pcs.update([1, 2], [c_t1])
+            assert p_d.live_page_count() > 0
+            pcs.update([9, 10], [KVCache()])
+            p_d.drain()
+            assert p_d.live_page_count() == 0
+
+            # drop_evicted_prefix_entries releases LayerPageSpan on remote eviction.
+            mgr_cl = GmlxAPCManager(num_blocks=16, block_size=128)
+            mgr_cl.exact_cache_min_tokens = 8
+            mgr_cl.kv_pool = p_d
+            pc_cl = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            pc_cl.update_and_fetch(k32, v32)
+            mx.eval(*pc_cl.pool_eval_arrays())
+            watched_cl: list = []
+            seg_stub = types.SimpleNamespace(
+                watch_prefix_cache=lambda m: watched_cl.append(m)
+            )
+            cloned_rem = RemoteSegmentCache(seg_stub, handle=2)
+            cloned_rem._size = 32
+            rem_c = RemoteSegmentCache(seg_stub, handle=1)
+            rem_c._size = 32
+            rem_c.prefix_cache_clone = lambda **_kw: cloned_rem  # type: ignore[method-assign]
+            assert mgr_cl.store_exact_cache(list(range(1, 33)), [pc_cl, rem_c]) is True
+            assert watched_cl == [mgr_cl]
+            release_prompt_cache([pc_cl])
+            p_d.drain()
+            assert p_d.live_page_count() > 0
+            cloned_rem.evicted = True
+            assert drop_evicted_prefix_entries(mgr_cl, seg_stub) == 1
+            p_d.drain()
+            assert p_d.live_page_count() == 0
+
+            # SwitchRouterCache exact lookup works after LCP truncation, while
+            # auxiliary-state KVCache subclasses reject truncation.
+            mgr_lu = GmlxAPCManager(num_blocks=16, block_size=128)
+            mgr_lu.exact_cache_min_tokens = 8
+            mgr_lu.kv_pool = p_d
+            pc_lu = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            rc_lu = SwitchRouterCache()
+            pc_lu.update_and_fetch(k32, v32)
+            rc_lu.update_and_fetch(k32, v32)
+            mx.eval(*pc_lu.pool_eval_arrays(), rc_lu.keys, rc_lu.values)
+            assert retirement_store(
+                mgr_lu, "exact", list(range(1, 33)), [pc_lu, rc_lu], row=0, max_len=16
+            ) == 16
+            hit_lu = mgr_lu.lookup_exact_cache(list(range(1, 17)))
+            assert hit_lu is not None
+            release_prompt_cache(hit_lu)
+            release_prompt_cache([pc_lu])
+            mgr_lu.clear()
+
+            class _AuxStateKV(KVCache):
+                def __init__(self):
+                    super().__init__()
+                    self.extra_state = [1]
+
+            aux_c = _AuxStateKV()
+            aux_c.update_and_fetch(k32, v32)
+            pc_aux = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            pc_aux.update_and_fetch(k32, v32)
+            mx.eval(*pc_aux.pool_eval_arrays(), aux_c.keys, aux_c.values)
+            assert (
+                mgr_lu.store_exact_cache(list(range(1, 17)), [pc_aux, aux_c])
+                is False
+            )
+            release_prompt_cache([pc_aux])
+
+            # Vendored _trim_append_caches does not invoke PagedBatchKVCache.keys.
+            from gmlx._vendor.mlx_vlm.speculative.cache_state import (
+                _trim_append_caches,
+            )
+
+            c_ta0 = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_ta1 = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_ta0.update_and_fetch(k8, v8)
+            c_ta1.update_and_fetch(k8, v8)
+            pb_ta = PagedBatchKVCache.merge([c_ta0, c_ta1])
+            pb_ta._materialize_padded_kv = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
+                AssertionError("_materialize_padded_kv called during _trim_append_caches")
+            )
+            _trim_append_caches([pb_ta], [2, 1], block_size=4)
+            release_prompt_cache([pb_ta])
+
+            # stream_generate early GeneratorExit + handed_to_cache_state=True +
+            # explicit prompt_cache=None with APC hit all manage ownership cleanly.
+            pc_ge = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            pc_ge.update_and_fetch(k8, v8)
+            mx.eval(*pc_ge.pool_eval_arrays())
+
+            def _two_tok_gen(*_a, **_kw):
+                yield (5, None)
+                yield (6, None)
+
+            with monkeypatch.context() as mp_ge:
+                mp_ge.setattr(_disp, "wired_limit", lambda *_a, **_kw: contextlib.nullcontext())
+                mp_ge.setattr(_disp, "generate_step", _two_tok_gen)
+                mp_ge.setattr(
+                    _disp, "make_streaming_detokenizer", lambda _p: stub_proc.detokenizer
+                )
+                mp_ge.setattr(
+                    _disp.cache, "make_prompt_cache", lambda *_a, **_kw: [pc_ge]
+                )
+                g_early = _disp.stream_generate(
+                    stub_model,
+                    stub_proc,
+                    "hi",
+                    input_ids=mx.array([[1, 2, 3]]),
+                    prompt_cache_state=_StubPromptState(),
+                )
+                first_res = next(g_early)
+                assert first_res.generation_tokens == 1
+                g_early.close()
             p_d.drain()
             assert p_d.live_page_count() == 0
 

@@ -97,12 +97,12 @@ def paged_kv_modes(env: dict[str, Any] | None = None) -> frozenset[str]:
 
 
 def paged_dense_enabled(env: dict[str, Any] | None = None) -> bool:
-    """True when GMLX_KV_PAGED enables Milestone 2/3 dense paging."""
+    """True when GMLX_KV_PAGED enables dense full-attention paging."""
     return "dense" in paged_kv_modes(env)
 
 
 def paged_window_enabled(env: dict[str, Any] | None = None) -> bool:
-    """True when GMLX_KV_PAGED enables Milestone 4 window paging."""
+    """True when GMLX_KV_PAGED enables sliding-window paging."""
     return "window" in paged_kv_modes(env)
 
 
@@ -235,7 +235,7 @@ def _kq_module():
 def compute_soft_tail_pages(
     prompt_pages: int, max_tokens: int, page_size: int
 ) -> int:
-    """Rule 1 bounded soft tail: min(ceil(max_tokens / P) + 1, max(2, prompt_pages), 32)."""
+    """Bounded soft tail: min(ceil(max_tokens / P) + 1, max(2, prompt_pages), 32)."""
     p_pages = max(1, int(prompt_pages))
     mt = max(0, int(max_tokens))
     need = (mt + page_size - 1) // page_size + 1 if mt > 0 else 2
@@ -896,7 +896,6 @@ class PagePool:
 
         # Extents (fixed 16 slots so physical page_id = (eid << 20) | slot stays stable).
         self._extents: list[Extent | None] = [None] * MAX_EXTENTS
-        self._next_schedule_idx = 0
         # 1-page placeholder slabs used only when a split-row kq op runs with
         # a None extent hole below a higher live extent.
         self._hole_slabs: dict[int, tuple[mx.array, list[int]]] = {}
@@ -1430,7 +1429,8 @@ class PagePool:
         if free_eid is None:
             return None
         sched = self.extent_schedule()
-        idx = min(self._next_schedule_idx, MAX_EXTENTS - 1)
+        # Size by extents held now, so a pool that emptied starts small again.
+        idx = min(sum(e is not None for e in self._extents), MAX_EXTENTS - 1)
         ceil_p = self.max_pages_by_ceiling()
         # Scheduled size is never smaller than need_pages (up to ceiling) unless
         # headroom forces fit fallback.
@@ -1446,6 +1446,8 @@ class PagePool:
                 )
                 if free_eid is None:
                     return None
+                idx = min(sum(e is not None for e in self._extents), MAX_EXTENTS - 1)
+                target = min(ceil_p, max(sched[idx], max(1, need_pages)))
                 headroom = self._headroom_bytes()
             if target * bpp > headroom:
                 fit = headroom // bpp
@@ -1475,9 +1477,6 @@ class PagePool:
                     ):
                         self._alloc_extent_layer_slab(ext, li)
                 self._extents[free_eid] = ext
-                self._next_schedule_idx = min(
-                    MAX_EXTENTS - 1, self._next_schedule_idx + 1
-                )
                 self._hole_slabs.clear()
                 return ext
             except (RuntimeError, MemoryError):
@@ -1749,7 +1748,10 @@ class PagePool:
         with self._lock:
             self._pending_evict_bytes = 0
         self.drain()
-        self.compact_idle()
+        with self._lock:
+            can_compact_drop = self._estimate_pending_drop_bytes_locked() > 0
+        if can_compact_drop:
+            self.compact_idle(reclaim_soft_tails=False)
         self.drop_empty_extents()
         return max(0, before - self.slab_bytes()), 0
 
@@ -1776,23 +1778,37 @@ class PagePool:
                     )
             return 0, min(want, pending) if pending > 0 else 0
 
+        def _finish_non_evicting(compacted: bool) -> tuple[int, int]:
+            freed = max(0, before - self.slab_bytes())
+            with self._lock:
+                if compacted or self._estimate_pending_drop_bytes_locked() == 0:
+                    self._pending_evict_bytes = 0
+                elif self._pending_evict_bytes > 0:
+                    self._pending_evict_bytes = max(
+                        0, self._pending_evict_bytes - freed
+                    )
+            return freed, 0
+
         self.drain()
         if self.drop_empty_extents() >= want:
-            return max(0, before - self.slab_bytes()), 0
+            return _finish_non_evicting(compacted=False)
         soft_freed = self.reclaim_retired_soft_tails()
         with self._lock:
             can_compact_drop = self._estimate_pending_drop_bytes_locked() > 0
+        ran_compact = False
         if soft_freed > 0 or can_compact_drop:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
+            ran_compact = True
         if before - self.slab_bytes() >= want:
-            return max(0, before - self.slab_bytes()), 0
+            return _finish_non_evicting(compacted=ran_compact)
         if self.dedup_idle_entries() > 0:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-        return max(0, before - self.slab_bytes()), 0
+            ran_compact = True
+        return _finish_non_evicting(compacted=ran_compact)
 
     def reclaim_non_evicting_bytes(self, want_bytes: int) -> int:
         """Reclaim retired soft tails, deduplicate idle entries, and drop empty
@@ -1858,78 +1874,165 @@ class PagePool:
             self._drain_release_queue()
             self.reclaim_retired_soft_tails()
             self.dedup_idle_entries()
-            # Measure actual pending drop progress across eviction callbacks
-            # rather than relying on callbacks' logical return values.
-            with self._lock:
-                pending = self._estimate_pending_drop_bytes_locked()
+            # Measure actual pending drop progress on self plus any new pending
+            # freed on sibling peers by callbacks (excluding pre-existing
+            # sibling pending), and return self's per-pool pending figure so
+            # multi-pool callers never double-count.
+            peers = [p for p in list(self._budget_peers) if not p._closed]
+
+            peer_pre_pend: dict[int, tuple[int, int, int]] = {}
+            for p in peers:
+                if p is not self:
+                    with p._lock:
+                        peer_pre_pend[id(p)] = (
+                            p._estimate_pending_drop_bytes_locked(),
+                            len(p._quarantine_pages),
+                            len(p._release_deque),
+                        )
+
+            def _progress_pending_now() -> tuple[int, int]:
+                with self._lock:
+                    sp = self._estimate_pending_drop_bytes_locked()
+                sib_delta = 0
+                for p in peers:
+                    if p is self:
+                        continue
+                    with p._lock:
+                        cur_p = p._estimate_pending_drop_bytes_locked()
+                    pre_p = peer_pre_pend.get(id(p), (0, 0, 0))[0]
+                    if cur_p > pre_p:
+                        sib_delta += cur_p - pre_p
+                return sp, sp + sib_delta
+
+            def _peers_live_pages() -> int:
+                return sum(p.live_page_count() for p in peers)
+
+            def _peers_pin_refs() -> int:
+                return sum(p._total_pin_refs() for p in peers)
+
+            self_pending, eff_pending = _progress_pending_now()
             cbs = list(self._evict_callbacks)
-            while pending < want and pending < self.os_evictable_bytes() and cbs:
-                prev_live = self.live_page_count()
-                prev_pending = pending
-                prev_refs = self._total_pin_refs()
+            ran_cb = False
+            while (
+                eff_pending < want
+                and self_pending < self.os_evictable_bytes()
+                and cbs
+            ):
+                prev_live = _peers_live_pages()
+                prev_eff = eff_pending
+                prev_refs = _peers_pin_refs()
                 prev_rel_seq = self._peers_span_release_seq()
-                cb_rem = max(self.bytes_per_page, want - pending)
+                cb_rem = max(self.bytes_per_page, want - eff_pending)
                 for cb in cbs:
                     if cb_rem <= 0:
                         break
-                    pool_before = self.pool_bytes()
+                    pool_before = sum(p.pool_bytes() for p in peers)
                     try:
                         cb(cb_rem)
+                        ran_cb = True
                     except Exception:
                         _log.debug("[paged-kv] evict callback failed", exc_info=True)
                         continue
-                    self._drain_release_queue()
-                    unpinned = max(0, pool_before - self.pool_bytes())
+                    for p in peers:
+                        p._drain_release_queue()
+                    unpinned = max(
+                        0, pool_before - sum(p.pool_bytes() for p in peers)
+                    )
                     cb_rem = max(0, cb_rem - unpinned)
-                with self._lock:
-                    pending = self._estimate_pending_drop_bytes_locked()
+                self_pending, eff_pending = _progress_pending_now()
                 if (
-                    pending <= prev_pending
-                    and self.live_page_count() >= prev_live
-                    and self._total_pin_refs() >= prev_refs
+                    eff_pending <= prev_eff
+                    and _peers_live_pages() >= prev_live
+                    and _peers_pin_refs() >= prev_refs
                     and self._peers_span_release_seq() == prev_rel_seq
                 ):
                     break
             with self._lock:
-                if pending > 0 or self._quarantine_pages or self._release_deque:
+                self_pending = self._estimate_pending_drop_bytes_locked()
+                if self_pending > 0 or self._quarantine_pages or self._release_deque:
                     self._pending_evict_bytes = max(
-                        self._pending_evict_bytes, max(pending, want)
+                        self._pending_evict_bytes, max(self_pending, want)
                     )
-            for peer in list(self._budget_peers):
-                if peer is not self and not peer._closed and peer.has_flushable_work():
-                    peer.flush_reclaimed_extents_result()
-            return 0, pending
+            if ran_cb:
+                for p in peers:
+                    if p is self:
+                        continue
+                    with p._lock:
+                        now_sig = (
+                            p._estimate_pending_drop_bytes_locked(),
+                            len(p._quarantine_pages),
+                            len(p._release_deque),
+                        )
+                    if now_sig != peer_pre_pend.get(id(p)) and p.has_flushable_work():
+                        p.flush_reclaimed_extents_result()
+            return 0, self_pending
 
-        def _flush_sibling_peers() -> int:
+        def _snapshot_sibling_peers() -> dict[int, tuple[int, int, int]]:
+            snap: dict[int, tuple[int, int, int]] = {}
+            for peer in list(self._budget_peers):
+                if peer is not self and not peer._closed:
+                    with peer._lock:
+                        snap[id(peer)] = (
+                            len(peer._quarantine_pages),
+                            len(peer._release_deque),
+                            peer.pool_bytes(),
+                        )
+            return snap
+
+        def _flush_touched_sibling_peers(
+            before_snap: dict[int, tuple[int, int, int]],
+        ) -> int:
             pf_total = 0
             for peer in list(self._budget_peers):
-                if peer is not self and not peer._closed and peer.has_flushable_work():
+                if peer is self or peer._closed:
+                    continue
+                with peer._lock:
+                    now_sig = (
+                        len(peer._quarantine_pages),
+                        len(peer._release_deque),
+                        peer.pool_bytes(),
+                    )
+                if now_sig != before_snap.get(id(peer)) and peer.has_flushable_work():
                     pf_now, _ = peer.flush_reclaimed_extents_result()
                     pf_total += pf_now
             return pf_total
 
+        def _finish_evict(freed_extra: int, compacted: bool) -> tuple[int, int]:
+            freed_self = max(0, before - self.slab_bytes())
+            with self._lock:
+                if compacted or self._estimate_pending_drop_bytes_locked() == 0:
+                    self._pending_evict_bytes = 0
+                elif self._pending_evict_bytes > 0:
+                    self._pending_evict_bytes = max(
+                        0, self._pending_evict_bytes - freed_self
+                    )
+            return freed_self + freed_extra, 0
+
         self.drain()
         self.drop_empty_extents()
         if before - self.slab_bytes() >= want:
-            return max(0, before - self.slab_bytes()) + _flush_sibling_peers(), 0
+            return _finish_evict(0, compacted=False)
         # Step 1: reclaim retired soft tails + compact already-droppable extents.
         soft_freed = self.reclaim_retired_soft_tails()
         with self._lock:
             can_compact_drop = self._estimate_pending_drop_bytes_locked() > 0
+        ran_compact = False
         if soft_freed > 0 or can_compact_drop:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
+            ran_compact = True
         if before - self.slab_bytes() >= want:
-            return max(0, before - self.slab_bytes()) + _flush_sibling_peers(), 0
+            return _finish_evict(0, compacted=ran_compact)
         # Step 2: dedup idle entries before evicting any entry.
         if self.dedup_idle_entries() > 0:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
+            ran_compact = True
         if before - self.slab_bytes() >= want:
-            return max(0, before - self.slab_bytes()) + _flush_sibling_peers(), 0
-        # Step 3: evict idle APC and L0 entries oldest-first (pool._lock NOT
+            return _finish_evict(0, compacted=ran_compact)
+        # Step 3: evict idle APC and L0 entries oldest-first (pool._lock not
         # held), stopping immediately if os_evictable_bytes() == 0 so cached
         # pages trapped inside live extents are never wiped for 0 OS bytes.
         cbs = list(self._evict_callbacks)
@@ -1944,6 +2047,7 @@ class PagePool:
             prev_refs = self._total_pin_refs()
             prev_rel_seq = self._peers_span_release_seq()
             prev_freed_peers = freed_peers
+            sib_before = _snapshot_sibling_peers()
             cb_rem = max(
                 self.bytes_per_page, want - (before - prev_slabs + freed_peers)
             )
@@ -1962,7 +2066,8 @@ class PagePool:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-            freed_peers += _flush_sibling_peers()
+            ran_compact = True
+            freed_peers += _flush_touched_sibling_peers(sib_before)
             if (
                 self.slab_bytes() >= prev_slabs
                 and self.live_page_count() >= prev_live
@@ -1971,7 +2076,7 @@ class PagePool:
                 and freed_peers <= prev_freed_peers
             ):
                 break
-        return max(0, before - self.slab_bytes()) + freed_peers + _flush_sibling_peers(), 0
+        return _finish_evict(freed_peers, compacted=ran_compact)
 
     def evict_bytes(self, want_bytes: int) -> int:
         """Reclaim at least ``want_bytes`` of slab memory if possible.
@@ -2994,12 +3099,12 @@ class PagePool:
                 b.release()
             return
 
-        # Cold admission: Rule 1 prompt_pages + soft_tail_pages (capped around
-        # W + slack for sliding-window leases).
+        # Cold admission: prompt_pages plus bounded soft_tail_pages (capped
+        # around W + slack for sliding-window leases).
         prompt_toks = max(int(need_rows), lease.prompt_tokens_hint)
         if lease.window_size > 0 and lease.prompt_tokens_hint > int(need_rows):
             # Prefill chunks for a sliding window never need the whole prompt
-            # at once; cap the hint to max(need_rows, W + P).
+            # at once, so cap the hint to max(need_rows, W + P).
             prompt_toks = max(int(need_rows), min(lease.prompt_tokens_hint, lease.window_size + p))
         prompt_pages = max(1, math.ceil(prompt_toks / p))
         if prompt_pages > self.max_pages_per_row:
@@ -4148,6 +4253,7 @@ class PagePool:
                 lease.run_pages = 0
 
         quarantined_popped: list[int] = []
+        entered_idle = False
         for i, pid in enumerate(old_pages[:drop]):
             eid, slot = decode_page_id(pid)
             ext = self._extents[eid]
@@ -4167,6 +4273,14 @@ class PagePool:
                     self._quarantine_page(pid)
             if ext.state[slot] == PAGE_QUARANTINE:
                 quarantined_popped.append(pid)
+            elif (
+                ext.refcount[slot] > 0
+                and ext.owner_of(slot) is None
+                and ext.live_readers[slot] == 0
+            ):
+                entered_idle = True
+        if entered_idle:
+            self._pending_idle_budget = True
 
         if audit_now and quarantined_popped:
             self._sync_streams_for_audit_locked(stream)
@@ -4661,7 +4775,7 @@ class PagePool:
         if retire:
             lease.retired = True
 
-        # Register tip hashes and dedup ONLY the superseded prior turn of THIS
+        # Register tip hashes and dedup only the superseded prior turn of this
         # conversation (lease.adopted_from), never sibling chats that happen to
         # share a system prompt while RAM is free.
         if span.salted_page_hashes:
@@ -5520,8 +5634,8 @@ class PagePool:
     ) -> list[Any]:
         """Swap top-level empty BatchKVCache (dense pool) and/or
         BatchRotatingKVCache (window pool) entries for their paged batch
-        counterparts when Milestone 3 kq batch pool ops are available and the
-        model's attention routes through paged-aware SDPA."""
+        counterparts when kq batch pool ops are available and the model's
+        attention routes through paged-aware SDPA."""
         from gmlx.cache.kv_cache import BatchKVCache, BatchRotatingKVCache
         from gmlx.cache.paged_kv import (
             PagedBatchKVCache,

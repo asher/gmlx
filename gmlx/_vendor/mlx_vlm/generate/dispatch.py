@@ -975,7 +975,7 @@ def stream_generate(
     # gmlx: track whether stream_generate allocated or materialized prompt_cache
     # so paged RowLeases are released deterministically on exit when not handed
     # to prompt_cache_state or supplied by the caller.
-    owns_tracked_cache = "prompt_cache" not in kwargs
+    owns_tracked_cache = kwargs.get("prompt_cache") is None
 
     # APC: cross-request, hash-based prefix lookup. Only consulted if a per-turn
     # PromptCacheState didn't already produce a hit.
@@ -999,6 +999,7 @@ def stream_generate(
                 kwargs.pop("pixel_values_videos", None)
                 kwargs.pop("cached_image_features", None)
                 apc_blocks_in_use = matched_blocks
+                mat = None
                 try:
                     _quant_policy = kv_quant_from_legacy(
                         kwargs.get("kv_bits"),
@@ -1019,8 +1020,8 @@ def stream_generate(
                         min_capacity_tokens=plen + input_ids.shape[1] + 1,
                         kv_quant_config=_quant_cfg,
                     )
-                    # gmlx: stock non-MTP speculative loops (eagle3/dflash;
-                    # generate_step defaults draft_kind to "dflash") do not
+                    # gmlx: stock non-MTP speculative loops (eagle3 and dflash,
+                    # since generate_step defaults draft_kind to "dflash") do not
                     # commit paged leases, so detach any paged layers to dense.
                     if (
                         kwargs.get("draft_model") is not None
@@ -1039,8 +1040,14 @@ def stream_generate(
                         cache.release_prompt_cache(mat, exclude=dense_mat)
                         mat = dense_mat
                     kwargs["prompt_cache"] = mat
+                    owns_tracked_cache = True  # gmlx: stream_generate owns mat
                 except BaseException:
-                    # gmlx: release pinned blocks if materialize_single fails.
+                    # gmlx: release warm_cache, materialized cache, and pinned
+                    # blocks if materialize_single or detach raises.
+                    if mat is not None:
+                        cache.release_prompt_cache(mat)
+                    if warm_cache is not None and warm_cache is not mat:
+                        cache.release_prompt_cache(warm_cache, exclude=mat)
                     if (
                         apc_blocks_in_use
                         and apc_coordinator is not None
@@ -1057,44 +1064,59 @@ def stream_generate(
                 if matched_blocks:
                     apc_coordinator.release_hit(plan)
 
-    # gmlx: a budget below 0 sets no budget, as on the text path.
-    if thinking_budget is not None and thinking_budget >= 0:
-        # gmlx: match each marker on all its tokens. The last token of ATEM's
-        # "<|start|>assistant to=self<|message|>" opens every message, so the
-        # stock id check counted the answer too. The whole prompt decides
-        # whether a block is open, prefix reuse or not.
-        from gmlx.gen.thinking_budget import (
-            marker_ids,
-            prompt_opens_block,
-            seq_thinking_budget_criteria_cls,
-        )
+    # gmlx: guard setup before wired_limit so exceptions release owned caches
+    # and pinned prefix blocks deterministically.
+    try:
+        # gmlx: a budget below 0 sets no budget, as on the text path.
+        if thinking_budget is not None and thinking_budget >= 0:
+            # gmlx: match each marker on all its tokens. The last token of ATEM's
+            # "<|start|>assistant to=self<|message|>" opens every message, so the
+            # stock id check counted the answer too. The whole prompt decides
+            # whether a block is open, prefix reuse or not.
+            from gmlx.gen.thinking_budget import (
+                marker_ids,
+                prompt_opens_block,
+                seq_thinking_budget_criteria_cls,
+            )
 
-        prompt_preopens_thinking = prompt_opens_block(
-            full_input_ids_list,
-            marker_ids(tokenizer, thinking_start_token),
-            marker_ids(tokenizer, thinking_end_token),
-        )
-        tokenizer.thinking_budget_criteria = seq_thinking_budget_criteria_cls()(
-            tokenizer=tokenizer,
-            thinking_budget=thinking_budget,
-            thinking_end_token=thinking_end_token,
-            thinking_start_token=thinking_start_token,
-            enable_thinking=enable_thinking,
-            prompt_preopens_thinking=prompt_preopens_thinking,
-            prompt_open_thinking=enable_thinking and prompt_preopens_thinking,
-            prompt_ids=full_input_ids_list[-16:],
-            reasoning_ids=full_input_ids_list,
-        )
-        kwargs["thinking_budget_criteria"] = tokenizer.thinking_budget_criteria
-    else:
-        tokenizer.thinking_budget_criteria = None
+            prompt_preopens_thinking = prompt_opens_block(
+                full_input_ids_list,
+                marker_ids(tokenizer, thinking_start_token),
+                marker_ids(tokenizer, thinking_end_token),
+            )
+            tokenizer.thinking_budget_criteria = seq_thinking_budget_criteria_cls()(
+                tokenizer=tokenizer,
+                thinking_budget=thinking_budget,
+                thinking_end_token=thinking_end_token,
+                thinking_start_token=thinking_start_token,
+                enable_thinking=enable_thinking,
+                prompt_preopens_thinking=prompt_preopens_thinking,
+                prompt_open_thinking=enable_thinking and prompt_preopens_thinking,
+                prompt_ids=full_input_ids_list[-16:],
+                reasoning_ids=full_input_ids_list,
+            )
+            kwargs["thinking_budget_criteria"] = tokenizer.thinking_budget_criteria
+        else:
+            tokenizer.thinking_budget_criteria = None
 
-    # Ensure we have a prompt_cache we can track for reuse.
-    if "prompt_cache" not in kwargs:
-        kwargs["prompt_cache"] = cache.make_prompt_cache(
-            model.language_model,
-            max_kv_size=kwargs.get("max_kv_size", None),
-        )
+        # Ensure we have a prompt_cache we can track for reuse.
+        if kwargs.get("prompt_cache") is None:
+            kwargs["prompt_cache"] = cache.make_prompt_cache(
+                model.language_model,
+                max_kv_size=kwargs.get("max_kv_size", None),
+            )
+            owns_tracked_cache = True
+    except BaseException:
+        if (
+            apc_blocks_in_use
+            and apc_coordinator is not None
+            and apc_coordinator.manager is not None
+        ):
+            apc_coordinator.manager.release(apc_blocks_in_use)
+            apc_blocks_in_use = []
+        if owns_tracked_cache and kwargs.get("prompt_cache") is not None:
+            cache.release_prompt_cache(kwargs["prompt_cache"])
+        raise
     tracked_cache = kwargs["prompt_cache"]
 
     total_prompt_tokens = reused_prefix_len + input_ids.size
@@ -1248,19 +1270,21 @@ def stream_generate(
             # Cleanup after generation
             mx.clear_cache()
     finally:
-        # gmlx: close inner generator so its finally hooks run before release,
-        # then release uncommitted prefix blocks and owned paged caches.
-        if gen is not None:
-            gen.close()
-        if (
-            not apc_blocks_released
-            and apc_blocks_in_use
-            and apc_coordinator is not None
-            and apc_coordinator.manager is not None
-        ):
-            apc_coordinator.manager.release(apc_blocks_in_use)
-        if owns_tracked_cache and not handed_to_cache_state:
-            cache.release_prompt_cache(tracked_cache)
+        # gmlx: close inner generator in its own try/finally so its cleanup
+        # runs first without ever skipping block or cache release on error.
+        try:
+            if gen is not None:
+                gen.close()
+        finally:
+            if (
+                not apc_blocks_released
+                and apc_blocks_in_use
+                and apc_coordinator is not None
+                and apc_coordinator.manager is not None
+            ):
+                apc_coordinator.manager.release(apc_blocks_in_use)
+            if owns_tracked_cache and not handed_to_cache_state:
+                cache.release_prompt_cache(tracked_cache)
 
 
 def generate(

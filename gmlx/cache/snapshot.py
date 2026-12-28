@@ -3771,7 +3771,10 @@ def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:
     from .kv_cache import KVCache, is_plain_kv_cache
 
     for c in snap:
-        if not isinstance(c, KVCache) or int(getattr(c, "offset", 0)) < n:
+        if (
+            not (is_plain_kv_cache(c) or bool(getattr(c, "plain_kv", False)))
+            or int(getattr(c, "offset", 0)) < n
+        ):
             return None
     out = []
     for c in snap:

@@ -56,19 +56,24 @@ def _cache_state(cache):
     # whereas BatchRotatingKVCache._temporal_order() takes zero args in place.
     if hasattr(cache, "_temporal_order") and not hasattr(cache, "rotated"):
         return cache._temporal_order(cache.keys), cache._temporal_order(cache.values)
-    # gmlx: batch caches return a 4-tuple (keys, values, offset, left_padding);
-    # roll rotated BatchRotatingKVCache buffers back into temporal order.
+    # gmlx: batch caches return a 4-tuple (keys, values, offset, left_padding).
+    # Restore temporal order for rotated BatchRotatingKVCache buffers and slice
+    # unrotated pre-allocated buffers to valid columns [:idx].
     st = cache.state
     if isinstance(st, tuple):
         if len(st) >= 2:
             k_st, v_st = st[0], st[1]
             if k_st is None or v_st is None:
                 return None
-            if getattr(cache, "rotated", False) and hasattr(cache, "_idx"):
+            if hasattr(cache, "rotated") and hasattr(cache, "_idx"):
                 idx = int(cache._idx)
-                if idx != int(k_st.shape[2]):
-                    k_st = mx.roll(k_st, -idx, axis=2)
-                    v_st = mx.roll(v_st, -idx, axis=2)
+                if getattr(cache, "rotated", False):
+                    if idx != int(k_st.shape[2]):
+                        k_st = mx.roll(k_st, -idx, axis=2)
+                        v_st = mx.roll(v_st, -idx, axis=2)
+                elif 0 < idx < int(k_st.shape[2]):
+                    k_st = k_st[:, :, :idx, :]
+                    v_st = v_st[:, :, :idx, :]
             return (k_st, v_st)
         return None
     return st

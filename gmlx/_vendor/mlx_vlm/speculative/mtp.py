@@ -584,6 +584,8 @@ def _buffer_mtp_target_cache(
     prompt_cache: List[Any],
     draft_model: nn.Module,
     draft_block_size: Optional[int],
+    *,
+    paged_fallback_only: bool = False,
 ) -> None:
     configured = int(getattr(draft_model.config, "block_size", draft_block_size or 1))
     requested = int(draft_block_size or configured)
@@ -633,6 +635,8 @@ def _buffer_mtp_target_cache(
                     ),
                 )
                 return entry
+        if paged_fallback_only:
+            return entry
         if isinstance(entry, cache.BufferedRotatingKVCache):
             entry.buffer_size = max(entry.buffer_size, buffer_size)
         elif (
@@ -825,19 +829,29 @@ def _mtp_rounds(
             b = new_tokens[-1] if new_tokens else b
 
             # gmlx: re-read post-rollback canonical KV for paged caches (prevents
-            # double-slicing PagedKVView and shrinking wrapped windows past W).
+            # double-slicing live PagedKVView or shrinking wrapped windows past W).
+            _has_paged_v1 = _paged_mtp or any(
+                getattr(c, "is_paged", False)
+                or getattr(c, "is_paged_batch", False)
+                for c in prompt_cache
+            )
             next_shared_kv = (
-                _gmlx_shared_kv_from_cache(lm, prompt_cache) if _paged_mtp else {}
+                _gmlx_shared_kv_from_cache(lm, prompt_cache)
+                if _has_paged_v1
+                else {}
             )
             if not next_shared_kv:
-                v_skv = verify.shared_kv_states
-                if v_skv and any(
-                    hasattr(v[0], "materialize") for v in v_skv.values()
-                ):
-                    v_skv = {k: _unwrap_shared_kv_pair(v) for k, v in v_skv.items()}
-                next_shared_kv = _slice_shared_kv_after_reject(
-                    v_skv, bs - (accepted + 1)
-                )
+                v_skv = verify.shared_kv_states or {}
+                rejected_n = bs - (accepted + 1)
+                next_shared_kv = {}
+                for k, kv in v_skv.items():
+                    if hasattr(kv[0], "materialize"):
+                        # Live PagedKVView already reflects post-commit rollback.
+                        next_shared_kv[k] = _unwrap_shared_kv_pair(kv)
+                    else:
+                        next_shared_kv[k] = _slice_shared_kv_after_reject(
+                            {k: kv}, rejected_n
+                        )[k]
             kv_offset += accepted + 1
             draft_model.set_shared_kv(
                 next_shared_kv,
@@ -1077,25 +1091,29 @@ def _mtp_rounds_batch(
         _unwrap_shared_kv_pair,
     )
 
-    if shared_kv_states and any(
-        hasattr(v[0], "materialize") for v in shared_kv_states.values()
-    ):
-        shared_kv_states = {
-            k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_states.items()
-        }
     _paged_mtp_b = _has_paged_layers(prompt_cache)
+    _has_paged_view_b = _paged_mtp_b or any(
+        getattr(c, "is_paged_batch", False) or getattr(c, "is_paged", False)
+        for c in prompt_cache
+    )
     init_reread_aligned = False
     if _paged_mtp_b:
         _mark_explicit_commit(prompt_cache, True)
 
     try:
-        if _paged_mtp_b:
+        if _has_paged_view_b:
             reread_init = _gmlx_shared_kv_from_cache(
                 lm, prompt_cache, prefix_align_paged_batch=True
             )
             if reread_init:
                 shared_kv_states = reread_init
                 init_reread_aligned = True
+        if not init_reread_aligned and shared_kv_states and any(
+            hasattr(v[0], "materialize") for v in shared_kv_states.values()
+        ):
+            shared_kv_states = {
+                k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_states.items()
+            }
         # Per-row state. ``positions`` stores each row's valid target-KV length.
         # All rows start at ``L_prefill`` and advance by ``accepted_i + 1`` per
         # round.
@@ -1297,11 +1315,19 @@ def _mtp_rounds_batch(
             if all(finished[active_idx[j]] for j in range(n_active)):
                 break
 
-            # gmlx: for paged batches, filter first and re-read canonical
+            # gmlx: for paged batches (including all-dense-fallback bound pools
+            # returning PagedKVView), filter first and re-read canonical
             # prefix-aligned shared_kv directly from post-rollback prompt_cache.
             reread_aligned = False
+            fallback_lp: Any = None
+            has_fallback_lp = False
             next_shared_kv: dict = {}
-            if not _paged_mtp_b:
+            pre_filter_lp = (
+                _batch_cache_left_padding(prompt_cache)
+                if _has_paged_view_b
+                else None
+            )
+            if not _has_paged_view_b:
                 # Slice + tail-zero ``verify.shared_kv_states`` to match the
                 # post-rollback target cache. ``set_shared_kv()`` will normalize the
                 # resulting hybrid layout back into a prefix-valid drafter view.
@@ -1345,19 +1371,22 @@ def _mtp_rounds_batch(
                         next_shared_kv[k] = (K_next[keep_mx], V_next[keep_mx])
                     active_idx = [active_idx[j] for j in keep_slots]
 
-            if _paged_mtp_b:
+            if _has_paged_view_b:
                 next_shared_kv = _gmlx_shared_kv_from_cache(
                     lm, prompt_cache, prefix_align_paged_batch=True
                 )
                 reread_aligned = bool(next_shared_kv)
                 if not next_shared_kv and verify.shared_kv_states:
                     rejected_global = bs - (max_a + 1)
+                    used_dense_fallback = False
                     for k, kv in verify.shared_kv_states.items():
-                        K, V = (
-                            _unwrap_shared_kv_pair(kv)
-                            if hasattr(kv[0], "materialize")
-                            else kv
-                        )
+                        if hasattr(kv[0], "materialize"):
+                            # Live PagedKVView already reflects post-commit
+                            # rollback and post-filter rows.
+                            next_shared_kv[k] = _unwrap_shared_kv_pair(kv)
+                            continue
+                        used_dense_fallback = True
+                        K, V = kv
                         valid = K.shape[-2] - rejected_global
                         if valid >= K.shape[-2]:
                             K_next, V_next = K, V
@@ -1381,6 +1410,13 @@ def _mtp_rounds_batch(
                             K_next = K_next[dropped_keep_mx]
                             V_next = V_next[dropped_keep_mx]
                         next_shared_kv[k] = (K_next, V_next)
+                    if (
+                        used_dense_fallback
+                        and dropped_keep_mx is not None
+                        and pre_filter_lp is not None
+                    ):
+                        fallback_lp = pre_filter_lp[dropped_keep_mx]
+                        has_fallback_lp = True
 
             # Re-bind drafter with new shared_kv and per-row positions.
             positions_active = [positions[active_idx[j]] for j in range(len(active_idx))]
@@ -1391,7 +1427,13 @@ def _mtp_rounds_batch(
                 position=_mtp_draft_position(mx.array(positions_active)),
                 kv_valid_len=mx.array(positions_active),
                 left_padding=(
-                    None if reread_aligned else _batch_cache_left_padding(prompt_cache)
+                    None
+                    if reread_aligned
+                    else (
+                        fallback_lp
+                        if has_fallback_lp
+                        else _batch_cache_left_padding(prompt_cache)
+                    )
                 ),
             )
 

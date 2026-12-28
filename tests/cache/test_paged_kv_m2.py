@@ -3227,3 +3227,21 @@ class TestReviewRegressionFixes:
             _reclaim._APC_REFS.pop(apc_reg, None)
             mgr.clear()
             pool.close()
+
+
+def test_extent_size_restarts_when_the_pool_empties():
+    """A pool that emptied sizes its next extent like a new pool, and a pool
+    that still holds extents keeps growing along the schedule."""
+    pool = _make_pool(n_layers=1, page_size=128, budget_pages=1024)
+    try:
+        sched = pool.extent_schedule()
+        assert sched[0] < sched[4]
+        for _ in range(6):
+            ext = pool._allocate_extent(1)
+            assert ext is not None
+            assert ext.num_pages == sched[0]
+            assert pool.drop_empty_extents() > 0
+        sizes = [pool._allocate_extent(1).num_pages for _ in range(5)]  # type: ignore[union-attr]
+        assert sizes == sched[:5]
+    finally:
+        pool.close()
