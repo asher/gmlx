@@ -343,11 +343,13 @@ def cover_admission_shortfall(
     direct = 0
     if left > 0 and apc_mgr is not None and callable(getattr(apc_mgr, "evict_bytes", None)):
         try:
-            kv_pool = getattr(apc_mgr, "kv_pool", None)
-            if kv_pool is not None:
+            apc_kv_pool = getattr(apc_mgr, "kv_pool", None)
+            if kv_pool is None and apc_kv_pool is not None:
+                kv_pool = apc_kv_pool
+            if apc_kv_pool is not None:
                 from gmlx.cache.page_pool import iter_pools
 
-                pools = iter_pools(kv_pool)
+                pools = iter_pools(apc_kv_pool)
                 evictable_pools = {
                     id(p)
                     for p in pools
@@ -370,25 +372,111 @@ def cover_admission_shortfall(
                     except TypeError:
                         got = max(0, int(apc_mgr.evict_bytes(left) or 0))
                 else:
-                    try:
-                        got = max(
-                            0,
-                            int(
-                                apc_mgr.evict_bytes(left, include_paged=False)
-                                or 0
-                            ),
+                    rec_fn = getattr(apc_mgr, "reclaimable_bytes", None)
+                    if callable(rec_fn):
+                        rec_val = rec_fn()
+                        has_dense = (
+                            isinstance(rec_val, (int, float))
+                            and int(rec_val) > 0
                         )
-                    except TypeError:
-                        got = max(0, int(apc_mgr.evict_bytes(left) or 0))
+                    else:
+                        has_dense = True
+                    if has_dense:
+                        try:
+                            got = max(
+                                0,
+                                int(
+                                    apc_mgr.evict_bytes(
+                                        left, include_paged=False
+                                    )
+                                    or 0
+                                ),
+                            )
+                        except TypeError:
+                            got = 0
+                    else:
+                        got = 0
             else:
                 got = max(0, int(apc_mgr.evict_bytes(left) or 0))
             direct += got
             left = max(0, left - got)
         except Exception:
             _log.debug("[memory] direct apc evict_bytes failed", exc_info=True)
+        if kv_pool is not None:
+            from gmlx.cache.page_pool import iter_pools
+
+            for p in iter_pools(kv_pool):
+                try:
+                    has_w = getattr(p, "has_flushable_work", None)
+                    if callable(has_w) and not has_w():
+                        continue
+                    flush_res = getattr(p, "flush_reclaimed_extents_result", None)
+                    if callable(flush_res):
+                        res_f = flush_res()
+                        if isinstance(res_f, tuple) and len(res_f) == 2:
+                            ff_i = max(0, int(res_f[0] or 0))
+                            fp_i = max(0, int(res_f[1] or 0))
+                        else:
+                            ff_i, fp_i = 0, 0
+                        if ff_i > 0:
+                            direct += ff_i
+                            left = max(0, left - ff_i)
+                        if fp_i > 0:
+                            pending_new += fp_i
+                            left = max(0, left - fp_i)
+                    else:
+                        before_p = int(p.slab_bytes() or 0)
+                        p.drain()
+                        p.compact_idle()
+                        p.drop_empty_extents()
+                        dropped_p = max(0, before_p - int(p.slab_bytes() or 0))
+                        if dropped_p > 0:
+                            direct += dropped_p
+                            left = max(0, left - dropped_p)
+                except Exception:
+                    _log.debug("[memory] flush kv_pool failed", exc_info=True)
     if left > 0 and spec_cache is not None and callable(getattr(spec_cache, "evict_bytes", None)):
         try:
-            got = max(0, int(spec_cache.evict_bytes(left) or 0))
+            if kv_pool is not None:
+                from gmlx.cache.page_pool import iter_pools
+
+                pools = iter_pools(kv_pool)
+                evictable_pools = {
+                    id(p)
+                    for p in pools
+                    if callable(getattr(p, "os_evictable_bytes", None))
+                    and int(p.os_evictable_bytes() or 0) > 0
+                }
+                if evictable_pools:
+                    try:
+                        got = max(
+                            0,
+                            int(
+                                spec_cache.evict_bytes(
+                                    left,
+                                    include_paged=True,
+                                    evictable_pools=evictable_pools,
+                                )
+                                or 0
+                            ),
+                        )
+                    except TypeError:
+                        got = max(0, int(spec_cache.evict_bytes(left) or 0))
+                else:
+                    try:
+                        got = max(
+                            0,
+                            int(
+                                spec_cache.evict_bytes(
+                                    left, include_paged=False
+                                )
+                                or 0
+                            ),
+                        )
+                    except TypeError:
+                        got = 0
+            else:
+                got = max(0, int(spec_cache.evict_bytes(left) or 0))
             direct += got
             left = max(0, left - got)
         except Exception:
@@ -396,7 +484,8 @@ def cover_admission_shortfall(
     if left > 0 and kv_pool is not None:
         from gmlx.cache.page_pool import iter_pools
 
-        for p in iter_pools(kv_pool):
+        all_pools = iter_pools(kv_pool)
+        for p in all_pools:
             if left <= 0:
                 break
             if not callable(getattr(p, "evict_bytes", None)):
@@ -405,6 +494,38 @@ def cover_admission_shortfall(
                 got = max(0, int(p.evict_bytes(left) or 0))
                 direct += got
                 left = max(0, left - got)
+                for sib in all_pools:
+                    if sib is not p:
+                        has_w = getattr(sib, "has_flushable_work", None)
+                        if callable(has_w) and not has_w():
+                            continue
+                        flush_res = getattr(
+                            sib, "flush_reclaimed_extents_result", None
+                        )
+                        if callable(flush_res):
+                            res_f = flush_res()
+                            if isinstance(res_f, tuple) and len(res_f) == 2:
+                                ff_i = max(0, int(res_f[0] or 0))
+                                fp_i = max(0, int(res_f[1] or 0))
+                            else:
+                                ff_i, fp_i = 0, 0
+                            if ff_i > 0:
+                                direct += ff_i
+                                left = max(0, left - ff_i)
+                            if fp_i > 0:
+                                pending_new += fp_i
+                                left = max(0, left - fp_i)
+                        else:
+                            before_s = int(sib.slab_bytes() or 0)
+                            sib.drain()
+                            sib.compact_idle()
+                            sib.drop_empty_extents()
+                            dropped_s = max(
+                                0, before_s - int(sib.slab_bytes() or 0)
+                            )
+                            if dropped_s > 0:
+                                direct += dropped_s
+                                left = max(0, left - dropped_s)
             except Exception:
                 _log.debug("[memory] direct kv_pool evict_bytes failed", exc_info=True)
     if direct > 0:
@@ -619,7 +740,7 @@ def check_cache_copy(
                         cache.evict_bytes(deficit, include_paged=False) or 0
                     )
                 except TypeError:
-                    freed = int(cache.evict_bytes(deficit) or 0)
+                    freed = 0
             else:
                 freed = int(cache.evict_bytes(deficit) or 0)
             if freed > 0:

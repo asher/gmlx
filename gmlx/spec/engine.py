@@ -84,10 +84,27 @@ def _get_spec_prefix_cache(model):
         if kv_pool is not None:
             from gmlx.cache.page_pool import iter_pools
 
+            def _evict_pool_spec(sc, want: int, pid: int) -> int:
+                try:
+                    return int(
+                        sc.evict_bytes(
+                            want,
+                            evictable_pools={pid},
+                            include_non_paged=False,
+                        )
+                        or 0
+                    )
+                except TypeError:
+                    return int(sc.evict_bytes(want) or 0)
+
             for p in iter_pools(kv_pool):
                 reg_evict = getattr(p, "register_evict_callback", None)
                 if callable(reg_evict):
-                    reg_evict(lambda want, sc=cache: int(sc.evict_bytes(want) or 0))
+                    reg_evict(
+                        lambda want, sc=cache, pid=id(p): _evict_pool_spec(
+                            sc, want, pid
+                        )
+                    )
     return cache
 
 

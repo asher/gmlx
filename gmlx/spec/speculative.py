@@ -3491,7 +3491,9 @@ def _owned_decode_rounds_body(
                         next_shared_kv = reread
                     else:
                         next_shared_kv = _slice_shared_kv_after_reject(
-                            verify.shared_kv_states, rejected
+                            verify.shared_kv_states,
+                            rejected,
+                            already_rolled_back=accepted < bs - 1 and _has_rollback,
                         )
                     verify.shared_kv_states = {}
                 elif rejected > 0:
@@ -5011,6 +5013,32 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
             replaced.extend(inj_cache[done_idx:])
             if ingested_inj is not None:
                 replaced.extend(ingested_inj[done_idx:])
+        # Restore explicit_commit=False on any src_inj lease that was not
+        # transferred into live prompt_cache (for example standalone or
+        # un-extended layers).
+        live_lease_ids = {
+            id(ls)
+            for c in prompt_cache
+            for ls in (
+                (getattr(r, "lease", None) for r in getattr(c, "rows", ()))
+                if getattr(c, "holds_row_caches", False)
+                else (getattr(c, "lease", None),)
+            )
+            if ls is not None
+        }
+        untransferred = []
+        for c in src_inj:
+            if getattr(c, "holds_row_caches", False):
+                for r in getattr(c, "rows", ()):
+                    ls = getattr(r, "lease", None)
+                    if ls is not None and id(ls) not in live_lease_ids:
+                        untransferred.append(r)
+            else:
+                ls = getattr(c, "lease", None)
+                if ls is not None and id(ls) not in live_lease_ids:
+                    untransferred.append(c)
+        if untransferred:
+            mark_explicit_commit(untransferred, False)
         if replaced:
             release_prompt_cache(replaced, exclude=prompt_cache)
 
@@ -5963,10 +5991,13 @@ def _owned_decode_rounds_batch_body(
     from gmlx.cache.paged_kv import has_paged_layers
 
     _init_has_paged = has_paged_layers(prompt_cache)
-    if _init_has_paged:
-        offs_init = _batch_row_offsets(prompt_cache)
-        if offs_init is not None and len(offs_init) == len(b):
-            positions = [max(0, int(o)) for o in offs_init]
+    offs_init = _batch_row_offsets(prompt_cache)
+    if (
+        offs_init is not None
+        and len(offs_init) == len(b)
+        and any(o > 0 for o in offs_init)
+    ):
+        positions = [max(0, int(o)) for o in offs_init]
     if not gated and not need_arm and not mixed:
         entry_lp = _batch_left_padding(prompt_cache)
         entry_valid = positions
@@ -5986,6 +6017,21 @@ def _owned_decode_rounds_batch_body(
                     left_padding=entry_lp,
                     kv_valid_len=mx.array(entry_valid),
                 )
+                entry_lp = None
+        elif (
+            shared_kv
+            and entry_lp is not None
+            and len(set(positions)) > 1
+            and any(hasattr(c, "rotated") for c in prompt_cache)
+        ):
+            # Dense hybrid batch with mixed prompt lengths: re-read through
+            # per-layer normalization so rotating and full layers each use
+            # their own left_padding and offset.
+            reread_dense = _mtp_shared_kv_from_prompt_cache(
+                lm, prompt_cache, prefix_align_paged_batch=True
+            )
+            if reread_dense:
+                shared_kv = reread_dense
                 entry_lp = None
         drafter.set_shared_kv(
             shared_kv, kv_offset=L_prefill,
@@ -6411,10 +6457,10 @@ def _owned_decode_rounds_batch_body(
                 inj_skv = inj.get("shared_kv_states")
                 inj_has_paged = has_paged_layers(inj_cache)
                 inj_offs = (
-                    _batch_row_offsets(inj_cache)
-                    if inj_has_paged and B_new > 1
-                    else None
+                    _batch_row_offsets(inj_cache) if B_new > 1 else None
                 )
+                if inj_offs is not None and not any(o > 0 for o in inj_offs):
+                    inj_offs = None
                 if _needs_shared_kv and not gated and inj_skv is not None:
                     if inj_has_paged or _shared_kv_has_paged_view(inj_skv):
                         inj_reread = _mtp_shared_kv_from_prompt_cache(

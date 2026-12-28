@@ -76,7 +76,9 @@ def paged_kv_modes(env: dict[str, Any] | None = None) -> frozenset[str]:
         p = part.strip()
         if not p or p in ("0", "false", "no", "off"):
             continue
-        if p == "all":
+        if p in ("1", "true", "yes", "on"):
+            modes.add("dense")
+        elif p == "all":
             modes.update(("dense", "window"))
         else:
             modes.add(p)
@@ -471,7 +473,7 @@ class PageSpan:
         if should_free:
             self.pool._release_span_threadsafe(self)
 
-    def release(self) -> None:
+    def release(self, *, _direct: bool = False) -> None:
         """Release one holder reference (idempotent once all refs drop)."""
         should_free = False
         with self._lock:
@@ -483,7 +485,10 @@ class PageSpan:
                 self._released = True
                 should_free = True
         if should_free:
-            self.pool._release_span_threadsafe(self)
+            if _direct:
+                self.pool._release_span_pages(self)
+            else:
+                self.pool._release_span_threadsafe(self)
 
     def rebind_page(self, old_pid: int, new_pid: int) -> None:
         """Update page references in place during idle compaction."""
@@ -500,9 +505,13 @@ class PageSpan:
             raise RuntimeError("cannot materialize a released PageSpan")
         if self.window_size > 0:
             win_len = min(self.length, self.window_size)
-            start = max(0, self.length - win_len)
+            valid_local = max(
+                0, int(self.valid_start_pos) - int(self.window_start_pos)
+            )
+            start = max(valid_local, self.length - win_len)
+            take = max(0, self.length - start)
             k, v = self.pool.gather_pages_layer(
-                layer_idx, self.pages, start, win_len
+                layer_idx, self.pages, start, take
             )
             return k, v, self.window_offset
         k, v = self.pool.gather_pages_layer(
@@ -535,11 +544,11 @@ class LayerPageSpan:
     def unpin(self) -> None:
         self.span.unpin()
 
-    def release(self) -> None:
+    def release(self, *, _direct: bool = False) -> None:
         if self._released:
             return
         self._released = True
-        self.span.release()
+        self.span.release(_direct=_direct)
 
     def materialize(self) -> tuple[mx.array, mx.array, int]:
         return self.span.materialize_layer(self.layer_idx)
@@ -602,11 +611,14 @@ class PagedBlockHandle:
         if self.page_id == old_pid:
             self.page_id = new_pid
 
-    def release(self) -> None:
+    def release(self, *, _direct: bool = False) -> None:
         if self._released:
             return
         self._released = True
-        self.pool._release_block_handle_threadsafe(self)
+        if _direct:
+            self.pool._release_block_handle(self)
+        else:
+            self.pool._release_block_handle_threadsafe(self)
 
 
 class RowLease:
@@ -796,6 +808,7 @@ class PagePool:
         name: str = "kvpool",
         supports_paged_view: bool = True,
         pool_kind: str = "dense",
+        lock: Any = None,
     ) -> None:
         self._kq = _kq_module()
         self.supports_paged_view: bool = bool(supports_paged_view)
@@ -805,7 +818,7 @@ class PagePool:
         # Bound lazily on first engine-thread operation so building a pool on
         # the HTTP/load thread does not mis-tag the engine worker as off-thread.
         self._owner_thread_id: int | None = None
-        self._lock = threading.RLock()
+        self._lock = lock if lock is not None else threading.RLock()
         self.name = str(name)
         self.page_size = choose_page_size(boot_per_token_bytes, override=page_size)
         self.context_length = max(self.page_size, int(context_length))
@@ -891,6 +904,7 @@ class PagePool:
         # and deferred off-thread eviction work for the engine thread.
         self._release_deque: collections.deque[Any] = collections.deque()
         self._pending_evict_bytes: int = 0
+        self._pending_idle_budget: bool = False
         self._flushing_pending_evict: bool = False
 
         # Streams (stream -> owning thread ident) and bound sessions that have
@@ -1024,15 +1038,24 @@ class PagePool:
         except Exception:
             _log.debug("[paged-kv] drain during close failed", exc_info=True)
         self._unregister_residency()
-        for i in range(MAX_EXTENTS):
-            self._extents[i] = None
-        self._hole_slabs.clear()
-        self._holders.clear()
-        self._retired_soft_tails.clear()
-        self._dedup_candidates.clear()
-        self.page_hash_index.clear()
-        self._page_to_hash_keys.clear()
-        self._last_write_deps.clear()
+        with self._lock:
+            for i in range(MAX_EXTENTS):
+                self._extents[i] = None
+            self._hole_slabs.clear()
+            self._holders.clear()
+            self._retired_soft_tails.clear()
+            self._dedup_candidates.clear()
+            self.page_hash_index.clear()
+            self._page_to_hash_keys.clear()
+            self._last_write_deps.clear()
+            self._writer_streams.clear()
+            self._bound_sessions.clear()
+            # Break reference cycles across peer pools so GC collects promptly.
+            self.window_pool = None
+            for peer in list(self._budget_peers):
+                if peer is not self and peer._closed:
+                    peer._budget_peers = [peer]
+            self._budget_peers = [self]
 
     def __del__(self) -> None:
         try:
@@ -1157,7 +1180,8 @@ class PagePool:
         return max(1, limit)
 
     def attach_budget_peer(self, other: "PagePool") -> None:
-        """Share one unified 0.65 free-RAM idle budget across ``self`` and ``other``."""
+        """Share one unified 0.65 free-RAM idle budget, lock, and owner-thread
+        affinity across ``self`` and ``other``."""
         if other is self:
             return
         merged: list[PagePool] = []
@@ -1166,8 +1190,37 @@ class PagePool:
             if id(p) not in seen:
                 seen.add(id(p))
                 merged.append(p)
-        for p in merged:
-            p._budget_peers = merged
+        unique_locks: list[Any] = []
+        seen_locks: set[int] = set()
+        for p in sorted(merged, key=lambda x: id(x._lock)):
+            if id(p._lock) not in seen_locks:
+                seen_locks.add(id(p._lock))
+                unique_locks.append(p._lock)
+        import contextlib
+
+        with contextlib.ExitStack() as stack:
+            for lk in unique_locks:
+                stack.enter_context(lk)
+            shared_lock = unique_locks[0]
+            owner_tid = next(
+                (p._owner_thread_id for p in merged if p._owner_thread_id is not None),
+                None,
+            )
+            budget_ov = next(
+                (
+                    p._budget_bytes_override
+                    for p in merged
+                    if p._budget_bytes_override is not None
+                ),
+                None,
+            )
+            for p in merged:
+                p._lock = shared_lock
+                p._budget_peers = merged
+                if owner_tid is not None and p._owner_thread_id is None:
+                    p._owner_thread_id = owner_tid
+                if budget_ov is not None and p._budget_bytes_override is None:
+                    p._budget_bytes_override = budget_ov
 
     def budget_peers(self) -> tuple["PagePool", ...]:
         return tuple(self._budget_peers)
@@ -1324,6 +1377,8 @@ class PagePool:
     def drop_empty_extents(self, *, clear_cache: bool = True) -> int:
         """Drop extents whose slots are all PAGE_FREE. Returns bytes freed."""
         with self._lock:
+            if self._is_off_owner_thread():
+                return 0
             freed = 0
             for eid in range(MAX_EXTENTS - 1, -1, -1):
                 ext = self._extents[eid]
@@ -1455,7 +1510,11 @@ class PagePool:
 
     def has_pending_evict(self) -> bool:
         with self._lock:
-            return self._pending_evict_bytes > 0 or bool(self._release_deque)
+            return (
+                self._pending_evict_bytes > 0
+                or self._pending_idle_budget
+                or bool(self._release_deque)
+            )
 
     def has_flushable_work(self) -> bool:
         with self._lock:
@@ -1463,6 +1522,7 @@ class PagePool:
                 self._quarantine_pages
                 or self._release_deque
                 or self._pending_evict_bytes > 0
+                or self._pending_idle_budget
             )
 
     def _estimate_pending_drop_bytes_locked(self) -> int:
@@ -1509,23 +1569,31 @@ class PagePool:
         )
 
     def flush_pending_evict(self) -> int:
-        """Execute deferred off-thread eviction drain/compact on the engine
-        thread (called from the engine idle loop and engine entry points).
-        Returns exact slab bytes freed."""
+        """Execute deferred off-thread eviction drain/compact (and deferred
+        idle-budget enforcement) on the engine thread. Returns exact slab bytes
+        freed."""
         with self._lock:
             if (
-                (self._pending_evict_bytes <= 0 and not self._release_deque)
+                (
+                    self._pending_evict_bytes <= 0
+                    and not self._pending_idle_budget
+                    and not self._release_deque
+                )
                 or self._flushing_pending_evict
                 or self._is_off_owner_thread()
             ):
                 return 0
             self._flushing_pending_evict = True
             self._pending_evict_bytes = 0
+            run_idle_budget = self._pending_idle_budget
+            self._pending_idle_budget = False
         before = self.slab_bytes()
         try:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
+            if run_idle_budget:
+                self.enforce_idle_budget()
         finally:
             with self._lock:
                 self._flushing_pending_evict = False
@@ -1633,6 +1701,15 @@ class PagePool:
         self.evict_bytes(target_bytes)
         return max(0, before - self.slab_bytes())
 
+    def _total_pin_refs(self) -> int:
+        with self._lock:
+            return sum(
+                ext.refcount[s]
+                for ext in self._extents
+                if ext is not None
+                for s in range(ext.num_pages)
+            )
+
     def evict_bytes_result(self, want_bytes: int) -> tuple[int, int]:
         """Reclaim at least ``want_bytes`` of slab memory if possible.
         Returns ``(freed_now, pending_bytes)``. Safe from non-engine threads:
@@ -1656,16 +1733,23 @@ class PagePool:
             while pending < want and pending < self.os_evictable_bytes() and cbs:
                 prev_live = self.live_page_count()
                 prev_pending = pending
+                prev_refs = self._total_pin_refs()
                 rem = max(self.bytes_per_page, want - pending)
+                cb_got = 0
                 for cb in cbs:
                     try:
-                        cb(rem)
+                        cb_got += max(0, int(cb(rem) or 0))
                     except Exception:
                         _log.debug("[paged-kv] evict callback failed", exc_info=True)
                 self._drain_release_queue()
                 with self._lock:
                     pending = self._estimate_pending_drop_bytes_locked()
-                if pending <= prev_pending and self.live_page_count() >= prev_live:
+                if (
+                    pending <= prev_pending
+                    and self.live_page_count() >= prev_live
+                    and self._total_pin_refs() >= prev_refs
+                    and cb_got <= 0
+                ):
                     break
             with self._lock:
                 if pending > 0 or self._quarantine_pages or self._release_deque:
@@ -1703,16 +1787,23 @@ class PagePool:
         ):
             prev_slabs = self.slab_bytes()
             prev_live = self.live_page_count()
+            prev_refs = self._total_pin_refs()
             rem = max(self.bytes_per_page, want - (before - prev_slabs))
+            cb_got = 0
             for cb in cbs:
                 try:
-                    cb(rem)
+                    cb_got += max(0, int(cb(rem) or 0))
                 except Exception:
                     _log.debug("[paged-kv] evict callback failed", exc_info=True)
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-            if self.slab_bytes() >= prev_slabs and self.live_page_count() >= prev_live:
+            if (
+                self.slab_bytes() >= prev_slabs
+                and self.live_page_count() >= prev_live
+                and self._total_pin_refs() >= prev_refs
+                and cb_got <= 0
+            ):
                 break
         return max(0, before - self.slab_bytes()), 0
 
@@ -1720,6 +1811,37 @@ class PagePool:
         """Reclaim at least ``want_bytes`` of slab memory if possible.
         Returns exact slab bytes freed synchronously."""
         return self.evict_bytes_result(want_bytes)[0]
+
+    def _evict_idle_pages(self, want_bytes: int) -> int:
+        """Evict idle cached pages (even inside extents holding live rows) to
+        keep ``pool_bytes()`` within the 0.65 idle budget. Returns idle bytes freed."""
+        want = int(want_bytes)
+        if want <= 0 or self._is_off_owner_thread():
+            return 0
+        before = self.pool_bytes()
+        if before <= 0:
+            return 0
+        cbs = list(self._evict_callbacks)
+        while before - self.pool_bytes() < want and self.pool_bytes() > 0 and cbs:
+            prev_pool = self.pool_bytes()
+            prev_refs = self._total_pin_refs()
+            rem = max(self.bytes_per_page, want - (before - prev_pool))
+            cb_got = 0
+            for cb in cbs:
+                try:
+                    cb_got += max(0, int(cb(rem) or 0))
+                except Exception:
+                    _log.debug("[paged-kv] idle-budget callback failed", exc_info=True)
+            self.drain()
+            self.compact_idle()
+            self.drop_empty_extents()
+            if (
+                self.pool_bytes() >= prev_pool
+                and self._total_pin_refs() >= prev_refs
+                and cb_got <= 0
+            ):
+                break
+        return max(0, before - self.pool_bytes())
 
     def enforce_idle_budget(self) -> int:
         """Enforce unified Q4 0.65 free-RAM idle budget across all peer pools
@@ -1730,6 +1852,13 @@ class PagePool:
         budget = self.idle_budget_bytes()
         before = sum(p.pool_bytes() for p in peers)
         if before <= budget:
+            return 0
+        if self._is_off_owner_thread():
+            with self._lock:
+                self._pending_evict_bytes = max(
+                    self._pending_evict_bytes, before - budget
+                )
+                self._pending_idle_budget = True
             return 0
         # Step 1: reclaim retired soft tails across peers.
         for peer in peers:
@@ -1753,13 +1882,19 @@ class PagePool:
             ) > 0:
                 peer.drain()
                 peer.drop_empty_extents()
-        # Step 3: evict across peers (largest idle pool first) until combined
-        # idle bytes fit under the shared budget or no peer makes progress.
+        # Step 3a: evict peers with droppable extents first so trapped peers keep
+        # cached pages whenever evictable extents cover the excess.
         for _ in range(max(1, len(peers) * 2)):
             cur = sum(p.pool_bytes() for p in peers)
             if cur <= budget:
                 break
-            ordered = sorted(peers, key=lambda p: p.pool_bytes(), reverse=True)
+            ordered = sorted(
+                (p for p in peers if p.os_evictable_bytes() > 0),
+                key=lambda p: p.pool_bytes(),
+                reverse=True,
+            )
+            if not ordered:
+                break
             progressed = False
             for peer in ordered:
                 cur = sum(p.pool_bytes() for p in peers)
@@ -1774,6 +1909,29 @@ class PagePool:
                         sib.drain()
                         sib.compact_idle()
                         sib.drop_empty_extents()
+                if sum(p.pool_bytes() for p in peers) < prev_total:
+                    progressed = True
+            if not progressed:
+                break
+        # Step 3b: if idle bytes still exceed the 0.65 cap (remaining cached
+        # pages share extents with live rows), reclaim idle slots down to budget.
+        for _ in range(max(1, len(peers) * 2)):
+            cur = sum(p.pool_bytes() for p in peers)
+            if cur <= budget:
+                break
+            ordered = sorted(peers, key=lambda p: p.pool_bytes(), reverse=True)
+            progressed = False
+            for peer in ordered:
+                cur = sum(p.pool_bytes() for p in peers)
+                if cur <= budget:
+                    break
+                if peer.pool_bytes() <= 0:
+                    continue
+                prev_total = cur
+                peer._evict_idle_pages(cur - budget)
+                for sib in peers:
+                    if sib is not peer:
+                        sib.drain()
                 if sum(p.pool_bytes() for p in peers) < prev_total:
                     progressed = True
             if not progressed:
@@ -2114,11 +2272,11 @@ class PagePool:
                     break
                 n += 1
                 if isinstance(item, PageSpan):
-                    item.release()
+                    item.release(_direct=True)
                 elif isinstance(item, LayerPageSpan):
-                    item.release()
+                    item.release(_direct=True)
                 elif isinstance(item, PagedBlockHandle):
-                    item.release()
+                    item.release(_direct=True)
                 elif isinstance(item, RowLease):
                     self._release_lease_now(item)
                 elif isinstance(item, tuple) and len(item) == 2 and item[0] == "span_pages":
@@ -2227,22 +2385,19 @@ class PagePool:
             mx.eval(*pending_deps)
 
         # Synchronize default stream, writer streams owned by this thread
-        # across budget peers, and generation_stream if speculative decoding
-        # initialized one.
+        # across budget peers (which share self._lock), and generation_stream.
         cur_tid = threading.get_ident()
         streams_to_sync: list[Any] = [mx.default_stream(mx.default_device())]
-        synced_keys: list[Any] = []
-        for s, owner_tid in list(self._writer_streams.items()):
-            if owner_tid == cur_tid:
-                synced_keys.append(s)
-                if s not in streams_to_sync:
-                    streams_to_sync.append(s)
+        synced_by_peer: list[tuple[PagePool, list[Any]]] = []
         for peer in self._budget_peers:
-            if peer is self:
-                continue
+            p_keys: list[Any] = []
             for s, owner_tid in list(peer._writer_streams.items()):
-                if owner_tid == cur_tid and s not in streams_to_sync:
-                    streams_to_sync.append(s)
+                if owner_tid == cur_tid:
+                    p_keys.append(s)
+                    if s not in streams_to_sync:
+                        streams_to_sync.append(s)
+            if p_keys:
+                synced_by_peer.append((peer, p_keys))
         try:
             from gmlx.spec import helpers as _spec_helpers
 
@@ -2253,19 +2408,27 @@ class PagePool:
             pass
         for s in streams_to_sync:
             mx.synchronize(s)
-        for s in synced_keys:
-            self._writer_streams.pop(s, None)
+        for peer, p_keys in synced_by_peer:
+            for s in p_keys:
+                peer._writer_streams.pop(s, None)
 
         # Wait on any active bound command-buffer sessions across budget peers.
         bound_wait = getattr(self._kq, "bound_wait", None)
         if callable(bound_wait):
+            seen_sids: set[int] = set()
             for peer in self._budget_peers:
                 for sid in list(peer._bound_sessions):
-                    bound_wait(sid)
-        self._bound_sessions.clear()
+                    if sid not in seen_sids:
+                        seen_sids.add(sid)
+                        bound_wait(sid)
+                peer._bound_sessions.clear()
+        else:
+            for peer in self._budget_peers:
+                peer._bound_sessions.clear()
 
-        # All in-flight writes have completed; clear same-graph write deps.
-        self._last_write_deps.clear()
+        # All in-flight writes across budget peers have completed; clear deps.
+        for peer in self._budget_peers:
+            peer._last_write_deps.clear()
 
         # Collect quarantined pages with free_epoch <= target_epoch.
         recycled: list[int] = []
@@ -2332,7 +2495,7 @@ class PagePool:
 
     def _alloc_table_row(self) -> int:
         if not self._free_rows:
-            self.drain()
+            self._drain_locked()
         if not self._free_rows:
             raise RuntimeError(
                 f"PagePool exhausted all {self.max_rows} table rows"
@@ -3633,6 +3796,10 @@ class PagePool:
         the number of leading pages dropped.
         """
         with self._lock:
+            if target_committed is None and (
+                lease.explicit_commit or lease.trimmed
+            ):
+                return 0
             return self._evict_window_front_pages_locked(
                 lease,
                 target_committed=target_committed,
@@ -3674,6 +3841,10 @@ class PagePool:
             pass
         for s in streams_to_sync:
             mx.synchronize(s)
+        for peer in self._budget_peers:
+            for s in list(peer._writer_streams):
+                if peer._writer_streams.get(s) == cur_tid:
+                    peer._writer_streams.pop(s, None)
         bound_wait = getattr(self._kq, "bound_wait", None)
         if callable(bound_wait):
             seen_sids: set[int] = set()
@@ -3682,6 +3853,12 @@ class PagePool:
                     if sid not in seen_sids:
                         seen_sids.add(sid)
                         bound_wait(sid)
+                peer._bound_sessions.clear()
+        else:
+            for peer in self._budget_peers:
+                peer._bound_sessions.clear()
+        for peer in self._budget_peers:
+            peer._last_write_deps.clear()
 
     def _evict_window_front_pages_locked(
         self,
@@ -3838,15 +4015,26 @@ class PagePool:
             drop = max(0, int(n))
             if not lease.admitted:
                 if lease.pending_len > 0:
-                    sp = lease.start_pos
-                    max_drop = max(0, lease.pending_len - sp)
+                    floor = max(lease.start_pos, int(lease.valid_start_pos))
+                    min_off = (
+                        floor + int(lease.window_size)
+                        if lease.window_size > 0 and floor > 0
+                        else floor
+                    )
+                    max_drop = max(0, lease.pending_len - min_off)
                     actual = min(drop, max_drop)
                     lease.pending_len -= actual
                     return actual
                 return 0
             old_off = lease.offset
             sp = lease.start_pos
-            actual = min(drop, max(0, old_off - sp))
+            floor = max(sp, int(lease.valid_start_pos))
+            min_off = (
+                floor + int(lease.window_size)
+                if lease.window_size > 0 and floor > 0
+                else floor
+            )
+            actual = min(drop, max(0, old_off - min_off))
             if actual <= 0:
                 return 0
             new_off = old_off - actual
@@ -4059,7 +4247,9 @@ class PagePool:
             )
             hashes = (
                 tuple(int(h) for h in salted_page_hashes)
-                if salted_page_hashes is not None and eff_start == 0
+                if salted_page_hashes is not None
+                and span_start == 0
+                and eff_start == 0
                 else None
             )
             span = PageSpan(
@@ -4126,7 +4316,9 @@ class PagePool:
         )
         hashes = (
             tuple(int(h) for h in salted_page_hashes)
-            if salted_page_hashes is not None and eff_start == 0
+            if salted_page_hashes is not None
+            and span_start == 0
+            and eff_start == 0
             else None
         )
         span = PageSpan(
@@ -4752,21 +4944,37 @@ class PagePool:
     ) -> list[mx.array]:
         """Batch-append per-stream [B, H, n, D] arrays into each lease at its
         own ``prev_offsets[b]`` via kq.kv_pool_append."""
+        self._bind_owner_thread()
         li = int(layer_idx)
         streams = self._layer_streams[li]
         assert streams is not None and len(streams) == len(xs)
         b_size = len(leases)
         if b_size == 0:
             return []
-        for lease in leases:
+        if len(prev_offsets) != b_size:
+            raise ValueError(
+                f"append_leases_layer prev_offsets length {len(prev_offsets)} != batch size {b_size}"
+            )
+        n_rows = int(xs[0].shape[2])
+        for xi in xs:
+            if int(xi.shape[0]) != b_size or int(xi.shape[2]) != n_rows:
+                raise ValueError(
+                    f"append_leases_layer input shape {xi.shape} incompatible with batch size {b_size}, n={n_rows}"
+                )
+        po_ints = [int(o) for o in prev_offsets]
+        for b_i, (lease, po) in enumerate(zip(leases, po_ints)):
             if not lease.admitted or lease.table_row < 0:
                 raise ValueError(
                     "append_leases_layer requires admitted leases with valid table_row"
                 )
+            if po < 0 or po + n_rows > lease.capacity_rows:
+                raise ValueError(
+                    f"append_leases_layer row {b_i} range [{po}, {po + n_rows}) "
+                    f"exceeds lease capacity {lease.capacity_rows}"
+                )
         slabs, ext_pages, reg_offsets = self._kq_slabs_for_layer(li)
         params = mx.array(
-            [int(lease.table_row) for lease in leases]
-            + [int(o) for o in prev_offsets],
+            [int(lease.table_row) for lease in leases] + po_ints,
             dtype=mx.int32,
         )
         ref = self._kq.KVPoolRef(
@@ -4803,13 +5011,23 @@ class PagePool:
         streams = self._layer_streams[li]
         assert streams is not None and len(streams) == 2
         b_size = len(leases)
-        for lease in leases:
+        if len(lengths) != b_size:
+            raise ValueError(
+                f"make_sdpa_pool_ref lengths count {len(lengths)} != batch size {b_size}"
+            )
+        lens = [int(x) for x in lengths]
+        max_table_rows = self.max_pages_per_row * self.page_size
+        for b_i, (lease, ln) in enumerate(zip(leases, lens)):
             if not lease.admitted or lease.table_row < 0:
                 raise ValueError(
                     "make_sdpa_pool_ref requires admitted leases with valid table_row"
                 )
+            row_lim = min(lease.capacity_rows, max_table_rows)
+            if ln < 0 or ln > row_lim:
+                raise ValueError(
+                    f"make_sdpa_pool_ref row {b_i} length {ln} out of bounds [0, {row_lim}]"
+                )
         slabs, ext_pages, reg_offsets = self._kq_slabs_for_layer(li)
-        lens = [int(x) for x in lengths]
         max_kv_len = max(lens, default=0)
         params = mx.array(
             [int(lease.table_row) for lease in leases] + lens,

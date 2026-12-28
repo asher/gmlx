@@ -341,13 +341,42 @@ def _mtp_draft_position(kv_valid_len: Any) -> Any:
     return mx.maximum(mx.array(kv_valid_len, dtype=mx.int32) - 1, 0)
 
 
-def _slice_shared_kv_after_reject(shared_kv_states: dict, rejected: int) -> dict:
+def _unwrap_shared_kv_pair(kv: tuple) -> tuple[mx.array, mx.array]:
+    K, V = kv
+    if hasattr(K, "materialize") and getattr(
+        getattr(K, "cache", None), "is_paged_batch", False
+    ):
+        km, vm = K.cache._materialize_padded_kv(left_align=True)
+        if km is not None and vm is not None:
+            return km, vm
+    if hasattr(K, "materialize"):
+        K = K.materialize()
+    if hasattr(V, "materialize"):
+        V = V.materialize()
+    return K, V
+
+
+def _slice_shared_kv_after_reject(
+    shared_kv_states: dict,
+    rejected: int,
+    *,
+    already_rolled_back: bool = False,
+) -> dict:
     if rejected <= 0:
+        if any(hasattr(kv[0], "materialize") for kv in shared_kv_states.values()):
+            return {
+                k: _unwrap_shared_kv_pair(kv)
+                for k, kv in shared_kv_states.items()
+            }
         return shared_kv_states
 
     next_shared_kv = {}
     for k, kv in shared_kv_states.items():
-        K, V = kv
+        is_live_view = hasattr(kv[0], "materialize")
+        K, V = _unwrap_shared_kv_pair(kv)
+        if is_live_view and already_rolled_back:
+            next_shared_kv[k] = (K, V)
+            continue
         # rejected >= 1 here (early return above), so valid < K.shape[-2] always.
         valid = K.shape[-2] - rejected
         if valid <= 0:
@@ -534,6 +563,10 @@ def _mtp_verify_without_logits(
     )
     if not shared_kv_sink:
         return None
+    if any(hasattr(kv[0], "materialize") for kv in shared_kv_sink.values()):
+        shared_kv_sink = {
+            k: _unwrap_shared_kv_pair(kv) for k, kv in shared_kv_sink.items()
+        }
     return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_sink)
 
 

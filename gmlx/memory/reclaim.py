@@ -1264,7 +1264,7 @@ def _evict_apc_tier(method: str, want: int) -> int:
                 try:
                     got = int(fn(rem, include_paged=False) or 0)
                 except TypeError:
-                    got = int(fn(rem) or 0)
+                    got = 0
             elif evictable_pools is not None:
                 try:
                     got = int(
@@ -1287,6 +1287,102 @@ def _evict_apc_tier(method: str, want: int) -> int:
             freed += got
             rem -= got
     return freed
+
+
+def _evict_spec_prefix_tier(want: int) -> tuple[int, int]:
+    """Evict L0 SpecPrefixCache entries, scoping paged spans to pools with
+    ``os_evictable_bytes() > 0`` so trapped extents are never wiped, then
+    fall back to any non-holder ``spec_prefix`` participants."""
+    rem = max(0, int(want))
+    if rem <= 0:
+        return 0, 0
+    live_pools = registered_holders("kvpool")
+    evictable_pools: set[int] | None = None
+    allow_paged = True
+    if live_pools:
+        evictable_pools = {
+            id(p)
+            for p in live_pools
+            if callable(getattr(p, "os_evictable_bytes", None))
+            and int(p.os_evictable_bytes() or 0) > 0
+        }
+        if not evictable_pools:
+            allow_paged = False
+    with _REG_LOCK:
+        holder_items = [
+            (name, h)
+            for name, ref in _SPEC_PREFIX_REFS.items()
+            if (h := ref()) is not None
+            and callable(getattr(h, "evict_bytes", None))
+        ]
+    handled_names = {name for name, _ in holder_items}
+    freed = 0
+    pending = 0
+    for _name, sc in holder_items:
+        left = rem - (freed + pending)
+        if left <= 0:
+            break
+        ev_fn = getattr(sc, "evict_bytes", None)
+        if not callable(ev_fn):
+            continue
+        try:
+            if not allow_paged:
+                gb_fn = getattr(sc, "governor_bytes", None)
+                if callable(gb_fn) and int(gb_fn() or 0) == 0:
+                    continue
+                try:
+                    got = int(ev_fn(left, include_paged=False) or 0)
+                except TypeError:
+                    got = 0
+            elif evictable_pools is not None:
+                try:
+                    got = int(
+                        ev_fn(
+                            left,
+                            include_paged=True,
+                            evictable_pools=evictable_pools,
+                        )
+                        or 0
+                    )
+                except TypeError:
+                    got = int(ev_fn(left) or 0)
+            else:
+                got = int(ev_fn(left) or 0)
+        except Exception:
+            _log.warning(
+                "[memory] spec_prefix evict_bytes failed; skipping cache",
+                exc_info=True,
+            )
+            continue
+        if got > 0:
+            _record_eviction("spec_prefix", got)
+            freed += got
+    for name, _k, _bfn, efn in reclaimables("spec_prefix"):
+        if name in handled_names:
+            continue
+        with _REG_LOCK:
+            if name not in _PARTICIPANTS:
+                continue
+        left = rem - (freed + pending)
+        if left <= 0:
+            break
+        try:
+            f, p = _call_evict(efn, left)
+        except Exception:
+            _log.warning(
+                "[memory] reclaim participant %r failed; unregistering",
+                name,
+                exc_info=True,
+            )
+            unregister_reclaimable(name)
+            continue
+        if f > 0:
+            _record_eviction("spec_prefix", f)
+            freed += f
+        if p > 0:
+            _record_eviction("spec_prefix", p)
+            pending += p
+    return freed, pending
 
 
 def _evict_fallback_apc_participants(want: int) -> tuple[int, int]:
@@ -1417,7 +1513,16 @@ def run_step_d(want_bytes: int) -> tuple[int, int]:
         freed += _evict_apc_tier("evict_exact_bytes", _rem())
         _flush_kvpools()
     if _rem() > 0:
-        f, p = _evict_kinds(("sidecars", "spec_prefix", "anchors"), _rem())
+        f, p = _evict_kinds(("sidecars",), _rem())
+        freed += f
+        pending += p
+    if _rem() > 0:
+        f, p = _evict_spec_prefix_tier(_rem())
+        freed += f
+        pending += p
+        _flush_kvpools()
+    if _rem() > 0:
+        f, p = _evict_kinds(("anchors",), _rem())
         freed += f
         pending += p
         _flush_kvpools()

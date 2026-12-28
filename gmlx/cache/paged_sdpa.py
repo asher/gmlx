@@ -187,12 +187,14 @@ def _row_kv_for_fallback(
         loc = int(row_cache.local_len)
         w = int(row_cache.max_size)
         need = min(loc, max(0, w - 1) + max(1, int(q_len)))
-        start = max(0, loc - need)
+        valid_local = max(0, int(lease.valid_start_pos) - lease.start_pos)
+        start = max(valid_local, loc - need)
+        take = max(0, loc - start)
         if lease.single_run:
             rk, rv = row_cache._ensure_run_views()
             return rk[..., start:loc, :], rv[..., start:loc, :]
         return row_cache.pool.gather_lease_layer(
-            lease, row_cache.layer_idx, start, need
+            lease, row_cache.layer_idx, start, take
         )
     off = int(row_cache.offset)
     if getattr(row_cache, "_dense_fallback", False):
@@ -268,6 +270,13 @@ def _combine_row_mask_with_window(
         if row_mask.dtype == mx.bool_:
             return row_mask & win_mask
         return mx.where(win_mask, row_mask, mx.array(-mx.inf, dtype=dtype))
+    if row_mask is None and real_q > 1:
+        # Caller passed mask=None (non-causal) with q_len > 1: enforce only
+        # the left sliding-window bound without injecting causal masking.
+        off = row_len - real_q
+        linds = mx.arange(off, off + real_q)[:, None]
+        rinds = mx.arange(row_len)[None, :]
+        return linds < (rinds + window)
     from gmlx.cache.kv_cache import create_causal_mask
 
     return create_causal_mask(
@@ -314,6 +323,18 @@ def _per_row_fallback_attention(
             row_mask: Any = _slice_custom_row_mask(
                 mask, b, pad, real_q, row_len, row_off, r_pad, shadow_idx
             )
+            if (
+                isinstance(row_mask, mx.array)
+                and int(row_mask.shape[-1]) < row_len
+                and getattr(row_c, "_dense_fallback", False)
+            ):
+                # Dense-fallback RotatingKVCache with _update_concat can carry
+                # > max_size keys alongside a W-bounded custom mask: align to
+                # the mask's trailing key width.
+                mw = int(row_mask.shape[-1])
+                k_b = k_b[..., row_len - mw :, :]
+                v_b = v_b[..., row_len - mw :, :]
+                row_len = mw
         elif mask is None:
             row_mask = None
         elif real_q == 1:
@@ -373,10 +394,24 @@ def paged_attention(
         query_pads = list(raw_query_pads) if raw_query_pads is not None else None
     has_qpad = bool(query_pads and any(p > 0 for p in query_pads))
 
-    # Any dense-fallback row or active query left-padding uses exact per-row fallback.
+    # Any dense-fallback row, active query left-padding, or unmasked
+    # page-alignment zero-pad ([start_pos, valid_start_pos)) uses exact
+    # per-row fallback (which clips every row at valid_start_pos).
+    has_unmasked_pad = any(
+        not getattr(r, "_dense_fallback", False)
+        and int(r.lease.valid_start_pos) > int(r.lease.start_pos)
+        and (
+            window <= 0
+            or (int(r.offset) - int(r.lease.valid_start_pos))
+            < window + max(0, q_len - 1)
+            or int(r.local_len) <= window
+        )
+        for r in rows
+    )
     if (
         len(rows) != b_size
         or has_qpad
+        or has_unmasked_pad
         or any(getattr(r, "_dense_fallback", False) for r in rows)
     ):
         return _per_row_fallback_attention(

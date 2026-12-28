@@ -1253,11 +1253,24 @@ class PagedBatchKVCache(_BaseCache):
             _cascade_filter(self, batch_indices)
             return
         min_pad = min(new_pads)
-        if min_pad > 0:
-            new_pads = [p - min_pad for p in new_pads]
-            object.__setattr__(self, "_idx", int(self._idx) - min_pad)
-            if ends is not None:
-                ends = [e - min_pad for e in ends]
+        if all(int(r.offset) == 0 for r in self.rows):
+            if min_pad > 0:
+                new_pads = [p - min_pad for p in new_pads]
+                object.__setattr__(
+                    self,
+                    "_query_left_pad",
+                    [max(0, qp - min_pad) for qp in self._query_left_pad],
+                )
+            object.__setattr__(self, "_idx", 0)
+            ends = None
+            self._clear_row_ends()
+        elif min_pad > 0:
+            shift = min(min_pad, max(0, int(self._idx)))
+            if shift > 0:
+                new_pads = [p - shift for p in new_pads]
+                object.__setattr__(self, "_idx", int(self._idx) - shift)
+                if ends is not None:
+                    ends = [e - shift for e in ends]
         self._set_pads(new_pads)
         if ends is not None:
             self._set_row_ends(ends)
@@ -1757,6 +1770,11 @@ class PagedWindowKVCache(RotatingKVCache):
         lease: RowLease = self._lease
         prev = int(object.__getattribute__(self, "_offset"))
         n = int(keys.shape[2])
+        if n == 0:
+            rk, rv = self._read_window_kv()
+            if rk is not None and rv is not None:
+                return rk, rv
+            return keys, values
         new_off = prev + n
         cur_stream = mx.default_stream(mx.default_device())
 
@@ -1832,8 +1850,9 @@ class PagedWindowKVCache(RotatingKVCache):
         sp = lease.start_pos
         prev_local = prev - sp
         new_local = new_off - sp
-        ret_len = min(prev, self.max_size - 1) + n
-        ret_start = max(0, new_local - ret_len)
+        valid_local = max(0, int(lease.valid_start_pos) - sp)
+        ret_len = min(max(0, prev - int(lease.valid_start_pos)), self.max_size - 1) + n
+        ret_start = max(valid_local, new_local - ret_len)
 
         if lease.single_run:
             rk, rv = self._ensure_run_views()
@@ -1946,15 +1965,19 @@ class PagedWindowKVCache(RotatingKVCache):
         if off <= 0:
             return None, None
         loc = max(0, off - lease.start_pos)
+        valid_local = max(0, int(lease.valid_start_pos) - lease.start_pos)
         win_len = min(loc, self.max_size)
         if win_len <= 0:
             return None, None
-        win_start = loc - win_len
+        win_start = max(valid_local, loc - win_len)
+        take = max(0, loc - win_start)
+        if take <= 0:
+            return None, None
         if lease.single_run:
             rk, rv = self._ensure_run_views()
             return rk[..., win_start:loc, :], rv[..., win_start:loc, :]
         return self._pool.gather_lease_layer(
-            lease, self.layer_idx, win_start, win_len
+            lease, self.layer_idx, win_start, take
         )
 
     def _temporal_order(self, v: mx.array) -> mx.array:
@@ -2083,9 +2106,10 @@ class PagedWindowKVCache(RotatingKVCache):
             return self._dense.make_mask(
                 N, window_size=window_size, return_array=return_array
             )
+        avail = max(0, self.offset - int(self._lease.valid_start_pos))
         if N > 1:
             w = window_size or self.max_size
-            off = min(self.max_size - 1, self.offset)
+            off = min(self.max_size - 1, avail)
             if off + N > w or return_array:
                 mask = create_causal_mask(N, off, window_size=w)
                 if w == self.max_size:
@@ -2096,8 +2120,8 @@ class PagedWindowKVCache(RotatingKVCache):
             return "causal"
         if window_size is None:
             return None
-        if self.offset >= window_size and self.max_size > window_size:
-            mask_size = min(self.offset + 1, self.max_size)
+        if avail >= window_size and self.max_size > window_size:
+            mask_size = min(avail + 1, self.max_size)
             return mx.arange(mask_size) >= (mask_size - window_size)
         return None
 
@@ -2444,8 +2468,25 @@ class PagedWindowKVCache(RotatingKVCache):
 
     def prefix_cache_restore(self, snapshot: dict[str, Any]) -> None:
         k, v = snapshot["state"]
-        _, _, off, _ = (int(x) for x in snapshot["meta_state"])
+        keep, max_sz, off, idx = (int(x) for x in snapshot["meta_state"])
         if k is not None and v is not None and off > 0:
+            t_len = int(k.shape[2])
+            if off > max_sz and 0 < idx < t_len:
+                if keep > 0:
+                    k = mx.concatenate(
+                        [k[..., :keep, :], k[..., idx:, :], k[..., keep:idx, :]],
+                        axis=2,
+                    )
+                    v = mx.concatenate(
+                        [v[..., :keep, :], v[..., idx:, :], v[..., keep:idx, :]],
+                        axis=2,
+                    )
+                else:
+                    k = mx.concatenate([k[..., idx:, :], k[..., :idx, :]], axis=2)
+                    v = mx.concatenate([v[..., idx:, :], v[..., :idx, :]], axis=2)
+            elif off < t_len and 0 < idx < t_len:
+                k = k[..., :idx, :]
+                v = v[..., :idx, :]
             self.restore_dense_kv(k, v, off)
 
     @classmethod
@@ -2745,6 +2786,17 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         if self._row_ends is not None:
             self._set_row_ends([e + n for e in self._row_ends])
         self._rebind_offset()
+        # Defense-in-depth for refused / unbound layers (e.g. MLA on a raw pool)
+        # where every row fell back to dense without paged attention routing.
+        if (
+            self.rows
+            and all(r._dense_fallback for r in self.rows)
+            and (
+                not self.pool.supports_paged_view
+                or self.pool.layer_streams(self.layer_idx) is None
+            )
+        ):
+            return self._materialize_padded_kv()
         from gmlx.cache.paged_sdpa import PagedKVView
 
         return PagedKVView(self, "k"), PagedKVView(self, "v")
@@ -2779,7 +2831,12 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         n_list = [int(x) for x in ns]
         if len(n_list) != len(self.rows) or any(x < 0 for x in n_list):
             return False
-        return all(r._can_trim(n) for r, n in zip(self.rows, n_list))
+        for r, n in zip(self.rows, n_list):
+            if n > 0 and int(r.offset) <= 0:
+                return False
+            if not r._can_trim(n):
+                return False
+        return True
 
     def _can_trim(self, n: int) -> bool:
         n_int = int(n)
@@ -3027,9 +3084,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
     def to_dense_batch(self) -> BatchRotatingKVCache:
         """Materialize a detached dense BatchRotatingKVCache submitted via
         mx.async_eval before any source lease release, preserving cold
-        left-padding on empty rows."""
+        left-padding and batch metadata."""
         if all(int(r.offset) == 0 for r in self.rows):
             dense = BatchRotatingKVCache(self.max_size, list(self._pads))
+            if self._right_padding is not None:
+                dense._right_padding = mx.array(self._right_padding, dtype=mx.int32)
             stamp = getattr(self, "_gmlx_cascade", None)
             if stamp is not None:
                 dense._gmlx_cascade = stamp
@@ -3038,6 +3097,12 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         dense = BatchRotatingKVCache.merge(dense_rows)
         if dense.keys is not None and dense.values is not None:
             mx.async_eval(dense.keys, dense.values)
+        if self._right_padding is not None:
+            dense._right_padding = mx.array(self._right_padding, dtype=mx.int32)
+        if self._row_ends_armed:
+            dense._row_ends_armed = True
+        if self._row_ends is not None:
+            dense._row_ends = list(self._row_ends)
         stamp = getattr(self, "_gmlx_cascade", None)
         if stamp is not None:
             dense._gmlx_cascade = stamp
@@ -3480,36 +3545,62 @@ def ingest_dense_stack_for_paged_batch(
                 if is_win:
                     w = int(ca.max_size)
                     win_rows: list[PagedWindowKVCache] = []
+                    cb_has_keys = getattr(cb, "keys", None) is not None
                     for bi in range(b_in):
-                        ex = cb.extract(bi) if type(cb) is BatchRotatingKVCache else cb
                         rc_w = PagedWindowKVCache.create(pool, leases[bi], li, w)
-                        if ex.keys is not None and int(ex.offset) > 0:
-                            tk = (
-                                ex._temporal_order(ex.keys)
-                                if hasattr(ex, "_temporal_order")
-                                else ex.keys
+                        if cb_has_keys:
+                            ex = (
+                                cb.extract(bi)
+                                if type(cb) is BatchRotatingKVCache
+                                else cb
                             )
-                            tv = (
-                                ex._temporal_order(ex.values)
-                                if hasattr(ex, "_temporal_order")
-                                else ex.values
-                            )
-                            rc_w.restore_dense_kv(tk, tv, int(ex.offset))
-                            if rc_w._dense_fallback:
-                                raise PagePoolOutOfMemoryError(
-                                    "window PagePool exhausted while ingesting dense row"
+                            if ex.keys is not None and int(ex.offset) > 0:
+                                tk = (
+                                    ex._temporal_order(ex.keys)
+                                    if hasattr(ex, "_temporal_order")
+                                    else ex.keys
                                 )
+                                tv = (
+                                    ex._temporal_order(ex.values)
+                                    if hasattr(ex, "_temporal_order")
+                                    else ex.values
+                                )
+                                rc_w.restore_dense_kv(tk, tv, int(ex.offset))
+                                if rc_w._dense_fallback:
+                                    raise PagePoolOutOfMemoryError(
+                                        "window PagePool exhausted while ingesting dense row"
+                                    )
                         win_rows.append(rc_w)
                     lp_raw = getattr(cb, "left_padding", None)
-                    lp = (
+                    lp_list = (
                         [max(0, int(x)) for x in lp_raw.tolist()]
                         if isinstance(lp_raw, mx.array)
-                        and all(int(r.offset) == 0 for r in win_rows)
                         else None
                     )
+                    all_cold_w = all(int(r.offset) == 0 for r in win_rows)
                     wrapped: Any = PagedBatchWindowKVCache(
-                        pool, li, win_rows, w, left_padding=lp
+                        pool,
+                        li,
+                        win_rows,
+                        w,
+                        left_padding=lp_list if all_cold_w else None,
                     )
+                    if not all_cold_w:
+                        cb_offs = getattr(cb, "offset", None)
+                        if isinstance(cb_offs, mx.array):
+                            offs_list = [int(x) for x in cb_offs.tolist()]
+                            if len(offs_list) == b_in:
+                                q_pads = [
+                                    max(0, -offs_list[bi])
+                                    if int(win_rows[bi].offset) == 0
+                                    else 0
+                                    for bi in range(b_in)
+                                ]
+                                if any(q_pads):
+                                    object.__setattr__(
+                                        wrapped, "_query_left_pad", q_pads
+                                    )
+                                    wrapped._rebind_offset()
                     rp = getattr(cb, "_right_padding", None)
                     if rp is not None:
                         wrapped._right_padding = mx.array(rp, dtype=mx.int32)
@@ -3521,13 +3612,15 @@ def ingest_dense_stack_for_paged_batch(
                         wrapped._rebind_offset()
                 else:
                     in_rows: list[PagedKVCache] = []
+                    cb_has_keys = getattr(cb, "keys", None) is not None
                     for bi in range(b_in):
-                        ex = cb.extract(bi) if type(cb) is BatchKVCache else cb
                         rc = PagedKVCache.create(pool, leases[bi], li)
-                        if ex.keys is not None and int(ex.offset) > 0:
-                            rc.restore_dense_kv(ex.keys, ex.values, int(ex.offset))
-                            if rc._dense_fallback:
-                                raise PagePoolOutOfMemoryError(
+                        if cb_has_keys:
+                            ex = cb.extract(bi) if type(cb) is BatchKVCache else cb
+                            if ex.keys is not None and int(ex.offset) > 0:
+                                rc.restore_dense_kv(ex.keys, ex.values, int(ex.offset))
+                                if rc._dense_fallback:
+                                    raise PagePoolOutOfMemoryError(
                                     "PagePool exhausted while ingesting dense row"
                                 )
                         in_rows.append(rc)
@@ -3808,8 +3901,11 @@ def build_page_pool_for_model(
         tot_l = max(1, dense_layers + window_layers)
         window_per_tok = total_per_tok * (window_layers / tot_l)
 
+    if dense_layers == 0 and window_layers == 0:
+        return None
+
     dense_pool: PagePool | None = None
-    if want_dense and (dense_layers > 0 or window_layers == 0):
+    if want_dense and dense_layers > 0:
         p_dense = choose_page_size(dense_per_tok)
         dense_pool = PagePool(
             num_layers=dense_layers,
@@ -3837,6 +3933,7 @@ def build_page_pool_for_model(
             name=f"kvpool-win:{model_type}",
             supports_paged_view=supports_view,
             pool_kind="window",
+            lock=dense_pool._lock if dense_pool is not None else None,
         )
 
     primary = dense_pool if dense_pool is not None else window_pool
@@ -3861,6 +3958,17 @@ def build_page_pool_for_model(
         except TypeError:
             return int(mgr.evict_bytes(want) or 0)
 
+    def _evict_pool_spec(sc: Any, want: int, pid: int) -> int:
+        try:
+            return int(
+                sc.evict_bytes(
+                    want, evictable_pools={pid}, include_non_paged=False
+                )
+                or 0
+            )
+        except TypeError:
+            return int(sc.evict_bytes(want) or 0)
+
     for pool in iter_pools(primary):
         pool.register_governor()
         if apc_manager is not None:
@@ -3873,7 +3981,9 @@ def build_page_pool_for_model(
             getattr(spec_cache, "evict_bytes", None)
         ):
             pool.register_evict_callback(
-                lambda want, sc=spec_cache: int(sc.evict_bytes(want) or 0)
+                lambda want, sc=spec_cache, pid=id(pool): _evict_pool_spec(
+                    sc, want, pid
+                )
             )
     if apc_manager is not None:
         try:

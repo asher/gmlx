@@ -837,15 +837,44 @@ class Gemma4TextModel(nn.Module):
 
         if shared_kv_sink is not None:
             from gmlx.cache.kv_append import release_ring
+            from gmlx.cache.page_pool import owned_copy as _owned_copy
 
+            single_paged_types: set[str] = set()
             for idx, layer in enumerate(self.layers):
                 kvs, _ = intermediates[idx]
                 if kvs is not None:
                     # gmlx: handed-out KV tensors may be retained past this step,
                     # so release rotating-ring ownership on the source cache.
-                    if cache[idx] is not None:
-                        release_ring(cache[idx])
+                    c_src = cache[idx]
+                    if c_src is not None:
+                        release_ring(c_src)
+                        if (
+                            getattr(c_src, "is_paged", False)
+                            and not getattr(c_src, "_dense_fallback", False)
+                            and not (
+                                getattr(c_src, "is_paged_batch", False)
+                                and all(
+                                    getattr(r, "_dense_fallback", False)
+                                    for r in getattr(c_src, "rows", ())
+                                )
+                            )
+                        ):
+                            single_paged_types.add(layer.layer_type)
                     shared_kv_sink[layer.layer_type] = kvs
+            if single_paged_types:
+                # gmlx: detach final single-run paged slab views (including
+                # shared-KV layers whose cache[idx] is None) before commit or
+                # audit NaN-fill can mutate the backing slab in place.
+                detached_views: list[mx.array] = []
+                for lt in single_paged_types:
+                    pair = shared_kv_sink.get(lt)
+                    if pair is not None and not hasattr(pair[0], "materialize"):
+                        dk = _owned_copy(pair[0])
+                        dv = _owned_copy(pair[1])
+                        detached_views.extend((dk, dv))
+                        shared_kv_sink[lt] = (dk, dv)
+                if detached_views:
+                    mx.async_eval(*detached_views)
 
         # Match HF's `_can_record_outputs={"hidden_states": Gemma4TextDecoderLayer}`
         # so the recorded value is the LAST decoder layer's output, captured

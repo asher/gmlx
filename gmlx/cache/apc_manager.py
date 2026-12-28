@@ -1272,6 +1272,29 @@ class GmlxAPCManager(_apc.APCManager):
                     )
                     if cloned is None:
                         return False
+                    plen = len(token_tuple)
+                    from .kv_cache import KVCache, RotatingKVCache
+
+                    if isinstance(cloned, RotatingKVCache):
+                        if int(getattr(cloned, "offset", 0) or 0) != plen:
+                            return False
+                    elif isinstance(cloned, KVCache):
+                        cl_off = int(getattr(cloned, "offset", 0) or 0)
+                        if (
+                            cl_off > plen
+                            and cloned.keys is not None
+                            and cloned.values is not None
+                        ):
+                            import mlx.core as mx
+
+                            tk = mx.contiguous(cloned.keys[..., :plen, :])
+                            tv = mx.contiguous(cloned.values[..., :plen, :])
+                            cloned.keys = tk
+                            cloned.values = tv
+                            cloned.offset = plen
+                            pending_clones.extend((tk, tv))
+                        elif cl_off != plen:
+                            return False
                     stored_items.append(cloned)
             if pending_clones:
                 import mlx.core as mx
@@ -1341,7 +1364,6 @@ class GmlxAPCManager(_apc.APCManager):
                 for item in stored_items:
                     if isinstance(item, LayerPageSpan):
                         item.release()
-            if not (stored_mem or stored_disk):
                 for pool, lease in retire_undos:
                     pool.unretire_lease(lease)
             for sp in spans_by_pool.values():

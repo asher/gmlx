@@ -1319,6 +1319,21 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
             if rec is None or rec.kind != "replay":
                 return False
             promote = "arr" in rec.layout
+            # Pin paged kv_span before mutating idx if promotion will run a
+            # disk-tail gather; if pin fails, decline promotion cleanly.
+            pinned_kv_span = None
+            want_disk_write = (
+                promote
+                and prompt_cache is not None
+                and rec.states is not None
+                and not rec.rot_tails
+                and not (rec.kv_span is not None and not rec.main_blocks)
+                and not (rec.rot_span is not None and not rec.bounded_blocks)
+            )
+            if want_disk_write and rec.kv_span is not None:
+                if not rec.kv_span.pin():
+                    return False
+                pinned_kv_span = rec.kv_span
             if promote:
                 # Out of the index unreleased, then in again as a boundary.
                 idx.pop(key)
@@ -1345,25 +1360,12 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                 win = list(rec.bounded_blocks)
                 for b in win:
                     manager._acquire_existing(b)
-            # Pin paged kv_span inside manager.lock so concurrent eviction
-            # cannot release its pages before unlocked disk-tail gather.
-            pinned_kv_span = None
-            if (promote and prompt_cache is not None and snap.states is not None
-                    and not snap.rot_tails and snap.kv_span is not None):
-                if snap.kv_span.pin():
-                    pinned_kv_span = snap.kv_span
         _log.info("APC ckpt post-prefill store skipped: the replay at %d "
                   "stands in%s", p, " as a boundary" if promote else "")
         try:
             if win:
                 _window_to_disk(manager, snap, win)
-            if (promote and prompt_cache is not None and snap.states is not None
-                    and not snap.rot_tails
-                    and not (
-                        snap.rot_span is not None
-                        and snap.rot_meta is not None
-                        and snap.rot_meta[3] % int(manager.block_size) != 0
-                    )):
+            if want_disk_write:
                 disk_b_full = snap.b_full
                 disk_tail_len = snap.p - snap.b_full
                 disk_tails = snap.tails
@@ -1542,7 +1544,18 @@ def ckpt_release_coldest_split(
                             or id(sp.pool) in evictable_pools
                         ):
                             elig_c += sb
-            if (include_non_paged and own_c > 0) or (
+            dense_pins = (
+                include_non_paged
+                and has_pool
+                and any(
+                    not getattr(b.kv_handle(), "is_paged", False)
+                    for b in (
+                        *(cand.main_blocks or ()),
+                        *(cand.bounded_blocks or ()),
+                    )
+                )
+            )
+            if (include_non_paged and (own_c > 0 or dense_pins)) or (
                 include_paged
                 and (
                     elig_c > 0
@@ -2867,6 +2880,8 @@ def _assemble_from_record(manager, rec, geometry_check=None):
     layer_kv = None
     paged_kv_layers: list[Any] | None = None
     paged_rot_layers: list[Any] | None = None
+    kv_lease_alloc: Any = None
+    rot_lease_alloc: Any = None
     assembled_ok = False
     try:
         if n_kv:
@@ -2875,6 +2890,7 @@ def _assemble_from_record(manager, rec, geometry_check=None):
 
                 pool = kv_span.pool
                 lease = pool.create_lease()
+                kv_lease_alloc = lease
                 paged_kv_layers = []
                 layer_ids = (
                     kv_span.layer_indices
@@ -2911,6 +2927,7 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                     return None
                 rpool = rot_span.pool
                 rlease = rpool.create_lease(window_size=w)
+                rot_lease_alloc = rlease
                 paged_rot_layers = []
                 r_layer_ids = (
                     rot_span.layer_indices
@@ -2997,6 +3014,10 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                 release_prompt_cache(paged_kv_layers)
             if paged_rot_layers:
                 release_prompt_cache(paged_rot_layers)
+            if kv_lease_alloc is not None:
+                kv_lease_alloc.release()
+            if rot_lease_alloc is not None:
+                rot_lease_alloc.release()
 
 
 def _ckpt_scan(manager, tid: tuple, extra_hash: int, min_prefix_tokens: int,
@@ -3532,8 +3553,6 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                 release_prompt_cache(warm)
                 if layer_rot:
                     release_prompt_cache(layer_rot)
-        manager.release(blocks)
-        manager.release(wblocks)
         # ckpt_* only: lookup_exact_cache above already fed the upstream
         # hit/matched ledger for this entry.
         _ckpt_bump(manager, "ckpt_hits")
@@ -3541,16 +3560,18 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
         _log.info("APC ckpt hit: prefix=%d (disk skeleton)", p)
         return warm, p
     except Exception:
-        # One swallow per release: a failing first release must not leak
-        # the second block set out of the manager.
-        for blks in (blocks, wblocks):
-            try:
-                manager.release(blks)
-            except Exception:  # noqa: S110 - best-effort release on the failure path
-                pass
         _log.warning("APC ckpt disk lookup failed; continuing",
                      exc_info=True)
         return None, 0
+    finally:
+        # Always release pinned main/window blocks on EVERY exit path (hit,
+        # early miss return None, 0, or exception), swallowing per-list so a
+        # failing first release never leaks the second block set.
+        for blks in (blocks, wblocks):
+            try:
+                manager.release(blks)
+            except Exception:  # noqa: S110 - best-effort release
+                pass
 
 
 def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:

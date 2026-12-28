@@ -4704,13 +4704,17 @@ def make_warm_kv_cache_from_layers(
     ``should_quantize_kv_layer`` (last layer float when n > 2).
     """
     if kv_pool is not None and kv_quant_config is None:
+        from gmlx.cache.page_pool import PagePoolOutOfMemoryError
         from gmlx.cache.paged_kv import restore_disk_layers_to_paged
 
-        out = restore_disk_layers_to_paged(
-            kv_pool, list(layer_keys), list(layer_values), int(prefix_len)
-        )
-        mx.clear_cache()
-        return out
+        try:
+            out = restore_disk_layers_to_paged(
+                kv_pool, list(layer_keys), list(layer_values), int(prefix_len)
+            )
+            mx.clear_cache()
+            return out
+        except (PagePoolOutOfMemoryError, ValueError):
+            pass  # gmlx: fall through to dense warm restore on pool OOM/mismatch
     from .models.cache import should_quantize_kv_layer
 
     num_layers = len(layer_keys)
