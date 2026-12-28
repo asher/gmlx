@@ -1112,11 +1112,19 @@ gmlx run base-Q8_0.gguf --adapter my-lora.gguf --prompt "..."
 | `--iters N` | `150` | Train for this many iterations. |
 | `--batch-size N` | `4` | Train on batches of this size. |
 | `--num-layers N` | `8` | Adapt this many top transformer layers. |
+| `--keys LIST` | All dense projections | Adapt only these comma-separated layer-relative module paths, refusing output heads and embeddings. |
 | `--rank N` | `8` | Set the LoRA rank. |
 | `--scale F` | `20.0` | Set the LoRA scale. Alpha is scale times rank. |
 | `--dropout F` | `0.0` | Set the LoRA dropout, below 1. |
 | `--learning-rate F` | `1e-4` | Set the Adam learning rate. |
+| `--lr-schedule NAME` | `constant` | Choose `constant` or `cosine` learning-rate decay over `--iters`. |
+| `--warmup-steps N` | `0` | Ramp the learning rate linearly over this many steps, at least 0 and below `--iters`. |
+| `--min-lr-ratio F` | `0.1` with cosine | Set the cosine learning-rate floor as a fraction of `--learning-rate` in `[0, 1]`, refused with `constant`. |
+| `--grad-clip F` | `0.0` | Clip global L2 gradient norm at this threshold, or `0` to disable. |
 | `--max-seq-length N` | `2048` | Cap training sequences at this many tokens. |
+| `--mask-prompt` | Off | Compute loss only on completions or the final assistant turn. Refused on plain text datasets. |
+| `--thinking MODE` | Model template default | Set thinking template mode (`on`, `off`, or `adaptive`) on chat or prompt/completion datasets, refused before load if unsupported. |
+| `--reasoning-effort LEVEL` | Model template default | Set reasoning effort on chat or prompt/completion datasets for models that grade thinking depth, refused before load if unsupported. |
 | `--val-batches N` | `25` | Use this many validation batches in each evaluation. |
 | `--steps-per-report N` | `10` | Report the training loss every N steps. |
 | `--steps-per-eval N` | `200` | Validate every N steps. |
