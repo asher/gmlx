@@ -10420,3 +10420,232 @@ class TestPagedWindowFallbackAndAccounting:
         finally:
             p_w.close()
             p_d.close()
+
+
+def test_deferred_l0_store_survives_max_tokens_1_release(monkeypatch):
+    """Deferred L0 store (l0_after_first) pins paged spans before release_prompt_cache.
+
+    On a max_tokens=1 or immediate-EOS speculative request with prefill_last_in_chunk,
+    SpeculativeGenerationBatch.filter([]) releases prompt_cache inside the same
+    step before spec.run_step_end() runs l0_after_first(). Without pre-pinning
+    LayerPageSpan refs before generate() returns, l0_after_first() snapshots
+    released PagedKVCache / PagedWindowKVCache layers (None state -> crash) or
+    reads audit-NaN-filled pages.
+    """
+    from gmlx._vendor.mlx_vlm import apc as _apc
+    from gmlx._vendor.mlx_vlm.generate import ar as _ar
+    import gmlx.spec.engine as _engine
+    import gmlx.spec.mtp_prefill as _mtp
+    import gmlx.spec.speculative as _spec
+    from gmlx.cache.kv_cache import ArraysCache, CacheList, release_prompt_cache
+    from gmlx.cache.prefix_cache import SpecPrefixCache
+
+    monkeypatch.setattr(
+        _apc,
+        "_kq_qsa_apc",
+        getattr(_apc, "_kq_qsa_apc", False),
+        raising=False,
+    )
+    for attr in (
+        "save_exact_cache",
+        "load_exact_cache",
+        "save_layer_major_blocks",
+        "_snapshot_exact_cache_entry",
+        "_load_exact_cache_entry",
+    ):
+        if hasattr(_apc.DiskBlockStore, attr):
+            monkeypatch.setattr(
+                _apc.DiskBlockStore, attr, getattr(_apc.DiskBlockStore, attr)
+            )
+    for cls, names in (
+        (_ar.BatchGenerator, ("__init__", "_apc_pick_for", "next", "insert", "_next")),
+        (_ar.GenerationBatch, ("_step", "filter", "extend")),
+        (
+            _ar.PromptProcessingBatch,
+            (
+                "__init__",
+                "prompt_step",
+                "generate",
+                "_store_apc_exact_checkpoints",
+                "prompt_progress",
+            ),
+        ),
+    ):
+        for attr in names:
+            if hasattr(cls, attr):
+                monkeypatch.setattr(cls, attr, getattr(cls, attr))
+    monkeypatch.setattr(
+        _ar.PromptProcessingBatch,
+        _engine._FULL_PREFILL_FLAG,
+        getattr(_ar.PromptProcessingBatch, _engine._FULL_PREFILL_FLAG, False),
+        raising=False,
+    )
+    saved_l1_bound = list(_engine._L1_BOUND)
+    monkeypatch.setattr(_engine, "_L1_BOUND", list(saved_l1_bound))
+    monkeypatch.setattr(_mtp, "_L1_BOUND", _engine._L1_BOUND)
+    _mtp.install_full_prompt_mtp_prefill()
+    monkeypatch.setattr(_engine, "_SPEC_APC_DISABLED", False)
+    monkeypatch.setattr(_mtp, "_SPEC_APC_DISABLED", False)
+    monkeypatch.setattr(_mtp, "_LAST_IN_CHUNK", True)
+    monkeypatch.setattr(_mtp, "_L0_AFTER_FIRST", True)
+
+    monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+    p_d = _make_dense_pool(num_layers=2, page_size=128, context_length=512)
+    p_w = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+    try:
+        k_d0, v_d0 = _rand_kv(1, 2, 16, 64, seed=4101)
+        k_w0, v_w0 = _rand_kv(1, 2, 16, 64, seed=4102)
+        k_d1, v_d1 = _rand_kv(1, 2, 16, 64, seed=4103)
+        arr_state = mx.ones((1, 4, 8), dtype=mx.float16)
+
+        def _make_batch(spec_cache: SpecPrefixCache):
+            lease_d = p_d.create_lease()
+            lease_w = p_w.create_lease(window_size=64)
+            c_d0 = PagedKVCache.create(p_d, lease_d, 0)
+            c_w0 = PagedWindowKVCache.create(p_w, lease_w, 0, 64)
+            c_d1 = PagedKVCache.create(p_d, lease_d, 1)
+            c_arr = ArraysCache(size=1)
+            c_arr[0] = arr_state
+            c_d0.update_and_fetch(k_d0, v_d0)
+            c_w0.update_and_fetch(k_w0, v_w0)
+            c_d1.update_and_fetch(k_d1, v_d1)
+            mx.eval(
+                *c_d0.pool_eval_arrays(),
+                *c_w0.pool_eval_arrays(),
+                *c_d1.pool_eval_arrays(),
+                arr_state,
+            )
+            prompt_cache = [c_d0, c_w0, CacheList(c_d1, c_arr)]
+            model = types.SimpleNamespace(
+                _spec_prefix_cache=spec_cache,
+                prefill_last_in_chunk=True,
+                make_cache=lambda: prompt_cache,
+            )
+            drafter = types.SimpleNamespace(
+                uses_shared_kv=False,
+                hidden_capture_limit=None,
+            )
+            ids = mx.array([list(range(1, 17))], dtype=mx.int32)
+            last_hidden = mx.ones((1, 1, 8), dtype=mx.float16)
+            last_logits = mx.zeros((1, 1, 32), dtype=mx.float16)
+            last_out = types.SimpleNamespace(
+                logits=last_logits,
+                hidden_states=[last_hidden],
+                shared_kv_states=None,
+            )
+            batch = _ar.PromptProcessingBatch.__new__(_ar.PromptProcessingBatch)
+            batch.model = model
+            batch.draft_model = drafter
+            batch.draft_kind = "mtp"
+            batch.uids = [1]
+            batch.max_tokens = [1]
+            batch.prompt_cache = prompt_cache
+            batch._input_ids = ids[:, -1:]
+            batch._inputs_embeds = None
+            batch._prompt_kwargs = {}
+            batch._right_pad_per_row = None
+            batch._left_padding_per_row = None
+            batch._finished_prompt_logits = {}
+            batch._token_context = [list(range(1, 17))]
+            batch.logits_processors = [[]]
+            batch.thinking_budget_criteria = [None]
+            batch.draft_block_size = 4
+            batch.greedy_sampling = True
+            batch._speculative_prefill = types.SimpleNamespace(finish=lambda o: o)
+            batch._mtp_full_input_ids = ids
+            batch._mtp_chunk_hiddens = [mx.ones((1, 15, 8), dtype=mx.float16)]
+            batch._mtp_l1_prefix_len = 0
+            batch._mtp_upstream_warm = False
+            batch._mtp_l0_salt = 0
+            batch._mtp_apc_prefix_len = 0
+            batch._mtp_seed_ctx = None
+            batch._kq_last_out = last_out
+            batch._kq_l0_whole = False
+            batch._mtp_apc_done = True
+            batch._apc_manager = None
+            batch._apc_meta = None
+            batch._apc_harvest_enabled = False
+            return batch, ids
+
+        # Case 1: max_tokens=1 finishes and releases prompt_cache (plus audit NaN
+        # drain) BEFORE run_step_end() executes l0_after_first().
+        sc1 = SpecPrefixCache(min_prefix=4, max_entries=4)
+        batch1, ids1 = _make_batch(sc1)
+        _spec.begin_step()
+        try:
+            gen1 = batch1.generate(
+                sampler=lambda lp: mx.argmax(lp, axis=-1),
+                stop_criteria=lambda _tok: False,
+                compute_logprobs=False,
+                top_logprobs_k=0,
+            )
+            # Simulate max_tokens=1 finishing inside the same serve step.
+            gen1.filter([])
+            p_d.drain()
+            p_w.drain()
+            assert p_d.pool_unclosed_leases == 0
+            assert p_w.pool_unclosed_leases == 0
+            assert len(sc1) == 0
+        finally:
+            _spec.run_step_end()
+
+        assert len(sc1) == 1
+        hit = sc1.lookup(ids1, salt=0, whole=True, pin=True)
+        assert hit is not None
+        prefix_len, entry = hit
+        assert prefix_len == 16
+        rc_list = []
+        try:
+            r_lease_d = p_d.create_lease()
+            r_lease_w = p_w.create_lease(window_size=64)
+            rc_d0 = PagedKVCache.create(p_d, r_lease_d, 0)
+            rc_w0 = PagedWindowKVCache.create(p_w, r_lease_w, 0, 64)
+            rc_d1 = PagedKVCache.create(p_d, r_lease_d, 1)
+            rc_arr = ArraysCache(size=1)
+            rc_list = [rc_d0, rc_w0, CacheList(rc_d1, rc_arr)]
+            sc1.restore(entry, rc_list)
+            rk_d0, rv_d0 = rc_d0.state
+            rk_w0, rv_w0 = rc_w0.state
+            rk_d1, rv_d1 = rc_d1.state
+            mx.eval(rk_d0, rv_d0, rk_w0, rv_w0, rk_d1, rv_d1, rc_arr[0])
+            assert mx.allclose(rk_d0, k_d0) and mx.allclose(rv_d0, v_d0)
+            assert mx.allclose(rk_w0, k_w0) and mx.allclose(rv_w0, v_w0)
+            assert mx.allclose(rk_d1, k_d1) and mx.allclose(rv_d1, v_d1)
+            assert mx.allclose(rc_arr[0], arr_state)
+        finally:
+            release_prompt_cache(rc_list)
+            entry.unpin()
+        sc1.clear()
+        p_d.drain()
+        p_w.drain()
+        assert p_d.live_page_count() == 0
+        assert p_w.live_page_count() == 0
+
+        # Case 2: early return (len(ids) < min_prefix) and budget refusal
+        # (max_entries=0) both release every pre-pinned LayerPageSpan cleanly.
+        for sc_drop in (
+            SpecPrefixCache(min_prefix=999, max_entries=4),
+            SpecPrefixCache(min_prefix=4, max_entries=0),
+        ):
+            b_drop, _ = _make_batch(sc_drop)
+            _spec.begin_step()
+            try:
+                g_drop = b_drop.generate(
+                    sampler=lambda lp: mx.argmax(lp, axis=-1),
+                    stop_criteria=lambda _tok: False,
+                    compute_logprobs=False,
+                    top_logprobs_k=0,
+                )
+                g_drop.filter([])
+            finally:
+                _spec.run_step_end()
+            assert len(sc_drop) == 0
+            p_d.drain()
+            p_w.drain()
+            assert p_d.live_page_count() == 0
+            assert p_w.live_page_count() == 0
+            assert p_d.pool_unclosed_leases == 0
+            assert p_w.pool_unclosed_leases == 0
+    finally:
+        p_w.close()
+        p_d.close()

@@ -431,6 +431,67 @@ def _mtp_prefill_init(batch) -> None:
         batch._mtp_apc_prefix_len = restored
 
 
+class _PinnedL0Span:
+    """Holds a pre-captured LayerPageSpan until deferred L0 store consumes it."""
+
+    __slots__ = ("_span",)
+
+    def __init__(self, span) -> None:
+        self._span = span
+
+    def capture_l0_span(self):
+        span = self._span
+        self._span = None
+        return span
+
+    def release(self) -> None:
+        span = self._span
+        self._span = None
+        if span is not None:
+            rel = getattr(span, "release", None)
+            if callable(rel):
+                rel()
+
+
+def _release_pinned_l0_spans(pinned: list[_PinnedL0Span]) -> None:
+    for wrap in pinned:
+        wrap.release()
+
+
+def _pin_l0_entry(entry, pinned: list[_PinnedL0Span]):
+    from gmlx.cache.kv_cache import CacheList
+
+    capture_span = getattr(entry, "capture_l0_span", None)
+    if callable(capture_span):
+        span = capture_span()
+        if span is not None:
+            wrap = _PinnedL0Span(span)
+            pinned.append(wrap)
+            return wrap
+    if isinstance(entry, CacheList):
+        subs = [_pin_l0_entry(sub, pinned) for sub in entry.caches]
+        if any(a is not b for a, b in zip(subs, entry.caches)):
+            return CacheList(*subs)
+    return entry
+
+
+def _pin_l0_paged_cache(prompt_cache) -> tuple[list, list[_PinnedL0Span]]:
+    """Pin paged layer spans before returning from generate().
+
+    A one-token request (max_tokens=1 or immediate EOS) can finish and release
+    prompt_cache inside BatchGenerator.next() before run_step_end() runs the
+    deferred L0 store. Pinning PageSpan references here is zero-copy and keeps
+    the spans alive until the store commits or drops.
+    """
+    pinned: list[_PinnedL0Span] = []
+    try:
+        out = [_pin_l0_entry(c, pinned) for c in (prompt_cache or ())]
+    except BaseException:
+        _release_pinned_l0_spans(pinned)
+        raise
+    return out, pinned
+
+
 def _store_after_clear(job) -> None:
     """Run a store that copies the prompt's KV, after the clear the last
     prefill chunk left waiting (gmlx.gen.deferred_clear): the copy then
@@ -517,13 +578,14 @@ def _l0_store_job(batch):
     ids = full_ids[:, :held]
     first_logits = None if last is None else last.logits
 
-    def store():
+    def store(cache_override=None):
         hidden = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
         if limit:
             hidden = hidden[:, -(int(limit) + (0 if last is None else 1)):]
-        spec_cache.store(ids, cache, hidden, salt=l0_salt,
+        target_cache = cache if cache_override is None else cache_override
+        spec_cache.store(ids, target_cache, hidden, salt=l0_salt,
                          first_logits=first_logits)
-        _log.info("APC store: tokens=%d layers=%d", held, len(cache))
+        _log.info("APC store: tokens=%d layers=%d", held, len(target_cache))
 
     return store
 
@@ -1112,14 +1174,28 @@ def install_full_prompt_mtp_prefill() -> None:
             top_logprobs_k=top_logprobs_k,
             rows=rows,
         )
-        if l0_queue is not None:
+        if l0_queue is not None and l0_job is not None:
             stream = mx.default_stream(mx.default_device())
+            src_cache = getattr(result, "prompt_cache", None) or self.prompt_cache
+            try:
+                pinned_cache, pinned_spans = _pin_l0_paged_cache(src_cache)
+            except Exception:
+                _log.warning("APC store failed; continuing", exc_info=True)
+            else:
+                job = l0_job
 
-            def l0_after_first():
-                with mx.stream(stream):
-                    _store_after_clear(l0_job)
+                def l0_after_first():
+                    try:
+                        with mx.stream(stream):
+                            _store_after_clear(
+                                (lambda: job(pinned_cache))
+                                if pinned_spans
+                                else job
+                            )
+                    finally:
+                        _release_pinned_l0_spans(pinned_spans)
 
-            l0_queue.append(l0_after_first)
+                l0_queue.append(l0_after_first)
         from gmlx._vendor.mlx_vlm.generate.ar import (
             GenerationBatch,
             SpeculativeGenerationBatch,
