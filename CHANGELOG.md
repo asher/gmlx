@@ -8,16 +8,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Opt-in dense paged KV cache (`GMLX_KV_PAGED=dense`, plus
-  `GMLX_KV_PAGED_AUDIT=1` NaN-fill audit) for serve prompt batches with
-  zero-copy single-run slab views, span-backed APC tiers and L0 prefix
-  spans, salted-hash prefix deduplication, and disk-tier span pinning.
+- Opt-in paged KV cache (`GMLX_KV_PAGED=dense`, `window`, or `all`, plus
+  `GMLX_KV_PAGED_HIT_POLICY` and `GMLX_KV_PAGED_AUDIT=1`) for full-attention
+  and sliding-window serve caches with shared prefix pages and a unified
+  free-RAM budget across prompt cache tiers.
 - `gmlx rl` and `gmlx.tune.rl.train_rl` accept `--reasoning-effort`
   (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
-- Unpadded batched paged KV cache (`PagedBatchKVCache`) with pool SDPA
-  routing (`sdpa_decode_gqa_pool`, `sdpa_fa_verify_pool`), per-row ends
-  and cascade metadata, batch speculative commit, and per-route zero-copy
-  prefix mapping (`GMLX_KV_PAGED_HIT_POLICY`).
 - `gmlx train` adds `--mask-prompt`, `--thinking`, `--reasoning-effort`,
   `--keys`, `--lr-schedule`, `--warmup-steps`, `--min-lr-ratio`, and `--grad-clip`.
 
@@ -28,6 +24,17 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `POST /v1/systemone` letter and template readouts with `samples > 1` now
   use evenly spaced option rotations at every option count, so `samples <= n`
   never places an option on the same letter twice.
+- A reply no longer fails with `partially initialized module ... has no
+  attribute 'poll'` while the disk prompt cache writes its first entry.
+- Batched Gemma 4 drafting reads each row's own keys when prompts differ in
+  length and when a chat joins the batch.
+- The Gemma 4 drafter no longer drops the oldest key of a full sliding
+  window.
+- Exiting with an open batch generator no longer prints an ignored
+  exception or hangs.
+- Speculative decode prompt checkpoints now key against committed target
+  tokens rather than including the final unforwarded bonus token, so
+  follow-up turns can reuse them.
 
 ## [0.6.0] - 2026-12-25
 

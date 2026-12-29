@@ -35,6 +35,7 @@ from typing import Any, NamedTuple
 import mlx.core as mx
 
 from gmlx import lora_rows
+from gmlx.loaded_modules import loaded
 from gmlx.models.vlm_text_only import trunk_owner
 from gmlx.tune.capture import capture_layers
 from gmlx.upstream.patching import link, wrapped_with
@@ -114,10 +115,8 @@ class CvecState:
 
 
 def _invalidate_muse_records() -> None:
-    import sys
-
-    mod = sys.modules.get("gmlx.models.muse_glimmer.records")
-    if mod is not None and hasattr(mod, "invalidate"):
+    mod = loaded("gmlx.models.muse_glimmer.records")
+    if mod is not None:
         mod.invalidate()
 
 

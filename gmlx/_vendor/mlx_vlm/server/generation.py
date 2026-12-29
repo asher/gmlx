@@ -2182,6 +2182,9 @@ class ResponseGenerator:
                 spec = sys.modules.get("gmlx.spec.speculative")
                 if spec is not None and spec.has_held_stores():
                     spec.run_held_stores("shutdown")
+            except Exception:
+                logger.exception("Error running held stores after generation worker shutdown")
+            try:
                 # The worker can outlive stop_and_join's timeout. Retire its
                 # disk writer only after its final request/store has finished.
                 manager = getattr(self, "apc_manager", None)
@@ -2189,6 +2192,20 @@ class ResponseGenerator:
                     manager.close()
             except Exception:
                 logger.exception("Error closing APC after generation worker shutdown")
+            try:
+                # gmlx: drain and close paged KV pools on the engine thread
+                # before thread-local streams and command-buffer caps clear.
+                kv_pool = getattr(self, "kv_pool", None)
+                if kv_pool is not None:
+                    from gmlx.cache.page_pool import iter_pools
+
+                    for _p in iter_pools(kv_pool):
+                        _close_fn = getattr(_p, "close", None)
+                        if callable(_close_fn):
+                            try:
+                                _close_fn()
+                            except Exception:
+                                logger.exception("Error closing paged KV pool")
             finally:
                 # gmlx: the thread's own command buffer caps go with it.
                 from gmlx.serve.cb_phase import clear_thread
@@ -2285,12 +2302,20 @@ class ResponseGenerator:
                 at_step_boundary(wake)
                 # gmlx: flush deferred off-thread paged KV pool evictions while
                 # idle so another loaded model can reclaim this model's extents.
+                # Routine off-thread release queues drain without GPU syncs.
                 kv_pool = getattr(self, "kv_pool", None)
-                if kv_pool is not None and callable(
-                    getattr(kv_pool, "has_pending_evict", None)
-                ):
-                    if kv_pool.has_pending_evict():
-                        kv_pool.flush_pending_evict()
+                if kv_pool is not None:
+                    from gmlx.cache.page_pool import iter_pools
+
+                    for _p in iter_pools(kv_pool):
+                        if callable(
+                            getattr(_p, "has_pending_evict", None)
+                        ) and _p.has_pending_evict():
+                            _p.flush_pending_evict()
+                        elif callable(
+                            getattr(_p, "has_pending_releases", None)
+                        ) and _p.has_pending_releases():
+                            _p.drain_releases()
                 if (held and not new_items and not active
                         and getattr(self, "_kq_arriving", 0) <= 0):
                     spec.run_held_stores("idle")

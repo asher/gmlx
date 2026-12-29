@@ -167,6 +167,28 @@ def _cache_claims_fa_verify_pre(
         return False
     if cache is None:
         return False
+    if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
+        cache = cache._dense
+    if getattr(cache, "is_paged", False):
+        if getattr(cache, "is_paged_batch", False):
+            return False
+        lease = getattr(cache, "lease", None)
+        if lease is None or (lease.admitted and not lease.single_run):
+            return False
+        streams = cache.pool.layer_streams(cache.layer_idx)
+        if streams and (streams[0].dtype != dtype or streams[1].dtype != dtype):
+            return False
+        if getattr(cache, "is_paged_window", False):
+            if int(getattr(cache, "keep", 0) or 0) != 0:
+                return False
+            if qL == 1 and B == 1:
+                return min(int(cache.offset) + 1, int(cache.max_size)) >= 2048
+            return True
+        if is_plain_kv_cache(cache):
+            if qL == 1 and B == 1:
+                return int(cache.offset) + 1 >= 2048
+            return True
+        return False
     ks = getattr(cache, "keys", None)
     vs = getattr(cache, "values", None)
     if ks is not None and (ks.dtype != dtype or vs is None or vs.dtype != dtype):
@@ -256,8 +278,13 @@ def _fa_verify_sdpa(
     ends = None
     win = window or 0
 
+    if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
+        cache = cache._dense
     if cache is None or is_plain_kv_cache(cache):
         pass
+    elif getattr(cache, "is_paged_window", False) and not getattr(cache, "is_paged_batch", False):
+        if int(getattr(cache, "keep", 0) or 0) != 0:
+            return None
     elif type(cache) is BufferedRotatingKVCache:
         if cache.keep != 0:
             return None
@@ -475,7 +502,7 @@ class Attention(nn.Module):
         import sys as _sys
 
         _paged_mod = _sys.modules.get("gmlx.cache.paged_sdpa")
-        if _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):
+        if _paged_mod is not None and isinstance(keys, getattr(_paged_mod, "PagedKVView", ())):
             p_mask = None if mask is _SKIPPED_MASK else mask
             output = _paged_mod.paged_attention(
                 queries,
@@ -630,6 +657,21 @@ class DecoderLayer(nn.Module):
         return h + self.post_feedforward_layernorm(r)
 
 
+def _cache_kv_dtypes_match(c, dtype) -> bool:
+    """True when cache ``c`` has no keys yet or its K/V dtypes match ``dtype``,
+    reading stream metadata on paged caches without materializing slabs."""
+    if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+        streams = c.pool.layer_streams(c.layer_idx)
+        if not streams:
+            return True
+        return streams[0].dtype == dtype and streams[1].dtype == dtype
+    ks = getattr(c, "keys", None)
+    if ks is None:
+        return True
+    vs = getattr(c, "values", None)
+    return ks.dtype == dtype and vs is not None and vs.dtype == dtype
+
+
 class MuseGlimmerModel(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -665,10 +707,7 @@ class MuseGlimmerModel(nn.Module):
                 and env_bool("GMLX_SWA_KQ", True)
                 and all(
                     window_sdpa._cache_in_order(c)
-                    and (
-                        c.keys is None
-                        or (c.keys.dtype == h.dtype and c.values.dtype == h.dtype)
-                    )
+                    and _cache_kv_dtypes_match(c, h.dtype)
                     for layer, c in zip(self.layers, caches)
                     if layer.use_sliding
                 )
@@ -736,14 +775,21 @@ class MuseGlimmerModel(nn.Module):
         # their offsets match (the common case), avoiding per-layer arrays.
         shared_swa_off = None
         if not self.training and self.swa_idx is not None and _muse_kq_on() and _on_gpu():
+            def _is_single_swa(c: Any) -> bool:
+                if getattr(c, "_dense_fallback", False) and getattr(c, "_dense", None) is not None:
+                    c = c._dense
+                return type(c) in (RotatingKVCache, BufferedRotatingKVCache) or (
+                    getattr(c, "is_paged_window", False)
+                    and not getattr(c, "is_paged_batch", False)
+                )
+
             sc0 = cache[self.swa_idx]
             if sc0 is None:
                 shared_swa_off = _zero_i32()
-            elif type(sc0) in (RotatingKVCache, BufferedRotatingKVCache):
+            elif _is_single_swa(sc0):
                 o0 = int(sc0.offset)
                 if all(
-                    type(c) in (RotatingKVCache, BufferedRotatingKVCache)
-                    and int(c.offset) == o0
+                    _is_single_swa(c) and int(c.offset) == o0
                     for layer, c in zip(self.layers, cache)
                     if layer.use_sliding
                 ):

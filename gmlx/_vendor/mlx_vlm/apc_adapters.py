@@ -317,8 +317,10 @@ def resolve_capability(
         return overrides[t]
     if t in _CAPABILITY:
         return _CAPABILITY[t]
-    # gmlx: plain KV subclasses and PagedBatchKVCache keep PAGEABLE capability
-    # instead of falling back to CHECKPOINT/UNSUPPORTED.
+    # gmlx: paged window caches are WINDOWED; plain KV subclasses and
+    # PagedBatchKVCache keep PAGEABLE capability.
+    if getattr(cache, "is_paged_window", False):
+        return Capability.WINDOWED
     from .models.cache import is_plain_kv_cache
 
     if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
@@ -365,7 +367,10 @@ def apc_block_eligible(cache: Any) -> bool:
     """True if ``cache`` supports block-level (pageable KV) APC reuse."""
     if hasattr(cache, "dequantize_for_apc"):
         return True
-    # gmlx: plain KV subclasses and PagedBatchKVCache are block-eligible.
+    # gmlx: paged window caches are not block-eligible; plain KV subclasses and
+    # PagedBatchKVCache are block-eligible.
+    if getattr(cache, "is_paged_window", False):
+        return False
     from .models.cache import is_plain_kv_cache
 
     if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
@@ -556,7 +561,13 @@ def merge_cache_entries(entries, prefix_lens):
         ]
         return None if any(m is None for m in merged) else lm.CacheList(*merged)
 
-    if "merge" in type(first).__dict__ and all(type(c) is type(first) for c in entries):
+    # gmlx: skip 2-arg merge fallback when the class defines its own
+    # prefix_cache_merge and already declined above.
+    if (
+        "merge" in type(first).__dict__
+        and "prefix_cache_merge" not in type(first).__dict__
+        and all(type(c) is type(first) for c in entries)
+    ):
         return type(first).merge(entries, prefix_lens)
     return None
 

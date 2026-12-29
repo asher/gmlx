@@ -1223,6 +1223,26 @@ def run_step_c(
     return freed, pending
 
 
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    """True if ``fn`` explicitly accepts keyword argument ``kw`` (or ``**kwargs``)."""
+    import inspect
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    p = sig.parameters.get(kw)
+    if p is not None and p.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
+
+
 def _evict_apc_tier(method: str, want: int) -> int:
     """Evict a specific APC tier across live registered APC managers."""
     rem = max(0, int(want))
@@ -1242,19 +1262,42 @@ def _evict_apc_tier(method: str, want: int) -> int:
         # 0 freed OS bytes.
         kv_pool = getattr(mgr, "kv_pool", None)
         allow_paged = True
+        evictable_pools: set[int] | None = None
         if kv_pool is not None:
+            from gmlx.cache.page_pool import iter_pools
+
             rec_fn = getattr(mgr, "reclaimable_bytes", None)
-            os_ev_fn = getattr(kv_pool, "os_evictable_bytes", None)
-            if callable(os_ev_fn) and int(os_ev_fn() or 0) == 0:
-                allow_paged = False
-                if callable(rec_fn) and int(rec_fn() or 0) == 0:
-                    continue
+            pools = iter_pools(kv_pool)
+            if pools:
+                evictable_pools = {
+                    id(p)
+                    for p in pools
+                    if callable(getattr(p, "os_evictable_bytes", None))
+                    and int(p.os_evictable_bytes() or 0) > 0
+                }
+                if not evictable_pools:
+                    allow_paged = False
+                    if callable(rec_fn) and int(rec_fn() or 0) == 0:
+                        continue
         try:
             if not allow_paged:
-                try:
-                    got = int(fn(rem, include_paged=False) or 0)
-                except TypeError:
-                    got = int(fn(rem) or 0)
+                got = (
+                    int(fn(rem, include_paged=False) or 0)
+                    if _accepts_kwarg(fn, "include_paged")
+                    else 0
+                )
+            elif evictable_pools is not None:
+                if _accepts_kwarg(fn, "evictable_pools"):
+                    got = int(
+                        fn(rem, include_paged=True, evictable_pools=evictable_pools)
+                        or 0
+                    )
+                else:
+                    got = (
+                        int(fn(rem) or 0)
+                        if len(evictable_pools) == len(pools)
+                        else 0
+                    )
             else:
                 got = int(fn(rem) or 0)
         except Exception:
@@ -1269,6 +1312,107 @@ def _evict_apc_tier(method: str, want: int) -> int:
             freed += got
             rem -= got
     return freed
+
+
+def _evict_spec_prefix_tier(want: int) -> tuple[int, int]:
+    """Evict L0 SpecPrefixCache entries, scoping paged spans to pools with
+    ``os_evictable_bytes() > 0`` so trapped extents are never wiped, then
+    fall back to any non-holder ``spec_prefix`` participants."""
+    rem = max(0, int(want))
+    if rem <= 0:
+        return 0, 0
+    live_pools = registered_holders("kvpool")
+    evictable_pools: set[int] | None = None
+    allow_paged = True
+    if live_pools:
+        evictable_pools = {
+            id(p)
+            for p in live_pools
+            if callable(getattr(p, "os_evictable_bytes", None))
+            and int(p.os_evictable_bytes() or 0) > 0
+        }
+        if not evictable_pools:
+            allow_paged = False
+    with _REG_LOCK:
+        holder_items = [
+            (name, h)
+            for name, ref in _SPEC_PREFIX_REFS.items()
+            if (h := ref()) is not None
+            and callable(getattr(h, "evict_bytes", None))
+        ]
+    handled_names = {name for name, _ in holder_items}
+    freed = 0
+    pending = 0
+    for _name, sc in holder_items:
+        left = rem - (freed + pending)
+        if left <= 0:
+            break
+        ev_fn = getattr(sc, "evict_bytes", None)
+        if not callable(ev_fn):
+            continue
+        try:
+            if not allow_paged:
+                gb_fn = getattr(sc, "governor_bytes", None)
+                if callable(gb_fn) and int(gb_fn() or 0) == 0:
+                    continue
+                got = (
+                    int(ev_fn(left, include_paged=False) or 0)
+                    if _accepts_kwarg(ev_fn, "include_paged")
+                    else 0
+                )
+            elif evictable_pools is not None:
+                if _accepts_kwarg(ev_fn, "evictable_pools"):
+                    got = int(
+                        ev_fn(
+                            left,
+                            include_paged=True,
+                            evictable_pools=evictable_pools,
+                        )
+                        or 0
+                    )
+                else:
+                    got = (
+                        int(ev_fn(left) or 0)
+                        if len(evictable_pools) == len(live_pools)
+                        else 0
+                    )
+            else:
+                got = int(ev_fn(left) or 0)
+        except Exception:
+            _log.warning(
+                "[memory] spec_prefix evict_bytes failed; skipping cache",
+                exc_info=True,
+            )
+            continue
+        if got > 0:
+            _record_eviction("spec_prefix", got)
+            freed += got
+    for name, _k, _bfn, efn in reclaimables("spec_prefix"):
+        if name in handled_names:
+            continue
+        with _REG_LOCK:
+            if name not in _PARTICIPANTS:
+                continue
+        left = rem - (freed + pending)
+        if left <= 0:
+            break
+        try:
+            f, p = _call_evict(efn, left)
+        except Exception:
+            _log.warning(
+                "[memory] reclaim participant %r failed; unregistering",
+                name,
+                exc_info=True,
+            )
+            unregister_reclaimable(name)
+            continue
+        if f > 0:
+            _record_eviction("spec_prefix", f)
+            freed += f
+        if p > 0:
+            _record_eviction("spec_prefix", p)
+            pending += p
+    return freed, pending
 
 
 def _evict_fallback_apc_participants(want: int) -> tuple[int, int]:
@@ -1312,9 +1456,13 @@ def _evict_fallback_apc_participants(want: int) -> tuple[int, int]:
     return freed, pending
 
 
-def run_step_d(want_bytes: int) -> tuple[int, int]:
+def run_step_d(
+    want_bytes: int,
+    *,
+    pool_pending_out: dict[int, int] | None = None,
+) -> tuple[int, int]:
     """Step d (costly to rebuild): non-evicting PagePool reclaim (soft tails,
-    Q14(a) dedup, empty extents) first, then local prompt caches in coldest-
+    idle dedup, empty extents) first, then local prompt caches in coldest-
     first order: APC idle blocks -> decode_snaps -> APC exact clones ->
     sidecars -> spec_prefix -> anchors -> APC ckpt records -> kvpool."""
     want = max(0, int(want_bytes))
@@ -1394,11 +1542,21 @@ def run_step_d(want_bytes: int) -> tuple[int, int]:
         f, p = _evict_kinds(("decode_snaps",), _rem())
         freed += f
         pending += p
+        _flush_kvpools()
     if _rem() > 0:
         freed += _evict_apc_tier("evict_exact_bytes", _rem())
         _flush_kvpools()
     if _rem() > 0:
-        f, p = _evict_kinds(("sidecars", "spec_prefix", "anchors"), _rem())
+        f, p = _evict_kinds(("sidecars",), _rem())
+        freed += f
+        pending += p
+    if _rem() > 0:
+        f, p = _evict_spec_prefix_tier(_rem())
+        freed += f
+        pending += p
+        _flush_kvpools()
+    if _rem() > 0:
+        f, p = _evict_kinds(("anchors",), _rem())
         freed += f
         pending += p
         _flush_kvpools()
@@ -1431,10 +1589,13 @@ def run_step_d(want_bytes: int) -> tuple[int, int]:
                     )
                     continue
                 _credit_pool(pool, ff, fp)
+                _flush_kvpools()
         else:
             f, p = _evict_kinds(("kvpool",), _rem())
             freed += f
             pending += p
+    if pool_pending_out is not None:
+        pool_pending_out.update(pool_pending)
     if freed > 0:
         _clear_mlx_cache_measured()
     with _REG_LOCK:

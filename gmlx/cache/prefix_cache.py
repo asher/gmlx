@@ -219,7 +219,9 @@ def _restore_entry(c: Any, snap: Any) -> None:
         materialize = getattr(span, "materialize", None)
         if callable(materialize):
             keys, values, offset = materialize()
-            _restore_dense_kv(c, keys, values, int(offset))
+            _restore_dense_kv(
+                c, keys, values, int(offset), _idx=int(keys.shape[2])
+            )
             return
         raise TypeError(
             f"cannot restore L0 span {type(span).__name__} into "
@@ -330,10 +332,16 @@ def _span_nbytes(snaps: list[Any], seen: set[int] | None = None) -> int:
     return total
 
 
-def _pin_snaps(snaps: list[Any], seen: set[int] | None = None) -> bool:
+def _pin_snaps(
+    snaps: list[Any],
+    seen: set[int] | None = None,
+    pinned: list[Any] | None = None,
+) -> bool:
     if seen is None:
         seen = set()
-    pinned: list[Any] = []
+    is_root = pinned is None
+    if pinned is None:
+        pinned = []
     for snap in snaps:
         if isinstance(snap, tuple) and len(snap) >= 2:
             if snap[0] == _SPAN_TAG:
@@ -344,18 +352,20 @@ def _pin_snaps(snaps: list[Any], seen: set[int] | None = None) -> bool:
                     pin = getattr(span, "pin", None)
                     if callable(pin):
                         if not pin():
-                            for prev in pinned:
-                                unpin = getattr(prev, "unpin", None)
-                                if callable(unpin):
-                                    unpin()
+                            if is_root:
+                                for prev in pinned:
+                                    unpin = getattr(prev, "unpin", None)
+                                    if callable(unpin):
+                                        unpin()
                             return False
                         pinned.append(span)
             elif snap[0] == _CACHELIST_TAG:
-                if not _pin_snaps(snap[1], seen):
-                    for prev in pinned:
-                        unpin = getattr(prev, "unpin", None)
-                        if callable(unpin):
-                            unpin()
+                if not _pin_snaps(snap[1], seen, pinned):
+                    if is_root:
+                        for prev in pinned:
+                            unpin = getattr(prev, "unpin", None)
+                            if callable(unpin):
+                                unpin()
                     return False
     return True
 
@@ -392,6 +402,19 @@ def _release_snaps(snaps: list[Any], seen: set[int] | None = None) -> None:
                         rel()
             elif snap[0] == _CACHELIST_TAG:
                 _release_snaps(snap[1], seen)
+
+
+def _iter_snap_spans(snaps: list[Any], out: list[Any]) -> None:
+    """Collect underlying PageSpan objects from ``kv_snaps`` (including nested
+    ``_CACHELIST_TAG`` entries)."""
+    for snap in snaps:
+        if isinstance(snap, tuple) and len(snap) >= 2:
+            if snap[0] == _SPAN_TAG:
+                sp = getattr(snap[1], "span", None)
+                if sp is not None:
+                    out.append(sp)
+            elif snap[0] == _CACHELIST_TAG:
+                _iter_snap_spans(snap[1], out)
 
 
 def _entry_nbytes(kv_snaps: list[Any], hidden: mx.array,
@@ -622,6 +645,29 @@ class SpecPrefixCache:
             committed = True
             if old2 is not None:
                 old2.release()
+            # Schedule idle-budget enforcement for any PagePool whose pages
+            # were pinned by this L0 snapshot.
+            seen_pools: set[int] = set()
+            for item in kv_snaps:
+                sub_items = (
+                    item[1]
+                    if isinstance(item, tuple)
+                    and len(item) == 2
+                    and item[0] == _CACHELIST_TAG
+                    else (item,)
+                )
+                for sub in sub_items:
+                    if (
+                        isinstance(sub, tuple)
+                        and len(sub) == 2
+                        and sub[0] == _SPAN_TAG
+                    ):
+                        sp = getattr(sub[1], "span", None)
+                        pl = getattr(sp, "pool", None)
+                        if pl is not None and id(pl) not in seen_pools:
+                            seen_pools.add(id(pl))
+                            with pl._lock:
+                                pl._pending_idle_budget = True
         finally:
             if not committed:
                 _release_snaps(kv_snaps)
@@ -685,25 +731,76 @@ class SpecPrefixCache:
             span_b = sum(_span_nbytes(e.kv_snaps) for e in self._entries.values())
             return max(0, int(self._total_bytes) - int(span_b))
 
-    def evict_bytes(self, want: int) -> int:
+    def evict_bytes(
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
+    ) -> int:
         """Evict entries least recently used first until ``want`` bytes are
         freed or unpinned, and return actual non-paged OS bytes freed (paged
-        LayerPageSpans are accounted by PagePool). An entry goes whole, so the
-        last one can free more than what was left to free."""
+        LayerPageSpans are accounted by PagePool). Entries holding only spans
+        outside ``evictable_pools`` (or excluded by ``include_paged`` /
+        ``include_non_paged``) are skipped so trapped pools are not wiped."""
         want = int(want)
-        if want <= 0:
+        if want <= 0 or (not include_paged and not include_non_paged):
             return 0
         os_freed = unpinned = n = 0
         victims: list[_PrefixEntry] = []
         with self._lock:
-            while self._entries and (os_freed + unpinned) < want:
-                _, evicted = self._entries.popitem(last=False)
+            while (
+                self._entries
+                and (
+                    (os_freed if include_non_paged else 0)
+                    + (unpinned if include_paged else 0)
+                )
+                < want
+            ):
+                victim_key = None
+                victim_os = 0
+                victim_elig_paged = 0
+                for k, cand in self._entries.items():
+                    all_span_b = int(_span_nbytes(cand.kv_snaps))
+                    os_b = max(0, int(cand.nbytes) - all_span_b)
+                    elig_p = 0
+                    if include_paged and cand.kv_snaps:
+                        spans_here: list[Any] = []
+                        _iter_snap_spans(cand.kv_snaps, spans_here)
+                        seen_sp: set[int] = set()
+                        for sp in spans_here:
+                            if id(sp) in seen_sp:
+                                continue
+                            seen_sp.add(id(sp))
+                            if (
+                                evictable_pools is None
+                                or id(getattr(sp, "pool", None))
+                                in evictable_pools
+                            ):
+                                elig_p += int(getattr(sp, "nbytes", 0) or 0)
+                    if (include_non_paged and os_b > 0) or (
+                        include_paged
+                        and (
+                            elig_p > 0
+                            if (
+                                evictable_pools is not None
+                                or not include_non_paged
+                            )
+                            else True
+                        )
+                    ):
+                        victim_key = k
+                        victim_os = os_b
+                        victim_elig_paged = elig_p
+                        break
+                if victim_key is None:
+                    break
+                evicted = self._entries.pop(victim_key)
                 self._total_bytes -= evicted.nbytes
                 victims.append(evicted)
-                span_b = int(_span_nbytes(evicted.kv_snaps))
-                os_b = max(0, int(evicted.nbytes) - span_b)
-                os_freed += os_b
-                unpinned += span_b
+                os_freed += victim_os
+                unpinned += victim_elig_paged
                 n += 1
         for victim in victims:
             victim.release()

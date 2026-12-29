@@ -1166,7 +1166,21 @@ class TestGovernorServeAndSeam:
 
         lm = _FakeLM()
         try:
-            for kind in ("mtp", "dflash", "dflash2", "gemma4_assistant"):
+            # Owned MTP speculative path (used by mtp, gemma4_assistant, and
+            # dflash2 drafters) uses paged caches at B=1; stock non-MTP loops
+            # (eagle3, dflash) do not commit paged leases and stay dense.
+            mtp_caches = _su.make_speculative_prompt_cache(
+                lm,
+                draft_kind="mtp",
+                batch_size=1,
+                left_padding=[0],
+                make_cache=lambda m, lp: [BatchKVCache(lp), BatchKVCache(lp)],
+                kv_pool=pool,
+            )
+            assert all(isinstance(c, PagedKVCache) for c in mtp_caches)
+            release_prompt_cache(mtp_caches)
+
+            for kind in ("eagle3", "dflash"):
                 caches = _su.make_speculative_prompt_cache(
                     lm,
                     draft_kind=kind,
@@ -1175,7 +1189,7 @@ class TestGovernorServeAndSeam:
                     make_cache=lambda m, lp: [BatchKVCache(lp), BatchKVCache(lp)],
                     kv_pool=pool,
                 )
-                assert all(isinstance(c, PagedKVCache) for c in caches), kind
+                assert all(type(c) is BatchKVCache for c in caches), kind
                 release_prompt_cache(caches)
 
             # Drafters always pass kv_pool=None -> stay dense.
@@ -1254,7 +1268,9 @@ class TestGovernorServeAndSeam:
             rk, rv = mla_caches[0].update_and_fetch(k_mla, v_mla)
             mx.eval(rk, rv)
             assert mla_pool.pool_bind_refusals == 1
-            assert mla_caches[0].is_paged is False
+            assert mla_caches[0].is_paged is True
+            assert mla_caches[0]._dense_fallback is True
+            assert mla_caches[0].is_active_paged is False
             assert mx.array_equal(rk, k_mla) and mx.array_equal(rv, v_mla)
             # Subsequent wrap leaves the refused layer as plain KVCache.
             next_caches = mla_pool.wrap_prompt_cache([KVCache()])
@@ -2198,16 +2214,24 @@ class TestReviewRegressionFixes:
         finally:
             p2.close()
 
-        # Exceeding max_pages_per_row raises ValueError (no silent clamping).
+        # Exceeding max_pages_per_row raises ValueError on direct ensure_capacity
+        # (no silent clamping) while PagedKVCache.update_and_fetch falls back
+        # cleanly to dense KVCache preserving all rows.
         small = _make_pool(n_layers=1, page_size=128, context_length=256, budget_pages=8)
         try:
             c = _wrap_stack(small, 1)
             k, v = _rand_kv(256, seed=4301)
             c[0].update_and_fetch(k, v)
             mx.eval(*c[0].pool_eval_arrays())
-            k1, v1 = _rand_kv(1, seed=4302)
             with pytest.raises(ValueError, match="exceeds PagePool context_length"):
-                c[0].update_and_fetch(k1, v1)
+                small.ensure_capacity(c[0].lease, 257)
+            k1, v1 = _rand_kv(1, seed=4302)
+            out_k, out_v = c[0].update_and_fetch(k1, v1)
+            mx.eval(out_k, out_v)
+            assert c[0]._dense_fallback is True
+            assert c[0].offset == 257
+            assert mx.array_equal(out_k, mx.concatenate([k, k1], axis=2))
+            assert mx.array_equal(out_v, mx.concatenate([v, v1], axis=2))
             release_prompt_cache(c)
         finally:
             small.close()
@@ -3205,3 +3229,22 @@ class TestReviewRegressionFixes:
             _reclaim._APC_REFS.pop(apc_reg, None)
             mgr.clear()
             pool.close()
+
+
+@_NEEDS_KQ_POOL
+def test_extent_size_restarts_when_the_pool_empties():
+    """A pool that emptied sizes its next extent like a new pool, and a pool
+    that still holds extents keeps growing along the schedule."""
+    pool = _make_pool(n_layers=1, page_size=128, budget_pages=1024)
+    try:
+        sched = pool.extent_schedule()
+        assert sched[0] < sched[4]
+        for _ in range(6):
+            ext = pool._allocate_extent(1)
+            assert ext is not None
+            assert ext.num_pages == sched[0]
+            assert pool.drop_empty_extents() > 0
+        sizes = [pool._allocate_extent(1).num_pages for _ in range(5)]  # type: ignore[union-attr]
+        assert sizes == sched[:5]
+    finally:
+        pool.close()

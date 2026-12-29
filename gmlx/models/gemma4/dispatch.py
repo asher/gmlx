@@ -76,7 +76,7 @@ def scaled_dot_product_attention(queries, keys, values, cache=None,
     import sys
 
     paged = sys.modules.get("gmlx.cache.paged_sdpa")
-    if paged is not None and isinstance(keys, paged.PagedKVView):
+    if paged is not None and isinstance(keys, getattr(paged, "PagedKVView", ())):
         return paged.paged_attention(queries, keys.cache, scale, mask, sinks)
     if _SPARSE:
         out = sparse_sdpa._claim(queries, keys, values, cache, scale, mask,

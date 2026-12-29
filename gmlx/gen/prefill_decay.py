@@ -582,10 +582,13 @@ def fused_attention_profile(model, prompt_cache):
     for c in caches:
         if getattr(c, "cluster_remote", False):
             continue
+        if getattr(c, "_dense_fallback", False) and getattr(c, "_dense", None) is not None:
+            c = c._dense
         local_caches += 1
         # Recurrent ArraysCache subclasses hold no attention keys.
         if (type(c) not in plain and not isinstance(c, ArraysCache)
-                and not is_plain_kv_cache(c)):
+                and not is_plain_kv_cache(c)
+                and not getattr(c, "is_paged", False)):
             return None
         if _cache_is_quantized(c):
             return None

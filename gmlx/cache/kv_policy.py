@@ -238,6 +238,10 @@ def _classify(c, types):
         # would report "no quantizable layers", since the kvarn classes
         # derive from the base cache, not KVCache.
         return "kv"
+    if getattr(c, "is_paged_window", False):
+        return "window"
+    if getattr(c, "is_paged", False):
+        return "kv"
     if isinstance(c, types["window"]):
         return "window"
     if isinstance(c, types["kv"]):

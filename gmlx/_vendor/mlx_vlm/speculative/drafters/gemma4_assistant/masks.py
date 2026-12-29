@@ -100,6 +100,8 @@ def bidirectional_swa_mask(
         isinstance(query_offset, int)
         and (kv_valid_len is None or isinstance(kv_valid_len, int))
         and isinstance(key_offset, int)
+        # gmlx: require all KV columns to be valid before skipping the mask.
+        and (kv_valid_len is None or key_offset + kv_len <= kv_valid_len)
         and kv_len <= window
         and query_offset - key_offset < window
         and key_offset + kv_len - (query_offset + query_len) < window
@@ -158,7 +160,13 @@ def make_drafter_masks(
     for layer_type, kv in shared_kv_states.items():
         kv_len = _kv_len(kv)
         if layer_type == "sliding_attention":
-            local_query_offset = _local_window_offset(query_offset, kv_len)
+            # gmlx: the query shifts by the positions the window dropped, so
+            # the newest key keeps its distance from it.
+            valid_len = kv_valid_len
+            if isinstance(query_offset, int):
+                single = _single_value_or_none(kv_valid_len)
+                valid_len = kv_valid_len if single is None else single
+            local_query_offset = query_offset - _dropped(valid_len, kv_len)
             local_valid_len = _local_window_offset(kv_valid_len, kv_len)
             masks[layer_type] = bidirectional_swa_mask(
                 query_len,
@@ -185,6 +193,13 @@ def _kv_len(kv: Tuple[mx.array, mx.array]) -> int:
     return int(K.shape[-2])
 
 
+def _dropped(kv_valid_len: Union[int, mx.array], kv_len: int) -> Union[int, mx.array]:
+    """Positions ahead of the first key the window still holds."""
+    if isinstance(kv_valid_len, int):
+        return max(kv_valid_len - kv_len, 0)
+    return mx.maximum(kv_valid_len - kv_len, 0)
+
+
 def _local_window_offset(
     query_offset: Union[int, mx.array],
     kv_len: int,
@@ -207,6 +222,8 @@ def _normalize_shared_kv_tensor(
     seq_len = tensor.shape[-2]
     valid = _broadcast_batch_vector(kv_valid_len, batch, seq_len)
     left = _broadcast_batch_vector(left_padding, batch, seq_len)
+    # gmlx: never roll a wrapped sliding-window tensor past its left-pad width.
+    left = mx.minimum(left, mx.maximum(seq_len - valid, 0))
 
     if batch == 1 and int(left[0].item()) == 0 and int(valid[0].item()) >= seq_len:
         return tensor

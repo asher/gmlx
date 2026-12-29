@@ -89,11 +89,11 @@ def test_attention_call_mirror():
             ),
             (
                 # the kvarn claim inserted ahead of the paged and row ends branches
-                "if _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):",
+                "if _paged_mod is not None and isinstance(keys, getattr(_paged_mod, 'PagedKVView', ())):",
                 "if isinstance(keys, KVarNView):\n"
                 "        output = _kvarn_attention(queries, cache=cache, "
                 "scale=self.scale, mask=mask)\n"
-                "    elif _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):",
+                "    elif _paged_mod is not None and isinstance(keys, getattr(_paged_mod, 'PagedKVView', ())):",
                 1,
             ),
             ("scaled_dot_product_attention(", "_sdpa(", 2),

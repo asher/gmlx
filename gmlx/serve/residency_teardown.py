@@ -238,8 +238,10 @@ class _Teardown:
         # Best-effort: teardown runs every closer to completion; one failing
         # close must not leak the others' fds/arenas.
         _kv_pool = getattr(entry.response_generator, "kv_pool", None)
-        for owner in (entry.apc_manager, _kv_pool, _prefetcher, _feeder,
-                      _decode_feeder, _weights_pin):
+        from gmlx.cache.page_pool import iter_pools
+
+        for owner in (entry.apc_manager, *iter_pools(_kv_pool), _prefetcher,
+                      _feeder, _decode_feeder, _weights_pin):
             close = getattr(owner, "close", None)
             if not callable(close):
                 continue
@@ -289,7 +291,7 @@ class _Teardown:
         entry.response_generator = None
         entry.apc_manager = None
         del scratch, owner, close, _prefetcher, _feeder, _decode_feeder
-        del _weights_pin
+        del _weights_pin, _kv_pool
         m = None
         del m, _resident_holders
         import gc

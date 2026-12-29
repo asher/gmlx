@@ -72,6 +72,12 @@ def iter_leaf_caches(caches: Iterable[Any]):
         if isinstance(cache, CacheList):
             yield from iter_leaf_caches(cache.caches)
         else:
+            # gmlx: unwrap dense-fallback paged caches so rollback transactions
+            # wrap the underlying RotatingKVCache/BufferedRotatingKVCache directly.
+            if getattr(cache, "_dense_fallback", False) and getattr(
+                cache, "_dense", None
+            ) is not None:
+                cache = cache._dense
             yield cache
 
 
@@ -163,7 +169,11 @@ def start_speculative_cache(
     transaction = SpeculativeCacheTransaction(entries, positions, leaves, length)
     try:
         for cache in leaves:
-            if isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)):
+            # gmlx: paged window caches subclass RotatingKVCache but manage
+            # rollback via RowLease.trim and never snapshot or restore __dict__.
+            if isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)) and not getattr(
+                cache, "is_paged", False
+            ):
                 # A block append may evict or rotate the serving window. Merely
                 # decrementing its cursor exposes rejected keys on the next
                 # decode. Retain the bounded window and replay accepted KV only.
@@ -267,25 +277,25 @@ def _trim_append_caches(caches, retained, block_size, transaction=None):
 
         right_trimmed = False
         if has_ragged_tail:
+            # gmlx: avoid invoking PagedBatch*KVCache.keys (_materialize_padded_kv)
+            # just to probe emptiness on ragged speculative commits, and keep the
+            # probe inside has_ragged_tail so lazy-tail caches (QSAKVCache) do
+            # not flush on uniform rollback.
+            has_kv = (
+                not cache.empty()
+                if getattr(cache, "is_paged_batch", False)
+                else getattr(cache, "keys", None) is not None
+            )
             prepare = getattr(cache, "prepare", None)
             finalize = getattr(cache, "finalize", None)
-            if (
-                getattr(cache, "keys", None) is not None
-                and callable(prepare)
-                and callable(finalize)
-            ):
+            if has_kv and callable(prepare) and callable(finalize):
                 right_trimmed = True
-        if (
-            has_ragged_tail
-            and not right_trimmed
-            and hasattr(cache, "_idx")
-            and getattr(cache, "keys", None) is not None
-        ):
-            raise RuntimeError(
-                "Batched speculative rollback requires uniform acceptance or "
-                "a cache with per-row tail trimming; got "
-                f"{type(cache).__name__}."
-            )
+            elif hasattr(cache, "_idx") and has_kv:
+                raise RuntimeError(
+                    "Batched speculative rollback requires uniform acceptance or "
+                    "a cache with per-row tail trimming; got "
+                    f"{type(cache).__name__}."
+                )
         actions.append((cache, trim_cache, cache_trim, right_trimmed))
 
     for cache, trim_cache, cache_trim, right_trimmed in actions:
