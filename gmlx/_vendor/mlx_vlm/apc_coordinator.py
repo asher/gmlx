@@ -377,6 +377,8 @@ class APCCoordinator:
     ) -> bool:
         """Store one completed prefix and release any block leases."""
         if not self.enabled:
+            if self.manager is not None and blocks_in_use:
+                self.manager.release(blocks_in_use)  # gmlx: consume caller blocks
             return False
         if self.is_checkpoint:
             try:

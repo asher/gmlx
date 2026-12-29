@@ -170,7 +170,7 @@ def start_speculative_cache(
     try:
         for cache in leaves:
             # gmlx: paged window caches subclass RotatingKVCache but manage
-            # rollback via RowLease.trim; never snapshot/restore __dict__.
+            # rollback via RowLease.trim and never snapshot or restore __dict__.
             if isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)) and not getattr(
                 cache, "is_paged", False
             ):

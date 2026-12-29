@@ -4856,8 +4856,8 @@ def make_warm_batch_kv_cache_multi(
             row_keys.append(warm_k)
             row_values.append(warm_v)
         if len(row_keys) == 1:
-            # gmlx: 1-element mx.concatenate returns its input unchanged; copy
-            # so single-row paged slab views detach before caller release.
+            # gmlx: 1-element mx.concatenate returns its input unchanged, so copy
+            # single-row paged slab views to detach them before caller release.
             merged_k = owned_copy(row_keys[0])
             merged_v = owned_copy(row_values[0])
         else:
@@ -5265,15 +5265,19 @@ def commit_prefix_blocks(
     blocks_in_use: Sequence[APCBlock] = (),
 ) -> List[APCBlock]:
     """Harvest one (row of a) prompt cache into hashed blocks, store them, then release the in-use prefix blocks together with the new ones. Shared block-mode commit for both generate paths."""
-    new_blocks = harvest_blocks_from_batch_cache(
-        apc_manager,
-        prompt_cache,
-        full_token_ids,
-        batch_idx=batch_idx,
-        extra_hash=extra_hash,
-        skip_first_n_tokens=skip_first_n_tokens,
-    )
-    apc_manager.release(list(blocks_in_use) + new_blocks)
+    new_blocks: List[APCBlock] = []
+    try:
+        new_blocks = harvest_blocks_from_batch_cache(
+            apc_manager,
+            prompt_cache,
+            full_token_ids,
+            batch_idx=batch_idx,
+            extra_hash=extra_hash,
+            skip_first_n_tokens=skip_first_n_tokens,
+        )
+    finally:
+        # gmlx: always release in-use blocks once even if harvest raises.
+        apc_manager.release(list(blocks_in_use) + new_blocks)
     return new_blocks
 
 

@@ -3772,7 +3772,8 @@ def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:
 
     for c in snap:
         if (
-            not (is_plain_kv_cache(c) or bool(getattr(c, "plain_kv", False)))
+            not isinstance(c, KVCache)
+            or getattr(c, "window_size", None) is not None
             or int(getattr(c, "offset", 0)) < n
         ):
             return None
@@ -3793,7 +3794,7 @@ def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:
             drop = int(c.offset) - n
             if drop > 0:
                 c.trim(drop)
-            if c.keys is not None:
+            if type(c) is KVCache and c.keys is not None:
                 c.keys = c.keys[..., :n, :]
                 c.values = c.values[..., :n, :]
             out.append(c)

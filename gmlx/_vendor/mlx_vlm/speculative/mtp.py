@@ -595,8 +595,8 @@ def _buffer_mtp_target_cache(
         if isinstance(entry, cache.CacheList):
             entry.caches = tuple(buffer_entry(child) for child in entry.caches)
             return entry
-        # gmlx: paged window caches trim in O(1) without replacing the entry;
-        # upgrade any prefill-OOM dense fallback RotatingKVCache in place.
+        # gmlx: paged window caches trim in O(1) without replacing the entry,
+        # and upgrade any prefill-OOM dense fallback RotatingKVCache in place.
         if getattr(entry, "is_paged_window", False):
             if getattr(entry, "is_paged_batch", False):
                 for row_c in getattr(entry, "rows", ()):
@@ -1091,6 +1091,8 @@ def _mtp_rounds_batch(
         _unwrap_shared_kv_pair,
     )
 
+    from .drafters.gemma4_assistant.masks import _normalize_shared_kv_tensor
+
     _paged_mtp_b = _has_paged_layers(prompt_cache)
     _has_paged_view_b = _paged_mtp_b or any(
         getattr(c, "is_paged_batch", False) or getattr(c, "is_paged", False)
@@ -1100,6 +1102,28 @@ def _mtp_rounds_batch(
     if _paged_mtp_b:
         _mark_explicit_commit(prompt_cache, True)
 
+    def _prefix_align_shared_kv(kv_map, valid_lens_mx):
+        aligned = {}
+        for k, kv in kv_map.items():
+            if hasattr(kv[0], "materialize"):
+                k_cache = getattr(kv[0], "cache", None)
+                if getattr(k_cache, "is_paged_batch", False):
+                    km, vm = k_cache._materialize_padded_kv(left_align=True)
+                    if km is not None and vm is not None:
+                        aligned[k] = (km, vm)
+                        continue
+                aligned[k] = _unwrap_shared_kv_pair(kv)
+            else:
+                K, V = kv
+                # gmlx: compute per-layer left padding from this tensor's own
+                # width so wrapped sliding windows and full layers each align.
+                if K.ndim == 4 and int(K.shape[-2]) > 0:
+                    layer_lp = mx.maximum(0, int(K.shape[-2]) - valid_lens_mx)
+                    K = _normalize_shared_kv_tensor(K, valid_lens_mx, layer_lp)
+                    V = _normalize_shared_kv_tensor(V, valid_lens_mx, layer_lp)
+                aligned[k] = (K, V)
+        return aligned
+
     try:
         if _has_paged_view_b:
             reread_init = _gmlx_shared_kv_from_cache(
@@ -1108,12 +1132,11 @@ def _mtp_rounds_batch(
             if reread_init:
                 shared_kv_states = reread_init
                 init_reread_aligned = True
-        if not init_reread_aligned and shared_kv_states and any(
-            hasattr(v[0], "materialize") for v in shared_kv_states.values()
-        ):
-            shared_kv_states = {
-                k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_states.items()
-            }
+            elif shared_kv_states:
+                shared_kv_states = _prefix_align_shared_kv(
+                    shared_kv_states, mx.array(positions)
+                )
+                init_reread_aligned = True
         # Per-row state. ``positions`` stores each row's valid target-KV length.
         # All rows start at ``L_prefill`` and advance by ``accepted_i + 1`` per
         # round.
@@ -1319,13 +1342,11 @@ def _mtp_rounds_batch(
             # returning PagedKVView), filter first and re-read canonical
             # prefix-aligned shared_kv directly from post-rollback prompt_cache.
             reread_aligned = False
-            fallback_lp: Any = None
-            has_fallback_lp = False
             next_shared_kv: dict = {}
-            pre_filter_lp = (
-                _batch_cache_left_padding(prompt_cache)
+            pre_filter_positions = (
+                [positions[active_idx[j]] for j in range(n_active)]
                 if _has_paged_view_b
-                else None
+                else []
             )
             if not _has_paged_view_b:
                 # Slice + tail-zero ``verify.shared_kv_states`` to match the
@@ -1378,14 +1399,21 @@ def _mtp_rounds_batch(
                 reread_aligned = bool(next_shared_kv)
                 if not next_shared_kv and verify.shared_kv_states:
                     rejected_global = bs - (max_a + 1)
-                    used_dense_fallback = False
+                    pre_filter_valid_mx = mx.array(pre_filter_positions)
                     for k, kv in verify.shared_kv_states.items():
                         if hasattr(kv[0], "materialize"):
                             # Live PagedKVView already reflects post-commit
                             # rollback and post-filter rows.
+                            k_cache = getattr(kv[0], "cache", None)
+                            if getattr(k_cache, "is_paged_batch", False):
+                                km, vm = k_cache._materialize_padded_kv(
+                                    left_align=True
+                                )
+                                if km is not None and vm is not None:
+                                    next_shared_kv[k] = (km, vm)
+                                    continue
                             next_shared_kv[k] = _unwrap_shared_kv_pair(kv)
                             continue
-                        used_dense_fallback = True
                         K, V = kv
                         valid = K.shape[-2] - rejected_global
                         if valid >= K.shape[-2]:
@@ -1403,20 +1431,37 @@ def _mtp_rounds_batch(
                                 dtype=mx.int32,
                             )
                             keep_mask = mask_rows[None, :] < keep_lens[:, None]
-                            keep_f = keep_mask.astype(K_next.dtype)[:, None, :, None]
+                            keep_f = keep_mask.astype(K_next.dtype)[
+                                :, None, :, None
+                            ]
                             K_next = K_next * keep_f
                             V_next = V_next * keep_f
+                            keep_end = mx.minimum(
+                                keep_lens, int(K_next.shape[-2])
+                            )
+                        else:
+                            keep_end = mx.full(
+                                (len(pre_filter_positions),),
+                                int(K_next.shape[-2]),
+                                dtype=mx.int32,
+                            )
+                        # gmlx: derive per-layer left padding from this layer's
+                        # own kept end so wrapped windows and full layers align.
+                        if K_next.ndim == 4 and int(K_next.shape[-2]) > 0:
+                            layer_lp = mx.maximum(
+                                0, keep_end - pre_filter_valid_mx
+                            )
+                            K_next = _normalize_shared_kv_tensor(
+                                K_next, pre_filter_valid_mx, layer_lp
+                            )
+                            V_next = _normalize_shared_kv_tensor(
+                                V_next, pre_filter_valid_mx, layer_lp
+                            )
                         if dropped_keep_mx is not None:
                             K_next = K_next[dropped_keep_mx]
                             V_next = V_next[dropped_keep_mx]
                         next_shared_kv[k] = (K_next, V_next)
-                    if (
-                        used_dense_fallback
-                        and dropped_keep_mx is not None
-                        and pre_filter_lp is not None
-                    ):
-                        fallback_lp = pre_filter_lp[dropped_keep_mx]
-                        has_fallback_lp = True
+                    reread_aligned = True
 
             # Re-bind drafter with new shared_kv and per-row positions.
             positions_active = [positions[active_idx[j]] for j in range(len(active_idx))]
@@ -1429,11 +1474,7 @@ def _mtp_rounds_batch(
                 left_padding=(
                     None
                     if reread_aligned
-                    else (
-                        fallback_lp
-                        if has_fallback_lp
-                        else _batch_cache_left_padding(prompt_cache)
-                    )
+                    else _batch_cache_left_padding(prompt_cache)
                 ),
             )
 

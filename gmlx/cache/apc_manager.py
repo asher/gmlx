@@ -1166,9 +1166,17 @@ class GmlxAPCManager(_apc.APCManager):
                     warm.append(pc)
                 else:
                     cloned = _apc._clone_cache_entry_for_apc(
-                        item, min_capacity_tokens=None, eval_targets=pending_clones
+                        item,
+                        min_capacity_tokens=len(token_tuple),
+                        eval_targets=pending_clones,
                     )
                     if cloned is None:
+                        evicted_stale = None
+                        with self.lock:
+                            if self._exact_cache.get(best_key) is best_entry:
+                                evicted_stale = self._exact_cache.pop(best_key, None)
+                        if evicted_stale is not None:
+                            _release_exact_entry(evicted_stale)
                         return None, 0
                     warm.append(cloned)
             if pending_clones:
@@ -1279,7 +1287,7 @@ class GmlxAPCManager(_apc.APCManager):
             return False
         if any(getattr(c, "is_paged_batch", False) for c in prompt_cache):
             return False
-        # Group active paged layers by (pool, lease); refuse multiple distinct
+        # Group active paged layers by (pool, lease) and refuse multiple distinct
         # leases on the same pool (ambiguous ownership).
         groups: dict[int, tuple[Any, Any, list[Any]]] = {}
         for c in prompt_cache:
@@ -1416,6 +1424,16 @@ class GmlxAPCManager(_apc.APCManager):
                 mx.eval(*pending_clones)
             if self._exact_cache_max > 0:
                 with self.lock:
+                    if any(
+                        getattr(c, "cluster_remote", False)
+                        and getattr(c, "evicted", False)
+                        for c in stored_items
+                    ):
+                        self.stats.record_reject(
+                            "remote_unavailable",
+                            token_len=len(token_tuple),
+                        )
+                        return False
                     old = self._exact_cache.pop(key, None)
                     if old is not None:
                         _release_exact_entry(old)

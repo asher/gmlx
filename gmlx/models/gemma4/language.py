@@ -1106,14 +1106,28 @@ class LanguageModel(nn.Module):
                     continue
                 # Stock dense RotatingKVCache / BatchRotatingKVCache without
                 # _mtp_undo still execute trim() on Gemma 4's uniform batch
-                # path; only pre-check caches whose trim() enforces _can_trim.
+                # path, so check trim depth on host ints without GPU syncs.
                 if (
                     isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
                     and not isinstance(c, BufferedRotatingKVCache)
                     and not getattr(c, "is_paged", False)
                     and not getattr(c, "is_paged_batch", False)
                     and not getattr(c, "_dense_fallback", False)
+                    and getattr(c, "_mtp_undo", None) is None
                 ):
+                    total = (
+                        int(c._offset)
+                        if isinstance(c, BatchRotatingKVCache)
+                        else int(c.offset)
+                    )
+                    if total > 0 and (
+                        total < trim
+                        or (c.keys is not None and int(getattr(c, "_idx", 0)) < trim)
+                    ):
+                        raise RuntimeError(
+                            f"Gemma 4 speculative rollback: {type(c).__name__} "
+                            f"cannot trim {trim} tokens at offset {total}"
+                        )
                     continue
                 can_trim = getattr(c, "_can_trim", None)
                 if not callable(can_trim) or can_trim(trim):

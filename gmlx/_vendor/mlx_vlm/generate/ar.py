@@ -3739,13 +3739,20 @@ class PromptProcessingBatch:
                 for batch_idx, meta in enumerate(self._apc_meta):
                     if meta is None:
                         continue
+                    # gmlx: detach per-row blocks before release/commit so
+                    # partial failures or close() never double-release blocks.
+                    raw_blks = meta.get("apc_blocks")
+                    blks = list(raw_blks) if raw_blks else []
+                    if isinstance(raw_blks, list):
+                        raw_blks.clear()
+                    meta["apc_blocks"] = []
                     if self._apc_uses_checkpoints() and (
                         meta.get("checkpoint_saved") or meta.get("prefix_len", 0) > 0
                     ):
                         # A third, full-prompt copy would evict the intermediate
                         # checkpoint from the default two-entry LRU. The guard
                         # checkpoint also serves conversation extensions.
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                        self._apc_manager.release(blks)
                         continue
                     coordinator = getattr(self, "_apc_coordinator", None)
                     if coordinator is not None:
@@ -3755,17 +3762,19 @@ class PromptProcessingBatch:
                             batch_idx=batch_idx,
                             extra_hash=meta.get("extra_hash", 0),
                             skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
+                            blocks_in_use=blks,
                         )
                     elif self._apc_mode == "exact":
-                        prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
-                        if prompt_cache is not None:
-                            self._apc_manager.store_exact_cache(
-                                meta["full_input_ids"],
-                                prompt_cache,
-                                extra_hash=meta.get("extra_hash", 0),
-                            )
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                        try:
+                            prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
+                            if prompt_cache is not None:
+                                self._apc_manager.store_exact_cache(
+                                    meta["full_input_ids"],
+                                    prompt_cache,
+                                    extra_hash=meta.get("extra_hash", 0),
+                                )
+                        finally:
+                            self._apc_manager.release(blks)
                     else:
                         _apc.commit_prefix_blocks(
                             self._apc_manager,
@@ -3774,14 +3783,12 @@ class PromptProcessingBatch:
                             batch_idx=batch_idx,
                             extra_hash=meta.get("extra_hash", 0),
                             skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
+                            blocks_in_use=blks,
                         )
             except Exception as e:
                 logger.warning("APC harvest failed during batched prefill: %s", e)
-                # Best effort — release any acquired prefix blocks.
-                for meta in self._apc_meta:
-                    if meta is not None:
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                # gmlx: best effort, release any remaining unconsumed prefix blocks.
+                self._release_apc_meta_blocks()
 
         self.uids = []
         self.prompt_cache = []
@@ -4280,17 +4287,20 @@ class BatchGenerator:
             )
         if manager.disk is not None:
             manager.disk.flush()
-        picks: List[Optional[dict]] = [self._apc_pick_for(s) for s in sequences]
-        any_warm = any(p is not None for p in picks)
-        if not any_warm:
-            return None  # caller falls back to cold-only path
-
         # gmlx: release unconsumed paged warm caches and pinned prefix blocks
-        # if mixed-batch construction raises before PromptProcessingBatch owns them.
+        # if _apc_pick_for or mixed-batch construction raises before
+        # PromptProcessingBatch owns them.
+        picks: List[Optional[dict]] = []
         warm_cache = None
         batch_built = False
         picks_warm_released = False
         try:
+            for s in sequences:
+                picks.append(self._apc_pick_for(s))
+            any_warm = any(p is not None for p in picks)
+            if not any_warm:
+                batch_built = True
+                return None  # caller falls back to cold-only path
             uids = [s[0] for s in sequences]
             full_ids = [list(s[1]) for s in sequences]
             max_tokens_list = [s[2] for s in sequences]

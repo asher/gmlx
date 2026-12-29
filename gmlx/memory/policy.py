@@ -443,6 +443,9 @@ def cover_admission_shortfall(
         for p in iter_pools(kv_pool):
             if id(p) not in reg_pool_ids:
                 continue
+            is_off = getattr(p, "_is_off_owner_thread", None)
+            if callable(is_off) and not is_off():
+                continue
             try:
                 pend_fn_post: Any = getattr(
                     p, "_estimate_pending_drop_bytes_locked", None

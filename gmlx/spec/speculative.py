@@ -6168,6 +6168,7 @@ def _owned_decode_rounds_batch_body(
                     kv_valid_len=mx.array(entry_valid),
                 )
                 entry_lp = None
+            reread_init = None
         elif (
             shared_kv
             and entry_lp is not None
@@ -6186,6 +6187,7 @@ def _owned_decode_rounds_batch_body(
             if reread_dense:
                 shared_kv = reread_dense
                 entry_lp = None
+            reread_dense = None
         drafter.set_shared_kv(
             shared_kv, kv_offset=L_prefill,
             position=_mtp_draft_position(mx.array(positions)),
@@ -6194,6 +6196,8 @@ def _owned_decode_rounds_batch_body(
 
     finished = [False] * B_orig
     active_idx = list(range(B_orig))
+    next_shared_kv: Any = None
+    verify: Any = None
 
     _accept_batch_fn = getattr(drafter, "accept_verified_tokens_batch", None)
     _has_accept_batch = callable(_accept_batch_fn)
@@ -6413,9 +6417,11 @@ def _owned_decode_rounds_batch_body(
     def _trip_width_gate(width: int, why: str = "") -> None:
         """Latch the batch into plain decode until it drains under the cap,
         or (``why``) for a park."""
-        nonlocal gated, shared_kv
+        nonlocal gated, shared_kv, next_shared_kv, verify
         gated = True
         shared_kv = None
+        next_shared_kv = None
+        verify = None
         rel_skv = getattr(drafter, "release_shared_kv", None)
         if callable(rel_skv):
             rel_skv()
@@ -7193,6 +7199,7 @@ def _owned_decode_rounds_batch_body(
                                 kv_valid_len=vlen_b,
                                 left_padding=None,
                             )
+                        _reread_pb = None
 
             draft_tokens = sampler_rng.draft_tokens(
                 _draft_block, b_arr, hidden, None, bs, b_draft_sampler,
@@ -7360,6 +7367,7 @@ def _owned_decode_rounds_batch_body(
                         verify.shared_kv_states, rejected_global,
                         accepted_list, max_a,
                         already_rolled_back=did_rollback)
+                reread = None
                 verify.shared_kv_states = {}
             elif rejected_global > 0 and n_active == 1:
                 reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
@@ -7370,12 +7378,14 @@ def _owned_decode_rounds_batch_body(
                         verify.shared_kv_states, rejected_global,
                         accepted_list, max_a,
                         already_rolled_back=did_rollback)
+                reread = None
                 verify.shared_kv_states = {}
             else:
                 next_shared_kv = _slice_shared_kv_batch(
                     verify.shared_kv_states, rejected_global,
                     accepted_list, max_a,
                     already_rolled_back=did_rollback)
+                verify.shared_kv_states = {}
             # Track the freshest slice so an injection merge has a live
             # fallback dict (an armed-from-capture generator starts with
             # shared_kv=None; the prefill-armed one would go stale).
@@ -7478,6 +7488,7 @@ def _owned_decode_rounds_batch_body(
         if mixed and mixed_round is not None:
             _mixed_promote(mixed_round)
         mixed_round = None
+        verify = None
 
         if _needs_shared_kv and not gated and not mixed:
             positions_active = [positions[i] for i in active_idx]
@@ -7491,6 +7502,7 @@ def _owned_decode_rounds_batch_body(
                     if _shared_kv_pre_aligned
                     else _batch_left_padding(prompt_cache)
                 ))
+        next_shared_kv = None
 
         if sum(emitted) - _last_clear >= 256:
             deferred_clear.clear_now()

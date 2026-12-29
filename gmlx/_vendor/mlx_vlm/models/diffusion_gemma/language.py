@@ -71,7 +71,7 @@ def _cache_state(cache):
                     if idx != int(k_st.shape[2]):
                         k_st = mx.roll(k_st, -idx, axis=2)
                         v_st = mx.roll(v_st, -idx, axis=2)
-                elif 0 < idx < int(k_st.shape[2]):
+                elif 0 <= idx < int(k_st.shape[2]):
                     k_st = k_st[:, :, :idx, :]
                     v_st = v_st[:, :, :idx, :]
             return (k_st, v_st)

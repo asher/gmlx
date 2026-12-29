@@ -26,6 +26,7 @@ from gmlx.cache.kv_cache import (
     _cascade_filter,
     _cascade_merge,
     create_causal_mask,
+    is_plain_kv_cache,
 )
 from gmlx.cache.page_pool import (
     SMALL_PAGE_SIZE,
@@ -828,7 +829,15 @@ class PagedKVCache(KVCache):
             r._detached_dense_copy() if isinstance(r, PagedKVCache) else r
             for r in rows
         ]
+        if not dense_rows or not all(is_plain_kv_cache(r) for r in dense_rows):
+            return None
+        for r, pl in zip(dense_rows, prefix_lens):
+            target = int(pl)
+            if int(r.offset) > target:
+                r.trim(int(r.offset) - target)
         merged = KVCache().prefix_cache_merge(dense_rows, prefix_lens)
+        if merged is None:
+            return None
         if merged.keys is not None and merged.values is not None:
             mx.async_eval(merged.keys, merged.values)
         return merged
@@ -1079,15 +1088,29 @@ class PagedBatchKVCache(_BaseCache):
             object.__setattr__(self, "_last_step_query_pads", None)
             object.__setattr__(self, "_last_step_query_right_pads", None)
             object.__setattr__(self, "_last_step_len", 0)
-            if (
-                self.rows
-                and all(r._dense_fallback for r in self.rows)
-                and (
-                    not self.pool.supports_paged_view
-                    or self.pool.layer_streams(self.layer_idx) is None
+            force_dense_empty = (
+                not self.pool.supports_paged_view
+                or (
+                    bool(self.rows)
+                    and all(r._dense_fallback for r in self.rows)
+                    and self.pool.layer_streams(self.layer_idx) is None
                 )
-            ):
-                return self._materialize_padded_kv()
+            )
+            if force_dense_empty:
+                km, vm = self._materialize_padded_kv()
+                if km is None and int(self._idx) > 0:
+                    t_pad = int(self._idx)
+                    return (
+                        mx.zeros(
+                            (b_size, int(keys.shape[1]), t_pad, int(keys.shape[3])),
+                            dtype=keys.dtype,
+                        ),
+                        mx.zeros(
+                            (b_size, int(values.shape[1]), t_pad, int(values.shape[3])),
+                            dtype=values.dtype,
+                        ),
+                    )
+                return km, vm
             from gmlx.cache.paged_sdpa import PagedKVView
 
             return PagedKVView(self, "k"), PagedKVView(self, "v")
@@ -1203,18 +1226,31 @@ class PagedBatchKVCache(_BaseCache):
         if self._row_ends is not None:
             self._set_row_ends([e + n for e in self._row_ends])
         self._rebind_offset()
-        # Defense-in-depth: if every row fell back to dense (for example an MLA
-        # refusal on a raw pool without model metadata), return real padded K/V
-        # arrays instead of PagedKVView.
-        if (
-            self.rows
-            and all(r._dense_fallback for r in self.rows)
-            and (
-                not self.pool.supports_paged_view
-                or self.pool.layer_streams(self.layer_idx) is None
+        # Defense-in-depth: if the pool refuses PagedKVView or every row fell
+        # back to dense before layer_streams bound, return real padded K/V.
+        force_dense_return = (
+            not self.pool.supports_paged_view
+            or (
+                bool(self.rows)
+                and all(r._dense_fallback for r in self.rows)
+                and self.pool.layer_streams(self.layer_idx) is None
             )
-        ):
-            return self._materialize_padded_kv()
+        )
+        if force_dense_return:
+            km, vm = self._materialize_padded_kv()
+            if km is not None and vm is not None:
+                return km, vm
+            t_pad = int(self._idx)
+            return (
+                mx.zeros(
+                    (b_size, int(keys.shape[1]), t_pad, int(keys.shape[3])),
+                    dtype=keys.dtype,
+                ),
+                mx.zeros(
+                    (b_size, int(values.shape[1]), t_pad, int(values.shape[3])),
+                    dtype=values.dtype,
+                ),
+            )
         from gmlx.cache.paged_sdpa import PagedKVView
 
         return PagedKVView(self, "k"), PagedKVView(self, "v")
@@ -3231,15 +3267,29 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             object.__setattr__(self, "_last_step_query_pads", None)
             object.__setattr__(self, "_last_step_query_right_pads", None)
             object.__setattr__(self, "_last_step_len", 0)
-            if (
-                self.rows
-                and all(r._dense_fallback for r in self.rows)
-                and (
-                    not self.pool.supports_paged_view
-                    or self.pool.layer_streams(self.layer_idx) is None
+            force_dense_empty = (
+                not self.pool.supports_paged_view
+                or (
+                    bool(self.rows)
+                    and all(r._dense_fallback for r in self.rows)
+                    and self.pool.layer_streams(self.layer_idx) is None
                 )
-            ):
-                return self._materialize_padded_kv()
+            )
+            if force_dense_empty:
+                km, vm = self._materialize_padded_kv()
+                if km is None and int(self._idx) > 0:
+                    w_pad = min(int(self._idx), self.max_size)
+                    return (
+                        mx.zeros(
+                            (b_size, int(keys.shape[1]), w_pad, int(keys.shape[3])),
+                            dtype=keys.dtype,
+                        ),
+                        mx.zeros(
+                            (b_size, int(values.shape[1]), w_pad, int(values.shape[3])),
+                            dtype=values.dtype,
+                        ),
+                    )
+                return km, vm
             from gmlx.cache.paged_sdpa import PagedKVView
 
             return PagedKVView(self, "k"), PagedKVView(self, "v")
@@ -3371,6 +3421,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                         rpad_b = rem_n - take
                         skipped_rp[b] += rpad_b
                         step_rpads[b] = rpad_b
+                cum_rpad = (
+                    int(skipped_rp[b])
+                    if skipped_rp is not None and b < len(skipped_rp)
+                    else step_rpads[b]
+                )
                 if take > 0:
                     rk, rv = row_c.update_and_fetch(
                         keys[b : b + 1, :, skip : skip + take, :],
@@ -3389,31 +3444,34 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     ):
                         rk = row_c._dense._temporal_order(rk)
                         rv = row_c._dense._temporal_order(rv)
-                    step_kv.append((b, rk, rv, step_rpads[b]))
+                    step_kv.append((b, rk, rv, cum_rpad))
                     if row_c._dense_fallback and int(rk.shape[2]) > self.max_size:
                         step_dense_kv[b] = (rk, rv)
-                elif (
-                    row_c._dense_fallback
-                    and int(row_c.offset) > 0
-                    and (
-                        not self.pool.supports_paged_view
-                        or self.pool.layer_streams(self.layer_idx) is None
+                elif int(row_c.offset) > 0 and (
+                    not self.pool.supports_paged_view
+                    or (
+                        row_c._dense_fallback
+                        and self.pool.layer_streams(self.layer_idx) is None
                     )
                 ):
                     rk_e, rv_e = row_c._read_window_kv()
                     if rk_e is not None and rv_e is not None:
-                        step_kv.append((b, rk_e, rv_e, step_rpads[b]))
-            elif (
-                row_c._dense_fallback
-                and int(row_c.offset) > 0
-                and (
-                    not self.pool.supports_paged_view
-                    or self.pool.layer_streams(self.layer_idx) is None
+                        step_kv.append((b, rk_e, rv_e, cum_rpad))
+            elif int(row_c.offset) > 0 and (
+                not self.pool.supports_paged_view
+                or (
+                    row_c._dense_fallback
+                    and self.pool.layer_streams(self.layer_idx) is None
                 )
             ):
+                cum_rpad = (
+                    int(skipped_rp[b])
+                    if skipped_rp is not None and b < len(skipped_rp)
+                    else step_rpads[b]
+                )
                 rk_e, rv_e = row_c._read_window_kv()
                 if rk_e is not None and rv_e is not None:
-                    step_kv.append((b, rk_e, rv_e, step_rpads[b]))
+                    step_kv.append((b, rk_e, rv_e, cum_rpad))
         object.__setattr__(
             self,
             "_last_step_query_right_pads",
@@ -3423,16 +3481,17 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         if self._row_ends is not None:
             self._set_row_ends([e + n for e in self._row_ends])
         self._rebind_offset()
-        # Defense-in-depth for refused / unbound layers (e.g. MLA on a raw pool)
-        # where every row fell back to dense without paged attention routing.
-        if (
-            self.rows
-            and all(r._dense_fallback for r in self.rows)
-            and (
-                not self.pool.supports_paged_view
-                or self.pool.layer_streams(self.layer_idx) is None
+        # Defense-in-depth for refused or unbound layers where callers expect
+        # dense tensors instead of PagedKVView.
+        force_dense_return = (
+            not self.pool.supports_paged_view
+            or (
+                bool(self.rows)
+                and all(r._dense_fallback for r in self.rows)
+                and self.pool.layer_streams(self.layer_idx) is None
             )
-        ):
+        )
+        if force_dense_return:
             if step_kv:
                 return self._pad_step_kv(step_kv, step_width)
             return (

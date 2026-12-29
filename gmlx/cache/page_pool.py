@@ -718,7 +718,7 @@ class RowLease:
         self.pending_len: int = 0
         self.pending_blocks: list[PagedBlockHandle] | None = None
         # Weakref to the prior turn's PageSpan this lease adopted/continued from
-        # (used to dedup only the superseded turn of THIS conversation).
+        # (used to dedup only the superseded turn of this conversation).
         self.adopted_from: Any = None
         # Layer cache weakrefs for cursor / view invalidation on move.
         self._layers: list[Any] = []
@@ -1456,7 +1456,7 @@ class PagePool:
                     # eviction have all run): ask for what the row needs
                     # (clamped to ceiling) so a single extent holds long
                     # prompts instead of burning all 16 slots on 1-page
-                    # extents; the allocation loop below halves down to 1
+                    # extents. The allocation loop below halves down to 1
                     # page on a real Metal allocation failure.
                     target = min(ceil_p, max(1, int(need_pages), int(fit)))
                 elif fit < 1:
@@ -1778,10 +1778,14 @@ class PagePool:
                     )
             return 0, min(want, pending) if pending > 0 else 0
 
-        def _finish_non_evicting(compacted: bool) -> tuple[int, int]:
+        def _finish_non_evicting() -> tuple[int, int]:
             freed = max(0, before - self.slab_bytes())
             with self._lock:
-                if compacted or self._estimate_pending_drop_bytes_locked() == 0:
+                if (
+                    self._estimate_pending_drop_bytes_locked() == 0
+                    and not self._quarantine_pages
+                    and not self._release_deque
+                ):
                     self._pending_evict_bytes = 0
                 elif self._pending_evict_bytes > 0:
                     self._pending_evict_bytes = max(
@@ -1791,24 +1795,21 @@ class PagePool:
 
         self.drain()
         if self.drop_empty_extents() >= want:
-            return _finish_non_evicting(compacted=False)
+            return _finish_non_evicting()
         soft_freed = self.reclaim_retired_soft_tails()
         with self._lock:
             can_compact_drop = self._estimate_pending_drop_bytes_locked() > 0
-        ran_compact = False
         if soft_freed > 0 or can_compact_drop:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-            ran_compact = True
         if before - self.slab_bytes() >= want:
-            return _finish_non_evicting(compacted=ran_compact)
+            return _finish_non_evicting()
         if self.dedup_idle_entries() > 0:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-            ran_compact = True
-        return _finish_non_evicting(compacted=ran_compact)
+        return _finish_non_evicting()
 
     def reclaim_non_evicting_bytes(self, want_bytes: int) -> int:
         """Reclaim retired soft tails, deduplicate idle entries, and drop empty
@@ -1871,15 +1872,18 @@ class PagePool:
         off_thread = self._is_off_owner_thread()
 
         if off_thread:
-            self._drain_release_queue()
+            # Drain all peers' release queues before snapshotting peer_pre_pend
+            # so pre-existing queued releases on a sibling peer are not
+            # misattributed to a callback run below.
+            peers = [p for p in list(self._budget_peers) if not p._closed]
+            for p in peers:
+                p.drain_releases()
             self.reclaim_retired_soft_tails()
             self.dedup_idle_entries()
             # Measure actual pending drop progress on self plus any new pending
             # freed on sibling peers by callbacks (excluding pre-existing
             # sibling pending), and return self's per-pool pending figure so
             # multi-pool callers never double-count.
-            peers = [p for p in list(self._budget_peers) if not p._closed]
-
             peer_pre_pend: dict[int, tuple[int, int, int]] = {}
             for p in peers:
                 if p is not self:
@@ -1934,7 +1938,7 @@ class PagePool:
                         _log.debug("[paged-kv] evict callback failed", exc_info=True)
                         continue
                     for p in peers:
-                        p._drain_release_queue()
+                        p.drain_releases()
                     unpinned = max(
                         0, pool_before - sum(p.pool_bytes() for p in peers)
                     )
@@ -1997,10 +2001,14 @@ class PagePool:
                     pf_total += pf_now
             return pf_total
 
-        def _finish_evict(freed_extra: int, compacted: bool) -> tuple[int, int]:
+        def _finish_evict(freed_extra: int) -> tuple[int, int]:
             freed_self = max(0, before - self.slab_bytes())
             with self._lock:
-                if compacted or self._estimate_pending_drop_bytes_locked() == 0:
+                if (
+                    self._estimate_pending_drop_bytes_locked() == 0
+                    and not self._quarantine_pages
+                    and not self._release_deque
+                ):
                     self._pending_evict_bytes = 0
                 elif self._pending_evict_bytes > 0:
                     self._pending_evict_bytes = max(
@@ -2011,31 +2019,29 @@ class PagePool:
         self.drain()
         self.drop_empty_extents()
         if before - self.slab_bytes() >= want:
-            return _finish_evict(0, compacted=False)
+            return _finish_evict(0)
         # Step 1: reclaim retired soft tails + compact already-droppable extents.
         soft_freed = self.reclaim_retired_soft_tails()
         with self._lock:
             can_compact_drop = self._estimate_pending_drop_bytes_locked() > 0
-        ran_compact = False
         if soft_freed > 0 or can_compact_drop:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-            ran_compact = True
         if before - self.slab_bytes() >= want:
-            return _finish_evict(0, compacted=ran_compact)
+            return _finish_evict(0)
         # Step 2: dedup idle entries before evicting any entry.
         if self.dedup_idle_entries() > 0:
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-            ran_compact = True
         if before - self.slab_bytes() >= want:
-            return _finish_evict(0, compacted=ran_compact)
+            return _finish_evict(0)
         # Step 3: evict idle APC and L0 entries oldest-first (pool._lock not
         # held), stopping immediately if os_evictable_bytes() == 0 so cached
         # pages trapped inside live extents are never wiped for 0 OS bytes.
         cbs = list(self._evict_callbacks)
+        peers = [p for p in list(self._budget_peers) if not p._closed]
         freed_peers = 0
         while (
             before - self.slab_bytes() + freed_peers < want
@@ -2047,6 +2053,8 @@ class PagePool:
             prev_refs = self._total_pin_refs()
             prev_rel_seq = self._peers_span_release_seq()
             prev_freed_peers = freed_peers
+            for p in peers:
+                p.drain_releases()
             sib_before = _snapshot_sibling_peers()
             cb_rem = max(
                 self.bytes_per_page, want - (before - prev_slabs + freed_peers)
@@ -2054,19 +2062,19 @@ class PagePool:
             for cb in cbs:
                 if cb_rem <= 0:
                     break
-                pool_before = self.pool_bytes()
+                pool_before = sum(p.pool_bytes() for p in peers)
                 try:
                     cb(cb_rem)
                 except Exception:
                     _log.debug("[paged-kv] evict callback failed", exc_info=True)
                     continue
-                self.drain_releases()
-                unpinned = max(0, pool_before - self.pool_bytes())
+                for p in peers:
+                    p.drain_releases()
+                unpinned = max(0, pool_before - sum(p.pool_bytes() for p in peers))
                 cb_rem = max(0, cb_rem - unpinned)
             self.drain()
             self.compact_idle()
             self.drop_empty_extents()
-            ran_compact = True
             freed_peers += _flush_touched_sibling_peers(sib_before)
             if (
                 self.slab_bytes() >= prev_slabs
@@ -2076,7 +2084,7 @@ class PagePool:
                 and freed_peers <= prev_freed_peers
             ):
                 break
-        return _finish_evict(freed_peers, compacted=ran_compact)
+        return _finish_evict(freed_peers)
 
     def evict_bytes(self, want_bytes: int) -> int:
         """Reclaim at least ``want_bytes`` of slab memory if possible.
@@ -2662,6 +2670,12 @@ class PagePool:
                 ext.refcount[slot] -= 1
             if ext.refcount[slot] == 0 and ext.owner_of(slot) is None:
                 self._quarantine_page(pid)
+            elif (
+                ext.refcount[slot] > 0
+                and ext.owner_of(slot) is None
+                and ext.live_readers[slot] == 0
+            ):
+                self._pending_idle_budget = True
         if table_row >= 0:
             self._quarantine_rows.append((self._epoch, table_row))
 
@@ -3290,11 +3304,11 @@ class PagePool:
 
                 total_cand = len(adopted) + len(cand_soft_tail) + len(cand_free_slots)
                 if total_cand * p >= need_local:
-                    # Allocate table row BEFORE mutating span.soft_tail or ext.state
+                    # Allocate table row before mutating span.soft_tail or ext.state
                     # so table-row exhaustion leaves pool state untouched.
                     pre_row = self._alloc_table_row()
                     try:
-                        # Cross-stream adoption guard: check ALL adopted pages (a deduped
+                        # Cross-stream adoption guard: check all adopted pages (a deduped
                         # earlier page may have been written on a different stream).
                         if any(
                             self._ext_slot(apid)[0].last_stream[self._ext_slot(apid)[1]] is not None
@@ -4092,6 +4106,12 @@ class PagePool:
                         ext.live_readers[slot] -= 1
                     # _remove_holder decrements refcount and quarantines if 0.
                     self._remove_holder(pid, lease)
+                    if (
+                        ext.owner_of(slot) is None
+                        and ext.live_readers[slot] == 0
+                        and ext.refcount[slot] > 0
+                    ):
+                        self._pending_idle_budget = True
                 else:
                     if ext.owner_of(slot) is lease:
                         ext.set_owner(slot, None)
@@ -4100,6 +4120,12 @@ class PagePool:
                         ext.refcount[slot] -= 1
                     if ext.refcount[slot] == 0 and ext.owner_of(slot) is None:
                         self._quarantine_page(pid)
+                    elif (
+                        ext.refcount[slot] > 0
+                        and ext.owner_of(slot) is None
+                        and ext.live_readers[slot] == 0
+                    ):
+                        self._pending_idle_budget = True
             if old_row >= 0:
                 self._quarantine_rows.append((self._epoch, old_row))
 

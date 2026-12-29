@@ -909,6 +909,13 @@ class KVCache(_BaseCache):
         return BatchKVCache.merge(caches)
 
     def prefix_cache_merge(self, rows, prefix_lens):
+        if any(
+            getattr(c, "is_paged", False)
+            and getattr(type(c), "prefix_cache_merge", None)
+            not in (None, KVCache.prefix_cache_merge)
+            for c in rows
+        ):
+            return None
         if all(is_plain_kv_cache(c) for c in rows):
             return self.merge(rows)
         return None
@@ -1277,6 +1284,13 @@ class RotatingKVCache(_BaseCache):
         self.meta_state = snapshot["meta_state"]
 
     def prefix_cache_merge(self, rows, prefix_lens):
+        if any(
+            getattr(c, "is_paged", False)
+            and getattr(type(c), "prefix_cache_merge", None)
+            not in (None, RotatingKVCache.prefix_cache_merge)
+            for c in rows
+        ):
+            return None
         if all(isinstance(c, RotatingKVCache) for c in rows):
             return BatchRotatingKVCache.merge(rows)
         return None

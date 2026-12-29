@@ -988,19 +988,19 @@ def stream_generate(
             prefix_has_media=_apc_prefix_has_media_tokens,
         )
         if plan is not None:
-            plen = plan["prefix_len"]
             warm_cache = plan.get("warm_cache")
             matched_blocks = plan.get("matched_blocks") or []
-            primed = _prime_cached_prefix_rope_state(model, input_ids, mask, kwargs)
-            if primed:
-                reused_prefix_len = plen
-                input_ids = input_ids[:, plen:]
-                pixel_values = None
-                kwargs.pop("pixel_values_videos", None)
-                kwargs.pop("cached_image_features", None)
-                apc_blocks_in_use = matched_blocks
-                mat = None
-                try:
+            mat = None
+            try:
+                plen = plan["prefix_len"]
+                primed = _prime_cached_prefix_rope_state(model, input_ids, mask, kwargs)
+                if primed:
+                    reused_prefix_len = plen
+                    input_ids = input_ids[:, plen:]
+                    pixel_values = None
+                    kwargs.pop("pixel_values_videos", None)
+                    kwargs.pop("cached_image_features", None)
+                    apc_blocks_in_use = matched_blocks
                     _quant_policy = kv_quant_from_legacy(
                         kwargs.get("kv_bits"),
                         kwargs.get("kv_quant_scheme"),
@@ -1041,28 +1041,30 @@ def stream_generate(
                         mat = dense_mat
                     kwargs["prompt_cache"] = mat
                     owns_tracked_cache = True  # gmlx: stream_generate owns mat
-                except BaseException:
-                    # gmlx: release warm_cache, materialized cache, and pinned
-                    # blocks if materialize_single or detach raises.
-                    if mat is not None:
-                        cache.release_prompt_cache(mat)
-                    if warm_cache is not None and warm_cache is not mat:
-                        cache.release_prompt_cache(warm_cache, exclude=mat)
-                    if (
-                        apc_blocks_in_use
-                        and apc_coordinator is not None
-                        and apc_coordinator.manager is not None
-                    ):
-                        apc_coordinator.manager.release(apc_blocks_in_use)
-                        apc_blocks_in_use = []
-                    raise
-            else:
-                # gmlx: release both warm_cache leases and any pinned blocks
-                # when RoPE priming declines the hit.
-                if warm_cache is not None:
-                    cache.release_prompt_cache(warm_cache)
-                if matched_blocks:
-                    apc_coordinator.release_hit(plan)
+                else:
+                    # gmlx: release both warm_cache leases and any pinned blocks
+                    # when RoPE priming declines the hit.
+                    if warm_cache is not None:
+                        cache.release_prompt_cache(warm_cache)
+                        warm_cache = None
+                    if matched_blocks:
+                        apc_coordinator.release_hit(plan)
+                        matched_blocks = []
+            except BaseException:
+                # gmlx: release warm_cache, materialized cache, and pinned
+                # blocks if priming, materialize_single, or detach raises.
+                if mat is not None:
+                    cache.release_prompt_cache(mat)
+                if warm_cache is not None and warm_cache is not mat:
+                    cache.release_prompt_cache(warm_cache, exclude=mat)
+                if (
+                    matched_blocks
+                    and apc_coordinator is not None
+                    and apc_coordinator.manager is not None
+                ):
+                    apc_coordinator.manager.release(matched_blocks)
+                    apc_blocks_in_use = []
+                raise
 
     # gmlx: guard setup before wired_limit so exceptions release owned caches
     # and pinned prefix blocks deterministically.
@@ -1254,6 +1256,8 @@ def stream_generate(
                         all_ids = full_input_ids_list + [
                             t.item() if hasattr(t, "item") else t for t in generated_tokens
                         ]
+                    # gmlx: commit() releases blocks_in_use once in finally.
+                    apc_blocks_released = True
                     apc_coordinator.commit(
                         tracked_cache,
                         all_ids,
@@ -1261,11 +1265,8 @@ def stream_generate(
                         skip_first_n_tokens=reused_prefix_len,
                         blocks_in_use=apc_blocks_in_use,
                     )
-                    apc_blocks_released = True
                 except Exception as e:
                     logger.warning("APC store failed: %s", e)
-                    apc_coordinator.manager.release(apc_blocks_in_use)
-                    apc_blocks_released = True
 
             # Cleanup after generation
             mx.clear_cache()
