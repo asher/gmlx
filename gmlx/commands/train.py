@@ -16,9 +16,11 @@ only: the tuner's DoRA path has no K-quant builder.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
+from collections.abc import Iterable
 from types import SimpleNamespace
 
 from gmlx.tune.lora import (  # noqa: F401  (re-exported for callers and tests)
@@ -29,17 +31,23 @@ from gmlx.tune.lora import (  # noqa: F401  (re-exported for callers and tests)
     resolve_model_arg,
     save_trained_adapter,
 )
+from gmlx.tune.sft import (
+    CHECKPOINT_DROPOUT,  # noqa: F401  (re-exported for callers and tests)
+    SFTConfigError,
+    build_sft_optimizer,
+    check_local_sft_dataset_compat,
+    locate_local_jsonl_error,
+    sft_loss,
+    validate_and_cache_sft_dataset,
+    validate_sft_config,
+    validate_sft_template_controls,
+    wrap_sft_dataset,
+)
 
 
-class TrainRefused(ValueError):
+class TrainRefused(SFTConfigError):
     """A setting train_lora cannot train with, or one the loaded model
     cannot take."""
-
-
-# the train step cannot replay a layer's dropout mask in the backward
-# recompute, so the recompute would see a fresh one
-CHECKPOINT_DROPOUT = ("--grad-checkpoint recomputes each layer under a fresh dropout mask; "
-                      "use it with --dropout 0")
 
 
 def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
@@ -49,16 +57,46 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
                val_batches: int = 25, steps_per_report: int = 10,
                steps_per_eval: int = 200, seed: int = 0,
                hf_source: str | None = None,
-               grad_checkpoint: bool = False) -> tuple[str, int]:
+               grad_checkpoint: bool = False,
+               keys: Iterable[str] | None = None,
+               mask_prompt: bool = False,
+               thinking: str | None = None,
+               reasoning_effort: str | None = None,
+               lr_schedule: str = "constant",
+               warmup_steps: int = 0,
+               min_lr_ratio: float | None = None,
+               grad_clip: float = 0.0) -> tuple[str, int]:
     """Train a LoRA adapter on a GGUF base and write it as a GGUF. Returns
     ``(out_path, n_modules)``. The train loop runs on the GPU. Raises
     TrainRefused on a setting it cannot train with, before the load, and
     when the loaded model cannot take a requested setting."""
-    if grad_checkpoint and dropout > 0:
-        raise TrainRefused(CHECKPOINT_DROPOUT)
+    try:
+        norm_keys, resolved_min_lr = validate_sft_config(
+            iters=iters,
+            batch_size=batch_size,
+            max_seq_length=max_seq_length,
+            learning_rate=learning_rate,
+            dropout=dropout,
+            grad_checkpoint=grad_checkpoint,
+            keys=keys,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+            lr_schedule=lr_schedule,
+            warmup_steps=warmup_steps,
+            min_lr_ratio=min_lr_ratio,
+            grad_clip=grad_clip,
+        )
+        check_local_sft_dataset_compat(
+            data,
+            mask_prompt=mask_prompt,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+        )
+    except SFTConfigError as e:
+        raise TrainRefused(str(e)) from None
+
     import mlx.core as mx
-    import mlx.optimizers as optim
-    from gmlx._vendor.mlx_lm.tuner.datasets import CacheDataset, load_dataset
+    from gmlx._vendor.mlx_lm.tuner.datasets import load_dataset
     from gmlx._vendor.mlx_lm.tuner.trainer import TrainingArgs, train
 
     import gmlx.load.loadlog as loadlog
@@ -73,33 +111,162 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
     from gmlx.tune.kernels import install_training_switch_gemm
 
     mx.random.seed(seed)
-    base_arch = preflight(gguf_path, hf_source=hf_source).arch
+    pf = preflight(gguf_path, hf_source=hf_source)
+    base_arch = pf.arch
+    if mask_prompt or thinking is not None or reasoning_effort is not None:
+        from gmlx.load.tokenizer import bundled_chat_template_for_arch
+
+        tmpl = bundled_chat_template_for_arch(base_arch)
+        scanned_gguf = False
+        if not tmpl:
+            header_path = pf.shards[0] if getattr(pf, "shards", None) else gguf_path
+            if os.path.isfile(header_path):
+                from gmlx.load.gguf_meta import read_string
+                from gmlx.load.headerscan import scan_gguf
+
+                kv = scan_gguf(header_path, include_tensors=False).kv
+                tmpl = read_string(kv, "tokenizer.chat_template")
+                scanned_gguf = True
+        if thinking is not None or reasoning_effort is not None:
+            if tmpl or (scanned_gguf and hf_source is None):
+                try:
+                    validate_sft_template_controls(
+                        tmpl,
+                        thinking=thinking,
+                        reasoning_effort=reasoning_effort,
+                        mask_prompt=mask_prompt,
+                    )
+                except SFTConfigError as e:
+                    raise TrainRefused(str(e)) from None
+        elif mask_prompt and scanned_gguf and hf_source is None and not (tmpl and tmpl.strip()):
+            raise TrainRefused(
+                "cannot apply --mask-prompt: this model has no chat template"
+            )
+
     base_names = base_tensor_names(gguf_path)
     # Training runs the experts' own forwards, on the mapped stacks.
     with loadlog.load_ui(False, gguf_path), expert_store.off("training"):
         model, config, tokenizer = load_model(gguf_path, hf_source=hf_source)
 
-    prepare_lora_student(model, rank=rank, scale=scale, dropout=dropout,
-                         num_layers=num_layers)
+    template_kwargs: dict = {}
+    if thinking is not None or reasoning_effort is not None:
+        tok_tmpl = getattr(tokenizer, "chat_template", None) or ""
+        try:
+            template_kwargs = validate_sft_template_controls(
+                tok_tmpl,
+                thinking=thinking,
+                reasoning_effort=reasoning_effort,
+                mask_prompt=mask_prompt,
+                bos_token=getattr(tokenizer, "bos_token", None) or "",
+                eos_token=getattr(tokenizer, "eos_token", None) or "",
+            )
+        except SFTConfigError as e:
+            raise TrainRefused(str(e)) from None
+
+    try:
+        n_adapted = prepare_lora_student(
+            model, rank=rank, scale=scale, dropout=dropout,
+            num_layers=num_layers, keys=norm_keys)
+    except ValueError as e:
+        raise TrainRefused(str(e)) from None
+    if n_adapted == 0:
+        if norm_keys is not None:
+            raise TrainRefused(
+                f"--keys {list(norm_keys)} matched no adaptable dense modules in the "
+                f"top {num_layers} layers"
+            )
+        raise TrainRefused("no adaptable modules found in the target layers")
+    if norm_keys is not None and n_adapted is not None:
+        from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
+        from gmlx.tune.checkpoint import layer_list
+        from gmlx.tune.kquant_lora import KQuantLoRASwitchLinear
+
+        adapted_types = (LoRALinear, KQuantLoRASwitchLinear)
+        target_layers = layer_list(model)[-max(int(num_layers), 0) :]
+        adapted_keys = {
+            k
+            for layer in target_layers
+            for k, mod in layer.named_modules()
+            if isinstance(mod, adapted_types)
+        }
+        adapted_keys.update(
+            p for p, mod in model.named_modules() if isinstance(mod, adapted_types)
+        )
+        unmatched = [k for k in norm_keys if k not in adapted_keys]
+        if unmatched:
+            raise TrainRefused(
+                f"--keys {unmatched} matched no adaptable dense modules in the "
+                f"top {num_layers} layers"
+            )
     refused = adapter_refusals(model, base_arch=base_arch, base_names=base_names)
     if refused:
         raise TrainRefused(f"a GGUF adapter cannot hold {len(refused)} of the adapted modules, "
                            f"nothing was trained: {refusal_summary(refused)}")
 
+    # Expand ~ on local dataset paths so vendored load_dataset sees the directory
+    # instead of falling through to load_hf_dataset.
+    expanded_data = os.path.expanduser(data)
+    resolved_data = (
+        expanded_data
+        if data.startswith((".", "/", "~")) or os.path.exists(expanded_data)
+        else data
+    )
     # Feature keys carry mlx-lm's own string defaults (not None): create_dataset
     # reads them via getattr(config, key, default), so a None here would shadow the
     # default and break format auto-detection (chat / prompt+completion / text).
     ds_args = SimpleNamespace(
-        data=data, train=True, test=False, hf_dataset=None,
+        data=resolved_data, train=True, test=False, hf_dataset=None,
         chat_feature="messages", prompt_feature="prompt",
         completion_feature="completion", text_feature="text",
-        mask_prompt=False)
-    # mlx-lm types the tokenizer as PreTrainedTokenizer; its wrapper is what
-    # load_dataset reads at runtime
-    train_set, val_set, _ = load_dataset(ds_args, tokenizer)  # pyright: ignore[reportArgumentType]
+        mask_prompt=mask_prompt)
+    try:
+        # mlx-lm types the tokenizer as PreTrainedTokenizer; its wrapper is what
+        # load_dataset reads at runtime
+        train_set, val_set, _ = load_dataset(ds_args, tokenizer)  # pyright: ignore[reportArgumentType]
+        train_set = wrap_sft_dataset(
+            train_set,
+            tokenizer,
+            mask_prompt=mask_prompt,
+            template_kwargs=template_kwargs,
+            max_seq_length=max_seq_length,
+        )
+        val_set = (
+            []
+            if val_batches == 0
+            else wrap_sft_dataset(
+                val_set,
+                tokenizer,
+                mask_prompt=mask_prompt,
+                template_kwargs=template_kwargs,
+                max_seq_length=max_seq_length,
+            )
+        )
+        if 0 < len(train_set) < batch_size:
+            raise SFTConfigError(
+                f"training dataset has {len(train_set)} examples, fewer than "
+                f"--batch-size {batch_size}"
+            )
+        if 0 < len(val_set) < batch_size:
+            raise SFTConfigError(
+                f"validation dataset has {len(val_set)} examples, fewer than "
+                f"--batch-size {batch_size}"
+            )
+        cached_train = validate_and_cache_sft_dataset(train_set, split_name="train")
+        cached_val = validate_and_cache_sft_dataset(val_set, split_name="valid")
+    except json.JSONDecodeError as e:
+        raise TrainRefused(locate_local_jsonl_error(resolved_data, e)) from None
+    except ValueError as e:
+        raise TrainRefused(str(e)) from None
 
     model.train()
-    opt = optim.Adam(learning_rate=learning_rate)
+    opt = build_sft_optimizer(
+        learning_rate=learning_rate,
+        iters=iters,
+        lr_schedule=lr_schedule,
+        warmup_steps=warmup_steps,
+        min_lr_ratio=resolved_min_lr,
+        grad_clip=grad_clip,
+    )
     # mlx-lm's trainer unconditionally writes a final safetensors to adapter_file
     # (steps_per_save only governs the *periodic* ones) - point it at a scratch dir
     # so the only artifact left on disk is our GGUF, written below.
@@ -126,7 +293,16 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
                 steps_per_save=iters + 1,  # suppress the periodic safetensors snapshots
                 max_seq_length=max_seq_length, grad_checkpoint=False,
                 adapter_file=os.path.join(scratch, "mlx_lm_final.safetensors"))
-            train(model, opt, CacheDataset(train_set), CacheDataset(val_set), args=args)
+            train(
+                model,
+                opt,
+                cached_train,
+                cached_val,
+                args=args,
+                loss=sft_loss,
+            )
+    except SFTConfigError as e:
+        raise TrainRefused(str(e)) from None
     finally:
         restore_gemm()
         restore_ids()
@@ -158,6 +334,13 @@ def _dropout(text: str) -> float:
     return x
 
 
+def _parse_keys(text: str) -> tuple[str, ...]:
+    parts = tuple(p.strip() for p in text.split(",") if p.strip())
+    if not parts:
+        raise argparse.ArgumentTypeError("keys list must not be empty")
+    return parts
+
+
 def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
     p = argparse.ArgumentParser(
         prog=prog,
@@ -181,18 +364,51 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
                    help="Examples per training step (default 4).")
     p.add_argument("--num-layers", type=int, default=8, metavar="N",
                    help="Number of top transformer layers to adapt (default 8).")
+    p.add_argument("--keys", type=_parse_keys, default=None, metavar="LIST",
+                   help="Comma-separated layer-relative module paths to adapt, "
+                        "such as self_attn.q_proj,mlp.down_proj. Output head, "
+                        "embedding, and unmatched keys are refused (default: "
+                        "all dense projections in the target layers).")
     p.add_argument("--rank", type=_rank, default=8,
                    help="LoRA rank (default 8).")
     p.add_argument("--scale", type=float, default=20.0,
-                   help="LoRA scale; alpha = scale x rank, recovered on load (default 20.0).")
+                   help="LoRA scale, alpha = scale x rank, recovered on load (default 20.0).")
     p.add_argument("--dropout", type=_dropout, default=0.0,
                    help="LoRA dropout, below 1 (default 0.0).")
     p.add_argument("--learning-rate", type=float, default=1e-4,
                    help="Adam learning rate (default 1e-4).")
+    p.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant",
+                   help="Learning-rate schedule over --iters: constant or cosine "
+                        "(default constant).")
+    p.add_argument("--warmup-steps", type=int, default=0, metavar="N",
+                   help="Non-negative linear warmup steps before the main schedule, "
+                        "must be below --iters (default 0).")
+    p.add_argument("--min-lr-ratio", type=float, default=None, metavar="F",
+                   help="Final learning-rate floor as a fraction of --learning-rate "
+                        "in [0, 1] for --lr-schedule cosine, refused with constant "
+                        "(default 0.1 with cosine).")
+    p.add_argument("--grad-clip", type=float, default=0.0, metavar="F",
+                   help="Global L2 gradient-norm clip threshold, 0 disables clipping "
+                        "(default 0.0).")
     p.add_argument("--max-seq-length", type=int, default=2048,
                    help="Max training sequence length in tokens (default 2048).")
+    p.add_argument("--mask-prompt", action="store_true",
+                   help="Compute loss only on the completion or final assistant "
+                        "turn, masking prompt and prior turns. Refused on plain "
+                        "'text' datasets (default off).")
+    p.add_argument("--thinking", choices=("on", "off", "adaptive"), default=None,
+                   help="Thinking template control for chat and prompt/completion "
+                        "datasets: on, off, or adaptive. Refused on plain 'text', "
+                        "unsupported templates, or no-ops such as without "
+                        "--mask-prompt on Qwen3 (default: model template default).")
+    p.add_argument("--reasoning-effort", default=None, metavar="LEVEL",
+                   help="Reasoning effort level for chat and prompt/completion "
+                        "datasets on models that grade thinking depth. Refused on "
+                        "plain 'text', unsupported templates, or no-ops (default: "
+                        "model template default).")
     p.add_argument("--val-batches", type=int, default=25,
-                   help="Validation batches per eval, -1 = full set (default 25).")
+                   help="Validation batches per eval, -1 = full set, 0 = skip "
+                        "(default 25).")
     p.add_argument("--steps-per-report", type=int, default=10,
                    help="Train-loss report interval in steps (default 10).")
     p.add_argument("--steps-per-eval", type=int, default=200,
@@ -200,17 +416,33 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
     p.add_argument("--seed", type=int, default=0,
                    help="PRNG seed (default 0).")
     p.add_argument("--hf-source", default=None, metavar="ID|DIR",
-                   help="HF repo id for tokenizer/config fallback "
-                        "(rarely needed).")
+                   help="HF repo id for tokenizer/config fallback, rarely needed "
+                        "(default None).")
     p.add_argument("--grad-checkpoint", action="store_true",
                    help="Recompute each layer's activations in the backward "
                         "pass instead of keeping them, trading time for memory. "
-                        "Refused on Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, "
-                        "Hy4-flash, and NemoChonk.")
+                        "Requires --dropout 0. Refused on Kimi K3, DeepSeek-V4.1, "
+                        "Inkling 2, Hy4, Hy4-flash, and NemoChonk (default off).")
     a = p.parse_args(argv)
 
-    if a.grad_checkpoint and a.dropout > 0:
-        print(f"error: {CHECKPOINT_DROPOUT}", file=sys.stderr)
+    try:
+        validate_sft_config(
+            iters=a.iters,
+            batch_size=a.batch_size,
+            max_seq_length=a.max_seq_length,
+            learning_rate=a.learning_rate,
+            dropout=a.dropout,
+            grad_checkpoint=a.grad_checkpoint,
+            keys=a.keys,
+            thinking=a.thinking,
+            reasoning_effort=a.reasoning_effort,
+            lr_schedule=a.lr_schedule,
+            warmup_steps=a.warmup_steps,
+            min_lr_ratio=a.min_lr_ratio,
+            grad_clip=a.grad_clip,
+        )
+    except SFTConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
 
     base, note, err = resolve_model_arg(a.model, a.config)
@@ -235,6 +467,17 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
                   file=sys.stderr)
             return 2
 
+    try:
+        check_local_sft_dataset_compat(
+            a.data,
+            mask_prompt=a.mask_prompt,
+            thinking=a.thinking,
+            reasoning_effort=a.reasoning_effort,
+        )
+    except SFTConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
     adapter_out = os.path.abspath(os.path.expanduser(a.adapter_out))
     if a.adapter_out.endswith(os.sep):
         # abspath drops the separator that names a folder, which the probe refuses
@@ -256,7 +499,11 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
             learning_rate=a.learning_rate, max_seq_length=a.max_seq_length,
             val_batches=a.val_batches, steps_per_report=a.steps_per_report,
             steps_per_eval=a.steps_per_eval, seed=a.seed, hf_source=a.hf_source,
-            grad_checkpoint=a.grad_checkpoint)
+            grad_checkpoint=a.grad_checkpoint, keys=a.keys,
+            mask_prompt=a.mask_prompt, thinking=a.thinking,
+            reasoning_effort=a.reasoning_effort, lr_schedule=a.lr_schedule,
+            warmup_steps=a.warmup_steps, min_lr_ratio=a.min_lr_ratio,
+            grad_clip=a.grad_clip)
     except TrainRefused as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

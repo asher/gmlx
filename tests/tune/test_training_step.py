@@ -268,7 +268,7 @@ def test_train_loads_flash_next_without_the_expert_store(monkeypatch, tmp_path):
         seen["config"] = config
         return model, config, object()
 
-    def one_step(model, opt, train_set, val_set, args):
+    def one_step(model, opt, train_set, val_set, args, **kw):
         assert model.training
         batch, lengths = _batch(vocab_size(seen["config"]), 9, [9], seed=2)
         (loss, _), _ = nn.value_and_grad(model, _loss)(model, batch, lengths)

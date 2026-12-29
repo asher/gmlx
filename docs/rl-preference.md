@@ -143,8 +143,8 @@ and `scale` shape each layer update):
   larger and can destabilize training. `gmlx rl` warns whenever the
   effective scale exceeds `4.0`.
 - Pass `--scale 2 --rescale-init-scale` to normalize scale to `2.0`
-  without changing the starting adapter's outputs, or lower
-  `--learning-rate` proportionally.
+  without changing the starting adapter's outputs, lower `--learning-rate`
+  proportionally, or train the SFT adapter at `--scale 2` directly.
 - On DPO, and on RLVR when `--kl-beta` is above `0`, the starting adapter
   stays frozen in memory as the reference policy (`kl=0.0000` at step 0
   on RLVR, `loss=0.6931` at step 0 on DPO). On RLVR with default
@@ -154,11 +154,15 @@ and `scale` shape each layer update):
 - Covered layers keep their rank from `--init-adapter`. Newly targeted
   layers start at zero with the adapter's most common rank when `--rank`
   is omitted. Passing `--rank` is allowed only when it matches every
-  covered layer (otherwise omit `--rank`). `gmlx train` adapts the top
-  `8` layers by default while `gmlx rl` targets all layers, so pass
-  `--num-layers 8` if you want to keep training only those layers.
-  External GGUF LoRA adapters from llama.cpp work too, and merged
+  covered layer (otherwise omit `--rank`). `gmlx train` adapts all dense
+  projections in the top `8` layers by default while `gmlx rl` targets all
+  layers and the 7 standard attention and MLP keys, so pass matching
+  `--num-layers` and `--keys` when you want both stages to cover the same
+  modules. External GGUF LoRA adapters from llama.cpp work too, and merged
   projection pairs are unpacked automatically.
+- Match `--thinking` and `--reasoning-effort` between `gmlx train` (with
+  `--mask-prompt` when required by the chat template) and `gmlx rl` so
+  both stages train on the same template mode.
 - `--adapter-out` must differ from both `--init-adapter` and the base
   model files.
 

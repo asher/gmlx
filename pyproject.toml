@@ -41,8 +41,12 @@ dependencies = [
     # mlx-kquant targeting a newer mlx does not pull into an older gmlx.
     "mlx-kquant==0.7.2",
     # Direct imports of both throughout (mx.*, np.*).
+    # numba 0.68.1 (brought in by mlx-whisper in [stt]/[all]) requires
+    # numpy<2.6, so numpy 2.6 causes uv on Python 3.14 to backtrack numba to
+    # an sdist incompatible with Python 3.14, and changes bool ndarray stubs
+    # in pyright.
     "mlx",
-    "numpy",
+    "numpy<2.6",
     # The interactive prompts: the gmlx chat line editor, the init wizard
     # and the gmlx pull picker, built and tested on this release.
     "prompt_toolkit>=3.0.52",
@@ -309,6 +313,7 @@ include = [
     "gmlx/tune/kquant_lora.py",
     "gmlx/tune/lora.py",
     "gmlx/tune/session.py",
+    "gmlx/tune/sft.py",
     "gmlx/upstream/cascade_sdpa.py",
     "gmlx/upstream/gdn_patches.py",
     "scripts/bench_voice_latency.py",
