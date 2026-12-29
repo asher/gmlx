@@ -894,7 +894,31 @@ class Gemma4TextModel(nn.Module):
                     continue
                 if hasattr(pair[0], "materialize") or hasattr(pair[1], "materialize"):
                     k_cache = getattr(pair[0], "cache", None)
-                    uk, uv = _unwrap_shared_kv_pair(pair)
+                    step_n = int(getattr(k_cache, "_last_step_len", 0) or 0)
+                    extra_tail = max(0, step_n - 1)
+                    is_win_cache = getattr(k_cache, "max_size", None) is not None
+                    if getattr(k_cache, "is_paged_batch", False):
+                        ec_armed = any(
+                            getattr(getattr(r, "lease", None), "explicit_commit", False)
+                            for r in getattr(k_cache, "rows", ())
+                        )
+                    else:
+                        ec_armed = bool(
+                            getattr(
+                                getattr(k_cache, "lease", None),
+                                "explicit_commit",
+                                False,
+                            )
+                        )
+                    if is_win_cache and ec_armed and extra_tail > 0:
+                        if getattr(k_cache, "is_paged_batch", False):
+                            uk, uv = k_cache._materialize_padded_kv(
+                                left_align=False, extra_tail=extra_tail
+                            )
+                        else:
+                            uk, uv = k_cache._read_window_kv(extra_tail=extra_tail)
+                    else:
+                        uk, uv = _unwrap_shared_kv_pair(pair)
                     if uk is None or uv is None:
                         shared_kv_sink.pop(lt, None)
                         continue
@@ -1094,6 +1118,28 @@ class LanguageModel(nn.Module):
         is_batch = accepted.size > 1
         valid_ends = accepted + 1
 
+        if is_batch and max_a > 0:
+            ve = valid_ends.tolist()
+            if any(int(ve[bi]) < n for bi in range(accepted.shape[0])):
+                for c in caches:
+                    if c is None or not hasattr(c, "_idx"):
+                        continue
+                    has_kv = (
+                        not c.empty()
+                        if getattr(c, "is_paged_batch", False)
+                        or getattr(c, "is_paged", False)
+                        else c.keys is not None
+                    )
+                    if has_kv:
+                        raise RuntimeError(
+                            "Gemma 4 batched speculative rollback requires uniform "
+                            f"per-row acceptance; got ragged accepts {accepted.tolist()}. "
+                            "Zeroing a rejected row's KV tail leaves phantom keys "
+                            "attended (issue #1962); set "
+                            "requires_uniform_batch_acceptance on the drafter or target "
+                            "so accepts are clamped before rollback."
+                        )
+
         if trim > 0:
             from gmlx.cache.kv_cache import (
                 BatchRotatingKVCache,
@@ -1161,31 +1207,6 @@ class LanguageModel(nn.Module):
                             f"Gemma 4 speculative rollback: {type(c).__name__}.trim({trim}) "
                             f"returned {dropped}; cache layers are now desynchronized"
                         )
-            if is_batch and hasattr(c, "_idx") and max_a > 0:
-                has_kv = (
-                    not c.empty()
-                    if getattr(c, "is_paged_batch", False)
-                    or getattr(c, "is_paged", False)
-                    else c.keys is not None
-                )
-            else:
-                has_kv = False
-            if is_batch and hasattr(c, "_idx") and has_kv and max_a > 0:
-                kv_len = c._idx
-                ve = valid_ends.tolist()
-                verify_start = kv_len - n
-                if any(
-                    verify_start + int(ve[bi]) < kv_len
-                    for bi in range(accepted.shape[0])
-                ):
-                    raise RuntimeError(
-                        "Gemma 4 batched speculative rollback requires uniform "
-                        f"per-row acceptance; got ragged accepts {accepted.tolist()}. "
-                        "Zeroing a rejected row's KV tail leaves phantom keys "
-                        "attended (issue #1962); set "
-                        "requires_uniform_batch_acceptance on the drafter or target "
-                        "so accepts are clamped before rollback."
-                    )
         return max_a
 
     def sanitize(self, weights):

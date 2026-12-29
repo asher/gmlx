@@ -69,8 +69,9 @@ from .helpers import (
     _mtp_shared_kv_from_prompt_cache,
     _mtp_verify_target,
     _record_speculative_round,
-    _shared_kv_normalizer,
+    _align_shared_kv_states as _materialize_shared_kv,
     _slice_shared_kv_after_reject,
+    _slice_shared_kv_batch,
     generation_stream,
 )
 from . import topk
@@ -5663,73 +5664,6 @@ def _shared_kv_has_paged_view(shared_kv: dict | None) -> bool:
     return False
 
 
-def _materialize_shared_kv(
-    shared_kv: dict,
-    *,
-    left_align: bool = False,
-    left_padding: Any = None,
-    kv_valid_len: Any = None,
-    detach: bool = False,
-) -> dict:
-    out: dict = {}
-    detach_arrays: list[mx.array] = []
-    norm_fn = None
-    if left_align and left_padding is not None:
-        norm_fn = _shared_kv_normalizer()
-    if detach:
-        from gmlx.cache.page_pool import owned_copy as _owned_copy
-    else:
-        _owned_copy = None
-
-    for k, pair in shared_kv.items():
-        K, V = pair
-        fresh = False
-        was_paged = False
-        if (
-            left_align
-            and hasattr(K, "materialize")
-            and getattr(getattr(K, "cache", None), "is_paged_batch", False)
-        ):
-            km, vm = K.cache._materialize_padded_kv(left_align=True)
-            if km is not None and vm is not None:
-                out[k] = (km, vm)
-                continue
-        if hasattr(K, "materialize"):
-            is_batch_view = getattr(
-                getattr(K, "cache", None), "is_paged_batch", False
-            )
-            K = K.materialize()
-            was_paged = True
-            fresh = is_batch_view
-        if hasattr(V, "materialize"):
-            is_batch_view = getattr(
-                getattr(V, "cache", None), "is_paged_batch", False
-            )
-            V = V.materialize()
-            was_paged = True
-            fresh = fresh and is_batch_view
-        if norm_fn is not None and not was_paged:
-            vlen = (
-                int(K.shape[-2])
-                if kv_valid_len is None
-                else kv_valid_len
-            )
-            orig_k, orig_v = K, V
-            K = norm_fn(K, vlen, left_padding)
-            V = norm_fn(V, vlen, left_padding)
-            fresh = K is not orig_k and V is not orig_v
-        if _owned_copy is not None:
-            if not fresh:
-                K = _owned_copy(K)
-                V = _owned_copy(V)
-            detach_arrays.append(K)
-            detach_arrays.append(V)
-        out[k] = (K, V)
-    if detach_arrays:
-        mx.async_eval(*detach_arrays)
-    return out
-
-
 def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new,
                               positions=None):
     """Widen the shared-KV dict by n_new injected rows, in place.
@@ -5804,11 +5738,15 @@ def _owned_decode_rounds_batch(
     from gmlx.cache.paged_kv import mark_explicit_commit
 
     mark_explicit_commit(prompt_cache, True)
+    gen = None
     try:
-        yield from _owned_decode_rounds_batch_body(
+        gen = _owned_decode_rounds_batch_body(
             model, drafter, lm, prompt_cache, **kwargs
         )
+        kwargs.clear()
+        yield from gen
     finally:
+        gen = None
         mark_explicit_commit(prompt_cache, False)
         _release_drafter_shared_kv(drafter)
 
@@ -6198,6 +6136,8 @@ def _owned_decode_rounds_batch_body(
     active_idx = list(range(B_orig))
     next_shared_kv: Any = None
     verify: Any = None
+    K_next: Any = None
+    V_next: Any = None
 
     _accept_batch_fn = getattr(drafter, "accept_verified_tokens_batch", None)
     _has_accept_batch = callable(_accept_batch_fn)
@@ -6417,11 +6357,13 @@ def _owned_decode_rounds_batch_body(
     def _trip_width_gate(width: int, why: str = "") -> None:
         """Latch the batch into plain decode until it drains under the cap,
         or (``why``) for a park."""
-        nonlocal gated, shared_kv, next_shared_kv, verify
+        nonlocal gated, shared_kv, next_shared_kv, verify, K_next, V_next
         gated = True
         shared_kv = None
         next_shared_kv = None
         verify = None
+        K_next = None
+        V_next = None
         rel_skv = getattr(drafter, "release_shared_kv", None)
         if callable(rel_skv):
             rel_skv()
@@ -7347,6 +7289,9 @@ def _owned_decode_rounds_batch_body(
         _shared_kv_pre_aligned = False
         if _needs_shared_kv and not gated:
             rejected_global = bs - (max_a + 1)
+            pre_filter_positions = [
+                positions[active_idx[j]] for j in range(n_active)
+            ]
             if (
                 _has_paged_batch
                 or _has_dense_hybrid_batch
@@ -7366,7 +7311,10 @@ def _owned_decode_rounds_batch_body(
                     next_shared_kv = _slice_shared_kv_batch(
                         verify.shared_kv_states, rejected_global,
                         accepted_list, max_a,
-                        already_rolled_back=did_rollback)
+                        already_rolled_back=did_rollback,
+                        pre_filter_positions=pre_filter_positions,
+                        prefix_align=True)
+                    _shared_kv_pre_aligned = True
                 reread = None
                 verify.shared_kv_states = {}
             elif rejected_global > 0 and n_active == 1:
@@ -7377,14 +7325,30 @@ def _owned_decode_rounds_batch_body(
                     next_shared_kv = _slice_shared_kv_batch(
                         verify.shared_kv_states, rejected_global,
                         accepted_list, max_a,
-                        already_rolled_back=did_rollback)
+                        already_rolled_back=did_rollback,
+                        pre_filter_positions=pre_filter_positions,
+                        prefix_align=_shared_kv_has_paged_view(
+                            verify.shared_kv_states
+                        ))
+                    if _shared_kv_has_paged_view(verify.shared_kv_states):
+                        _shared_kv_pre_aligned = True
                 reread = None
                 verify.shared_kv_states = {}
             else:
+                need_align = _shared_kv_has_paged_view(
+                    verify.shared_kv_states
+                ) or (
+                    n_active > 1
+                    and any(finished[active_idx[j]] for j in range(n_active))
+                )
                 next_shared_kv = _slice_shared_kv_batch(
                     verify.shared_kv_states, rejected_global,
                     accepted_list, max_a,
-                    already_rolled_back=did_rollback)
+                    already_rolled_back=did_rollback,
+                    pre_filter_positions=pre_filter_positions,
+                    prefix_align=need_align)
+                if need_align:
+                    _shared_kv_pre_aligned = True
                 verify.shared_kv_states = {}
             # Track the freshest slice so an injection merge has a live
             # fallback dict (an armed-from-capture generator starts with
@@ -7419,6 +7383,7 @@ def _owned_decode_rounds_batch_body(
                     hasattr(c, "filter") for c in prompt_cache):
                 break
             empty = mx.array([], dtype=mx.int32)
+            _release_drafter_shared_kv(drafter)
             _filter_batch_rows_empty(prompt_cache)
             if row_deltas is not None:
                 row_deltas = row_deltas[:0]
@@ -7432,16 +7397,24 @@ def _owned_decode_rounds_batch_body(
                 parked.clear()
                 stoch_stash.clear()
                 hidden = None
+                shared_kv = None
             elif not gated:
                 _filter_drafter = getattr(drafter, "filter_batch", None)
                 if callable(_filter_drafter):
                     _filter_drafter(empty)
                 hidden = hidden[empty]
-                if _needs_shared_kv:
+                if _needs_shared_kv and isinstance(next_shared_kv, dict):
                     for k in next_shared_kv:
                         K_next, V_next = next_shared_kv[k]
                         next_shared_kv[k] = (K_next[empty], V_next[empty])
+                    K_next = None
+                    V_next = None
                     shared_kv = next_shared_kv
+            else:
+                shared_kv = None
+            mixed_round = None
+            verify = None
+            next_shared_kv = None
             # The hook's row is finished: its budget contract is over. Clear
             # silently (no drop note) so the hook cannot leak onto the
             # adopted request and a leftover forced queue cannot stall the
@@ -7478,11 +7451,13 @@ def _owned_decode_rounds_batch_body(
                     if callable(filter_drafter):
                         filter_drafter(keep_mx)
                     hidden = hidden[keep_mx]
-                    if _needs_shared_kv:
+                    if _needs_shared_kv and isinstance(next_shared_kv, dict):
                         for k in next_shared_kv:
                             K_next, V_next = next_shared_kv[k]
                             next_shared_kv[k] = (
                                 K_next[keep_mx], V_next[keep_mx])
+                        K_next = None
+                        V_next = None
                 active_idx = [active_idx[j] for j in keep_slots]
 
         if mixed and mixed_round is not None:
@@ -7547,53 +7522,6 @@ def _owned_decode_rounds_batch_body(
                         n_active, "speculates slower than plain decode; "
                         "plain decode while parked")
         _prev_end = _now
-
-
-def _slice_shared_kv_batch(
-    shared_kv_states: dict, rejected_global: int,
-    accepted_list: list[int], max_a: int,
-    *, already_rolled_back: bool = True,
-) -> dict:
-    """Slice and per-row tail-zero shared_kv after batched reject.
-
-    When an entry holds a live PagedKVView after rollback, materialize() already
-    reads the rolled-back left-padded layout; skip double-slicing and right-side
-    masking that would erase newest valid tokens on shorter rows.
-    """
-    next_shared_kv = {}
-    for k, kv in shared_kv_states.items():
-        K, V = kv
-        is_live_view = (
-            getattr(K, "cache", None) is not None and hasattr(K, "materialize")
-        ) or (
-            getattr(V, "cache", None) is not None and hasattr(V, "materialize")
-        )
-        if hasattr(K, "materialize"):
-            K = K.materialize()
-        if hasattr(V, "materialize"):
-            V = V.materialize()
-        if is_live_view and already_rolled_back:
-            next_shared_kv[k] = (K, V)
-            continue
-        valid = K.shape[-2] - rejected_global
-        if valid >= K.shape[-2]:
-            K_next, V_next = K, V
-        elif valid <= 0:
-            K_next = K[..., :1, :]
-            V_next = V[..., :1, :]
-        else:
-            K_next = K[..., :valid, :]
-            V_next = V[..., :valid, :]
-        if any(a < max_a for a in accepted_list):
-            mask_rows = mx.arange(K_next.shape[-2])
-            keep_lens = mx.array(
-                [valid - max_a + a for a in accepted_list], dtype=mx.int32)
-            keep_mask = mask_rows[None, :] < keep_lens[:, None]
-            keep_f = keep_mask.astype(K_next.dtype)[:, None, :, None]
-            K_next = K_next * keep_f
-            V_next = V_next * keep_f
-        next_shared_kv[k] = (K_next, V_next)
-    return next_shared_kv
 
 
 def _strip_row(tokens, hidden: mx.array, left_padding, r: int):
@@ -7711,8 +7639,9 @@ def owned_server_rounds_batch(
             pass
         if handoff.get("drafter") is None or hidden is not None or B != 1:
             handoff = None
+    gen = None
     try:
-        yield from _owned_decode_rounds_batch(
+        gen = _owned_decode_rounds_batch(
             model, drafter, lm, prompt_cache,
             hidden=hidden, b=b, shared_kv=shared_kv_states,
             seed_tokens=prompt_tokens,
@@ -7723,7 +7652,21 @@ def owned_server_rounds_batch(
             thinking_hook=thinking_hook, row_procs=row_procs, handoff=handoff,
             rope_deltas=rope_deltas, row_settings=row_settings,
             default_row=default_row, lp_k=logprobs_cap, uids=row_uids)
+        del (
+            first_bonus,
+            hidden,
+            shared_kv_states,
+            prompt_tokens,
+            handoff,
+            retire_ctx0,
+            thinking_hook,
+            row_procs,
+            rope_deltas,
+        )
+        _extra.clear()
+        yield from gen
     finally:
+        gen = None
         from gmlx.cache.kv_cache import release_prompt_cache
 
         release_prompt_cache(prompt_cache)

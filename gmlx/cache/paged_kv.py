@@ -144,12 +144,15 @@ class PagedKVCache(KVCache):
             object.__setattr__(self, "_run_version", lease.layout_version)
         return rk, rv
 
+    @property
+    def is_active_paged(self) -> bool:
+        return not self._dense_fallback
+
     def _fall_back_dense(self) -> KVCache:
         if not self._dense_fallback:
             dense = KVCache()
             object.__setattr__(self, "_dense", dense)
             object.__setattr__(self, "_dense_fallback", True)
-            object.__setattr__(self, "is_paged", False)
             self._pool.refuse_layer(self.layer_idx)
         return self._dense
 
@@ -190,7 +193,6 @@ class PagedKVCache(KVCache):
                 dense = KVCache()
             object.__setattr__(sib, "_dense", dense)
             object.__setattr__(sib, "_dense_fallback", True)
-            object.__setattr__(sib, "is_paged", False)
             sib._invalidate_run_view()
         lease.release()
         return self._dense
@@ -825,12 +827,20 @@ class PagedKVCache(KVCache):
                 if not r.lease.admitted and len(rows) > 1:
                     r.lease.set_hit_route("batch")
             return PagedBatchKVCache.merge(rows)
-        dense_rows = [
-            r._detached_dense_copy() if isinstance(r, PagedKVCache) else r
-            for r in rows
-        ]
-        if not dense_rows or not all(is_plain_kv_cache(r) for r in dense_rows):
+        if not rows or not all(
+            isinstance(r, PagedKVCache) or is_plain_kv_cache(r) for r in rows
+        ):
             return None
+        dense_rows: list[KVCache] = []
+        for r in rows:
+            if isinstance(r, PagedKVCache):
+                dense_rows.append(r._detached_dense_copy())
+            else:
+                view = KVCache()
+                view.keys = r.keys
+                view.values = r.values
+                view.offset = int(r.offset)
+                dense_rows.append(view)
         for r, pl in zip(dense_rows, prefix_lens):
             target = int(pl)
             if int(r.offset) > target:
@@ -871,6 +881,10 @@ class PagedBatchKVCache(_BaseCache):
     is_pooled = True
     _row_ends: list[int] | None = None
     _row_ends_armed = False
+
+    @property
+    def is_active_paged(self) -> bool:
+        return any(not r._dense_fallback for r in self.rows)
 
     def __init__(
         self,
@@ -1098,7 +1112,7 @@ class PagedBatchKVCache(_BaseCache):
             )
             if force_dense_empty:
                 km, vm = self._materialize_padded_kv()
-                if km is None and int(self._idx) > 0:
+                if km is None or vm is None:
                     t_pad = int(self._idx)
                     return (
                         mx.zeros(
@@ -1967,13 +1981,15 @@ class PagedWindowKVCache(RotatingKVCache):
             object.__setattr__(self, "_run_version", lease.layout_version)
         return rk, rv
 
+    @property
+    def is_active_paged(self) -> bool:
+        return not self._dense_fallback
+
     def _fall_back_dense(self) -> RotatingKVCache:
         if not self._dense_fallback:
             dense = RotatingKVCache(max_size=self.max_size, keep=0)
             object.__setattr__(self, "_dense", dense)
             object.__setattr__(self, "_dense_fallback", True)
-            object.__setattr__(self, "is_paged", False)
-            object.__setattr__(self, "is_paged_window", False)
             self._pool.refuse_layer(self.layer_idx)
         return self._dense
 
@@ -2118,8 +2134,6 @@ class PagedWindowKVCache(RotatingKVCache):
                 dense = RotatingKVCache(max_size=sib.max_size, keep=0)
             object.__setattr__(sib, "_dense", dense)
             object.__setattr__(sib, "_dense_fallback", True)
-            object.__setattr__(sib, "is_paged", False)
-            object.__setattr__(sib, "is_paged_window", False)
             sib._invalidate_run_view()
         lease.release()
         return self._dense
@@ -2352,14 +2366,17 @@ class PagedWindowKVCache(RotatingKVCache):
             return
         raise TypeError("direct _idx assignment is forbidden on PagedWindowKVCache")
 
-    def _read_window_kv(self) -> tuple[mx.array | None, mx.array | None]:
+    def _read_window_kv(
+        self, *, extra_tail: int = 0
+    ) -> tuple[mx.array | None, mx.array | None]:
+        extra = max(0, int(extra_tail))
         if self._dense_fallback:
             k, v = self._dense.keys, self._dense.values
             if k is None or v is None:
                 return None, None
             tk = self._dense._temporal_order(k)
             tv = self._dense._temporal_order(v)
-            cap = min(max(0, int(self._dense.offset)), self.max_size)
+            cap = min(max(0, int(self._dense.offset)), self.max_size + extra)
             if cap <= 0:
                 return None, None
             if int(tk.shape[2]) > cap:
@@ -2380,13 +2397,13 @@ class PagedWindowKVCache(RotatingKVCache):
                     "[paged-kv] window PagePool exhausted on warm read; falling back to dense RotatingKVCache"
                 )
                 self._switch_lease_to_dense()
-                return self._read_window_kv()
+                return self._read_window_kv(extra_tail=extra)
             off = int(object.__getattribute__(self, "_offset"))
         if off <= 0:
             return None, None
         loc = max(0, off - lease.start_pos)
         valid_local = max(0, self.valid_start_pos - lease.start_pos)
-        win_len = min(loc, self.max_size)
+        win_len = min(loc, self.max_size + extra)
         if win_len <= 0:
             return None, None
         win_start = max(valid_local, loc - win_len)
@@ -3083,14 +3100,40 @@ class PagedWindowKVCache(RotatingKVCache):
                 if not r.lease.admitted and len(rows) > 1:
                     r.lease.set_hit_route("batch")
             return PagedBatchWindowKVCache.merge(rows)
-        dense_rows = [
-            r._detached_dense_copy() if isinstance(r, PagedWindowKVCache) else r
-            for r in rows
-        ]
-        if not dense_rows or not all(
-            isinstance(r, RotatingKVCache) for r in dense_rows
+        if (
+            not rows
+            or not all(isinstance(r, RotatingKVCache) for r in rows)
+            or len({int(r.max_size) for r in rows}) != 1
+            or len({int(r.keep) for r in rows}) != 1
         ):
             return None
+        dense_rows: list[RotatingKVCache] = []
+        for r in rows:
+            if isinstance(r, PagedWindowKVCache):
+                dense_rows.append(r._detached_dense_copy())
+            elif isinstance(r, BufferedRotatingKVCache):
+                view_b = BufferedRotatingKVCache(
+                    max_size=int(r.max_size),
+                    keep=int(r.keep),
+                    buffer_size=int(r.buffer_size),
+                )
+                view_b.keys = r.keys
+                view_b.values = r.values
+                view_b.offset = int(r.offset)
+                view_b._idx = int(r._idx)
+                view_b.start_position = int(r.start_position)
+                dense_rows.append(view_b)
+            else:
+                view_r = RotatingKVCache(
+                    max_size=int(r.max_size), keep=int(r.keep)
+                )
+                view_r.keys = r.keys
+                view_r.values = r.values
+                view_r.offset = int(r.offset)
+                view_r._idx = int(r._idx)
+                if getattr(r, "_mtp_undo", None) is not None:
+                    view_r._mtp_undo = r._mtp_undo
+                dense_rows.append(view_r)
         for r, pl in zip(dense_rows, prefix_lens):
             target = int(pl)
             if int(r.offset) > target:
@@ -3277,7 +3320,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             )
             if force_dense_empty:
                 km, vm = self._materialize_padded_kv()
-                if km is None and int(self._idx) > 0:
+                if km is None or vm is None:
                     w_pad = min(int(self._idx), self.max_size)
                     return (
                         mx.zeros(
@@ -3398,11 +3441,18 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             self, "_last_step_query_pads", step_pads if any(step_pads) else None
         )
         object.__setattr__(self, "_last_step_len", n)
+        pre_idx = int(self._idx)
+        pre_ends = list(self._row_ends) if self._row_ends is not None else None
         skipped_rp = object.__getattribute__(self, "_skipped_right_pad")
         for b, row_c in enumerate(self.rows):
             skip = step_pads[b]
             self._query_left_pad[b] -= skip
             rem_n = n - skip
+            row_end_rpad = (
+                max(0, pre_idx - int(pre_ends[b]))
+                if pre_ends is not None and b < len(pre_ends)
+                else 0
+            )
             if rem_n > 0:
                 cap_c = (
                     valid_ends[b]
@@ -3426,6 +3476,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     if skipped_rp is not None and b < len(skipped_rp)
                     else step_rpads[b]
                 )
+                eff_rpad = cum_rpad + row_end_rpad
                 if take > 0:
                     rk, rv = row_c.update_and_fetch(
                         keys[b : b + 1, :, skip : skip + take, :],
@@ -3444,7 +3495,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     ):
                         rk = row_c._dense._temporal_order(rk)
                         rv = row_c._dense._temporal_order(rv)
-                    step_kv.append((b, rk, rv, cum_rpad))
+                    step_kv.append((b, rk, rv, eff_rpad))
                     if row_c._dense_fallback and int(rk.shape[2]) > self.max_size:
                         step_dense_kv[b] = (rk, rv)
                 elif int(row_c.offset) > 0 and (
@@ -3456,7 +3507,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                 ):
                     rk_e, rv_e = row_c._read_window_kv()
                     if rk_e is not None and rv_e is not None:
-                        step_kv.append((b, rk_e, rv_e, cum_rpad))
+                        step_kv.append((b, rk_e, rv_e, eff_rpad))
             elif int(row_c.offset) > 0 and (
                 not self.pool.supports_paged_view
                 or (
@@ -3469,9 +3520,10 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     if skipped_rp is not None and b < len(skipped_rp)
                     else step_rpads[b]
                 )
+                eff_rpad = cum_rpad + row_end_rpad
                 rk_e, rv_e = row_c._read_window_kv()
                 if rk_e is not None and rv_e is not None:
-                    step_kv.append((b, rk_e, rv_e, cum_rpad))
+                    step_kv.append((b, rk_e, rv_e, eff_rpad))
         object.__setattr__(
             self,
             "_last_step_query_right_pads",
@@ -3709,21 +3761,22 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         return self.rows[int(idx)]._detached_dense_copy()
 
     def _materialize_padded_kv(
-        self, *, left_align: bool = False
+        self, *, left_align: bool = False, extra_tail: int = 0
     ) -> tuple[mx.array | None, mx.array | None]:
         """Materialize a dense [B, H, T_win, D] pair matching
         BatchRotatingKVCache._temporal_order for external readers. When
         ``left_align`` is True, each row starts at column 0 with tail zeros."""
         if self.empty() or self._idx <= 0:
             return None, None
+        extra = max(0, int(extra_tail))
         row_pairs: list[tuple[mx.array | None, mx.array | None]] = []
         sample_k: mx.array | None = None
         sample_v: mx.array | None = None
         t_win = 0
         for r in self.rows:
-            rk, rv = r._read_window_kv()
+            rk, rv = r._read_window_kv(extra_tail=extra)
             if rk is not None and rv is not None:
-                cap = min(max(0, int(r.offset)), self.max_size)
+                cap = min(max(0, int(r.offset)), self.max_size + extra)
                 if cap <= 0:
                     rk, rv = None, None
                 elif int(rk.shape[2]) > cap:

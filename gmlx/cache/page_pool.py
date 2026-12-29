@@ -948,7 +948,7 @@ class PagePool:
         # Thread-safe release queue (governor callbacks, disk writer, finalizers)
         # and deferred off-thread eviction work for the engine thread.
         self._release_deque: collections.deque[Any] = collections.deque()
-        self._pending_evict_bytes: int = 0
+        self._pending_evict_flush: bool = False
         self._pending_idle_budget: bool = False
         self._flushing_pending_evict: bool = False
 
@@ -1107,7 +1107,7 @@ class PagePool:
             self._release_deque.clear()
             self._quarantine_pages.clear()
             self._quarantine_rows.clear()
-            self._pending_evict_bytes = 0
+            self._pending_evict_flush = False
             self._pending_idle_budget = False
             # Break reference cycles across peer pools so GC collects promptly.
             self.window_pool = None
@@ -1627,8 +1627,8 @@ class PagePool:
 
     def has_pending_evict(self) -> bool:
         with self._lock:
-            return (
-                self._pending_evict_bytes > 0
+            return bool(
+                self._pending_evict_flush
                 or self._pending_idle_budget
             )
 
@@ -1646,7 +1646,7 @@ class PagePool:
             return bool(
                 self._quarantine_pages
                 or self._release_deque
-                or self._pending_evict_bytes > 0
+                or self._pending_evict_flush
             )
 
     def _estimate_pending_drop_bytes_locked(self) -> int:
@@ -1692,6 +1692,16 @@ class PagePool:
             and moved_in[eid] == 0
         )
 
+    def _reconcile_pending_evict_locked(self) -> None:
+        """Clear deferred off-thread flush flag only when no droppable,
+        quarantined, or queued-release work remains."""
+        if (
+            self._estimate_pending_drop_bytes_locked() == 0
+            and not self._quarantine_pages
+            and not self._release_deque
+        ):
+            self._pending_evict_flush = False
+
     def flush_pending_evict(self) -> int:
         """Execute deferred off-thread eviction drain/compact (and deferred
         idle-budget enforcement) on the engine thread. Returns exact slab bytes
@@ -1699,7 +1709,7 @@ class PagePool:
         with self._lock:
             if (
                 (
-                    self._pending_evict_bytes <= 0
+                    not self._pending_evict_flush
                     and not self._pending_idle_budget
                 )
                 or self._flushing_pending_evict
@@ -1707,8 +1717,7 @@ class PagePool:
             ):
                 return 0
             self._flushing_pending_evict = True
-            had_evict = self._pending_evict_bytes > 0
-            self._pending_evict_bytes = 0
+            had_evict = self._pending_evict_flush
             run_idle_budget = self._pending_idle_budget
             self._pending_idle_budget = False
         before = self.slab_bytes()
@@ -1717,6 +1726,8 @@ class PagePool:
                 self.drain()
                 self.compact_idle()
                 self.drop_empty_extents()
+                with self._lock:
+                    self._reconcile_pending_evict_locked()
             if run_idle_budget:
                 self.enforce_idle_budget()
         finally:
@@ -1741,19 +1752,18 @@ class PagePool:
             with self._lock:
                 pending = self._estimate_pending_drop_bytes_locked()
                 if pending > 0 or self._quarantine_pages or self._release_deque:
-                    self._pending_evict_bytes = max(
-                        self._pending_evict_bytes, max(pending, self.bytes_per_page)
-                    )
+                    self._pending_evict_flush = True
             return 0, pending
-        with self._lock:
-            self._pending_evict_bytes = 0
         self.drain()
         with self._lock:
             can_compact_drop = self._estimate_pending_drop_bytes_locked() > 0
         if can_compact_drop:
             self.compact_idle(reclaim_soft_tails=False)
         self.drop_empty_extents()
-        return max(0, before - self.slab_bytes()), 0
+        freed = max(0, before - self.slab_bytes())
+        with self._lock:
+            self._reconcile_pending_evict_locked()
+        return freed, 0
 
     def flush_reclaimed_extents(self) -> int:
         """Non-evicting flush after APC/L0 eviction. Returns slab bytes freed."""
@@ -1772,25 +1782,14 @@ class PagePool:
             self.dedup_idle_entries()
             with self._lock:
                 pending = self._estimate_pending_drop_bytes_locked()
-                if pending > 0 or self._quarantine_pages:
-                    self._pending_evict_bytes = max(
-                        self._pending_evict_bytes, max(pending, want)
-                    )
+                if pending > 0 or self._quarantine_pages or self._release_deque:
+                    self._pending_evict_flush = True
             return 0, min(want, pending) if pending > 0 else 0
 
         def _finish_non_evicting() -> tuple[int, int]:
             freed = max(0, before - self.slab_bytes())
             with self._lock:
-                if (
-                    self._estimate_pending_drop_bytes_locked() == 0
-                    and not self._quarantine_pages
-                    and not self._release_deque
-                ):
-                    self._pending_evict_bytes = 0
-                elif self._pending_evict_bytes > 0:
-                    self._pending_evict_bytes = max(
-                        0, self._pending_evict_bytes - freed
-                    )
+                self._reconcile_pending_evict_locked()
             return freed, 0
 
         self.drain()
@@ -1930,7 +1929,12 @@ class PagePool:
                 for cb in cbs:
                     if cb_rem <= 0:
                         break
-                    pool_before = sum(p.pool_bytes() for p in peers)
+                    ev_peers = [
+                        p
+                        for p in peers
+                        if p is self or p.os_evictable_bytes() > 0
+                    ]
+                    pool_before = sum(p.pool_bytes() for p in ev_peers)
                     try:
                         cb(cb_rem)
                         ran_cb = True
@@ -1940,7 +1944,7 @@ class PagePool:
                     for p in peers:
                         p.drain_releases()
                     unpinned = max(
-                        0, pool_before - sum(p.pool_bytes() for p in peers)
+                        0, pool_before - sum(p.pool_bytes() for p in ev_peers)
                     )
                     cb_rem = max(0, cb_rem - unpinned)
                 self_pending, eff_pending = _progress_pending_now()
@@ -1954,9 +1958,7 @@ class PagePool:
             with self._lock:
                 self_pending = self._estimate_pending_drop_bytes_locked()
                 if self_pending > 0 or self._quarantine_pages or self._release_deque:
-                    self._pending_evict_bytes = max(
-                        self._pending_evict_bytes, max(self_pending, want)
-                    )
+                    self._pending_evict_flush = True
             if ran_cb:
                 for p in peers:
                     if p is self:
@@ -2004,16 +2006,7 @@ class PagePool:
         def _finish_evict(freed_extra: int) -> tuple[int, int]:
             freed_self = max(0, before - self.slab_bytes())
             with self._lock:
-                if (
-                    self._estimate_pending_drop_bytes_locked() == 0
-                    and not self._quarantine_pages
-                    and not self._release_deque
-                ):
-                    self._pending_evict_bytes = 0
-                elif self._pending_evict_bytes > 0:
-                    self._pending_evict_bytes = max(
-                        0, self._pending_evict_bytes - freed_self
-                    )
+                self._reconcile_pending_evict_locked()
             return freed_self + freed_extra, 0
 
         self.drain()
@@ -2062,7 +2055,12 @@ class PagePool:
             for cb in cbs:
                 if cb_rem <= 0:
                     break
-                pool_before = sum(p.pool_bytes() for p in peers)
+                ev_peers = [
+                    p
+                    for p in peers
+                    if p is self or p.os_evictable_bytes() > 0
+                ]
+                pool_before = sum(p.pool_bytes() for p in ev_peers)
                 try:
                     cb(cb_rem)
                 except Exception:
@@ -2070,7 +2068,7 @@ class PagePool:
                     continue
                 for p in peers:
                     p.drain_releases()
-                unpinned = max(0, pool_before - sum(p.pool_bytes() for p in peers))
+                unpinned = max(0, pool_before - sum(p.pool_bytes() for p in ev_peers))
                 cb_rem = max(0, cb_rem - unpinned)
             self.drain()
             self.compact_idle()

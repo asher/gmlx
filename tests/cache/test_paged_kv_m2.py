@@ -1268,7 +1268,9 @@ class TestGovernorServeAndSeam:
             rk, rv = mla_caches[0].update_and_fetch(k_mla, v_mla)
             mx.eval(rk, rv)
             assert mla_pool.pool_bind_refusals == 1
-            assert mla_caches[0].is_paged is False
+            assert mla_caches[0].is_paged is True
+            assert mla_caches[0]._dense_fallback is True
+            assert mla_caches[0].is_active_paged is False
             assert mx.array_equal(rk, k_mla) and mx.array_equal(rv, v_mla)
             # Subsequent wrap leaves the refused layer as plain KVCache.
             next_caches = mla_pool.wrap_prompt_cache([KVCache()])

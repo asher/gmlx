@@ -3175,7 +3175,7 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                 warm.append(clone)
                 arr_i += 1
         for c in warm:
-            if getattr(c, "is_paged", False):
+            if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
                 continue
             if getattr(c, "keys", None) is not None:
                 targets.extend([c.keys, c.values])
@@ -3720,7 +3720,7 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                         warm[slot_i] = kc
             targets = []
             for c in warm:
-                if getattr(c, "is_paged", False):
+                if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
                     continue
                 if getattr(c, "keys", None) is not None:
                     targets.extend([c.keys, c.values])
@@ -3768,12 +3768,11 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
 def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:
     """Trim a row snapshot to its first ``n`` tokens, or None if any layer
     cannot be truncated faithfully (rotation, recurrent state, pooling)."""
-    from .kv_cache import KVCache, is_plain_kv_cache
+    from .kv_cache import KVCache, is_plain_kv_cache, is_truncatable_kv_layer
 
     for c in snap:
         if (
-            not isinstance(c, KVCache)
-            or getattr(c, "window_size", None) is not None
+            not is_truncatable_kv_layer(c)
             or int(getattr(c, "offset", 0)) < n
         ):
             return None
@@ -4666,11 +4665,10 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
                 )
                 return 0
         if max_len is not None and max_len < len(ids):
-            from .kv_cache import is_plain_kv_cache
+            from .kv_cache import is_truncatable_kv_layer
 
             if max_len < 2 or not all(
-                is_plain_kv_cache(c) or bool(getattr(c, "plain_kv", False))
-                for c in paged_target
+                is_truncatable_kv_layer(c) for c in paged_target
             ):
                 return 0
             ids = ids[:max_len]

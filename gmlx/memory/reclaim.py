@@ -1456,7 +1456,11 @@ def _evict_fallback_apc_participants(want: int) -> tuple[int, int]:
     return freed, pending
 
 
-def run_step_d(want_bytes: int) -> tuple[int, int]:
+def run_step_d(
+    want_bytes: int,
+    *,
+    pool_pending_out: dict[int, int] | None = None,
+) -> tuple[int, int]:
     """Step d (costly to rebuild): non-evicting PagePool reclaim (soft tails,
     idle dedup, empty extents) first, then local prompt caches in coldest-
     first order: APC idle blocks -> decode_snaps -> APC exact clones ->
@@ -1585,10 +1589,13 @@ def run_step_d(want_bytes: int) -> tuple[int, int]:
                     )
                     continue
                 _credit_pool(pool, ff, fp)
+                _flush_kvpools()
         else:
             f, p = _evict_kinds(("kvpool",), _rem())
             freed += f
             pending += p
+    if pool_pending_out is not None:
+        pool_pending_out.update(pool_pending)
     if freed > 0:
         _clear_mlx_cache_measured()
     with _REG_LOCK:

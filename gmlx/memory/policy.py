@@ -432,32 +432,20 @@ def cover_admission_shortfall(
                 _log.debug("[memory] flush kv_pool failed", exc_info=True)
 
     _reclaim._maybe_register_apc(gen)
-    fd, pd_b = _reclaim.run_step_d(need_d)
+    step_d_pool_pending: dict[int, int] = {}
+    try:
+        fd, pd_b = _reclaim.run_step_d(
+            need_d, pool_pending_out=step_d_pool_pending
+        )
+    except TypeError:
+        fd, pd_b = _reclaim.run_step_d(need_d)
     freed_d = fd
     pending_new += pd_b
     left = max(0, need_d - fd - pd_b)
-    if kv_pool is not None and pd_b > 0 and left > 0:
-        from gmlx.cache.page_pool import iter_pools
-
-        reg_pool_ids = {id(h) for h in _reclaim.registered_holders("kvpool")}
-        for p in iter_pools(kv_pool):
-            if id(p) not in reg_pool_ids:
-                continue
-            is_off = getattr(p, "_is_off_owner_thread", None)
-            if callable(is_off) and not is_off():
-                continue
-            try:
-                pend_fn_post: Any = getattr(
-                    p, "_estimate_pending_drop_bytes_locked", None
-                )
-                if callable(pend_fn_post):
-                    with p._lock:
-                        cur_raw_p: Any = pend_fn_post()
-                        cur_p = max(0, int(cur_raw_p or 0))
-                    if cur_p > 0:
-                        pool_pending_seen[id(p)] = cur_p
-            except Exception:
-                continue
+    if step_d_pool_pending:
+        for pid, credited_p in step_d_pool_pending.items():
+            if credited_p > 0:
+                pool_pending_seen[pid] = int(credited_p)
     direct = 0
     if left > 0 and apc_mgr is not None and callable(getattr(apc_mgr, "evict_bytes", None)):
         try:

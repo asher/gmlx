@@ -3209,15 +3209,28 @@ class PromptProcessingBatch:
             if callable(stamp):
                 stamp(prompt_tokens, max_tokens)
 
+    @staticmethod
+    def _detach_meta_apc_blocks(meta: dict) -> list:
+        # gmlx: detach per-row blocks before release/commit so non-list
+        # iterables or partial failures never leave stale blocks behind.
+        raw_blks = meta.get("apc_blocks")
+        if not raw_blks:
+            meta["apc_blocks"] = []
+            return []
+        blks = list(raw_blks)
+        if isinstance(raw_blks, list):
+            raw_blks.clear()
+        meta["apc_blocks"] = []
+        return blks
+
     def _release_apc_meta_blocks(self):
         if self._apc_manager is None:
             return
         for meta in self._apc_meta:
             if meta is not None:
-                blks = meta.get("apc_blocks")
+                blks = self._detach_meta_apc_blocks(meta)
                 if blks:
                     self._apc_manager.release(blks)
-                    blks.clear()  # gmlx: idempotent release on error/close paths
 
     def _apc_uses_checkpoints(self) -> bool:
         coordinator = getattr(self, "_apc_coordinator", None)
@@ -3739,29 +3752,30 @@ class PromptProcessingBatch:
                 for batch_idx, meta in enumerate(self._apc_meta):
                     if meta is None:
                         continue
-                    # gmlx: detach per-row blocks before release/commit so
-                    # partial failures or close() never double-release blocks.
-                    raw_blks = meta.get("apc_blocks")
-                    blks = list(raw_blks) if raw_blks else []
-                    if isinstance(raw_blks, list):
-                        raw_blks.clear()
-                    meta["apc_blocks"] = []
-                    if self._apc_uses_checkpoints() and (
+                    is_ckpt_skip = self._apc_uses_checkpoints() and (
                         meta.get("checkpoint_saved") or meta.get("prefix_len", 0) > 0
-                    ):
+                    )
+                    if is_ckpt_skip:
                         # A third, full-prompt copy would evict the intermediate
                         # checkpoint from the default two-entry LRU. The guard
                         # checkpoint also serves conversation extensions.
+                        blks = self._detach_meta_apc_blocks(meta)
                         self._apc_manager.release(blks)
                         continue
+                    full_ids = meta["full_input_ids"]
+                    extra_h = meta.get("extra_hash", 0)
+                    pref_len = meta.get("prefix_len", 0)
+                    # gmlx: detach per-row blocks only after reading metadata so
+                    # a KeyError leaves them for _release_apc_meta_blocks().
+                    blks = self._detach_meta_apc_blocks(meta)
                     coordinator = getattr(self, "_apc_coordinator", None)
                     if coordinator is not None:
                         coordinator.commit(
                             self.prompt_cache,
-                            meta["full_input_ids"],
+                            full_ids,
                             batch_idx=batch_idx,
-                            extra_hash=meta.get("extra_hash", 0),
-                            skip_first_n_tokens=meta.get("prefix_len", 0),
+                            extra_hash=extra_h,
+                            skip_first_n_tokens=pref_len,
                             blocks_in_use=blks,
                         )
                     elif self._apc_mode == "exact":
@@ -3769,9 +3783,9 @@ class PromptProcessingBatch:
                             prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
                             if prompt_cache is not None:
                                 self._apc_manager.store_exact_cache(
-                                    meta["full_input_ids"],
+                                    full_ids,
                                     prompt_cache,
-                                    extra_hash=meta.get("extra_hash", 0),
+                                    extra_hash=extra_h,
                                 )
                         finally:
                             self._apc_manager.release(blks)
@@ -3779,10 +3793,10 @@ class PromptProcessingBatch:
                         _apc.commit_prefix_blocks(
                             self._apc_manager,
                             self.prompt_cache,
-                            meta["full_input_ids"],
+                            full_ids,
                             batch_idx=batch_idx,
-                            extra_hash=meta.get("extra_hash", 0),
-                            skip_first_n_tokens=meta.get("prefix_len", 0),
+                            extra_hash=extra_h,
+                            skip_first_n_tokens=pref_len,
                             blocks_in_use=blks,
                         )
             except Exception as e:

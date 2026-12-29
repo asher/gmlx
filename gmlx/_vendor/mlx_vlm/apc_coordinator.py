@@ -391,11 +391,20 @@ class APCCoordinator:
             finally:
                 self.manager.release(blocks_in_use)
 
-        from .apc import commit_prefix_blocks
+        handed = False
+        try:
+            from .apc import commit_prefix_blocks
+
+            cache_list = list(prompt_cache)
+            handed = True
+        finally:
+            # gmlx: consume caller blocks_in_use if setup fails before commit_prefix_blocks.
+            if not handed and self.manager is not None and blocks_in_use:
+                self.manager.release(blocks_in_use)
 
         commit_prefix_blocks(
             self.manager,
-            list(prompt_cache),
+            cache_list,
             token_ids,
             batch_idx=batch_idx,
             extra_hash=extra_hash,

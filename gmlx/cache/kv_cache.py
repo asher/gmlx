@@ -141,6 +141,19 @@ def is_plain_kv_cache(c: Any) -> bool:
     return type(c) is KVCache or bool(getattr(c, "is_plain_kv", False))
 
 
+def is_truncatable_kv_layer(c: Any) -> bool:
+    """True when ``c`` can be faithfully truncated to a shorter prefix length
+    (plain K/V caches and positional KVCache subclasses whose ``state`` slices
+    all per-token streams in lockstep with ``offset``)."""
+    if getattr(c, "window_size", None) is not None:
+        return False
+    if is_plain_kv_cache(c) or bool(getattr(c, "plain_kv", False)):
+        return True
+    return isinstance(c, KVCache) and bool(
+        getattr(c, "preserve_auxiliary_kv_state", False)
+    )
+
+
 def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
     if obj is None:
         return
@@ -910,7 +923,7 @@ class KVCache(_BaseCache):
 
     def prefix_cache_merge(self, rows, prefix_lens):
         if any(
-            getattr(c, "is_paged", False)
+            getattr(type(c), "is_paged", False)
             and getattr(type(c), "prefix_cache_merge", None)
             not in (None, KVCache.prefix_cache_merge)
             for c in rows
@@ -1285,7 +1298,7 @@ class RotatingKVCache(_BaseCache):
 
     def prefix_cache_merge(self, rows, prefix_lens):
         if any(
-            getattr(c, "is_paged", False)
+            getattr(type(c), "is_paged", False)
             and getattr(type(c), "prefix_cache_merge", None)
             not in (None, RotatingKVCache.prefix_cache_merge)
             for c in rows
@@ -3350,8 +3363,9 @@ class BatchRotatingKVCache(_BaseCache):
                 return len(prev_ks) == B and all(
                     pk - n >= 0 for pk, n in zip(prev_ks, ns)
                 )
-            width = undo[1].shape[2]
-            return all(n <= width for n in ns)
+            if not self._offset < self.max_size:
+                width = undo[1].shape[2]
+                return all(n <= width for n in ns)
         if self._offset < self.max_size and not self.rotated:
             off_cur = host_row(self, "offset")
             return all(n <= self._idx and n <= o for n, o in zip(ns, off_cur))
@@ -3361,7 +3375,17 @@ class BatchRotatingKVCache(_BaseCache):
         # gmlx: n-aware trimmability probe for repeatable MTP rollbacks.
         if n <= 0:
             return True
-        return self._can_trim_rows([int(n)] * len(host_row(self, "offset")))
+        n_int = int(n)
+        undo = self._mtp_undo
+        if undo is not None and len(undo) == 4:
+            return self._can_trim_rows([n_int] * len(host_row(self, "offset")))
+        if self._offset < self.max_size:
+            return (
+                not self.rotated
+                and n_int <= self._offset
+                and (self.keys is None or n_int <= self._idx)
+            )
+        return undo is not None and n_int <= undo[1].shape[2]
 
     def trim_rows(self, ns):
         """Drop ``ns[i]`` trailing tokens from row ``i`` while preserving each
@@ -3377,10 +3401,17 @@ class BatchRotatingKVCache(_BaseCache):
         if (
             all(n == ns[0] for n in ns)
             and (undo is None or len(undo) == 3)
-            and self._can_trim_rows(ns)
+            and self._can_trim(ns[0])
+            and (
+                not (self._offset < self.max_size)
+                or all(ns[0] <= o for o in host_row(self, "offset"))
+            )
         ):
             trimmed = self.trim(ns[0])
             return [trimmed] * B
+        if undo is not None and len(undo) == 3 and self._offset < self.max_size:
+            self._mtp_undo = None
+            undo = None
         if undo is not None:
             if len(undo) == 3:
                 snap, keys, values = undo

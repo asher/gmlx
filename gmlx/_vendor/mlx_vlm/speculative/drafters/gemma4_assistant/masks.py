@@ -100,6 +100,8 @@ def bidirectional_swa_mask(
         isinstance(query_offset, int)
         and (kv_valid_len is None or isinstance(kv_valid_len, int))
         and isinstance(key_offset, int)
+        # gmlx: require all KV columns to be valid before skipping the mask.
+        and (kv_valid_len is None or key_offset + kv_len <= kv_valid_len)
         and kv_len <= window
         and query_offset - key_offset < window
         and key_offset + kv_len - (query_offset + query_len) < window

@@ -3916,11 +3916,11 @@ class TestPagedWindowServeAndCheckpointRegressions:
                 # Drain free_rows (max_rows=2, l_live uses 1; borrow the other and quarantine it).
                 extra_row = p_sh._free_rows.popleft()
                 p_sh._quarantine_rows.append((p_sh._epoch, extra_row))
-                p_sh._pending_evict_bytes = p_sh.bytes_per_page
+                p_sh._pending_evict_flush = True
                 got_row = p_sh._alloc_table_row()
                 assert got_row == extra_row
                 p_sh._free_rows.append(got_row)
-                p_sh._pending_evict_bytes = 0
+                p_sh._pending_evict_flush = False
             assert flush_called == [], "_alloc_table_row ran flush_pending_evict mid-tx!"
 
             release_prompt_cache([c_live])
@@ -7598,7 +7598,7 @@ class TestPagedWindowFallbackAndAccounting:
             p_w.close()
             p_d.close()
 
-    def test_r21_review_regressions(self, monkeypatch):
+    def test_minimax_truncation_mixed_merge_apc_release_and_mtp_fallback(self, monkeypatch):
         """Regression suite for MiniMax M3 truncation, mixed prefix_cache_merge,
         APC block single-release, cluster remote exact lookup/store, multi-chunk
         right-padded dense fallback, PagePool peer drain/budget, MTP batch
@@ -7807,21 +7807,21 @@ class TestPagedWindowFallbackAndAccounting:
             # Direct coverage of vendored commit_prefix_blocks finally release,
             # APCCoordinator.commit when disabled, and stream_generate non-checkpoint
             # commit() raising Exception without double-releasing blocks.
-            from gmlx._vendor.mlx_vlm import apc as _vend_apc_r21
+            from gmlx._vendor.mlx_vlm import apc as _vend_apc
             from gmlx._vendor.mlx_vlm.apc_coordinator import APCCoordinator
-            from gmlx._vendor.mlx_vlm.generate import dispatch as _disp_r21
+            from gmlx._vendor.mlx_vlm.generate import dispatch as _vend_dispatch
 
             mgr_cb = GmlxAPCManager(num_blocks=8, block_size=16)
             assert mgr_cb._free_head is not None
             b_harv = mgr_cb._acquire_existing(mgr_cb._free_head)
             with monkeypatch.context() as mp_harv:
                 mp_harv.setattr(
-                    _vend_apc_r21,
+                    _vend_apc,
                     "harvest_blocks_from_batch_cache",
                     lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("harvest fail")),
                 )
                 with pytest.raises(RuntimeError, match="harvest fail"):
-                    _vend_apc_r21.commit_prefix_blocks(
+                    _vend_apc.commit_prefix_blocks(
                         mgr_cb, [KVCache()], [1, 2], blocks_in_use=[b_harv]
                     )
             assert b_harv.ref_cnt == 0
@@ -7893,21 +7893,21 @@ class TestPagedWindowFallbackAndAccounting:
                 yield (5, None)
 
             with monkeypatch.context() as mp_sg_c:
-                mp_sg_c.setattr(_disp_r21, "wired_limit", lambda *_a, **_kw: contextlib.nullcontext())
-                mp_sg_c.setattr(_disp_r21, "generate_step", _one_tok_gen)
+                mp_sg_c.setattr(_vend_dispatch, "wired_limit", lambda *_a, **_kw: contextlib.nullcontext())
+                mp_sg_c.setattr(_vend_dispatch, "generate_step", _one_tok_gen)
                 mp_sg_c.setattr(
-                    _disp_r21, "make_streaming_detokenizer", lambda _p: stub_p_sg.detokenizer
+                    _vend_dispatch, "make_streaming_detokenizer", lambda _p: stub_p_sg.detokenizer
                 )
                 mp_sg_c.setattr(
-                    _disp_r21, "_prime_cached_prefix_rope_state", lambda *_a, **_kw: True
+                    _vend_dispatch, "_prime_cached_prefix_rope_state", lambda *_a, **_kw: True
                 )
                 mp_sg_c.setattr(
-                    _vend_apc_r21,
+                    _vend_apc,
                     "APCCoordinator",
                     lambda mgr, _m: _FailCommitCoord(mgr, [b_sg_err]),
                 )
                 list(
-                    _disp_r21.stream_generate(
+                    _vend_dispatch.stream_generate(
                         stub_m_sg,
                         stub_p_sg,
                         "hi",
@@ -8024,7 +8024,8 @@ class TestPagedWindowFallbackAndAccounting:
             assert p_d.live_page_count() == 0
 
             # 5) PagedBatchWindowKVCache multi-chunk right-padded cumulative
-            # skipped_rp, PagedBatchKVCache take == 0 zeros, and supports_paged_view=False.
+            # skipped_rp (including a 3rd post-wrap chunk), PagedBatchKVCache
+            # take == 0 zeros, and supports_paged_view=False.
             p_ub = _make_win_pool(num_layers=1, page_size=128, context_length=512)
             try:
                 rw0 = PagedWindowKVCache.create(p_ub, p_ub.create_lease(window_size=8), 0, 8)
@@ -8032,15 +8033,22 @@ class TestPagedWindowFallbackAndAccounting:
                 rw0._switch_lease_to_dense()
                 rw1._switch_lease_to_dense()
                 pb_rp = PagedBatchWindowKVCache(p_ub, 0, [rw0, rw1], 8, left_padding=[0, 0])
-                pb_rp.prepare(lengths=[12, 2], right_padding=[0, 10])
+                pb_rp.prepare(lengths=[14, 6], right_padding=[0, 8])
                 k_ch1, v_ch1 = _rand_kv(2, 2, 6, 64, seed=2804)
-                k_ch2, v_ch2 = _rand_kv(2, 2, 6, 64, seed=2805)
+                k_ch2, v_ch2 = _rand_kv(2, 2, 4, 64, seed=2805)
+                k_ch3, v_ch3 = _rand_kv(2, 2, 4, 64, seed=2829)
                 pb_rp.update_and_fetch(k_ch1, v_ch1)
                 ko2, vo2 = pb_rp.update_and_fetch(k_ch2, v_ch2)
-                assert not isinstance(ko2, PagedKVView) and ko2.shape == (2, 2, 12, 64)
-                # Row 1's 2 valid tokens must stay at cols 0..1, not shifted to 4..5.
-                assert mx.allclose(ko2[1:2, :, 0:2, :], k_ch1[1:2, :, 0:2, :])
-                assert mx.allclose(ko2[1:2, :, 2:12, :], mx.zeros((1, 2, 10, 64), dtype=ko2.dtype))
+                assert not isinstance(ko2, PagedKVView) and ko2.shape == (2, 2, 10, 64)
+                # Row 1's 6 valid tokens stay at cols 0..5, not shifted right.
+                assert mx.allclose(ko2[1:2, :, 0:6, :], k_ch1[1:2, :, 0:6, :])
+                assert mx.allclose(ko2[1:2, :, 6:10, :], mx.zeros((1, 2, 4, 64), dtype=ko2.dtype))
+                # 3rd chunk (post-wrap, step_width=11, skipped_rp=[0, 8]): row 1
+                # keeps its newest 3 surviving tokens at cols 0..2, tail zeros.
+                ko3, vo3 = pb_rp.update_and_fetch(k_ch3, v_ch3)
+                assert not isinstance(ko3, PagedKVView) and ko3.shape == (2, 2, 11, 64)
+                assert mx.allclose(ko3[1:2, :, 0:3, :], k_ch1[1:2, :, 3:6, :])
+                assert mx.allclose(ko3[1:2, :, 3:11, :], mx.zeros((1, 2, 8, 64), dtype=ko3.dtype))
                 release_prompt_cache([pb_rp])
             finally:
                 p_ub.close()
@@ -8096,7 +8104,7 @@ class TestPagedWindowFallbackAndAccounting:
 
             # 6) PagePool: ensure_capacity arms _pending_idle_budget, off-thread
             # pre-drains sibling peer, on-thread Step 3 counts peer unpinned bytes,
-            # and _finish_evict preserves _pending_evict_bytes on non-empty quarantine.
+            # and _finish_evict preserves _pending_evict_flush on non-empty quarantine.
             l_ec = p_d.create_lease()
             c_ec = PagedKVCache.create(p_d, l_ec, 0)
             c_ec.update_and_fetch(k32, v32)
@@ -8115,12 +8123,30 @@ class TestPagedWindowFallbackAndAccounting:
             pw_p = _make_win_pool(num_layers=1, page_size=128, context_length=512)
             pd_p.attach_budget_peer(pw_p)
             try:
+                # Create two distinct idle extents on pd_p so off-thread
+                # eviction needs both callbacks when pw_p's pre-existing queued
+                # release is pre-drained before snapshotting peer_pre_pend.
                 ld_p = pd_p.create_lease()
                 cd_p = PagedKVCache.create(pd_p, ld_p, 0)
                 cd_p.update_and_fetch(k32, v32)
                 mx.eval(*cd_p.pool_eval_arrays())
-                spd_p = pd_p.capture_span(ld_p, 32, retire=True)
+                ext0_p = pd_p._extents[0]
+                assert ext0_p is not None
+                ext0_pages = ext0_p.num_pages
+                # Fill remaining slots of ext0 so the second lease allocates ext1.
+                fill_k, fill_v = _rand_kv(1, 2, 128 * max(1, ext0_pages - 1), 64, seed=2831)
+                if ext0_pages > 1:
+                    cd_p.update_and_fetch(fill_k, fill_v)
+                    mx.eval(*cd_p.pool_eval_arrays())
+                spd_0 = pd_p.capture_span(ld_p, cd_p.offset, retire=True)
                 release_prompt_cache([cd_p])
+                ld_p1 = pd_p.create_lease()
+                cd_p1 = PagedKVCache.create(pd_p, ld_p1, 0)
+                cd_p1.update_and_fetch(k32, v32)
+                mx.eval(*cd_p1.pool_eval_arrays())
+                spd_1 = pd_p.capture_span(ld_p1, 32, retire=True)
+                release_prompt_cache([cd_p1])
+
                 lw_p = pw_p.create_lease(window_size=128)
                 cw_p = PagedWindowKVCache.create(pw_p, lw_p, 0, 128)
                 cw_p.update_and_fetch(k32, v32)
@@ -8129,26 +8155,39 @@ class TestPagedWindowFallbackAndAccounting:
                 release_prompt_cache([cw_p])
                 pd_p.drain()
                 pw_p.drain()
+                want_two = pd_p.slab_bytes()
+                assert pd_p._extents[1] is not None
                 # Queue a pre-existing release on sibling pw_p before off-thread call.
                 pw_p.queue_release(spw_p)
-                cb_hit = [0]
+                cb_off_hits = [0, 0]
 
-                def _cb_evict(_want):
-                    cb_hit[0] += 1
-                    if spd_p is not None and not spd_p.is_released:
-                        spd_p.release()
+                def _cb_evict_1(_want):
+                    cb_off_hits[0] += 1
+                    if spd_1 is not None and not spd_1.is_released:
+                        spd_1.release()
                     return pd_p.bytes_per_page
 
-                pd_p.register_evict_callback(_cb_evict)
+                def _cb_evict_2(_want):
+                    cb_off_hits[1] += 1
+                    if spd_0 is not None and not spd_0.is_released:
+                        spd_0.release()
+                    return pd_p.bytes_per_page
+
+                pd_p.register_evict_callback(_cb_evict_1)
+                pd_p.register_evict_callback(_cb_evict_2)
                 res_off: list[tuple[int, int]] = []
 
                 def _run_off():
-                    res_off.append(pd_p.evict_bytes_result(pd_p.bytes_per_page))
+                    res_off.append(pd_p.evict_bytes_result(want_two))
 
                 t_off = threading.Thread(target=_run_off)
                 t_off.start()
                 t_off.join()
-                assert cb_hit[0] >= 1 and res_off[0][1] >= pd_p.bytes_per_page
+                assert cb_off_hits[0] >= 1 and cb_off_hits[1] >= 1
+                assert res_off[0][1] >= want_two
+                # Pre-existing release on pw_p must not be misattributed as new
+                # callback work that arms pw_p._pending_evict_flush.
+                assert pw_p._pending_evict_flush is False
                 pd_p.flush_reclaimed_extents_result()
                 pw_p.flush_reclaimed_extents_result()
 
@@ -8189,22 +8228,23 @@ class TestPagedWindowFallbackAndAccounting:
                     spd2.release()
                 pd_p.drain()
 
-                # _finish_evict preserves _pending_evict_bytes when quarantine is non-empty.
+                # _finish_evict preserves _pending_evict_flush when quarantine is non-empty.
                 ld3 = pd_p.create_lease()
                 cd3 = PagedKVCache.create(pd_p, ld3, 0)
                 cd3.update_and_fetch(k32, v32)
                 mx.eval(*cd3.pool_eval_arrays())
-                pd_p._pending_evict_bytes = pd_p.bytes_per_page
+                pd_p._pending_evict_flush = True
                 pd_p._quarantine_pages.append((pd_p._epoch, ld3.pages[0]))
                 orig_drain_p = pd_p.drain
                 pd_p.drain = lambda: 0  # type: ignore[method-assign]
                 try:
                     pd_p.evict_bytes_result(pd_p.bytes_per_page)
-                    assert pd_p._pending_evict_bytes > 0
+                    assert pd_p._pending_evict_flush is True
+                    assert pd_p.has_pending_evict() is True
                 finally:
                     pd_p.drain = orig_drain_p  # type: ignore[method-assign]
                     pd_p._quarantine_pages.clear()
-                    pd_p._pending_evict_bytes = 0
+                    pd_p._pending_evict_flush = False
                 release_prompt_cache([cd3])
                 pd_p.drain()
 
@@ -8516,6 +8556,1218 @@ class TestPagedWindowFallbackAndAccounting:
                 release_prompt_cache([pb_wnv])
             finally:
                 p_wnv.close()
+
+            p_d.drain()
+            p_w.drain()
+            assert p_d.live_page_count() == 0
+            assert p_w.live_page_count() == 0
+        finally:
+            p_w.close()
+            p_d.close()
+
+    def test_exact_retry_pending_flush_swa_mask_and_shared_kv_alignment(self, monkeypatch):
+        """Verify paged exact-cache retry and stock skip, boolean pending-flush
+        reconciliation, run_step_d sibling pending accounting, scalar SWA mask
+        validity guard, unified shared-KV alignment/slicing, idempotent APCBlock
+        release, dense-fallback class identity, and MSAKVCache truncation."""
+        import gc
+        import threading
+        import weakref
+
+        from gmlx._vendor.mlx_vlm import apc as _apc
+        from gmlx._vendor.mlx_vlm.apc_adapters import merge_cache_entries
+        from gmlx._vendor.mlx_vlm.apc_coordinator import APCCoordinator
+        from gmlx._vendor.mlx_vlm.generate.ar import PromptProcessingBatch
+        from gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks import (
+            bidirectional_swa_mask,
+        )
+        from gmlx.cache.apc_manager import GmlxAPCManager
+        from gmlx.cache.kv_cache import BatchKVCache
+        from gmlx.cache.snapshot import _exact_retirement
+        from gmlx.memory import policy as _mem_policy
+        from gmlx.memory import reclaim as _mem_reclaim
+        from gmlx.models.gemma4.language import (
+            Gemma4TextModel,
+            LanguageModel as Gemma4LM,
+        )
+        from gmlx.models.minimax_m3 import MSAKVCache
+        from gmlx.spec import speculative as _spec
+
+        p_d = _make_dense_pool(num_layers=1, page_size=128, context_length=512)
+        p_w = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+        p_d.attach_budget_peer(p_w)
+        try:
+            # 1) Stock APCManager.lookup_exact_cache skips LayerPageSpan entries
+            # (never destroying them), and _lookup_exact_paged retries after
+            # ClusterCacheMiss on E_long to return healthy E_short.
+            from gmlx.cluster.cache import ClusterCacheMiss
+
+            class _RemoteStub:
+                cluster_remote = True
+
+                def __init__(self, fail: bool):
+                    self.fail = fail
+                    self.evicted = False
+
+                def prefix_cache_clone(self, min_capacity_tokens=None):
+                    if self.fail:
+                        raise ClusterCacheMiss("remote evicted")
+                    return _RemoteStub(False)
+
+                def release(self):
+                    pass
+
+            mgr_ex = GmlxAPCManager(num_blocks=8, block_size=16)
+            mgr_ex._exact_cache_max = 8
+            k32, v32 = _rand_kv(1, 2, 32, 64, seed=2901)
+            k64, v64 = _rand_kv(1, 2, 64, 64, seed=2902)
+            c_short = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_short.update_and_fetch(k32, v32)
+            mx.eval(*c_short.pool_eval_arrays())
+            c_long = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_long.update_and_fetch(k64, v64)
+            mx.eval(*c_long.pool_eval_arrays())
+            rem_ok = _RemoteStub(False)
+            rem_stale = _RemoteStub(False)
+            toks_80 = list(range(1, 81))
+            assert mgr_ex.store_exact_cache(toks_80[:32], [c_short, rem_ok], retire=True)
+            assert mgr_ex.store_exact_cache(toks_80[:64], [c_long, rem_stale], retire=True)
+            release_prompt_cache([c_short, c_long])
+            # Direct stock lookup must skip paged entries and leave both intact.
+            stock_hit, stock_len = _apc.APCManager.lookup_exact_cache(mgr_ex, toks_80)
+            assert stock_hit is None and stock_len == 0
+            assert len(mgr_ex._exact_cache) == 2
+            # Mark E_long's stored remote clone as stale: lookup_exact_cache
+            # must pop E_long, retry in _lookup_exact_paged, and return E_short.
+            for ent in mgr_ex._exact_cache.values():
+                if len(ent.token_ids) == 64:
+                    ent.prompt_cache[1].fail = True
+            hit_ex, hit_len = mgr_ex.lookup_exact_cache(toks_80)
+            assert hit_ex is not None and hit_len == 32
+            assert len(mgr_ex._exact_cache) == 1
+            release_prompt_cache(hit_ex)
+            mgr_ex.clear()
+            p_d.drain()
+            assert p_d.live_page_count() == 0
+
+            # 2) PagePool on-thread flushes preserve _pending_evict_flush when
+            # residual quarantine remains or when drain() raises.
+            p_pend = _make_dense_pool(num_layers=1, page_size=128, context_length=512)
+            try:
+                l0 = p_pend.create_lease()
+                c0 = PagedKVCache.create(p_pend, l0, 0)
+                c0.update_and_fetch(k32, v32)
+                mx.eval(*c0.pool_eval_arrays())
+                ext0_p = p_pend._extents[0]
+                assert ext0_p is not None
+                if ext0_p.num_pages > 1:
+                    fk, fv = _rand_kv(1, 2, 128 * (ext0_p.num_pages - 1), 64, seed=2903)
+                    c0.update_and_fetch(fk, fv)
+                    mx.eval(*c0.pool_eval_arrays())
+                l1 = p_pend.create_lease()
+                c1 = PagedKVCache.create(p_pend, l1, 0)
+                c1.update_and_fetch(k32, v32)
+                mx.eval(*c1.pool_eval_arrays())
+                assert p_pend._extents[1] is not None
+                e1_bytes = p_pend._extents[1].total_bytes
+                # Release c1 so ext1 is droppable (freed_self == e1_bytes),
+                # while keeping a synthetic quarantine entry and arming
+                # _pending_evict_flush.
+                release_prompt_cache([c1])
+                p_pend.drain()
+                p_pend._pending_evict_flush = True
+                orig_drain_pp = p_pend.drain
+
+                def _drain_keep_quar():
+                    orig_drain_pp()
+                    p_pend._quarantine_pages.append((p_pend._epoch, l0.pages[0]))
+                    return 0
+
+                p_pend.drain = _drain_keep_quar  # type: ignore[method-assign]
+                try:
+                    freed_pe, _ = p_pend.evict_bytes_result(e1_bytes)
+                    assert freed_pe >= e1_bytes
+                    assert p_pend._pending_evict_flush is True
+                    assert p_pend.has_pending_evict()
+                    # Also check reclaim_non_evicting_result and flush_reclaimed_extents_result.
+                    p_pend._pending_evict_flush = True
+                    p_pend.reclaim_non_evicting_result(p_pend.bytes_per_page)
+                    assert p_pend._pending_evict_flush is True
+                    p_pend._pending_evict_flush = True
+                    p_pend.flush_reclaimed_extents_result()
+                    assert p_pend._pending_evict_flush is True
+                finally:
+                    p_pend.drain = orig_drain_pp  # type: ignore[method-assign]
+                    p_pend._quarantine_pages.clear()
+                # If drain() raises in flush_reclaimed_extents_result, flag survives.
+                p_pend._pending_evict_flush = True
+
+                def _drain_boom():
+                    raise RuntimeError("drain boom")
+
+                p_pend.drain = _drain_boom  # type: ignore[method-assign]
+                try:
+                    with pytest.raises(RuntimeError, match="drain boom"):
+                        p_pend.flush_reclaimed_extents_result()
+                    assert p_pend._pending_evict_flush is True
+                finally:
+                    p_pend.drain = orig_drain_pp  # type: ignore[method-assign]
+                    p_pend._pending_evict_flush = False
+                release_prompt_cache([c0])
+                p_pend.drain()
+            finally:
+                p_pend.close()
+
+            # 3) run_step_d credits sibling pending bytes from off-thread
+            # evict_bytes_result + populates pool_pending_out;
+            # cover_admission_shortfall does not over-seed pool_pending_seen
+            # beyond pd_b; PagePool cb_rem ignores trapped sibling pool_bytes.
+            p_sa = _make_dense_pool(num_layers=1, page_size=128, context_length=2048)
+            p_sb = _make_win_pool(num_layers=1, page_size=128, context_length=2048)
+            p_sa.attach_budget_peer(p_sb)
+            try:
+                lsa = p_sa.create_lease()
+                csa = PagedKVCache.create(p_sa, lsa, 0)
+                csa.update_and_fetch(k32, v32)
+                mx.eval(*csa.pool_eval_arrays())
+                spsa = p_sa.capture_span(lsa, 32, retire=True)
+                release_prompt_cache([csa])
+
+                lsb = p_sb.create_lease(window_size=128)
+                csb = PagedWindowKVCache.create(p_sb, lsb, 0, 128)
+                csb.update_and_fetch(k32, v32)
+                mx.eval(*csb.pool_eval_arrays())
+                spsb = p_sb.capture_span(lsb, 32, retire=True)
+                release_prompt_cache([csb])
+                p_sa.drain()
+                p_sb.drain()
+                ea_b = p_sa.slab_bytes()
+                eb_b = p_sb.slab_bytes()
+                # Register callback only on p_sb that releases both spans
+                # (simulating hybrid entry eviction triggered by later pool p_sb).
+                def _ev_both(_w):
+                    if spsa is not None and not spsa.is_released:
+                        spsa.release()
+                    if spsb is not None and not spsb.is_released:
+                        spsb.release()
+                    return ea_b + eb_b
+
+                p_sb.register_evict_callback(_ev_both)
+                pout: dict[int, int] = {}
+                step_d_res: list[tuple[int, int]] = []
+                with monkeypatch.context() as mp_sd:
+                    mp_sd.setattr(
+                        _mem_reclaim,
+                        "registered_holders",
+                        lambda kind: [p_sa, p_sb] if kind == "kvpool" else [],
+                    )
+                    mp_sd.setattr(_mem_reclaim, "_evict_apc_tier", lambda *_a, **_kw: 0)
+                    mp_sd.setattr(_mem_reclaim, "_evict_fallback_apc_participants", lambda *_a, **_kw: (0, 0))
+                    mp_sd.setattr(_mem_reclaim, "_evict_kinds", lambda *_a, **_kw: (0, 0))
+                    mp_sd.setattr(_mem_reclaim, "_evict_spec_prefix_tier", lambda *_a, **_kw: (0, 0))
+
+                    def _run_step_d_off():
+                        step_d_res.append(
+                            _mem_reclaim.run_step_d(ea_b + eb_b, pool_pending_out=pout)
+                        )
+
+                    t_sd = threading.Thread(target=_run_step_d_off)
+                    t_sd.start()
+                    t_sd.join()
+                assert step_d_res[0][1] >= ea_b + eb_b
+                assert pout.get(id(p_sa), 0) >= ea_b
+                assert pout.get(id(p_sb), 0) >= eb_b
+                p_sa.flush_reclaimed_extents_result()
+                p_sb.flush_reclaimed_extents_result()
+
+                # cover_admission_shortfall must not over-seed pool_pending_seen
+                # beyond pd_b on either real run_step_d or 1-arg monkeypatched stub.
+                seen_wants_cap: list[int] = []
+
+                class _OffPoolCapStub:
+                    def __init__(self):
+                        self._lock = threading.RLock()
+
+                    def os_reclaimable_bytes(self):
+                        return 0
+
+                    def os_evictable_bytes(self):
+                        return 1000
+
+                    def _is_off_owner_thread(self):
+                        return True
+
+                    def _estimate_pending_drop_bytes_locked(self):
+                        return 10_000
+
+                    def has_flushable_work(self):
+                        return False
+
+                    def evict_bytes_result(self, want):
+                        seen_wants_cap.append(int(want))
+                        return 0, 0
+
+                cap_stub = _OffPoolCapStub()
+                gen_cap = types.SimpleNamespace(
+                    kv_pool=cap_stub, apc_manager=None, _kq_spec_prefix=None
+                )
+                with monkeypatch.context() as mp_cap:
+                    mp_cap.setattr(mx, "get_cache_memory", lambda: 0)
+                    mp_cap.setattr(_mem_reclaim, "reclaimables", lambda _k=None: ())
+                    mp_cap.setattr(_mem_reclaim, "peer_reclaimable_bytes", lambda: 0)
+                    mp_cap.setattr(_mem_reclaim, "snapshot_store", lambda: None)
+                    mp_cap.setattr(_mem_reclaim, "_maybe_register_apc", lambda *_a, **_kw: None)
+                    mp_cap.setattr(_mem_reclaim, "run_step_d", lambda _n: (0, 100))
+                    mp_cap.setattr(
+                        _mem_reclaim,
+                        "registered_holders",
+                        lambda kind: [cap_stub] if kind == "kvpool" else [],
+                    )
+                    mp_cap.setattr(_mem_policy, "_clear_cache", lambda: None)
+                    _mem_policy.cover_admission_shortfall(gen_cap, 500)
+                # With heuristic re-read removed, a 1-arg stub leaves pool_pending_seen
+                # empty (want == left == 400, never over-seeding 10_000).
+                assert seen_wants_cap and seen_wants_cap[0] == 400
+                # Also verify pool_pending_out path seeds exact per-pool pending (0 if uncredited).
+                seen_wants_cap.clear()
+
+                def _step_d_out(_n, *, pool_pending_out=None):
+                    if pool_pending_out is not None:
+                        pool_pending_out[id(cap_stub)] = 40
+                    return (0, 100)
+
+                with monkeypatch.context() as mp_cap2:
+                    mp_cap2.setattr(mx, "get_cache_memory", lambda: 0)
+                    mp_cap2.setattr(_mem_reclaim, "reclaimables", lambda _k=None: ())
+                    mp_cap2.setattr(_mem_reclaim, "peer_reclaimable_bytes", lambda: 0)
+                    mp_cap2.setattr(_mem_reclaim, "snapshot_store", lambda: None)
+                    mp_cap2.setattr(_mem_reclaim, "_maybe_register_apc", lambda *_a, **_kw: None)
+                    mp_cap2.setattr(_mem_reclaim, "run_step_d", _step_d_out)
+                    mp_cap2.setattr(
+                        _mem_reclaim,
+                        "registered_holders",
+                        lambda kind: [cap_stub] if kind == "kvpool" else [],
+                    )
+                    mp_cap2.setattr(_mem_policy, "_clear_cache", lambda: None)
+                    _mem_policy.cover_admission_shortfall(gen_cap, 500)
+                assert seen_wants_cap and seen_wants_cap[0] == 440
+
+                # cb_rem ignores trapped sibling pool_bytes drops (os_evictable_bytes == 0).
+                p_ta = _make_dense_pool(num_layers=1, page_size=128, context_length=2048)
+                p_tb = _make_dense_pool(num_layers=1, page_size=128, context_length=2048)
+                p_ta.attach_budget_peer(p_tb)
+                try:
+                    # Put a live row and an idle span in the same extent on p_tb -> trapped.
+                    l_trap = p_tb.create_lease()
+                    c_trap = PagedKVCache.create(p_tb, l_trap, 0)
+                    c_trap._bind_if_needed(k32, v32)
+                    ext_tb = p_tb._allocate_extent(4)
+                    assert ext_tb is not None
+                    p_tb._bind_lease_pages(
+                        l_trap, p_tb._claim_run(ext_tb.extent_id, 0, 1), True, offset=0, committed=0
+                    )
+                    c_trap.update_and_fetch(k32, v32)
+                    mx.eval(*c_trap.pool_eval_arrays())
+                    sp_trap = p_tb.capture_span(l_trap, 32, retire=True)
+                    release_prompt_cache([c_trap])
+                    l_live = p_tb.create_lease()
+                    c_live = PagedKVCache.create(p_tb, l_live, 0)
+                    p_tb._bind_lease_pages(
+                        l_live, p_tb._claim_run(ext_tb.extent_id, 1, 1), True, offset=0, committed=0
+                    )
+                    c_live.update_and_fetch(k32, v32)
+                    mx.eval(*c_live.pool_eval_arrays())
+                    # Evictable span on p_ta.
+                    l_ev = p_ta.create_lease()
+                    c_ev = PagedKVCache.create(p_ta, l_ev, 0)
+                    c_ev.update_and_fetch(k32, v32)
+                    mx.eval(*c_ev.pool_eval_arrays())
+                    sp_ev = p_ta.capture_span(l_ev, 32, retire=True)
+                    release_prompt_cache([c_ev])
+                    p_ta.drain()
+                    p_tb.drain()
+                    assert sp_trap is not None and p_tb._ext_slot(sp_trap.pages[0])[0] is p_tb._extents[l_live.extent_id]
+                    assert p_tb.os_evictable_bytes() == 0
+                    cb2_ran = [0]
+
+                    def _cb_trapped_only(_w):
+                        if sp_trap is not None and not sp_trap.is_released:
+                            sp_trap.release()
+                        return p_tb.bytes_per_page
+
+                    def _cb_evict_sa(_w):
+                        cb2_ran[0] += 1
+                        if sp_ev is not None and not sp_ev.is_released:
+                            sp_ev.release()
+                        return p_ta.bytes_per_page
+
+                    p_ta.register_evict_callback(_cb_trapped_only)
+                    p_ta.register_evict_callback(_cb_evict_sa)
+                    freed_tr, _ = p_ta.evict_bytes_result(p_ta.bytes_per_page)
+                    assert cb2_ran[0] == 1 and freed_tr >= p_ta.bytes_per_page
+                    release_prompt_cache([c_live])
+                    p_ta.drain()
+                    p_tb.drain()
+                finally:
+                    p_tb.close()
+                    p_ta.close()
+            finally:
+                p_sb.close()
+                p_sa.close()
+
+            # 4) bidirectional_swa_mask scalar fast path checks kv_valid_len.
+            m_pad = bidirectional_swa_mask(
+                query_len=2,
+                query_offset=4,
+                kv_len=8,
+                window=16,
+                kv_valid_len=4,
+                key_offset=0,
+            )
+            assert m_pad is not None
+            mx.eval(m_pad)
+            assert bool(mx.all(m_pad[..., :4] == 0.0).item())
+            assert bool(mx.all(mx.isneginf(m_pad[..., 4:])).item())
+            assert (
+                bidirectional_swa_mask(
+                    query_len=2,
+                    query_offset=4,
+                    kv_len=8,
+                    window=16,
+                    kv_valid_len=8,
+                    key_offset=0,
+                )
+                is None
+            )
+
+            # 5) _materialize_shared_kv per-layer alignment, _slice_shared_kv_batch
+            # prefix_align=True across row filtering, and Gemma4TextModel.__call__
+            # retaining W + bs - 1 pre-rollback width under explicit_commit.
+            k20, v20 = _rand_kv(1, 2, 20, 64, seed=2904)
+            k6, v6 = _rand_kv(1, 2, 6, 64, seed=2905)
+            win_k = mx.zeros((2, 2, 12, 64), dtype=mx.float16)
+            win_v = mx.zeros((2, 2, 12, 64), dtype=mx.float16)
+            win_k[0:1] = k20[:, :, -12:, :]
+            win_v[0:1] = v20[:, :, -12:, :]
+            win_k[1:2, :, 6:12, :] = k6
+            win_v[1:2, :, 6:12, :] = v6
+            mat_skv = _spec._materialize_shared_kv(
+                {"sliding": (win_k, win_v)},
+                left_align=True,
+                left_padding=mx.array([0, 14], dtype=mx.int32),
+                kv_valid_len=mx.array([20, 6], dtype=mx.int32),
+            )
+            assert mx.allclose(mat_skv["sliding"][0][0:1], k20[:, :, -12:, :])
+            assert mx.allclose(mat_skv["sliding"][0][1:2, :, :6, :], k6)
+            assert mx.allclose(
+                mat_skv["sliding"][0][1:2, :, 6:12, :],
+                mx.zeros((1, 2, 6, 64), dtype=mx.float16),
+            )
+
+            # _slice_shared_kv_batch with prefix_align=True aligns wrapped window
+            # and full layers before filtering out row 0.
+            full_k = mx.zeros((2, 2, 20, 64), dtype=mx.float16)
+            full_v = mx.zeros((2, 2, 20, 64), dtype=mx.float16)
+            full_k[0:1] = k20
+            full_v[0:1] = v20
+            full_k[1:2, :, 14:20, :] = k6
+            full_v[1:2, :, 14:20, :] = v6
+            sliced_al = _spec._slice_shared_kv_batch(
+                {"full": (full_k, full_v), "sliding": (win_k, win_v)},
+                rejected_global=2,
+                accepted_list=[1, 1],
+                max_a=1,
+                pre_filter_positions=[18, 4],
+                prefix_align=True,
+            )
+            keep1 = mx.array([1], dtype=mx.int32)
+            assert mx.allclose(sliced_al["full"][0][keep1][:, :, :4, :], k6[:, :, :4, :])
+            assert mx.allclose(sliced_al["sliding"][0][keep1][:, :, :4, :], k6[:, :, :4, :])
+
+            # Gemma4TextModel.__call__ with explicit_commit=True retains W + bs - 1.
+            p_g4 = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+            try:
+                gw0 = PagedWindowKVCache.create(p_g4, p_g4.create_lease(window_size=8), 0, 8)
+                gw1 = PagedWindowKVCache.create(p_g4, p_g4.create_lease(window_size=8), 0, 8)
+                k12, v12 = _rand_kv(1, 2, 12, 64, seed=2906)
+                gw0.update_and_fetch(k12, v12)
+                gw1.update_and_fetch(k6, v6)
+                mx.eval(*gw0.pool_eval_arrays(), *gw1.pool_eval_arrays())
+                pb_g4 = PagedBatchWindowKVCache.merge([gw0, gw1])
+                mark_explicit_commit([pb_g4], True)
+                k_ver, v_ver = _rand_kv(2, 2, 4, 64, seed=2907)
+                # Verify step of bs=4 on W=8 -> extra_tail=3 -> width 11.
+                pv_k, pv_v = pb_g4.update_and_fetch(k_ver, v_ver)
+                assert isinstance(pv_k, PagedKVView)
+
+                class _FakeG4Layer:
+                    layer_type = "sliding_attention"
+
+                    def __call__(self, h, m, c, **_kw):
+                        return h, (pv_k, pv_v), 0
+
+                g4_tm = Gemma4TextModel.__new__(Gemma4TextModel)
+                g4_tm.layers = [_FakeG4Layer()]
+                g4_tm.previous_kvs = [0]
+                g4_tm.first_kv_shared_layer_idx = 1
+                g4_tm.hidden_size_per_layer_input = 0
+                g4_tm.window_size = 8
+                g4_tm.embed_scale = 1.0
+                g4_tm.embed_tokens = lambda x: mx.zeros((x.shape[0], x.shape[1], 16), dtype=mx.float16)
+                g4_tm.norm = lambda x: x
+                g4_tm._dflash_capture = None
+                g4_tm._make_masks = lambda *_a, **_kw: [None]
+                g4_tm._kept_from = lambda *_a, **_kw: None
+                skv_sink: dict = {}
+                g4_tm(
+                    mx.zeros((2, 4), dtype=mx.int32),
+                    cache=[pb_g4],
+                    shared_kv_sink=skv_sink,
+                )
+                assert "sliding_attention" in skv_sink
+                sk_arr, sv_arr = skv_sink["sliding_attention"]
+                assert isinstance(sk_arr, mx.array) and int(sk_arr.shape[2]) == 11
+                # Slicing rejected_global=3 retains full W=8 tokens for row 0.
+                assert int(sk_arr[:, :, : 11 - 3, :].shape[2]) == 8
+                assert mx.allclose(
+                    sk_arr[0:1, :, :8, :],
+                    mx.concatenate([k12[:, :, 5:12, :], k_ver[0:1, :, :1, :]], axis=2),
+                )
+                release_prompt_cache([pb_g4])
+                p_g4.drain()
+            finally:
+                p_g4.close()
+
+            # 6) _owned_decode_rounds_batch and owned_server_rounds_batch drop
+            # wrapper locals before yield from suspension.
+            class _SentinelPayload:
+                pass
+
+            sentinel_h = _SentinelPayload()
+            sentinel_skv = _SentinelPayload()
+            sentinel_pt = _SentinelPayload()
+            sentinel_fb = mx.array([7], dtype=mx.int32)
+            ref_h = weakref.ref(sentinel_h)
+            ref_skv = weakref.ref(sentinel_skv)
+            ref_pt = weakref.ref(sentinel_pt)
+
+            def _fake_body(*_a, **_kw):
+                _kw.clear()
+                yield ([1], {})
+
+            with monkeypatch.context() as mp_wrap:
+                mp_wrap.setattr(_spec, "_owned_decode_rounds_batch_body", _fake_body)
+                mp_wrap.setattr(_spec, "_buffer_mtp_target_cache", lambda *_a, **_kw: None)
+                gen_w = _spec.owned_server_rounds_batch(
+                    types.SimpleNamespace(),
+                    types.SimpleNamespace(),
+                    [],
+                    sentinel_h,  # type: ignore[arg-type]
+                    first_bonus=sentinel_fb,
+                    max_tokens=2,
+                    sampler=None,
+                    shared_kv_states={"k": sentinel_skv},  # type: ignore[dict-item]
+                    prompt_tokens=sentinel_pt,  # type: ignore[arg-type]
+                )
+                sentinel_h = None
+                sentinel_skv = None
+                sentinel_pt = None
+                assert next(gen_w) == ([1], {})
+                gc.collect()
+                assert ref_h() is None and ref_skv() is None and ref_pt() is None
+                gen_w.close()
+
+            # All-finished adoption path in _owned_decode_rounds_batch_body
+            # releases drafter._shared_kv before _filter_batch_rows_empty runs.
+            order_af: list[str] = []
+
+            class _DrafterAf:
+                uses_shared_kv = True
+                prefer_requested_block_size = True
+                accept_lens: list[int] = []
+                config = types.SimpleNamespace(block_size=2)
+                _shared_kv = {"full": (k32, v32)}
+
+                def reset(self, *_a, **_kw):
+                    pass
+
+                def release_shared_kv(self):
+                    order_af.append("release_shared_kv")
+                    self._shared_kv = None
+
+                def set_shared_kv(self, *_a, **_kw):
+                    pass
+
+                def draft_block(self, *_a, **_kw):
+                    return mx.array([[5]], dtype=mx.int32)
+
+                def accept_tokens(self, *_a, **_kw):
+                    pass
+
+                def filter_batch(self, *_a, **_kw):
+                    pass
+
+            class _CacheAf(BatchKVCache):
+                is_paged = True
+
+                def filter(self, keep_indices):
+                    if int(keep_indices.size) == 0:
+                        order_af.append("filter_empty")
+                        model_af._generator_injections.clear()
+                    return super().filter(keep_indices)
+
+            c_af = _CacheAf([0])
+            c_af.update_and_fetch(k32[:, :, :4, :], v32[:, :, :4, :])
+            model_af = types.SimpleNamespace(_generator_injections=[])
+            lm_af = types.SimpleNamespace(
+                __call__=lambda *_a, **_kw: mx.zeros((1, 2, 16), dtype=mx.float32),
+            )
+            drafter_af = _DrafterAf()
+
+            def _fake_verify_af(*_a, **_kw):
+                model_af._generator_injections.append({"dummy": True})
+                return _spec._MTPVerifyResult(
+                    hidden=mx.zeros((1, 2, 16), dtype=mx.float16),
+                    shared_kv_states={"full": (k32[:, :, :5, :], v32[:, :, :5, :])},
+                    logits=mx.zeros((1, 2, 16), dtype=mx.float32),
+                )
+
+            with monkeypatch.context() as mp_af:
+                mp_af.setattr(_spec, "_mtp_verify_target", _fake_verify_af)
+                mp_af.setattr(
+                    _spec,
+                    "_mtp_shared_kv_from_prompt_cache",
+                    lambda *_a, **_kw: {"full": (k32[:, :, :5, :], v32[:, :, :5, :])},
+                )
+                mp_af.setattr(
+                    _spec,
+                    "_drain_injections",
+                    lambda *_a, **_kw: None,
+                    raising=False,
+                )
+                # Stop row 0 immediately after first verified token; clear injections
+                # right after filter_empty so the loop breaks cleanly.
+                orig_flt = c_af.filter
+
+                def _flt_and_clear(idx):
+                    res_f = orig_flt(idx)
+                    if int(idx.size) == 0:
+                        model_af._generator_injections.clear()
+                    return res_f
+
+                c_af.filter = _flt_and_clear  # type: ignore[method-assign]
+                list(
+                    _spec._owned_decode_rounds_batch(
+                        model_af,
+                        drafter_af,
+                        lm_af,
+                        [c_af],
+                        hidden=mx.zeros((1, 1, 16), dtype=mx.float16),
+                        b=[1],
+                        shared_kv={"full": (k32[:, :, :4, :], v32[:, :, :4, :])},
+                        seed_tokens=None,
+                        emitted=[1],
+                        max_tokens=2,
+                        sampler=None,
+                        draft_block_size=2,
+                        stop_check=lambda _i, _t: True,
+                    )
+                )
+            assert "release_shared_kv" in order_af and "filter_empty" in order_af
+            assert order_af.index("release_shared_kv") < order_af.index("filter_empty")
+
+            # 7) Mid-lookup and mid-store exception cleanup (zero leaks / intact free list).
+            # (a) GmlxAPCManager.lookup_exact_cache releases paged_cache if super() raises.
+            mgr_err = GmlxAPCManager(num_blocks=4, block_size=16)
+            mgr_err._exact_cache_max = 4
+            c_le = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_le.update_and_fetch(k32, v32)
+            mx.eval(*c_le.pool_eval_arrays())
+            assert mgr_err.store_exact_cache(list(range(1, 33)), [c_le], retire=True)
+            release_prompt_cache([c_le])
+            with monkeypatch.context() as mp_le:
+                mp_le.setattr(
+                    _apc.APCManager,
+                    "lookup_exact_cache",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("disk boom")),
+                )
+                with pytest.raises(RuntimeError, match="disk boom"):
+                    mgr_err.lookup_exact_cache(list(range(1, 40)))
+            mgr_err.clear()
+            p_d.drain()
+            assert p_d.live_page_count() == 0
+
+            # (b) apc_lookup_plan releases matched blocks and exact_cache on error.
+            mgr_lp = GmlxAPCManager(num_blocks=4, block_size=16)
+            b_lp = mgr_lp._acquire_existing(mgr_lp._free_head)
+            assert b_lp.ref_cnt == 1
+            leaked_rel = [0]
+
+            class _RelProbe:
+                def release(self):
+                    leaked_rel[0] += 1
+
+            with monkeypatch.context() as mp_lp:
+                mp_lp.setattr(mgr_lp, "lookup_prefix", lambda *_a, **_kw: ([b_lp], 16))
+                mp_lp.setattr(
+                    mgr_lp,
+                    "lookup_exact_cache",
+                    lambda *_a, **_kw: ([_RelProbe()], 32),
+                )
+                mp_lp.setattr(
+                    mgr_lp,
+                    "lookup_prefix_disk_cache",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("disk fail")),
+                )
+                with pytest.raises(RuntimeError, match="disk fail"):
+                    _apc.apc_lookup_plan(
+                        mgr_lp,
+                        list(range(1, 65)),
+                        extra_hash=0,
+                        apc_mode="block",
+                        safe_lookup_min=0,
+                        suffix_is_text_only=lambda _n: True,
+                        prefix_has_media=lambda _n: False,
+                    )
+            assert b_lp.ref_cnt == 0 and leaked_rel[0] == 1
+
+            # (c) store_paged_kv_blocks mid-store error releases partial blocks
+            # and restores evicted block to the free list.
+            mgr_sp = GmlxAPCManager(num_blocks=4, block_size=16)
+            c_sp = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_sp.update_and_fetch(k64, v64)
+            mx.eval(*c_sp.pool_eval_arrays())
+            orig_attach = p_d.attach_block_handle
+            attach_calls = [0]
+
+            def _attach_fail_on_2(*a, **kw):
+                attach_calls[0] += 1
+                if attach_calls[0] == 2:
+                    raise RuntimeError("attach boom")
+                return orig_attach(*a, **kw)
+
+            with monkeypatch.context() as mp_sp:
+                mp_sp.setattr(p_d, "attach_block_handle", _attach_fail_on_2)
+                with pytest.raises(RuntimeError, match="attach boom"):
+                    mgr_sp.store_paged_kv_blocks(list(range(1, 65)), [c_sp])
+            assert all(x.ref_cnt == 0 for x in mgr_sp.pool)
+            # Free list must contain all 4 blocks with no cycle.
+            seen_fl = []
+            cur_fl = mgr_sp._free_head
+            while cur_fl is not None:
+                assert cur_fl not in seen_fl
+                seen_fl.append(cur_fl)
+                cur_fl = cur_fl.next
+            assert len(seen_fl) == 4
+            mgr_sp.clear()
+            release_prompt_cache([c_sp])
+            p_d.drain()
+            assert p_d.live_page_count() == 0
+
+            # (d) _store_kv_blocks_copy_body mid-chunk eval error unwinds
+            # unflushed blocks and restores evicted block cleanly.
+            mgr_cp = GmlxAPCManager(num_blocks=4, block_size=16)
+            orig_mx_eval = mx.eval
+
+            def _eval_boom(*_a, **_kw):
+                raise RuntimeError("eval oom")
+
+            with monkeypatch.context() as mp_cp:
+                mp_cp.setenv("GMLX_APC_STORE_EVAL_CHUNK", "2")
+                mp_cp.setattr(mx, "eval", _eval_boom)
+                with pytest.raises(RuntimeError, match="eval oom"):
+                    mgr_cp._store_kv_blocks_copy_body(
+                        list(range(1, 65)), [k64], [v64]
+                    )
+            mx.eval = orig_mx_eval
+            assert all(x.ref_cnt == 0 for x in mgr_cp.pool)
+            assert len(mgr_cp.hash_table) == 0
+            seen_cp = []
+            cur_cp = mgr_cp._free_head
+            while cur_cp is not None:
+                assert cur_cp not in seen_cp
+                seen_cp.append(cur_cp)
+                cur_cp = cur_cp.next
+            assert len(seen_cp) == 4
+
+            # 8) Dense-fallback [dk, pk_fb] / [dr, pr_fb] prefix_cache_merge
+            # delegates and trims to prefix_lens without mutating caller rows.
+            k12_m, v12_m = _rand_kv(1, 2, 12, 64, seed=2908)
+            k16_m, v16_m = _rand_kv(1, 2, 16, 64, seed=2909)
+            dk_m = KVCache()
+            dk_m.update_and_fetch(k16_m, v16_m)
+            pk_fb = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            pk_fb.update_and_fetch(k16_m, v16_m)
+            mx.eval(dk_m.keys, dk_m.values, *pk_fb.pool_eval_arrays())
+            pk_fb._switch_lease_to_dense()
+            assert pk_fb.is_paged is True
+            assert pk_fb._dense_fallback is True
+            assert pk_fb.is_active_paged is False
+            merged_dfb = merge_cache_entries([dk_m, pk_fb], [12, 10])
+            assert isinstance(merged_dfb, BatchKVCache)
+            assert [int(x) for x in merged_dfb.offset.tolist()] == [12, 10]
+            # Caller-owned dk_m must not have been mutated in place.
+            assert dk_m.offset == 16
+            release_prompt_cache([pk_fb])
+
+            dr_m = RotatingKVCache(max_size=32)
+            dr_m.update_and_fetch(k16_m, v16_m)
+            pr_fb = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=32), 0, 32)
+            pr_fb.update_and_fetch(k16_m, v16_m)
+            mx.eval(dr_m.keys, dr_m.values, *pr_fb.pool_eval_arrays())
+            pr_fb._switch_lease_to_dense()
+            assert pr_fb.is_paged is True
+            assert pr_fb.is_paged_window is True
+            assert pr_fb._dense_fallback is True
+            assert pr_fb.is_active_paged is False
+            merged_wfb = merge_cache_entries([dr_m, pr_fb], [12, 10])
+            assert isinstance(merged_wfb, BatchRotatingKVCache)
+            assert [int(x) for x in merged_wfb.offset.tolist()] == [12, 10]
+            assert dr_m.offset == 16
+            # Mismatched max_size returns None without mutating dr_m.
+            pr_bad = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=16), 0, 16)
+            pr_bad.update_and_fetch(k12_m, v12_m)
+            assert merge_cache_entries([dr_m, pr_bad], [10, 10]) is None
+            assert dr_m.offset == 16
+            release_prompt_cache([pr_fb, pr_bad])
+
+            # 9) n == 0, _idx == 0, force_dense_empty=True returns 4D zero arrays.
+            p_nv0_d = _make_dense_pool(
+                num_layers=1, page_size=128, context_length=512, supports_paged_view=False
+            )
+            p_nv0_w = _make_win_pool(
+                num_layers=1, page_size=128, context_length=512, supports_paged_view=False
+            )
+            try:
+                k0 = mx.zeros((2, 2, 0, 64), dtype=mx.float16)
+                v0 = mx.zeros((2, 2, 0, 64), dtype=mx.float16)
+                pb0_d = PagedBatchKVCache(
+                    p_nv0_d,
+                    0,
+                    [
+                        PagedKVCache.create(p_nv0_d, p_nv0_d.create_lease(), 0),
+                        PagedKVCache.create(p_nv0_d, p_nv0_d.create_lease(), 0),
+                    ],
+                )
+                kd0, vd0 = pb0_d.update_and_fetch(k0, v0)
+                assert isinstance(kd0, mx.array) and kd0.shape == (2, 2, 0, 64)
+                assert isinstance(vd0, mx.array) and vd0.shape == (2, 2, 0, 64)
+                release_prompt_cache([pb0_d])
+
+                pb0_w = PagedBatchWindowKVCache(
+                    p_nv0_w,
+                    0,
+                    [
+                        PagedWindowKVCache.create(p_nv0_w, p_nv0_w.create_lease(window_size=16), 0, 16),
+                        PagedWindowKVCache.create(p_nv0_w, p_nv0_w.create_lease(window_size=16), 0, 16),
+                    ],
+                    16,
+                )
+                kw0, vw0 = pb0_w.update_and_fetch(k0, v0)
+                assert isinstance(kw0, mx.array) and kw0.shape == (2, 2, 0, 64)
+                assert isinstance(vw0, mx.array) and vw0.shape == (2, 2, 0, 64)
+                release_prompt_cache([pb0_w])
+            finally:
+                p_nv0_w.close()
+                p_nv0_d.close()
+
+            # 10) PagedBatchWindowKVCache with _row_ends active and force_dense_return=True
+            # aligns shorter row to [left_padding[b], _row_ends[b]).
+            p_re = _make_win_pool(
+                num_layers=1, page_size=128, context_length=512, supports_paged_view=False
+            )
+            try:
+                re0 = PagedWindowKVCache.create(p_re, p_re.create_lease(window_size=32), 0, 32)
+                re1 = PagedWindowKVCache.create(p_re, p_re.create_lease(window_size=32), 0, 32)
+                k10_re, v10_re = _rand_kv(1, 2, 10, 64, seed=2910)
+                k6_re, v6_re = _rand_kv(1, 2, 6, 64, seed=2911)
+                re0.update_and_fetch(k10_re, v10_re)
+                re1.update_and_fetch(k6_re, v6_re)
+                mx.eval(*re0.pool_eval_arrays(), *re1.pool_eval_arrays())
+                pb_re = PagedBatchWindowKVCache(p_re, 0, [re0, re1], 32, left_padding=[0, 2])
+                pb_re._idx = 10
+                pb_re._row_ends_armed = True
+                pb_re._set_row_ends([10, 8])
+                k2_re, v2_re = _rand_kv(2, 2, 2, 64, seed=2912)
+                kre_o, vre_o = pb_re.update_and_fetch(k2_re, v2_re)
+                assert isinstance(kre_o, mx.array) and kre_o.shape == (2, 2, 12, 64)
+                assert pb_re._row_ends == [12, 10]
+                # Row 1 sits at [2..10), with zeros at [0..2) and [10..12).
+                assert mx.allclose(kre_o[1:2, :, 2:8, :], k6_re)
+                assert mx.allclose(kre_o[1:2, :, 8:10, :], k2_re[1:2])
+                assert mx.allclose(
+                    kre_o[1:2, :, 10:12, :],
+                    mx.zeros((1, 2, 2, 64), dtype=kre_o.dtype),
+                )
+                release_prompt_cache([pb_re])
+            finally:
+                p_re.close()
+
+            # 11) Block-release handoff gaps: APCCoordinator.commit list() error,
+            # PromptProcessingBatch.generate KeyError, _release_apc_meta_blocks tuple.
+            mgr_h = GmlxAPCManager(num_blocks=4, block_size=16)
+            bh0 = mgr_h._acquire_existing(mgr_h._free_head)
+            coord_h = APCCoordinator.__new__(APCCoordinator)
+            coord_h.manager = mgr_h
+            coord_h.plan = types.SimpleNamespace(
+                restorable=True, strategy="block", legacy_mode="block"
+            )
+            with pytest.raises(TypeError):
+                coord_h.commit(12345, list(range(1, 33)), blocks_in_use=[bh0])  # type: ignore[arg-type]
+            assert bh0.ref_cnt == 0
+
+            bh1 = mgr_h._acquire_existing(mgr_h._free_head)
+            ppb_h = PromptProcessingBatch.__new__(PromptProcessingBatch)
+            ppb_h._apc_manager = mgr_h
+            ppb_h._apc_meta = [{"apc_blocks": (bh1,)}]
+            ppb_h._release_apc_meta_blocks()
+            assert bh1.ref_cnt == 0 and ppb_h._apc_meta[0]["apc_blocks"] == []
+            # Repeated call must be a no-op (no double-release).
+            ppb_h._release_apc_meta_blocks()
+            assert bh1.ref_cnt == 0
+
+            # Direct APCManager.release double-release guard is idempotent with
+            # zero free-list cycle.
+            bh_dup = mgr_h._acquire_existing(mgr_h._free_head)
+            mgr_h.release([bh_dup])
+            mgr_h.release([bh_dup])
+            assert bh_dup.ref_cnt == 0
+            seen_dup = []
+            cur_dup = mgr_h._free_head
+            while cur_dup is not None:
+                assert cur_dup not in seen_dup
+                seen_dup.append(cur_dup)
+                cur_dup = cur_dup.next
+            assert len(seen_dup) == 4
+
+            # PromptProcessingBatch.generate() KeyError on missing full_input_ids
+            # leaves apc_blocks attached for _release_apc_meta_blocks() to release once.
+            bh2 = mgr_h._acquire_existing(mgr_h._free_head)
+            pb_ke = object.__new__(PromptProcessingBatch)
+            pb_ke.uids = [1]
+            pb_ke.prompt_cache = [KVCache()]
+            pb_ke._token_context = [[1]]
+            pb_ke.logits_processors = [None]
+            pb_ke.thinking_budget_criteria = [None]
+            pb_ke._inputs_embeds = mx.zeros((1, 1, 4), dtype=mx.float16)
+            pb_ke._prompt_kwargs = {}
+            pb_ke._input_ids = mx.array([[1]], dtype=mx.int32)
+            pb_ke._finished_prompt_logits = {}
+            pb_ke._speculative_prefill = types.SimpleNamespace(finish=lambda o: o)
+            pb_ke.max_tokens = [4]
+            pb_ke._total_prompt_tokens = 1
+            pb_ke._right_pad_per_row = None
+            pb_ke._suffix_lens = None
+            pb_ke.draft_model = None
+            pb_ke.draft_kind = None
+            pb_ke.draft_block_size = None
+            pb_ke.greedy_sampling = True
+            pb_ke.prefill_step_size = 16
+            pb_ke._apc_manager = mgr_h
+            pb_ke._apc_coordinator = None
+            pb_ke._apc_harvest_enabled = True
+            pb_ke._apc_mode = "block"
+            pb_ke._apc_meta = [{"prefix_len": 0, "apc_blocks": [bh2]}]
+            class _FakeModelKe:
+                language_model = types.SimpleNamespace()
+
+                def __call__(self, *_a, **_kw):
+                    return types.SimpleNamespace(
+                        logits=mx.zeros((1, 1, 8), dtype=mx.float32)
+                    )
+
+            pb_ke.model = _FakeModelKe()
+            pb_ke.generate(lambda lp: mx.argmax(lp, axis=-1), lambda _t: False)
+            assert bh2.ref_cnt == 0
+
+            # 12) BatchRotatingKVCache._can_trim vs trim for 3-tuple _mtp_undo
+            # when _offset < max_size, plus Gemma 4 ragged-accept pre-check
+            # raising before mutating layer 0.
+            br_u = BatchRotatingKVCache(max_size=16, left_padding=[0, 0])
+            k2_u, v2_u = _rand_kv(2, 2, 2, 64, seed=2913)
+            k4_u, v4_u = _rand_kv(2, 2, 4, 64, seed=2914)
+            br_u.update_and_fetch(k2_u, v2_u)
+            br_u._mtp_undo = ({}, k4_u, v4_u)
+            assert br_u._offset == 2 and br_u._can_trim(3) is False
+            br_u2 = BatchRotatingKVCache(max_size=16, left_padding=[0, 0])
+            k5_u, v5_u = _rand_kv(2, 2, 5, 64, seed=2915)
+            k1_u, v1_u = _rand_kv(2, 2, 1, 64, seed=2916)
+            br_u2.update_and_fetch(k5_u, v5_u)
+            br_u2._mtp_undo = ({}, k1_u, v1_u)
+            assert br_u2._offset == 5 and br_u2._can_trim(3) is True
+            assert br_u2.trim(3) == 3
+
+            g4_lm_r = Gemma4LM.__new__(Gemma4LM)
+            bc_rag = BatchKVCache([0, 0])
+            bc_rag.update_and_fetch(k5_u, v5_u)
+            assert bc_rag._idx == 5
+            with pytest.raises(RuntimeError, match="uniform"):
+                g4_lm_r.rollback_speculative_cache(
+                    [bc_rag], None, mx.array([2, 0], dtype=mx.int32), block_size=4
+                )
+            # Layer 0 must be completely untouched when ragged check raises.
+            assert bc_rag._idx == 5
+
+            # 13) MSAKVCache.state slicing after prefix_cache_reserve, paged
+            # exact-tier LCP retirement for [PagedKVCache, MSAKVCache] at plen=256,
+            # and _store_exact_paged stats.record_reject on remote_unavailable / unclonable.
+            msa_r = MSAKVCache()
+            k256, v256 = _rand_kv(1, 2, 256, 64, seed=2917)
+            ik256 = mx.random.normal((1, 1, 256, 16)).astype(mx.float16)
+            msa_r.update_and_fetch_msa(k256, v256, ik256)
+            msa_r.prefix_cache_reserve(512)
+            assert int(msa_r.keys.shape[2]) == 512 and int(msa_r.ik.shape[2]) == 256
+            msa_r.offset = 200
+            sk_m, sv_m, sik_m = msa_r.state
+            assert int(sk_m.shape[2]) == 200 and int(sv_m.shape[2]) == 200 and int(sik_m.shape[2]) == 200
+            # Even when keys.shape[2] == offset != ik.shape[2], ik is sliced.
+            msa_r.keys = k256[:, :, :200, :]
+            msa_r.values = v256[:, :, :200, :]
+            assert int(msa_r.state[2].shape[2]) == 200
+
+            mgr_m3p = GmlxAPCManager(num_blocks=8, block_size=16)
+            mgr_m3p._exact_cache_max = 4
+            k300, v300 = _rand_kv(1, 2, 300, 64, seed=2918)
+            ik300 = mx.random.normal((1, 1, 300, 16)).astype(mx.float16)
+            c_m3p = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_m3p.update_and_fetch(k300, v300)
+            msa_p = MSAKVCache()
+            msa_p.update_and_fetch_msa(k300, v300, ik300)
+            mx.eval(*c_m3p.pool_eval_arrays(), msa_p.keys, msa_p.values, msa_p.ik)
+            ret_n = _exact_retirement(
+                mgr_m3p,
+                list(range(1, 301)),
+                [c_m3p, msa_p],
+                row=0,
+                extra_hash=0,
+                max_len=256,
+            )
+            assert ret_n == 256
+            hit_m3p, hlen_m3p = mgr_m3p.lookup_exact_cache(list(range(1, 260)))
+            assert hit_m3p is not None and hlen_m3p == 256
+            assert isinstance(hit_m3p[1], MSAKVCache) and hit_m3p[1].offset == 256
+            assert int(hit_m3p[1].ik.shape[2]) == 256
+            assert mx.allclose(hit_m3p[1].state[2], ik300[:, :, :256, :])
+            release_prompt_cache(hit_m3p)
+            release_prompt_cache([c_m3p])
+            mgr_m3p.clear()
+
+            # _store_exact_paged records reject reasons for remote_unavailable / unclonable.
+            mgr_rej = GmlxAPCManager(num_blocks=4, block_size=16)
+            mgr_rej._exact_cache_max = 4
+            c_rej = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_rej.update_and_fetch(k32, v32)
+            mx.eval(*c_rej.pool_eval_arrays())
+            assert not mgr_rej.store_exact_cache(
+                list(range(1, 33)), [c_rej, _RemoteStub(True)]
+            )
+            assert mgr_rej.stats.rejects_by_reason.get("remote_unavailable", 0) >= 1
+
+            class _UnclonableStub:
+                pass
+
+            assert not mgr_rej.store_exact_cache(
+                list(range(1, 33)), [c_rej, _UnclonableStub()]
+            )
+            assert mgr_rej.stats.rejects_by_reason.get("unclonable", 0) >= 1
+            release_prompt_cache([c_rej])
+
+            # 14) Follow-up edge cases:
+            # (a) Wrapped dense-fallback PagedWindowKVCache in
+            # _mtp_shared_kv_from_prompt_cache returns temporally ordered KV.
+            pw_wrap = PagedWindowKVCache.create(
+                p_w, p_w.create_lease(window_size=8), 0, 8
+            )
+            k14_w, v14_w = _rand_kv(1, 2, 14, 64, seed=2919)
+            pw_wrap.update_and_fetch(k14_w[:, :, :6, :], v14_w[:, :, :6, :])
+            mx.eval(*pw_wrap.pool_eval_arrays())
+            pw_wrap._switch_lease_to_dense()
+            for t_w in range(6, 14):
+                pw_wrap.update_and_fetch(
+                    k14_w[:, :, t_w : t_w + 1, :], v14_w[:, :, t_w : t_w + 1, :]
+                )
+            assert pw_wrap._dense_fallback is True
+            assert pw_wrap._dense is not None and pw_wrap._dense._idx != pw_wrap.max_size
+            lm_wrap = types.SimpleNamespace(
+                model=types.SimpleNamespace(
+                    first_kv_shared_layer_idx=1,
+                    layers=[types.SimpleNamespace(layer_type="sliding_attention")],
+                )
+            )
+            skv_wrap = _spec._mtp_shared_kv_from_prompt_cache(lm_wrap, [pw_wrap])
+            assert "sliding_attention" in skv_wrap
+            assert mx.allclose(skv_wrap["sliding_attention"][0], k14_w[:, :, 6:14, :])
+            assert mx.allclose(skv_wrap["sliding_attention"][1], v14_w[:, :, 6:14, :])
+            release_prompt_cache([pw_wrap])
+
+            # (b) BatchRotatingKVCache._can_trim_rows / trim_rows with left-padded
+            # uniform ns exceeding a row's offset and pre-wrap 3-tuple _mtp_undo.
+            br_lp = BatchRotatingKVCache(max_size=16, left_padding=[0, 4])
+            k5_lp, v5_lp = _rand_kv(2, 2, 5, 64, seed=2920)
+            br_lp.update_and_fetch(k5_lp, v5_lp)
+            assert list(br_lp.offset.tolist()) == [5, 1]
+            assert br_lp._can_trim_rows([3, 3]) is False
+            assert br_lp.trim_rows([3, 3]) == [0, 0]
+            assert list(br_lp.offset.tolist()) == [5, 1]
+            br_pre = BatchRotatingKVCache(max_size=16, left_padding=[0, 0])
+            br_pre.update_and_fetch(k5_lp, v5_lp)
+            br_pre._mtp_undo = ({}, k5_lp[:, :, :1, :], v5_lp[:, :, :1, :])
+            assert br_pre._can_trim_rows([2, 1]) is True
+            assert br_pre.trim_rows([2, 1]) == [2, 1]
+            assert list(br_pre.offset.tolist()) == [3, 4]
+            assert br_pre._mtp_undo is None
+
+            # (c) flush_pending_evict preserves _pending_evict_flush under
+            # residual quarantine and clears it on clean drain.
+            p_pf = _make_dense_pool(num_layers=1, page_size=128, context_length=2048)
+            try:
+                l_pf = p_pf.create_lease()
+                c_pf = PagedKVCache.create(p_pf, l_pf, 0)
+                c_pf.update_and_fetch(k32, v32)
+                mx.eval(*c_pf.pool_eval_arrays())
+                sp_pf = p_pf.capture_span(l_pf, 32, retire=True)
+                release_prompt_cache([c_pf])
+                p_pf.drain()
+                assert sp_pf is not None
+                sp_pf.release()
+                with p_pf._lock:
+                    p_pf._pending_evict_flush = True
+                orig_drain_locked = p_pf._drain_locked
+                p_pf._drain_locked = lambda: 0  # type: ignore[method-assign]
+                try:
+                    p_pf.flush_pending_evict()
+                    assert p_pf.has_pending_evict() is True
+                    assert len(p_pf._quarantine_pages) > 0
+                finally:
+                    p_pf._drain_locked = orig_drain_locked  # type: ignore[method-assign]
+                p_pf.flush_pending_evict()
+                assert p_pf.has_pending_evict() is False
+                assert p_pf.slab_bytes() == 0
+            finally:
+                p_pf.close()
+
+            # (d) _align_shared_kv_states respects explicit left_padding=[0, 0]
+            # and mixed left+right padding; _slice_shared_kv_batch skips slicing
+            # on live PagedKVView when already_rolled_back=False, rejected_global=0.
+            k12_al, v12_al = _rand_kv(1, 2, 12, 64, seed=2921)
+            k6_al, v6_al = _rand_kv(1, 2, 6, 64, seed=2922)
+            right_k = mx.zeros((2, 2, 12, 64), dtype=mx.float16)
+            right_v = mx.zeros((2, 2, 12, 64), dtype=mx.float16)
+            right_k[0:1] = k12_al
+            right_v[0:1] = v12_al
+            right_k[1:2, :, :6, :] = k6_al
+            right_v[1:2, :, :6, :] = v6_al
+            al_zero = _spec._materialize_shared_kv(
+                {"full": (right_k, right_v)},
+                left_align=True,
+                left_padding=mx.array([0, 0], dtype=mx.int32),
+                kv_valid_len=mx.array([12, 6], dtype=mx.int32),
+            )
+            assert mx.allclose(al_zero["full"][0][1:2, :, :6, :], k6_al)
+            mix_k = mx.zeros((2, 2, 12, 64), dtype=mx.float16)
+            mix_v = mx.zeros((2, 2, 12, 64), dtype=mx.float16)
+            mix_k[0:1] = k12_al
+            mix_v[0:1] = v12_al
+            mix_k[1:2, :, 2:8, :] = k6_al
+            mix_v[1:2, :, 2:8, :] = v6_al
+            al_mix = _spec._materialize_shared_kv(
+                {"full": (mix_k, mix_v)},
+                left_align=True,
+                left_padding=mx.array([0, 2], dtype=mx.int32),
+                kv_valid_len=mx.array([12, 6], dtype=mx.int32),
+            )
+            assert mx.allclose(al_mix["full"][0][1:2, :, :6, :], k6_al)
+
+            pb_lv = PagedBatchKVCache.merge(
+                [
+                    PagedKVCache.create(p_d, p_d.create_lease(), 0),
+                    PagedKVCache.create(p_d, p_d.create_lease(), 0),
+                ]
+            )
+            lv_k, lv_v = pb_lv.update_and_fetch(
+                mx.concatenate([k6_al, k6_al], axis=0),
+                mx.concatenate([v6_al, v6_al], axis=0),
+            )
+            mx.eval(*pb_lv.pool_eval_arrays())
+            assert isinstance(lv_k, PagedKVView)
+            sl_lv = _spec._slice_shared_kv_batch(
+                {"full": (lv_k, lv_v)},
+                rejected_global=0,
+                accepted_list=[2, 2],
+                max_a=2,
+                already_rolled_back=False,
+                prefix_align=True,
+            )
+            assert isinstance(sl_lv["full"][0], mx.array)
+            assert mx.allclose(sl_lv["full"][0][0:1], k6_al)
+            release_prompt_cache([pb_lv])
+
+            # (e) _lookup_exact_paged pops a dead unpinnable span entry and
+            # returns the next-longest healthy paged entry.
+            mgr_pin = GmlxAPCManager(num_blocks=8, block_size=16)
+            mgr_pin._exact_cache_max = 4
+            c_ps = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_ps.update_and_fetch(k32, v32)
+            c_pl = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+            c_pl.update_and_fetch(k64, v64)
+            mx.eval(*c_ps.pool_eval_arrays(), *c_pl.pool_eval_arrays())
+            assert mgr_pin.store_exact_cache(list(range(1, 33)), [c_ps], retire=True)
+            assert mgr_pin.store_exact_cache(list(range(1, 65)), [c_pl], retire=True)
+            release_prompt_cache([c_ps, c_pl])
+            # Mark the longer entry's span released so pin() fails.
+            long_key = next(
+                k for k, e in mgr_pin._exact_cache.items() if len(e.token_ids) == 64
+            )
+            mgr_pin._exact_cache[long_key].prompt_cache[0].span.release()
+            hit_pin, len_pin = mgr_pin.lookup_exact_cache(list(range(1, 80)))
+            assert hit_pin is not None and len_pin == 32
+            assert long_key not in mgr_pin._exact_cache
+            release_prompt_cache(hit_pin)
+            mgr_pin.clear()
+
+            # (f) Gemma4TextModel.__call__ with explicit_commit=False clamps
+            # step_n > 1 windowed PagedKVView to W (no extra_tail).
+            p_g4c = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+            try:
+                gc0 = PagedWindowKVCache.create(p_g4c, p_g4c.create_lease(window_size=8), 0, 8)
+                gc1 = PagedWindowKVCache.create(p_g4c, p_g4c.create_lease(window_size=8), 0, 8)
+                gc0.update_and_fetch(k12_al, v12_al)
+                gc1.update_and_fetch(k6_al, v6_al)
+                mx.eval(*gc0.pool_eval_arrays(), *gc1.pool_eval_arrays())
+                pb_g4c = PagedBatchWindowKVCache.merge([gc0, gc1])
+                k_step4, v_step4 = _rand_kv(2, 2, 4, 64, seed=2923)
+                pvc_k, pvc_v = pb_g4c.update_and_fetch(k_step4, v_step4)
+                assert isinstance(pvc_k, PagedKVView)
+
+                class _FakeG4LayerC:
+                    layer_type = "sliding_attention"
+
+                    def __call__(self, h, m, c, **_kw):
+                        return h, (pvc_k, pvc_v), 0
+
+                g4_tmc = Gemma4TextModel.__new__(Gemma4TextModel)
+                g4_tmc.layers = [_FakeG4LayerC()]
+                g4_tmc.previous_kvs = [0]
+                g4_tmc.first_kv_shared_layer_idx = 1
+                g4_tmc.hidden_size_per_layer_input = 0
+                g4_tmc.window_size = 8
+                g4_tmc.embed_scale = 1.0
+                g4_tmc.embed_tokens = lambda x: mx.zeros((x.shape[0], x.shape[1], 16), dtype=mx.float16)
+                g4_tmc.norm = lambda x: x
+                g4_tmc._dflash_capture = None
+                g4_tmc._make_masks = lambda *_a, **_kw: [None]
+                g4_tmc._kept_from = lambda *_a, **_kw: None
+                skv_sink_c: dict = {}
+                g4_tmc(
+                    mx.zeros((2, 4), dtype=mx.int32),
+                    cache=[pb_g4c],
+                    shared_kv_sink=skv_sink_c,
+                )
+                assert int(skv_sink_c["sliding_attention"][0].shape[2]) == 8
+                release_prompt_cache([pb_g4c])
+                p_g4c.drain()
+            finally:
+                p_g4c.close()
 
             p_d.drain()
             p_w.drain()

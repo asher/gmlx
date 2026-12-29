@@ -660,7 +660,7 @@ class DecoderLayer(nn.Module):
 def _cache_kv_dtypes_match(c, dtype) -> bool:
     """True when cache ``c`` has no keys yet or its K/V dtypes match ``dtype``,
     reading stream metadata on paged caches without materializing slabs."""
-    if getattr(c, "is_paged", False):
+    if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
         streams = c.pool.layer_streams(c.layer_idx)
         if not streams:
             return True

@@ -3649,9 +3649,12 @@ class APCManager:
         return b
 
     def _release_one(self, b: APCBlock) -> None:
-        b.ref_cnt -= 1
+        # gmlx: guard against double-release so an unpinned block is never
+        # pushed onto the doubly linked free list twice.
         if b.ref_cnt <= 0:
-            b.ref_cnt = 0
+            return
+        b.ref_cnt -= 1
+        if b.ref_cnt == 0:
             self._free_push(b)
 
     def release(self, blocks: Iterable[APCBlock]) -> None:
@@ -3789,6 +3792,12 @@ class APCManager:
             if self._exact_cache_max > 0:
                 for key, entry in self._exact_cache.items():
                     if entry.extra_hash != extra_hash:
+                        continue
+                    # gmlx: skip paged exact entries; GmlxAPCManager._lookup_exact_paged owns them.
+                    if any(
+                        hasattr(c, "span") and hasattr(c, "layer_idx")
+                        for c in (entry.prompt_cache or ())
+                    ):
                         continue
                     candidate_len = _checkpoint_match_len(
                         token_tuple,
@@ -5328,95 +5337,128 @@ def apc_lookup_plan(
         return None
 
     from gmlx.cache.kv_cache import release_prompt_cache as _release_cache  # gmlx:
+    full_ids = list(ids_list)  # gmlx:
 
     if apc_mode == "exact":
         exact_cache, exact_prefix_len = manager.lookup_exact_cache(
             ids_list, extra_hash=extra_hash, min_prefix_tokens=safe_lookup_min
         )
-        if exact_cache is not None and 0 < exact_prefix_len < n:
-            if not suffix_is_text_only(exact_prefix_len):
-                _release_cache(exact_cache)  # gmlx: release discarded paged leases
+        try:
+            if exact_cache is not None and 0 < exact_prefix_len < n:
+                if not suffix_is_text_only(exact_prefix_len):
+                    ec_rel, exact_cache = exact_cache, None
+                    _release_cache(ec_rel)  # gmlx: release discarded paged leases
+                    return None
+                ret_exact, exact_cache = exact_cache, None
+                return {
+                    "matched_blocks": [],
+                    "warm_cache": ret_exact,
+                    "prefix_len": exact_prefix_len,
+                    "extra_hash": extra_hash,
+                    "full_input_ids": full_ids,
+                }
+            if exact_cache is not None:
+                ec_rel, exact_cache = exact_cache, None
+                _release_cache(ec_rel)  # gmlx:
+            return None
+        except BaseException:
+            # gmlx: release exact cache if suffix predicate raises.
+            if exact_cache is not None:
+                _release_cache(exact_cache)
+            raise
+
+    matched = []
+    exact_cache = None
+    warm_cache = None
+    try:
+        matched, prefix_len = manager.lookup_prefix(ids_list, extra_hash=extra_hash)
+        if prefix_len > 0 and prefix_has_media(prefix_len):
+            to_rel, matched = matched, []
+            manager.release(to_rel)
+            prefix_len = 0
+        exact_prefix_len = 0
+        if prefix_len < n:
+            exact_cache, exact_prefix_len = manager.lookup_exact_cache(
+                ids_list,
+                extra_hash=extra_hash,
+                min_prefix_tokens=max(prefix_len, safe_lookup_min),
+            )
+        disk_prefix_len = 0
+        if max(prefix_len, exact_prefix_len) < n:
+            warm_cache, disk_prefix_len = manager.lookup_prefix_disk_cache(
+                ids_list,
+                extra_hash=extra_hash,
+                min_prefix_tokens=max(prefix_len, exact_prefix_len, safe_lookup_min),
+                allow_memory_overlap=max(prefix_len, exact_prefix_len) > 0,
+            )
+        if disk_prefix_len > max(prefix_len, exact_prefix_len) and disk_prefix_len < n:
+            if matched:
+                to_rel, matched = matched, []
+                manager.release(to_rel)
+            if exact_cache is not None:
+                ec_rel, exact_cache = exact_cache, None
+                _release_cache(ec_rel, exclude=warm_cache)  # gmlx:
+            if not suffix_is_text_only(disk_prefix_len):
+                if warm_cache is not None:
+                    wc_rel, warm_cache = warm_cache, None
+                    _release_cache(wc_rel)  # gmlx:
                 return None
+            ret_warm, warm_cache = warm_cache, None
             return {
                 "matched_blocks": [],
-                "warm_cache": exact_cache,
+                "warm_cache": ret_warm,
+                "prefix_len": disk_prefix_len,
+                "extra_hash": extra_hash,
+                "full_input_ids": full_ids,
+            }
+        if warm_cache is not None:
+            wc_rel, warm_cache = warm_cache, None
+            _release_cache(wc_rel, exclude=exact_cache)  # gmlx:
+        if exact_prefix_len > prefix_len and exact_prefix_len < n:
+            if matched:
+                to_rel, matched = matched, []
+                manager.release(to_rel)
+            if not suffix_is_text_only(exact_prefix_len):
+                if exact_cache is not None:
+                    ec_rel, exact_cache = exact_cache, None
+                    _release_cache(ec_rel)  # gmlx:
+                return None
+            ret_exact, exact_cache = exact_cache, None
+            return {
+                "matched_blocks": [],
+                "warm_cache": ret_exact,
                 "prefix_len": exact_prefix_len,
                 "extra_hash": extra_hash,
-                "full_input_ids": list(ids_list),
+                "full_input_ids": full_ids,
             }
         if exact_cache is not None:
-            _release_cache(exact_cache)  # gmlx:
+            ec_rel, exact_cache = exact_cache, None
+            _release_cache(ec_rel)  # gmlx:
+        if 0 < prefix_len < n:
+            if not suffix_is_text_only(prefix_len):
+                to_rel, matched = matched, []
+                manager.release(to_rel)
+                return None
+            ret_matched, matched = matched, []
+            return {
+                "matched_blocks": ret_matched,
+                "prefix_len": prefix_len,
+                "extra_hash": extra_hash,
+                "full_input_ids": full_ids,
+            }
+        if matched:
+            to_rel, matched = matched, []
+            manager.release(to_rel)
         return None
-
-    matched, prefix_len = manager.lookup_prefix(ids_list, extra_hash=extra_hash)
-    if prefix_len > 0 and prefix_has_media(prefix_len):
-        manager.release(matched)
-        matched = []
-        prefix_len = 0
-    exact_cache = None
-    exact_prefix_len = 0
-    if prefix_len < n:
-        exact_cache, exact_prefix_len = manager.lookup_exact_cache(
-            ids_list,
-            extra_hash=extra_hash,
-            min_prefix_tokens=max(prefix_len, safe_lookup_min),
-        )
-    warm_cache = None
-    disk_prefix_len = 0
-    if max(prefix_len, exact_prefix_len) < n:
-        warm_cache, disk_prefix_len = manager.lookup_prefix_disk_cache(
-            ids_list,
-            extra_hash=extra_hash,
-            min_prefix_tokens=max(prefix_len, exact_prefix_len, safe_lookup_min),
-            allow_memory_overlap=max(prefix_len, exact_prefix_len) > 0,
-        )
-    if disk_prefix_len > max(prefix_len, exact_prefix_len) and disk_prefix_len < n:
+    except BaseException:
+        # gmlx: release partial blocks and paged caches on lookup error.
         if matched:
             manager.release(matched)
         if exact_cache is not None:
-            _release_cache(exact_cache, exclude=warm_cache)  # gmlx:
-        if not suffix_is_text_only(disk_prefix_len):
-            if warm_cache is not None:
-                _release_cache(warm_cache)  # gmlx:
-            return None
-        return {
-            "matched_blocks": [],
-            "warm_cache": warm_cache,
-            "prefix_len": disk_prefix_len,
-            "extra_hash": extra_hash,
-            "full_input_ids": list(ids_list),
-        }
-    if warm_cache is not None:
-        _release_cache(warm_cache, exclude=exact_cache)  # gmlx:
-    if exact_prefix_len > prefix_len and exact_prefix_len < n:
-        if matched:
-            manager.release(matched)
-        if not suffix_is_text_only(exact_prefix_len):
-            if exact_cache is not None:
-                _release_cache(exact_cache)  # gmlx:
-            return None
-        return {
-            "matched_blocks": [],
-            "warm_cache": exact_cache,
-            "prefix_len": exact_prefix_len,
-            "extra_hash": extra_hash,
-            "full_input_ids": list(ids_list),
-        }
-    if exact_cache is not None:
-        _release_cache(exact_cache)  # gmlx:
-    if 0 < prefix_len < n:
-        if not suffix_is_text_only(prefix_len):
-            manager.release(matched)
-            return None
-        return {
-            "matched_blocks": matched,
-            "prefix_len": prefix_len,
-            "extra_hash": extra_hash,
-            "full_input_ids": list(ids_list),
-        }
-    if matched:
-        manager.release(matched)
-    return None
+            _release_cache(exact_cache, exclude=warm_cache)
+        if warm_cache is not None:
+            _release_cache(warm_cache)
+        raise
 
 
 def _adapter_schema_version() -> int:
