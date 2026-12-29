@@ -3,10 +3,13 @@
 Self-contained Jupyter notebooks covering `gmlx rl` and `gmlx.tune.rl`:
 single-turn RLVR, preference optimization, adapter continuation and stacking,
 multi-turn interactive environments, all four adapter types (`lora`, `vera`,
-`tinylora`, `cvec`), and `/v1/systemone` decision-steering LoRA adapters. The
-first three notebooks run locally on Apple Silicon with a small GGUF chat model,
-and `decision-steering-lora.ipynb` targets `Qwen4-35B-A3B-Q8_0` (or any
-smaller local GGUF via `GMLX_MODEL`). None require external dataset downloads.
+`tinylora`, `cvec`), `/v1/systemone` decision-steering LoRA adapters, and
+multi-turn RLVR for Apple Silicon Metal kernels. The first three notebooks
+run locally on Apple Silicon with a small GGUF chat model.
+`decision-steering-lora.ipynb` targets `Qwen4-35B-A3B-Q8_0` and
+`metal-kernel-rlvr.ipynb` targets `Muse-Glimmer-1.5-30B-NVFP4` (or any
+smaller coding-capable local GGUF via `GMLX_MODEL`). None require external
+dataset downloads.
 
 | Notebook | What it covers |
 | --- | --- |
@@ -14,6 +17,7 @@ smaller local GGUF via `GMLX_MODEL`). None require external dataset downloads.
 | `multiturn-env-rlvr.ipynb` | Teach a 4-turn binary-search game from interactive feedback (Python env, JSONL `--env-cmd`, `kld`). |
 | `adapter-types-and-cvec-rl.ipynb` | Compare size, drift, and steering across `lora`, `vera`, `tinylora`, and `cvec` (DPO, `kld`, RLVR). |
 | `decision-steering-lora.ipynb` | Train `/v1/systemone` rank-4 DPO adapters (`triage` and `autonomy`) on 90 balanced pairs with validation tracking, 30-shot comparison, strength sweeps, and `kld`. |
+| `metal-kernel-rlvr.ipynb` | Train stacked LoRA via Stage 1B on-policy RFT (`gmlx train --mask-prompt`) and Stage 2 3-turn `dapo` RLVR (`gmlx rl --env-cmd`) on 366 Metal tasks plus `kld`. |
 
 ## Quick setup
 
@@ -70,6 +74,61 @@ jupyter lab examples/rl/decision-steering-lora.ipynb
 Optional env vars: `GMLX_DECISION_PACKS` (`triage`, `autonomy`, or
 `triage,autonomy`), `GMLX_LR` (default `2e-5`), and `GMLX_WORK_DIR`. See
 Section 4 of the notebook for measured results.
+
+### Metal kernel RLVR setup (`metal-kernel-rlvr.ipynb`)
+
+`metal-kernel-rlvr.ipynb` uses the sidecar `examples/rl/metal_rlvr/` verifier,
+on-policy RFT collector, and JSONL environment worker to run a two-stage
+post-training pipeline over 366 disjoint Apple Silicon `mx.fast.metal_kernel`
+tasks across two pillars (183 custom Metal autograd `.vjp` tasks and 183
+continuous-speedup Metal optimization tasks):
+
+1. Stage 1B on-policy context-distilled RFT (`gmlx train --mask-prompt
+   --scale 2.0 --lr-schedule cosine --grad-clip 1.0 --max-seq-length 6144
+   --grad-checkpoint`) on verified 1-turn passes, 2-turn verifier-feedback
+   repairs, and on-policy Python and prose replay collected from `sft_train`
+   (140 tasks), checked by a promotion gate on `dev` (10), `retention` (20),
+   and `gmlx kld`.
+2. Stage 2 stacked multi-turn `dapo` RLVR (`gmlx rl --init-adapter ...
+   --stack-init-adapter --kl-beta 0.02 --max-turns 3 --env-cmd ...`) over
+   `rl_train` (180 tasks, 45 steps per epoch, checkpointing enabled),
+   evaluated on locked `dev` (10), locked `test_ood` (36, greedy and 3-seed
+   sampled), `retention` (20), and `gmlx kld`.
+
+If you ran Quick setup above in this shell
+(`export GMLX_MODEL="$PWD/Qwen3-0.6B-Q8_0.gguf"`), override `GMLX_MODEL`
+before launching Jupyter. `0.6B` only exercises the mechanics.
+
+#### 64 GB+ Mac (`Muse-Glimmer-1.5-30B-NVFP4`, 15.2 GiB)
+
+On M5 Ultra, `quick` runs a 24-task Stage 1B smoke collection plus 12 Stage 2
+RLVR steps (~1.5 to 2 h total including greedy before/after evals), while
+`full` runs the full 140-task Stage 1B collection, 36 Stage 2 RLVR steps
+(0.8 epoch, zero prompt repeats), and paired greedy plus 3-seed `test_ood`
+evaluation (~6 to 8 h total):
+
+```sh
+gmlx pull hf:unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-NVFP4.gguf --to .
+export GMLX_MODEL="$PWD/Muse-Glimmer-1.5-30B-NVFP4.gguf"
+export GMLX_RL_MODE="quick"
+jupyter lab examples/rl/metal-kernel-rlvr.ipynb
+```
+
+#### Smaller Mac (24 GB+ RAM)
+
+```sh
+gmlx pull qwen3.5-9b --quant Q4_K_M --no-vision
+export GMLX_MODEL="qwen3.5-9b"
+export GMLX_RL_MODE="quick"
+jupyter lab examples/rl/metal-kernel-rlvr.ipynb
+```
+
+Optional env vars: `GMLX_RL_MODE` (`quick` or `full`, default `quick`),
+`GMLX_RL_STEPS` (override Stage 2 RLVR steps, default `12` quick or `36`
+full), `GMLX_RFT_LIMIT` (cap `sft_train` tasks in `quick` mode, default `24`),
+`GMLX_EVAL_SEEDS` (`1` greedy only or `3` for paired 3-seed `test_ood`),
+`GMLX_RANK` (default `16`), `GMLX_REASONING_EFFORT` (default `low` when
+supported by the model template), and `GMLX_WORK_DIR`.
 
 See [Reinforcement learning](../../docs/rl.md),
 [Preference optimization and SFT continuation](../../docs/rl-preference.md),
