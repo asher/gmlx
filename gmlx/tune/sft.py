@@ -570,6 +570,32 @@ def validate_sft_template_controls(
     return extra
 
 
+_DEFAULT_EAGER_TOKENIZE_LIMIT = 512
+
+
+def locate_local_jsonl_error(data: str, fallback: json.JSONDecodeError) -> str:
+    """Return a file-and-line diagnostic for malformed JSON in a local dataset dir."""
+    data_dir = os.path.expanduser(data)
+    if os.path.isdir(data_dir):
+        for fname in ("train.jsonl", "valid.jsonl", "test.jsonl"):
+            fpath = os.path.join(data_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            try:
+                with open(fpath, encoding="utf-8") as fh:
+                    for lineno, line in enumerate(fh, 1):
+                        try:
+                            json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            return (
+                                f"{fname} line {lineno}: invalid JSON "
+                                f"({exc.msg}, column {exc.colno})"
+                            )
+            except OSError:
+                continue
+    return f"invalid JSON in dataset ({fallback.msg}, line {fallback.lineno} column {fallback.colno})"
+
+
 def check_local_sft_dataset_compat(
     data: str,
     *,
@@ -577,33 +603,34 @@ def check_local_sft_dataset_compat(
     thinking: str | None,
     reasoning_effort: str | None,
 ) -> None:
-    """Refuse plain-text local JSONL datasets before loading the base model."""
-    if not (mask_prompt or thinking is not None or reasoning_effort is not None):
-        return
+    """Validate first-row JSON and refuse plain-text local JSONL with chat flags."""
     data_dir = os.path.expanduser(data)
     if not os.path.isdir(data_dir):
         return
-    for fname in ("train.jsonl", "valid.jsonl"):
+    need_chat = mask_prompt or thinking is not None or reasoning_effort is not None
+    for fname in ("train.jsonl", "valid.jsonl", "test.jsonl"):
         fpath = os.path.join(data_dir, fname)
         if not os.path.isfile(fpath):
             continue
-        first_line = ""
         try:
             with open(fpath, encoding="utf-8") as fh:
-                for line in fh:
-                    stripped = line.strip()
-                    if stripped:
-                        first_line = stripped
-                        break
+                first_line = fh.readline()
         except OSError:
             continue
         if not first_line:
-            continue
+            raise SFTConfigError(f"{fname} is empty")
         try:
             rec = json.loads(first_line)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as exc:
+            raise SFTConfigError(
+                f"{fname} line 1: invalid JSON "
+                f"({exc.msg}, column {exc.colno})"
+            ) from None
         if not isinstance(rec, dict):
+            raise SFTConfigError(
+                f"{fname} line 1: expected a JSON object, got {type(rec).__name__}"
+            )
+        if not need_chat or (fname == "test.jsonl" and not mask_prompt):
             continue
         has_chat = "messages" in rec
         has_comp = "prompt" in rec and "completion" in rec
@@ -918,14 +945,121 @@ def wrap_sft_dataset(
     return dataset
 
 
-def validate_and_cache_sft_dataset(dataset: Any, *, split_name: str) -> Any:
-    """Wrap ``dataset`` in ``CacheDataset`` and validate every row before step 1.
+def _validate_row_structure(
+    dataset: Any, raw_row: Any, *, split_name: str, row_num: int
+) -> None:
+    from gmlx._vendor.mlx_lm.tuner.datasets import (
+        ChatDataset,
+        CompletionsDataset,
+        TextDataset,
+    )
 
-    Errors name ``split_name`` and the 1-based row number so malformed rows
-    fail cleanly before training starts instead of crashing mid-run.
-    """
+    prefix = f"{split_name} row {row_num}"
+    if isinstance(dataset, (TemplatedChatDataset, ChatDataset)):
+        chat_key = getattr(dataset, "chat_key", "messages")
+        mask_prompt = bool(getattr(dataset, "mask_prompt", False))
+        if not isinstance(raw_row, dict) or chat_key not in raw_row:
+            raise SFTConfigError(f"{prefix}: missing required key {chat_key!r}")
+        messages = raw_row[chat_key]
+        if not isinstance(messages, list) or not messages:
+            raise SFTConfigError(
+                f"{prefix}: chat training record has empty or non-list 'messages'"
+            )
+        for msg in messages:
+            if not isinstance(msg, dict) or not isinstance(msg.get("role"), str):
+                raise SFTConfigError(
+                    f"{prefix}: each message must be an object with a string 'role'"
+                )
+            if "content" in msg and msg["content"] is None and not msg.get("tool_calls"):
+                raise SFTConfigError(f"{prefix}: message 'content' must not be null")
+        if mask_prompt:
+            if messages[-1].get("role") != "assistant":
+                raise SFTConfigError(
+                    f"{prefix}: --mask-prompt requires each 'messages' record to "
+                    "end with an 'assistant' turn"
+                )
+            if len(messages) < 2:
+                raise SFTConfigError(
+                    f"{prefix}: --mask-prompt requires at least one prompt message "
+                    "before the final 'assistant' turn"
+                )
+    elif isinstance(dataset, (TemplatedCompletionsDataset, CompletionsDataset)):
+        prompt_key = getattr(dataset, "prompt_key", "prompt")
+        comp_key = getattr(dataset, "completion_key", "completion")
+        if not isinstance(raw_row, dict):
+            raise SFTConfigError(
+                f"{prefix}: prompt/completion record must be a JSON object"
+            )
+        if prompt_key not in raw_row:
+            raise SFTConfigError(f"{prefix}: missing required key {prompt_key!r}")
+        if comp_key not in raw_row:
+            raise SFTConfigError(f"{prefix}: missing required key {comp_key!r}")
+        if not isinstance(raw_row[prompt_key], str):
+            raise SFTConfigError(f"{prefix}: {prompt_key!r} must be a string")
+        if not isinstance(raw_row[comp_key], str):
+            raise SFTConfigError(f"{prefix}: {comp_key!r} must be a string")
+    elif isinstance(dataset, TextDataset):
+        text_key = getattr(dataset, "text_key", "text")
+        if not isinstance(raw_row, dict) or text_key not in raw_row:
+            raise SFTConfigError(f"{prefix}: missing required key {text_key!r}")
+        val = raw_row[text_key]
+        if not isinstance(val, str) or not val:
+            raise SFTConfigError(f"{prefix}: {text_key!r} must be a non-empty string")
+
+
+def _validate_dataset_structure(
+    dataset: Any, *, split_name: str, start_row: int = 1
+) -> int:
+    from gmlx._vendor.mlx_lm.tuner.datasets import ConcatenatedDataset
+
+    row_num = start_row
+    if isinstance(dataset, ConcatenatedDataset):
+        for part in dataset._data:
+            row_num = _validate_dataset_structure(
+                part, split_name=split_name, start_row=row_num
+            )
+        return row_num
+    for idx in range(len(dataset)):
+        _validate_row_structure(
+            dataset, dataset[idx], split_name=split_name, row_num=row_num
+        )
+        row_num += 1
+    return row_num
+
+
+def _process_row_checked(dataset: Any, idx: int, *, split_name: str) -> Any:
     from jinja2 import TemplateError
 
+    try:
+        item = dataset.process(dataset[idx])
+    except SFTConfigError as exc:
+        raise SFTConfigError(f"{split_name} row {idx + 1}: {exc}") from None
+    except KeyError as exc:
+        raise SFTConfigError(
+            f"{split_name} row {idx + 1}: missing required key {exc}"
+        ) from None
+    except (TypeError, ValueError, IndexError, TemplateError) as exc:
+        raise SFTConfigError(f"{split_name} row {idx + 1}: {exc}") from None
+    if isinstance(item, tuple) and len(item) == 2 and len(item[0]) < 2:
+        raise SFTConfigError(
+            f"{split_name} row {idx + 1}: tokenized row has fewer than 2 tokens"
+        )
+    return item
+
+
+def validate_and_cache_sft_dataset(
+    dataset: Any,
+    *,
+    split_name: str,
+    eager_limit: int = _DEFAULT_EAGER_TOKENIZE_LIMIT,
+) -> Any:
+    """Wrap ``dataset`` in a row-numbered ``CacheDataset`` with bounded pre-tokenization.
+
+    Checks keys, roles, null content, and non-empty text across every row
+    without tokenizing, eagerly tokenizes up to ``eager_limit`` rows before
+    step 1, and tokenizes later rows lazily on demand while preserving the
+    1-based row number in any error.
+    """
     from gmlx._vendor.mlx_lm.tuner.datasets import (
         CacheDataset,
         ChatDataset,
@@ -934,7 +1068,6 @@ def validate_and_cache_sft_dataset(dataset: Any, *, split_name: str) -> Any:
         TextDataset,
     )
 
-    cached = CacheDataset(dataset)
     if not isinstance(
         dataset,
         (
@@ -946,22 +1079,26 @@ def validate_and_cache_sft_dataset(dataset: Any, *, split_name: str) -> Any:
             ConcatenatedDataset,
         ),
     ):
-        return cached
-    for idx in range(len(cached)):
-        try:
-            item = cached[idx]
-        except SFTConfigError as exc:
-            raise SFTConfigError(f"{split_name} row {idx + 1}: {exc}") from None
-        except KeyError as exc:
-            raise SFTConfigError(
-                f"{split_name} row {idx + 1}: missing required key {exc}"
-            ) from None
-        except (TypeError, ValueError, IndexError, TemplateError) as exc:
-            raise SFTConfigError(f"{split_name} row {idx + 1}: {exc}") from None
-        if isinstance(item, tuple) and len(item) == 2 and len(item[0]) < 2:
-            raise SFTConfigError(
-                f"{split_name} row {idx + 1}: tokenized row has fewer than 2 tokens"
-            )
+        return CacheDataset(dataset)
+
+    _validate_dataset_structure(dataset, split_name=split_name)
+
+    class _RowIndexedCacheDataset(CacheDataset):
+        def __init__(self, inner: Any, name: str):
+            super().__init__(inner)
+            self._split_name = name
+
+        def __getitem__(self, idx: int) -> Any:
+            if self._proc_data[idx] is None:
+                self._proc_data[idx] = _process_row_checked(
+                    self._data, idx, split_name=self._split_name
+                )
+            return self._proc_data[idx]
+
+    cached = _RowIndexedCacheDataset(dataset, split_name)
+    limit = min(len(cached), max(0, int(eager_limit)))
+    for idx in range(limit):
+        _ = cached[idx]
     return cached
 
 

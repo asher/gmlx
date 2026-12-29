@@ -1105,6 +1105,202 @@ def test_templated_datasets_prevent_double_bos_and_validate_concatenated():
         sft.validate_and_cache_sft_dataset(wrapped_concat, split_name="train")
 
 
+def test_bounded_eager_validation_short_rows_empty_text_and_broken_json(tmp_path, monkeypatch):
+    import gmlx._vendor.mlx_lm.tuner.trainer as trainer
+    import gmlx.load.loader as loader
+    import gmlx.load.loadlog as loadlog
+    import gmlx.load.preflight as preflight
+    import gmlx.tune.attention as attention
+    import gmlx.tune.gdn as gdn
+
+    tok = _MuseTokenizer()
+    extra = sft.validate_sft_template_controls(tok.chat_template, reasoning_effort="low")
+
+    # 1. Bounded eager tokenization: checks structure on ALL rows, tokenizes only up to
+    # eager_limit before step 1, and preserves 1-based row numbers on lazy tokenization errors.
+    five_rows = [
+        {
+            "messages": [
+                {"role": "user", "content": f"q{i}"},
+                {"role": "assistant", "content": f"a{i}"},
+            ]
+        }
+        for i in range(5)
+    ]
+    five_rows[3]["messages"][0]["content"] = "x" * 200  # exceeds max_seq_length=80 lazily
+    ds5 = sft.wrap_sft_dataset(
+        ChatDataset(five_rows, tok, mask_prompt=True),
+        tok,
+        mask_prompt=True,
+        template_kwargs=extra,
+        max_seq_length=80,
+    )
+    cached5 = sft.validate_and_cache_sft_dataset(ds5, split_name="train", eager_limit=2)
+    assert cached5._proc_data[0] is not None and cached5._proc_data[1] is not None
+    assert cached5._proc_data[2] is None and cached5._proc_data[3] is None
+    with pytest.raises(sft.SFTConfigError, match=r"train row 4:.*leaves no completion tokens"):
+        _ = cached5[3]
+
+    # Structural error past eager_limit (row 5) is still caught up front before step 1.
+    bad_struct_rows = [
+        {
+            "messages": [
+                {"role": "user", "content": f"q{i}"},
+                {"role": "assistant", "content": f"a{i}"},
+            ]
+        }
+        for i in range(5)
+    ]
+    bad_struct_rows[4] = {"messages": [{"role": "user", "content": None}, {"role": "assistant", "content": "a"}]}
+    ds_struct = sft.wrap_sft_dataset(
+        ChatDataset(bad_struct_rows, tok, mask_prompt=False),
+        tok,
+        mask_prompt=False,
+        template_kwargs=extra,
+    )
+    with pytest.raises(sft.SFTConfigError, match=r"train row 5:.*null"):
+        sft.validate_and_cache_sft_dataset(ds_struct, split_name="train", eager_limit=2)
+
+    # 2. Fewer than 2 tokens check is enforced on both Templated and plain TextDataset rows.
+    class _OneTokTokenizer:
+        eos_token_id = 1
+        chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return [1]
+
+        def apply_chat_template(self, messages, tokenize: bool = False, **kw):
+            return "" if not tokenize else [1]
+
+    one_tok = _OneTokTokenizer()
+    plain_short = TextDataset([{"text": "x"}], one_tok)  # type: ignore[arg-type]
+    with pytest.raises(sft.SFTConfigError, match=r"train row 1:.*fewer than 2 tokens"):
+        sft.validate_and_cache_sft_dataset(plain_short, split_name="train")
+    chat_short = sft.TemplatedChatDataset(
+        [{"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]}],
+        one_tok,
+        mask_prompt=False,
+    )
+    with pytest.raises(sft.SFTConfigError, match=r"train row 1:.*fewer than 2 tokens"):
+        sft.validate_and_cache_sft_dataset(chat_short, split_name="train")
+
+    # 3. Empty text row on row 7 gives clear row-numbered error (not IndexError).
+    empty_txt_dir = tmp_path / "empty_txt"
+    empty_txt_dir.mkdir()
+    lines = [json.dumps({"text": f"hello {i}"}) for i in range(6)] + [json.dumps({"text": ""})]
+    (empty_txt_dir / "train.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 4. Empty file, blank line 1, non-object line 1, and broken JSON on line 1/3.
+    empty_file_dir = tmp_path / "empty_file"
+    empty_file_dir.mkdir()
+    (empty_file_dir / "train.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(sft.SFTConfigError, match=r"train\.jsonl is empty"):
+        sft.check_local_sft_dataset_compat(
+            str(empty_file_dir), mask_prompt=False, thinking=None, reasoning_effort=None
+        )
+
+    blank_line1_dir = tmp_path / "blank_line1"
+    blank_line1_dir.mkdir()
+    (blank_line1_dir / "train.jsonl").write_text("\n" + _chat_row("a", "b"), encoding="utf-8")
+    with pytest.raises(sft.SFTConfigError, match=r"train\.jsonl line 1: invalid JSON"):
+        sft.check_local_sft_dataset_compat(
+            str(blank_line1_dir), mask_prompt=False, thinking=None, reasoning_effort=None
+        )
+
+    scalar_dir = tmp_path / "scalar_line1"
+    scalar_dir.mkdir()
+    (scalar_dir / "train.jsonl").write_text("123\n", encoding="utf-8")
+    with pytest.raises(sft.SFTConfigError, match=r"train\.jsonl line 1: expected a JSON object"):
+        sft.check_local_sft_dataset_compat(
+            str(scalar_dir), mask_prompt=False, thinking=None, reasoning_effort=None
+        )
+
+    broken1 = tmp_path / "broken1"
+    broken1.mkdir()
+    (broken1 / "train.jsonl").write_text("{bad json\n", encoding="utf-8")
+    with pytest.raises(sft.SFTConfigError, match=r"train\.jsonl line 1: invalid JSON"):
+        sft.check_local_sft_dataset_compat(
+            str(broken1), mask_prompt=False, thinking=None, reasoning_effort=None
+        )
+
+    broken3 = tmp_path / "broken3"
+    broken3.mkdir()
+    (broken3 / "train.jsonl").write_text(
+        _chat_row("a", "b") + _chat_row("c", "d") + '{"messages": [bad}\n',
+        encoding="utf-8",
+    )
+
+    model, cfg, base_names = _tiny_llama()
+    monkeypatch.setattr(
+        preflight, "preflight", lambda p, hf_source=None: SimpleNamespace(arch="llama")
+    )
+    monkeypatch.setattr(adapter, "base_tensor_names", lambda p: list(base_names))
+    monkeypatch.setattr(loadlog, "load_ui", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(loader, "load_model", lambda p, hf_source=None: (model, cfg, tok))
+    monkeypatch.setattr(attention, "install_training_attention", lambda m: (lambda: None))
+    monkeypatch.setattr(gdn, "install_training_gdn", lambda m: None)
+    monkeypatch.setattr(
+        trainer, "train", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("train ran"))
+    )
+
+    with pytest.raises(train_cli.TrainRefused, match=r"train row 7:.*non-empty string"):
+        train_cli.train_lora(
+            "base.gguf", str(empty_txt_dir), str(tmp_path / "o1.gguf"), iters=1, batch_size=2
+        )
+
+    m2, cfg2, _ = _tiny_llama()
+    monkeypatch.setattr(loader, "load_model", lambda p, hf_source=None: (m2, cfg2, tok))
+    with pytest.raises(train_cli.TrainRefused, match=r"train\.jsonl line 3: invalid JSON"):
+        train_cli.train_lora(
+            "base.gguf", str(broken3), str(tmp_path / "o2.gguf"), iters=1, batch_size=2
+        )
+
+    # 5. Lazy tokenization failure past eager_limit inside trainer.train converts to
+    # TrainRefused (keeping row number) and restores training hooks.
+    lazy_dir = tmp_path / "lazy_dir"
+    lazy_dir.mkdir()
+    (lazy_dir / "train.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in five_rows), encoding="utf-8"
+    )
+    (lazy_dir / "valid.jsonl").write_text(_chat_row("v1", "a1"), encoding="utf-8")
+    orig_validate = train_cli.validate_and_cache_sft_dataset
+    monkeypatch.setattr(
+        train_cli,
+        "validate_and_cache_sft_dataset",
+        lambda ds, *, split_name: orig_validate(ds, split_name=split_name, eager_limit=2),
+    )
+    restored: list[str] = []
+    monkeypatch.setattr(
+        attention,
+        "install_training_attention",
+        lambda m: (lambda: restored.append("attn")),
+    )
+    seen_val_len: list[int] = []
+
+    def _touch_lazy_row(m, opt, tr_ds, va_ds, args, **kw):
+        seen_val_len.append(len(va_ds))
+        _ = tr_ds[3]
+
+    monkeypatch.setattr(trainer, "train", _touch_lazy_row)
+    m3, cfg3, _ = _tiny_llama()
+    monkeypatch.setattr(loader, "load_model", lambda p, hf_source=None: (m3, cfg3, tok))
+    with pytest.raises(train_cli.TrainRefused, match=r"train row 4:.*leaves no completion tokens"):
+        train_cli.train_lora(
+            "base.gguf",
+            str(lazy_dir),
+            str(tmp_path / "o3.gguf"),
+            iters=1,
+            batch_size=2,
+            max_seq_length=80,
+            mask_prompt=True,
+            reasoning_effort="low",
+            val_batches=0,
+        )
+    # --val-batches 0 also skips validation dataset wrapping/eval even when valid.jsonl exists.
+    assert seen_val_len == [0]
+    assert restored == ["attn"]
+
+
 def test_cmd_train_forwards_all_sft_control_flags(tmp_path, monkeypatch):
     base = tmp_path / "base.gguf"
     base.write_bytes(b"")

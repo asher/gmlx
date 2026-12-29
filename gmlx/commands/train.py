@@ -16,6 +16,7 @@ only: the tuner's DoRA path has no K-quant builder.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -35,6 +36,7 @@ from gmlx.tune.sft import (
     SFTConfigError,
     build_sft_optimizer,
     check_local_sft_dataset_compat,
+    locate_local_jsonl_error,
     sft_loss,
     validate_and_cache_sft_dataset,
     validate_sft_config,
@@ -228,25 +230,31 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
             template_kwargs=template_kwargs,
             max_seq_length=max_seq_length,
         )
-        val_set = wrap_sft_dataset(
-            val_set,
-            tokenizer,
-            mask_prompt=mask_prompt,
-            template_kwargs=template_kwargs,
-            max_seq_length=max_seq_length,
+        val_set = (
+            []
+            if val_batches == 0
+            else wrap_sft_dataset(
+                val_set,
+                tokenizer,
+                mask_prompt=mask_prompt,
+                template_kwargs=template_kwargs,
+                max_seq_length=max_seq_length,
+            )
         )
         if 0 < len(train_set) < batch_size:
             raise SFTConfigError(
                 f"training dataset has {len(train_set)} examples, fewer than "
                 f"--batch-size {batch_size}"
             )
-        if 0 < len(val_set) < batch_size and val_batches != 0:
+        if 0 < len(val_set) < batch_size:
             raise SFTConfigError(
                 f"validation dataset has {len(val_set)} examples, fewer than "
                 f"--batch-size {batch_size}"
             )
         cached_train = validate_and_cache_sft_dataset(train_set, split_name="train")
         cached_val = validate_and_cache_sft_dataset(val_set, split_name="valid")
+    except json.JSONDecodeError as e:
+        raise TrainRefused(locate_local_jsonl_error(resolved_data, e)) from None
     except ValueError as e:
         raise TrainRefused(str(e)) from None
 
@@ -358,9 +366,9 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
                    help="Number of top transformer layers to adapt (default 8).")
     p.add_argument("--keys", type=_parse_keys, default=None, metavar="LIST",
                    help="Comma-separated layer-relative module paths to adapt, "
-                        "such as self_attn.q_proj,mlp.down_proj. Output head "
-                        "and embedding keys are refused (default: all dense "
-                        "projections in the target layers).")
+                        "such as self_attn.q_proj,mlp.down_proj. Output head, "
+                        "embedding, and unmatched keys are refused (default: "
+                        "all dense projections in the target layers).")
     p.add_argument("--rank", type=_rank, default=8,
                    help="LoRA rank (default 8).")
     p.add_argument("--scale", type=float, default=20.0,
@@ -390,13 +398,17 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
                         "'text' datasets (default off).")
     p.add_argument("--thinking", choices=("on", "off", "adaptive"), default=None,
                    help="Thinking template control for chat and prompt/completion "
-                        "datasets: on, off, or adaptive (default: model template default).")
+                        "datasets: on, off, or adaptive. Refused on plain 'text', "
+                        "unsupported templates, or no-ops such as without "
+                        "--mask-prompt on Qwen3 (default: model template default).")
     p.add_argument("--reasoning-effort", default=None, metavar="LEVEL",
                    help="Reasoning effort level for chat and prompt/completion "
-                        "datasets on models that grade thinking depth (default: "
+                        "datasets on models that grade thinking depth. Refused on "
+                        "plain 'text', unsupported templates, or no-ops (default: "
                         "model template default).")
     p.add_argument("--val-batches", type=int, default=25,
-                   help="Validation batches per eval, -1 = full set (default 25).")
+                   help="Validation batches per eval, -1 = full set, 0 = skip "
+                        "(default 25).")
     p.add_argument("--steps-per-report", type=int, default=10,
                    help="Train-loss report interval in steps (default 10).")
     p.add_argument("--steps-per-eval", type=int, default=200,
@@ -404,13 +416,13 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
     p.add_argument("--seed", type=int, default=0,
                    help="PRNG seed (default 0).")
     p.add_argument("--hf-source", default=None, metavar="ID|DIR",
-                   help="HF repo id for tokenizer/config fallback "
-                        "(rarely needed).")
+                   help="HF repo id for tokenizer/config fallback, rarely needed "
+                        "(default None).")
     p.add_argument("--grad-checkpoint", action="store_true",
                    help="Recompute each layer's activations in the backward "
                         "pass instead of keeping them, trading time for memory. "
-                        "Refused on Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, "
-                        "Hy4-flash, and NemoChonk.")
+                        "Requires --dropout 0. Refused on Kimi K3, DeepSeek-V4.1, "
+                        "Inkling 2, Hy4, Hy4-flash, and NemoChonk (default off).")
     a = p.parse_args(argv)
 
     try:

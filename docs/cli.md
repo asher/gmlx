@@ -1112,28 +1112,33 @@ gmlx run base-Q8_0.gguf --adapter my-lora.gguf --prompt "..."
 | `--iters N` | `150` | Train for this many iterations. |
 | `--batch-size N` | `4` | Train on batches of this size. |
 | `--num-layers N` | `8` | Adapt this many top transformer layers. |
-| `--keys LIST` | All dense projections | Adapt only these comma-separated layer-relative module paths, refusing output heads and embeddings. |
+| `--keys LIST` | All dense projections in target layers | Adapt only these comma-separated layer-relative module paths, refusing heads, embeddings, and unmatched keys. |
 | `--rank N` | `8` | Set the LoRA rank. |
 | `--scale F` | `20.0` | Set the LoRA scale. Alpha is scale times rank. |
 | `--dropout F` | `0.0` | Set the LoRA dropout, below 1. |
 | `--learning-rate F` | `1e-4` | Set the Adam learning rate. |
-| `--lr-schedule NAME` | `constant` | Choose `constant` or `cosine` learning-rate decay over `--iters`. |
+| `--lr-schedule NAME` | `constant` | Choose `constant` or `cosine` learning-rate schedule over `--iters`. |
 | `--warmup-steps N` | `0` | Ramp the learning rate linearly over this many steps, at least 0 and below `--iters`. |
 | `--min-lr-ratio F` | `0.1` with cosine | Set the cosine learning-rate floor as a fraction of `--learning-rate` in `[0, 1]`, refused with `constant`. |
 | `--grad-clip F` | `0.0` | Clip global L2 gradient norm at this threshold, or `0` to disable. |
 | `--max-seq-length N` | `2048` | Cap training sequences at this many tokens. |
 | `--mask-prompt` | Off | Compute loss only on completions or the final assistant turn. Refused on plain text datasets. |
-| `--thinking MODE` | Model template default | Set thinking template mode (`on`, `off`, or `adaptive`) on chat or prompt/completion datasets, refused before load if unsupported. |
-| `--reasoning-effort LEVEL` | Model template default | Set reasoning effort on chat or prompt/completion datasets for models that grade thinking depth, refused before load if unsupported. |
-| `--val-batches N` | `25` | Use this many validation batches in each evaluation. |
+| `--thinking MODE` | Model template default | Set thinking template mode (`on`, `off`, or `adaptive`) on chat or prompt/completion datasets, refused if unsupported or a no-op. |
+| `--reasoning-effort LEVEL` | Model template default | Set reasoning effort on chat or prompt/completion datasets for models that grade thinking depth, refused if unsupported or a no-op. |
+| `--val-batches N` | `25` | Use this many validation batches per eval, `-1` for the full set, or `0` to skip validation. |
 | `--steps-per-report N` | `10` | Report the training loss every N steps. |
 | `--steps-per-eval N` | `200` | Validate every N steps. |
 | `--seed N` | `0` | Seed the random number generator. |
 | `--hf-source ID` | None | Fall back to this repo for the tokenizer and config, which is rarely needed. |
-| `--grad-checkpoint` | Off | Recompute activations in the backward pass, trading time for memory. Not with `--dropout` above 0. |
+| `--grad-checkpoint` | Off | Recompute activations in backward to save memory. Needs `--dropout 0`. Refused on Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, NemoChonk. |
 
 The data can be chat messages, prompt and completion pairs, or plain text,
-in the formats mlx-lm's trainer accepts.
+in the formats mlx-lm's trainer accepts. `--mask-prompt`, `--thinking`, and
+`--reasoning-effort` require a chat template and chat or prompt/completion
+records (refused on plain `text`). On templates whose thinking switch only
+affects the generation prompt (such as Qwen3), `--thinking` requires
+`--mask-prompt` and is refused without it. Conflicting `--thinking` and
+`--reasoning-effort` values are refused.
 
 ## gmlx rl
 
