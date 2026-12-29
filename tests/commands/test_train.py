@@ -151,7 +151,7 @@ def test_grad_checkpoint_uses_the_layer_class_checkpointer(monkeypatch, tmp_path
     monkeypatch.setattr(attention, "install_training_attention", lambda m: (lambda: None))
     monkeypatch.setattr(gdn, "install_training_gdn", lambda m: None)
     monkeypatch.setattr(checkpoint, "checkpoint_layers", lambda m: seen.setdefault("ckpt", m) and 2)
-    monkeypatch.setattr(trainer, "train", lambda m, o, tr, va, args: seen.setdefault("args", args))
+    monkeypatch.setattr(trainer, "train", lambda m, o, tr, va, args, **kw: seen.setdefault("args", args))
     monkeypatch.setattr(train, "save_trained_adapter", lambda *a, **k: 0)
     train.train_lora("base.gguf", str(tmp_path), str(tmp_path / "out.gguf"),
                      iters=1, grad_checkpoint=True)

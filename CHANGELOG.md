@@ -14,9 +14,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   free-RAM budget across prompt cache tiers.
 - `gmlx rl` and `gmlx.tune.rl.train_rl` accept `--reasoning-effort`
   (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
+- `gmlx train` adds `--mask-prompt`, `--thinking`, `--reasoning-effort`,
+  `--keys`, `--lr-schedule`, `--warmup-steps`, `--min-lr-ratio`, and `--grad-clip`.
 
 ### Fixed
 
+- `gmlx train` no longer includes the first padding token after each sequence
+  in its cross-entropy loss.
 - `POST /v1/systemone` letter and template readouts with `samples > 1` now
   use evenly spaced option rotations at every option count, so `samples <= n`
   never places an option on the same letter twice.
