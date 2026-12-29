@@ -4839,12 +4839,13 @@ def make_warm_batch_kv_cache_multi(
     dtype = sample_k.dtype
 
     out: List[Any] = []
-    eval_targets: List[mx.array] = []  # gmlx: submit merged copies before callers release paged warm caches.
+    eval_targets: List[mx.array] = []  # gmlx: submit merged copies only when detaching paged warm caches.
     for layer_idx in range(num_layers):
         # Build per-row warm K/V tensors of shape [1, H, max_prefix, D]; rows
         # without a hit get zeros, rows with a shorter prefix get zero left-pad.
         row_keys: List[mx.array] = []
         row_values: List[mx.array] = []
+        layer_has_paged_warm = False  # gmlx:
         for pick in picks:
             if pick is None:
                 # Cold row: full pre-warm zone is left padding (zeros).
@@ -4855,6 +4856,13 @@ def make_warm_batch_kv_cache_multi(
                     mx.zeros((1, n_kv_heads, max_prefix, head_dim), dtype=dtype)
                 )
                 continue
+            wc_p = pick.get("warm_cache")  # gmlx:
+            if wc_p is not None:
+                c_p = wc_p[layer_idx]
+                if getattr(c_p, "is_paged", False) and not getattr(
+                    c_p, "_dense_fallback", False
+                ):
+                    layer_has_paged_warm = True
             warm_k, warm_v = layer_tensors(pick, layer_idx)
             lp = max_prefix - pick["prefix_len"]
             if lp > 0:
@@ -4865,10 +4873,15 @@ def make_warm_batch_kv_cache_multi(
             row_keys.append(warm_k)
             row_values.append(warm_v)
         if len(row_keys) == 1:
-            # gmlx: 1-element mx.concatenate returns its input unchanged, so copy
-            # single-row paged slab views to detach them before caller release.
-            merged_k = owned_copy(row_keys[0])
-            merged_v = owned_copy(row_values[0])
+            # gmlx: 1-element mx.concatenate returns its input unchanged. Copy
+            # only active paged warm_cache views so dense block and exact hits
+            # keep a single allocation.
+            if layer_has_paged_warm:
+                merged_k = owned_copy(row_keys[0])
+                merged_v = owned_copy(row_values[0])
+            else:
+                merged_k = row_keys[0]
+                merged_v = row_values[0]
         else:
             merged_k = mx.concatenate(row_keys, axis=0)  # [B, H, max_prefix, D]
             merged_v = mx.concatenate(row_values, axis=0)
@@ -4887,7 +4900,8 @@ def make_warm_batch_kv_cache_multi(
             kv_quant_config=kv_quant_config,
         )
         out.append(layer_cache)
-        _collect_mx_arrays(layer_cache.state, eval_targets)  # gmlx: submit before source release
+        if layer_has_paged_warm:
+            _collect_mx_arrays(layer_cache.state, eval_targets)  # gmlx: submit before source release
     if eval_targets:
         mx.async_eval(eval_targets)  # gmlx: submit merged copies before caller releases slabs
     return out, max_prefix

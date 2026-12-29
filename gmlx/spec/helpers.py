@@ -469,10 +469,15 @@ def _align_shared_kv_states(
                 V = norm_fn(V, kv_valid_len, layer_lp)
                 fresh = K is not orig_k and V is not orig_v
             elif left_padding is not None:
-                vlen = int(K.shape[-2])
+                lp_arr = (
+                    left_padding
+                    if isinstance(left_padding, mx.array)
+                    else mx.array(left_padding, dtype=mx.int32)
+                )
+                vlen = mx.maximum(0, int(K.shape[-2]) - mx.maximum(0, lp_arr))
                 orig_k, orig_v = K, V
-                K = norm_fn(K, vlen, left_padding)
-                V = norm_fn(V, vlen, left_padding)
+                K = norm_fn(K, vlen, lp_arr)
+                V = norm_fn(V, vlen, lp_arr)
                 fresh = K is not orig_k and V is not orig_v
         if _owned_copy is not None:
             if not fresh:
@@ -779,7 +784,14 @@ def _mtp_shared_kv_from_prompt_cache(
             # enters set_shared_kv(..., left_padding=None) prefix-aligned.
             front_align = _shared_kv_normalizer()
             lp_c = layer_cache.left_padding
-            off_c = getattr(layer_cache, "offset", keys.shape[2])
+            off_c = getattr(layer_cache, "offset", None)
+            if off_c is None:
+                lp_arr_c = (
+                    lp_c
+                    if isinstance(lp_c, mx.array)
+                    else mx.array(lp_c, dtype=mx.int32)
+                )
+                off_c = mx.maximum(0, int(keys.shape[2]) - mx.maximum(0, lp_arr_c))
             keys = front_align(keys, off_c, lp_c)
             values = front_align(values, off_c, lp_c)
         shared_kv_states[lt] = (keys, values)

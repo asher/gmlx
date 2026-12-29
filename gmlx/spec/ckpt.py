@@ -177,11 +177,11 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
             if (pick is not None and not pick.get("matched_blocks")
                     and 0 < int(pick.get("prefix_len") or 0)
                     < int(manager.block_size)):
-                if pick.get("warm_cache") is not None:
+                old_pick, pick = pick, None
+                if old_pick.get("warm_cache") is not None:
                     from gmlx.cache.kv_cache import release_prompt_cache
 
-                    release_prompt_cache(pick["warm_cache"])
-                pick = None
+                    release_prompt_cache(old_pick["warm_cache"])
             if pick is not None:
                 warm = pick.get("warm_cache")
                 blocks = list(pick.get("matched_blocks") or ())
@@ -334,20 +334,23 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
         elif mode == "exact" and not ckpt_off:
             _exact_anchor_arm(batch, meta, guard,
                               max(l0_prefix, l1_prefix))
+        if ckpt:
+            from gmlx.cache.snapshot import ckpt_note_armed
+            ckpt_note_armed(manager)
         if install_warm and warm is not None:
             # The formation stamp sits on the caches this restore replaces;
             # a plain batch restores before it is stamped, this one after.
             from gmlx.upstream.cascade_sdpa import stamp_restored
             stamp_restored(batch.prompt_cache, warm, ids_list)
-            w_set, warm = warm, None
             setter = getattr(batch, "set_prompt_cache", None)
             if callable(setter):
-                setter(w_set)
+                setter(warm)
             else:
                 from gmlx.cache.kv_cache import release_prompt_cache
 
-                release_prompt_cache(batch.prompt_cache, exclude=w_set)
-                batch.prompt_cache = w_set
+                release_prompt_cache(batch.prompt_cache, exclude=warm)
+                batch.prompt_cache = warm
+            warm = None
             # Observability only: the live request view reads the
             # restored prefix from here (meta keeps prefix_len 0 so the
             # stock machinery does not account it twice).
@@ -373,8 +376,6 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
         if ckpt:
             batch._apc_harvest_enabled = False
             batch._kq_ckpt_armed = True
-            from gmlx.cache.snapshot import ckpt_note_armed
-            ckpt_note_armed(manager)
         return l1_prefix
     except BaseException:
         batch._apc_manager = prev_manager
@@ -1547,11 +1548,11 @@ def _install_exact_anchor_pick() -> None:
             if (pick is not None and not pick.get("matched_blocks")
                     and 0 < int(pick.get("prefix_len") or 0)
                     < int(manager.block_size)):
-                if pick.get("warm_cache") is not None:
+                old_pick, pick = pick, None
+                if old_pick.get("warm_cache") is not None:
                     from gmlx.cache.kv_cache import release_prompt_cache
 
-                    release_prompt_cache(pick["warm_cache"])
-                pick = None
+                    release_prompt_cache(old_pick["warm_cache"])
             have = int((pick or {}).get("prefix_len") or 0)
             extra_hash = self._apc_extra_hash(prompt_kwargs or {})
             floor = max(have, self._apc_safe_prefix_lookup_min(ids_list))
@@ -1572,16 +1573,16 @@ def _install_exact_anchor_pick() -> None:
                 w_rel, warm = warm, None
                 release_prompt_cache(w_rel)
                 return pick
-            if pick and pick.get("matched_blocks"):
-                manager.release(pick["matched_blocks"])
-            if pick and pick.get("warm_cache") is not None:
+            old_pick, pick = pick, None
+            if old_pick and old_pick.get("matched_blocks"):
+                manager.release(old_pick["matched_blocks"])
+            if old_pick and old_pick.get("warm_cache") is not None:
                 from gmlx.cache.kv_cache import release_prompt_cache
 
-                release_prompt_cache(pick["warm_cache"], exclude=warm)
-            pick = None
-            ret_warm, warm = warm, None
+                release_prompt_cache(old_pick["warm_cache"], exclude=warm)
             _log.info("APC L1 hit: prefix=%d suffix=%d tier=anchor",
                       ap, len(ids_list) - ap)
+            ret_warm, warm = warm, None
             return {
                 "matched_blocks": [],
                 "warm_cache": ret_warm,

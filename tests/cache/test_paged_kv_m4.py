@@ -10091,6 +10091,328 @@ class TestPagedWindowFallbackAndAccounting:
             p_d.drain()
             assert p_d.live_page_count() == 0
 
+            # 16) Dense hybrid shared_kv alignment, CacheList/recurrent
+            # left-padding filtering, 1-row dense pass-through, and
+            # homogeneous PagedWindowKVCache merge decline.
+            # (a) _normalize_shared_kv_tensor clamps left_padding to
+            # max(seq_len - valid, 0) for wrapped windows and equal offsets.
+            from gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks import (
+                _normalize_shared_kv_tensor,
+            )
+
+            norm_wrap = _normalize_shared_kv_tensor(
+                win_k,
+                mx.array([20, 6], dtype=mx.int32),
+                mx.array([0, 14], dtype=mx.int32),
+            )
+            assert mx.allclose(norm_wrap[0:1], k20[:, :, -12:, :])
+            assert mx.allclose(norm_wrap[1:2, :, :6, :], k6)
+            norm_eq = _normalize_shared_kv_tensor(
+                mx.concatenate([k20[:, :, -12:, :], k20[:, :, -12:, :]], axis=0),
+                mx.array([20, 20], dtype=mx.int32),
+                mx.array([4, 4], dtype=mx.int32),
+            )
+            assert mx.allclose(norm_eq[0:1], k20[:, :, -12:, :])
+            assert mx.allclose(norm_eq[1:2], k20[:, :, -12:, :])
+            # _align_shared_kv_states with left_padding only (kv_valid_len=None)
+            # derives vlen = max(0, T - left_padding) so roll is not clamped away.
+            al_lp_only = _spec._materialize_shared_kv(
+                {"full": (full_k, full_v)},
+                left_align=True,
+                left_padding=mx.array([0, 14], dtype=mx.int32),
+            )
+            assert mx.allclose(al_lp_only["full"][0][1:2, :, :6, :], k6)
+            assert mx.allclose(
+                al_lp_only["full"][0][1:2, :, 6:, :],
+                mx.zeros((1, 2, 14, 64), dtype=mx.float16),
+            )
+
+            # (b) Dense Gemma 4 batch (W=64, prompts 40 and 12) draining to the
+            # shorter row preserves all real sliding keys for the drafter.
+            k40_d, v40_d = _rand_kv(1, 2, 40, 64, seed=2930)
+            k12_d, v12_d = _rand_kv(1, 2, 12, 64, seed=2931)
+            k5_d, v5_d = _rand_kv(1, 2, 5, 64, seed=2932)
+            # Ensure non-zero magnitude so zero padding is distinguishable.
+            k12_d = k12_d + mx.array(2.0, dtype=k12_d.dtype)
+            k5_d = k5_d + mx.array(2.0, dtype=k5_d.dtype)
+            r_sw0 = RotatingKVCache(max_size=64)
+            r_sw1 = RotatingKVCache(max_size=64)
+            r_sw0.update_and_fetch(k40_d, v40_d)
+            r_sw1.update_and_fetch(k12_d, v12_d)
+            br_dr = BatchRotatingKVCache.merge([r_sw0, r_sw1])
+            f_dr0 = KVCache()
+            f_dr1 = KVCache()
+            f_dr0.update_and_fetch(k40_d, v40_d)
+            f_dr1.update_and_fetch(k12_d, v12_d)
+            bc_dr = BatchKVCache.merge([f_dr0, f_dr1])
+            seen_dr_swa: list[mx.array] = []
+            seen_dr_lp: list = []
+
+            class _DrafterDrain:
+                uses_shared_kv = True
+                prefer_requested_block_size = True
+                accept_lens: list[int] = []
+                config = types.SimpleNamespace(block_size=4)
+                _shared_kv = None
+
+                def reset(self, *_a, **_kw):
+                    pass
+
+                def release_shared_kv(self):
+                    self._shared_kv = None
+
+                def set_shared_kv(self, skv, left_padding=None, **_kw):
+                    if isinstance(skv, dict) and "sliding_attention" in skv:
+                        seen_dr_swa.append(skv["sliding_attention"][0])
+                        seen_dr_lp.append(left_padding)
+
+                def draft_block(self, *_a, **_kw):
+                    n_b = len(seen_dr_swa[-1]) if seen_dr_swa else 2
+                    return mx.full((n_b, 4), 5, dtype=mx.int32)
+
+                def accept_tokens(self, *_a, **_kw):
+                    pass
+
+                def accept_verified_tokens_batch(self, *_a, **_kw):
+                    pass
+
+                def filter_batch(self, *_a, **_kw):
+                    pass
+
+            lm_dr = types.SimpleNamespace(
+                model=types.SimpleNamespace(
+                    first_kv_shared_layer_idx=2,
+                    layers=[
+                        types.SimpleNamespace(layer_type="sliding_attention"),
+                        types.SimpleNamespace(layer_type="full_attention"),
+                    ],
+                ),
+            )
+            dr_step = [0]
+
+            def _fake_verify_dr(_lm, tokens_v, cache_v, *_a, **_kw):
+                dr_step[0] += 1
+                b_v = int(tokens_v.shape[0])
+                t_v = int(tokens_v.shape[1])
+                if dr_step[0] == 1:
+                    k_add = mx.concatenate([k5_d[:, :, :t_v, :], k5_d[:, :, :t_v, :]], axis=0)
+                    v_add = mx.concatenate([v5_d[:, :, :t_v, :], v5_d[:, :, :t_v, :]], axis=0)
+                else:
+                    k_add = k5_d[:, :, :t_v, :]
+                    v_add = v5_d[:, :, :t_v, :]
+                sw_k, sw_v = cache_v[0].update_and_fetch(k_add, v_add)
+                fl_k, fl_v = cache_v[1].update_and_fetch(k_add, v_add)
+                logits_v = mx.full((b_v, t_v, 16), -10.0, dtype=mx.float32)
+                logits_v[:, :, 5] = 10.0
+                return _spec._MTPVerifyResult(
+                    hidden=mx.zeros((b_v, t_v, 16), dtype=mx.float16),
+                    shared_kv_states={
+                        "sliding_attention": (sw_k, sw_v),
+                        "full_attention": (fl_k, fl_v),
+                    },
+                    logits=logits_v,
+                )
+
+            with monkeypatch.context() as mp_dr:
+                mp_dr.setattr(_spec, "_mtp_verify_target", _fake_verify_dr)
+                list(
+                    _spec._owned_decode_rounds_batch(
+                        types.SimpleNamespace(_generator_injections=[]),
+                        _DrafterDrain(),
+                        lm_dr,
+                        [br_dr, bc_dr],
+                        hidden=mx.zeros((2, 1, 16), dtype=mx.float16),
+                        b=[1, 1],
+                        shared_kv={
+                            "sliding_attention": (br_dr.keys, br_dr.values),
+                            "full_attention": (bc_dr.keys, bc_dr.values),
+                        },
+                        seed_tokens=None,
+                        emitted=[1, 1],
+                        max_tokens=11,
+                        sampler=None,
+                        draft_block_size=4,
+                        stop_check=lambda idx, _t: idx == 0,
+                    )
+                )
+            # Round 1 drains row 0 (5 tokens verified on row 1 -> 17 valid).
+            # After drain, surviving row 1 must have all 17 real keys front-aligned.
+            assert len(seen_dr_swa) >= 2
+            drained_swa = seen_dr_swa[1]
+            assert int(drained_swa.shape[0]) == 1 and seen_dr_lp[1] is None
+            expected_17 = mx.concatenate([k12_d, k5_d], axis=2)
+            assert mx.allclose(drained_swa[:, :, :17, :], expected_17)
+
+            # (c) Vendored _mtp_rounds_batch aligns wrapped dense hybrid batches
+            # per layer on init and post-verify.
+            from gmlx._vendor.mlx_vlm.speculative import mtp as _vm_mtp
+
+            br_vm = BatchRotatingKVCache(max_size=12, left_padding=[0, 14])
+            br_vm.update_and_fetch(full_k[:, :, :10, :], full_v[:, :, :10, :])
+            br_vm.update_and_fetch(full_k[:, :, 10:20, :], full_v[:, :, 10:20, :])
+            bc_vm = BatchKVCache([0, 14])
+            bc_vm.update_and_fetch(full_k, full_v)
+            seen_vm_swa: list[mx.array] = []
+            seen_vm_lp: list = []
+
+            class _DrafterVm:
+                uses_shared_kv = True
+                prefer_requested_block_size = True
+                accept_lens: list[int] = []
+                config = types.SimpleNamespace(block_size=2)
+                _shared_kv = None
+
+                def reset(self, *_a, **_kw):
+                    pass
+
+                def release_shared_kv(self):
+                    self._shared_kv = None
+
+                def set_shared_kv(self, skv, left_padding=None, **_kw):
+                    if isinstance(skv, dict) and "sliding_attention" in skv:
+                        seen_vm_swa.append(skv["sliding_attention"][0])
+                        seen_vm_lp.append(left_padding)
+
+                def draft_block(self, *_a, **_kw):
+                    return mx.full((2, 2), 5, dtype=mx.int32)
+
+                def accept_verified_tokens_batch(self, *_a, **_kw):
+                    pass
+
+                def filter_batch(self, *_a, **_kw):
+                    pass
+
+            lm_vm = types.SimpleNamespace(
+                model=types.SimpleNamespace(
+                    first_kv_shared_layer_idx=2,
+                    layers=[
+                        types.SimpleNamespace(layer_type="sliding_attention"),
+                        types.SimpleNamespace(layer_type="full_attention"),
+                    ],
+                ),
+            )
+            model_vm = types.SimpleNamespace(language_model=lm_vm)
+            k3_vm, v3_vm = _rand_kv(2, 2, 3, 64, seed=2933)
+
+            def _fake_verify_vm(_lm, tokens_v, cache_v, *_a, **_kw):
+                sw_k, sw_v = cache_v[0].update_and_fetch(k3_vm, v3_vm)
+                fl_k, fl_v = cache_v[1].update_and_fetch(k3_vm, v3_vm)
+                return _vm_mtp._MTPVerifyResult(
+                    hidden=mx.zeros((2, 3, 16), dtype=mx.float16),
+                    shared_kv_states={
+                        "sliding_attention": (sw_k, sw_v),
+                        "full_attention": (fl_k, fl_v),
+                    },
+                    target_tokens=mx.full((2, 3), 5, dtype=mx.int32),
+                )
+
+            with monkeypatch.context() as mp_vm:
+                mp_vm.setattr(_vm_mtp, "_mtp_verify_target", _fake_verify_vm)
+                list(
+                    _vm_mtp._mtp_rounds_batch(
+                        model_vm,
+                        _DrafterVm(),
+                        [br_vm, bc_vm],
+                        mx.zeros((2, 1, 16), dtype=mx.float16),
+                        {"sliding_attention": (win_k, win_v), "full_attention": (full_k, full_v)},
+                        prompt_tokens=None,
+                        first_bonus=mx.array([1, 1], dtype=mx.int32),
+                        max_tokens=8,
+                        sampler=None,
+                        draft_block_size=2,
+                        greedy_sampling=True,
+                        stop_check=lambda _i, _t: len(seen_vm_swa) >= 2,
+                    )
+                )
+            assert len(seen_vm_swa) >= 2 and seen_vm_lp[0] is None and seen_vm_lp[1] is None
+            assert mx.allclose(seen_vm_swa[0][1:2, :, :6, :], k6)
+            assert mx.allclose(
+                seen_vm_swa[1][1:2, :, :9, :],
+                mx.concatenate([k6, k3_vm[1:2]], axis=2),
+            )
+
+            # (d) _batch_left_padding and _batch_cache_left_padding ignore
+            # recurrent ArraysCache and list-typed BatchPoolingCache, and
+            # recurse into CacheList.
+            from gmlx.cache.kv_cache import ArraysCache, BatchPoolingCache, CacheList
+
+            arr_neg = ArraysCache(size=2)
+            arr_neg.left_padding = mx.array([-20, -6], dtype=mx.int32)
+            pool_list = BatchPoolingCache(4, [0, 4])
+            cl_wrap = CacheList(br_sh, bc_full)
+            lp_hyb1 = _spec._batch_left_padding([arr_neg, pool_list, cl_wrap])
+            lp_hyb2 = _batch_cache_left_padding([arr_neg, pool_list, cl_wrap])
+            assert lp_hyb1 is not None and [int(x) for x in lp_hyb1.tolist()] == [0, 14]
+            assert lp_hyb2 is not None and [int(x) for x in lp_hyb2.tolist()] == [0, 14]
+            assert _spec._batch_left_padding([arr_neg, pool_list]) is None
+            assert _batch_cache_left_padding([arr_neg, pool_list]) is None
+
+            # (e) make_warm_batch_kv_cache_multi skips owned_copy on a 1-row
+            # dense block hit while keeping owned_copy for active paged warm hits.
+            mgr_1r = GmlxAPCManager(num_blocks=4, block_size=16)
+            blks_1r = mgr_1r.store_kv_blocks(list(range(1, 33)), [k32], [v32])
+            from gmlx.cache import page_pool as _pp
+
+            owned_calls = [0]
+            orig_owned = _pp.owned_copy
+
+            def _track_owned(arr):
+                owned_calls[0] += 1
+                return orig_owned(arr)
+
+            with monkeypatch.context() as mp_1r:
+                mp_1r.setattr(_pp, "owned_copy", _track_owned)
+                wb_dense, mp_len = _apc.make_warm_batch_kv_cache_multi(
+                    [{"matched_blocks": blks_1r, "prefix_len": 32}],
+                    num_layers=1,
+                )
+                assert mp_len == 32 and owned_calls[0] == 0
+                assert mx.allclose(wb_dense[0].keys, k32)
+                c_p1 = PagedKVCache.create(p_d, p_d.create_lease(), 0)
+                c_p1.update_and_fetch(k32, v32)
+                mx.eval(*c_p1.pool_eval_arrays())
+                wb_paged, mp_len2 = _apc.make_warm_batch_kv_cache_multi(
+                    [{"warm_cache": [c_p1], "prefix_len": 32}],
+                    num_layers=1,
+                )
+                assert mp_len2 == 32 and owned_calls[0] == 2
+                release_prompt_cache([c_p1])
+                p_d.drain()
+                assert mx.allclose(wb_paged[0].keys, k32)
+            mgr_1r.release(blks_1r)
+            mgr_1r.clear()
+
+            # (f) Homogeneous PagedWindowKVCache declining prefix_cache_merge
+            # returns None cleanly from merge_cache_entries (no TypeError),
+            # while MSAKVCache still dispatches MSAKVCache.merge.
+            pw_h0 = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=8), 0, 8)
+            pw_h1 = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=8), 0, 8)
+            pw_h0.update_and_fetch(k12_al, v12_al)
+            pw_h1.update_and_fetch(k12_al, v12_al)
+            mx.eval(*pw_h0.pool_eval_arrays(), *pw_h1.pool_eval_arrays())
+            pw_h0._switch_lease_to_dense()
+            pw_h1._switch_lease_to_dense()
+            # Wrapped dense-fallback PagedWindowKVCache declines trim below offset -> None.
+            assert merge_cache_entries([pw_h0, pw_h1], [6, 6]) is None
+            assert PagedWindowKVCache.merge([pw_h0, pw_h1], [6, 6]) is None
+            release_prompt_cache([pw_h0, pw_h1])
+            msa_m0 = MSAKVCache()
+            msa_m1 = MSAKVCache()
+            ik32 = mx.random.normal((1, 1, 32, 16)).astype(mx.float16)
+            msa_m0.update_and_fetch_msa(k32, v32, ik32)
+            msa_m1.update_and_fetch_msa(k32, v32, ik32)
+            msa_calls = [0]
+            orig_msa_merge = MSAKVCache.merge
+
+            def _spy_msa_merge(caches, prefix_lens=None):
+                msa_calls[0] += 1
+                return orig_msa_merge(caches, prefix_lens)
+
+            with monkeypatch.context() as mp_msa:
+                mp_msa.setattr(MSAKVCache, "merge", classmethod(lambda cls, caches, pl=None: _spy_msa_merge(caches, pl)))
+                assert merge_cache_entries([msa_m0, msa_m1], [16, 16]) is None
+            assert msa_calls[0] == 1
+
             p_d.drain()
             p_w.drain()
             assert p_d.live_page_count() == 0

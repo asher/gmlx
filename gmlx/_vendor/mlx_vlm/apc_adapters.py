@@ -561,7 +561,13 @@ def merge_cache_entries(entries, prefix_lens):
         ]
         return None if any(m is None for m in merged) else lm.CacheList(*merged)
 
-    if "merge" in type(first).__dict__ and all(type(c) is type(first) for c in entries):
+    # gmlx: skip 2-arg merge fallback when the class defines its own
+    # prefix_cache_merge and already declined above.
+    if (
+        "merge" in type(first).__dict__
+        and "prefix_cache_merge" not in type(first).__dict__
+        and all(type(c) is type(first) for c in entries)
+    ):
         return type(first).merge(entries, prefix_lens)
     return None
 

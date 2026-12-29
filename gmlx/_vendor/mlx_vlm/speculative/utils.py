@@ -226,7 +226,7 @@ def run_speculative_server_rounds(
         _buffer_mtp_target_cache(
             prompt_cache, draft_model, draft_block_size, paged_fallback_only=True
         )
-        yield from _mtp_rounds_batch(
+        rounds = _mtp_rounds_batch(
             model,
             draft_model,
             prompt_cache,
@@ -243,6 +243,11 @@ def run_speculative_server_rounds(
             greedy_sampling=greedy_sampling,
             row_ids=row_ids,
         )
+        # gmlx: drop outer prefill refs before yield from suspension.
+        hidden = None
+        shared_kv_states = None
+        prompt_tokens = None
+        yield from rounds
         return
 
     if draft_kind == "dflash":
@@ -343,7 +348,7 @@ def run_speculative_rounds(
                 eos_set = None
             else:
                 eos_set = set(int(x) for x in eos)
-            yield from _mtp_rounds_batch(
+            rounds = _mtp_rounds_batch(
                 model,
                 draft_model,
                 prompt_cache,
@@ -358,6 +363,12 @@ def run_speculative_rounds(
                 eos_token_ids=eos_set,
                 greedy_sampling=sampler_is_greedy,
             )
+            # gmlx: drop outer prefill refs before yield from suspension.
+            hidden = None
+            shared_kv_states = None
+            input_ids = None
+            last_outputs = None
+            yield from rounds
         return
 
     if draft_kind == "eagle3":

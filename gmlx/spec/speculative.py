@@ -6117,20 +6117,27 @@ def _owned_decode_rounds_batch_body(
         elif (
             shared_kv
             and entry_lp is not None
-            and len(set(positions)) > 1
             and any(
                 hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
-                for c in prompt_cache
+                for c in _leaf_caches(prompt_cache)
             )
         ):
-            # Dense hybrid batch with mixed prompt lengths: re-read through
-            # per-layer normalization so rotating and full layers each use
-            # their own left_padding and offset.
+            # Dense hybrid batch: re-read through per-layer normalization so
+            # rotating and full layers each use their own left_padding and
+            # offset even when positions match or after a drain.
             reread_dense = _mtp_shared_kv_from_prompt_cache(
                 lm, prompt_cache, prefix_align_paged_batch=True
             )
             if reread_dense:
                 shared_kv = reread_dense
+                entry_lp = None
+            else:
+                shared_kv = _materialize_shared_kv(
+                    shared_kv,
+                    left_align=True,
+                    left_padding=entry_lp,
+                    kv_valid_len=mx.array(entry_valid),
+                )
                 entry_lp = None
             reread_dense = None
         drafter.set_shared_kv(
@@ -6447,12 +6454,9 @@ def _owned_decode_rounds_batch_body(
     def _batch_need_shared_kv() -> bool:
         if not _needs_shared_kv or gated:
             return False
-        will_reread = has_paged_layers(prompt_cache) or (
-            len(active_idx) > 1
-            and any(
-                hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
-                for c in prompt_cache
-            )
+        will_reread = has_paged_layers(prompt_cache) or any(
+            hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+            for c in _leaf_caches(prompt_cache)
         )
         return not (will_reread and _can_reread_shared_kv(lm, prompt_cache))
 
@@ -7289,9 +7293,9 @@ def _owned_decode_rounds_batch_body(
         from gmlx.cache.paged_kv import commit_prompt_cache, has_paged_layers
 
         _has_paged_batch = has_paged_layers(prompt_cache)
-        _has_dense_hybrid_batch = n_active > 1 and any(
+        _has_dense_hybrid_batch = any(
             hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
-            for c in prompt_cache
+            for c in _leaf_caches(prompt_cache)
         )
         _shared_kv_pre_aligned = False
         if _needs_shared_kv and not gated:
@@ -7583,12 +7587,15 @@ def _eval_parked(drafter, contexts) -> None:
 
 
 def _batch_left_padding(prompt_cache: list) -> mx.array | None:
-    """Extract left-padding from the first non-windowed BatchKVCache, falling
-    back to rotating or windowed batch caches when none exists."""
+    """Extract left-padding from the first non-windowed KV batch cache,
+    recursing into CacheList containers and falling back to windowed KV batch
+    caches when none exists."""
     fallback = None
-    for c in prompt_cache:
+    for c in _leaf_caches(prompt_cache):
         lp = getattr(c, "left_padding", None)
-        if lp is None:
+        if not isinstance(lp, mx.array):
+            continue
+        if not (hasattr(c, "keys") or getattr(c, "is_paged_batch", False)):
             continue
         is_win = (
             getattr(c, "max_size", None) is not None

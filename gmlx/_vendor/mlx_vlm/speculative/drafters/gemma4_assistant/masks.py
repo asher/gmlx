@@ -222,6 +222,8 @@ def _normalize_shared_kv_tensor(
     seq_len = tensor.shape[-2]
     valid = _broadcast_batch_vector(kv_valid_len, batch, seq_len)
     left = _broadcast_batch_vector(left_padding, batch, seq_len)
+    # gmlx: never roll a wrapped sliding-window tensor past its left-pad width.
+    left = mx.minimum(left, mx.maximum(seq_len - valid, 0))
 
     if batch == 1 and int(left[0].item()) == 0 and int(valid[0].item()) >= seq_len:
         return tensor

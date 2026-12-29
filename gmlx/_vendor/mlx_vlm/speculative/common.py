@@ -404,12 +404,28 @@ def _dflash_block_total(draft_model: nn.Module, draft_block_size: Optional[int])
 
 
 def _batch_cache_left_padding(prompt_cache: List[Any]) -> Optional[mx.array]:
-    # gmlx: prefer non-windowed batch caches whose left_padding is not shifted
-    # down by sliding-window wrap trims.
+    # gmlx: recurse into CacheList/tuple containers, ignore non-KV recurrent or
+    # pooling caches, and prefer non-windowed KV batch caches whose
+    # left_padding is not shifted down by sliding-window wrap trims.
+    def _leaves(caches):
+        for entry in caches or ():
+            members = getattr(entry, "caches", None)
+            if isinstance(members, (tuple, list)):
+                yield from _leaves(members)
+            elif isinstance(entry, tuple):
+                yield from _leaves(entry)
+            else:
+                yield entry
+
     fallback = None
-    for cache_entry in prompt_cache:
+    for cache_entry in _leaves(prompt_cache):
         left_padding = getattr(cache_entry, "left_padding", None)
-        if left_padding is None:
+        if not isinstance(left_padding, mx.array):
+            continue
+        if not (
+            hasattr(cache_entry, "keys")
+            or getattr(cache_entry, "is_paged_batch", False)
+        ):
             continue
         is_win = (
             getattr(cache_entry, "max_size", None) is not None

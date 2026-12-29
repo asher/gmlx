@@ -779,11 +779,15 @@ class PagedKVCache(KVCache):
         return KVCache.from_state(copied, meta_state)
 
     @classmethod
-    def merge(cls, caches: list[Any]) -> Any:
+    def merge(
+        cls, caches: list[Any], prefix_lens: list[int] | None = None
+    ) -> Any:
         """Join single-row paged caches into an unpadded PagedBatchKVCache
         (zero-copy) when kq batch pool ops are available and all rows share
-        one PagePool and layer_idx; otherwise fall back to a dense
+        one PagePool and layer_idx, otherwise fall back to a dense
         BatchKVCache copy submitted via mx.async_eval."""
+        if prefix_lens is not None:
+            return caches[0].prefix_cache_merge(caches, prefix_lens) if caches else None
         if (
             caches
             and all(
@@ -3052,7 +3056,11 @@ class PagedWindowKVCache(RotatingKVCache):
             self.restore_dense_kv(k, v, off)
 
     @classmethod
-    def merge(cls, caches: list[Any]) -> Any:
+    def merge(
+        cls, caches: list[Any], prefix_lens: list[int] | None = None
+    ) -> Any:
+        if prefix_lens is not None:
+            return caches[0].prefix_cache_merge(caches, prefix_lens) if caches else None
         if (
             caches
             and all(

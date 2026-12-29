@@ -1082,13 +1082,17 @@ def _mtp_rounds_batch(
         getattr(c, "is_paged_batch", False) or getattr(c, "is_paged", False)
         for c in prompt_cache
     )
+    # gmlx: align per-layer for paged batches and dense hybrid rotating batches.
+    _align_per_layer_b = _has_paged_view_b or any(
+        hasattr(c, "rotated") for c in prompt_cache
+    )
     init_reread_aligned = False
     if _paged_mtp_b:
         _mark_explicit_commit(prompt_cache, True)
 
     try:
         reread_init = None  # gmlx:
-        if _has_paged_view_b:
+        if _align_per_layer_b:
             reread_init = _gmlx_shared_kv_from_cache(
                 lm, prompt_cache, prefix_align_paged_batch=True
             )
@@ -1308,17 +1312,17 @@ def _mtp_rounds_batch(
             if all(finished[active_idx[j]] for j in range(n_active)):
                 break
 
-            # gmlx: for paged batches (including all-dense-fallback bound pools
-            # returning PagedKVView), filter first and re-read canonical
-            # prefix-aligned shared_kv directly from post-rollback prompt_cache.
+            # gmlx: for paged batches and dense hybrid rotating batches, filter
+            # first and re-read canonical prefix-aligned shared_kv directly
+            # from post-rollback prompt_cache.
             reread_aligned = False
             next_shared_kv: dict = {}
             pre_filter_positions = (
                 [positions[active_idx[j]] for j in range(n_active)]
-                if _has_paged_view_b
+                if _align_per_layer_b
                 else []
             )
-            if not _has_paged_view_b:
+            if not _align_per_layer_b:
                 # Slice + tail-zero ``verify.shared_kv_states`` to match the
                 # post-rollback target cache. ``set_shared_kv()`` will normalize the
                 # resulting hybrid layout back into a prefix-valid drafter view.
@@ -1365,7 +1369,7 @@ def _mtp_rounds_batch(
                     if not active_idx:
                         break
 
-            if _has_paged_view_b:
+            if _align_per_layer_b:
                 next_shared_kv = _gmlx_shared_kv_from_cache(
                     lm, prompt_cache, prefix_align_paged_batch=True
                 )
