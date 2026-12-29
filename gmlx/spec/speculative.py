@@ -6593,9 +6593,11 @@ def _owned_decode_rounds_batch_body(
                 )
                 if inj_offs is not None and not any(o > 0 for o in inj_offs):
                     inj_offs = None
-                inj_has_dense_hybrid = B_new > 1 and any(
-                    hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
-                    for c in inj_cache
+                inj_has_dense_hybrid = any(
+                    hasattr(c, "rotated")
+                    or hasattr(c, "_temporal_order")
+                    or getattr(c, "is_paged_batch", False)
+                    for c in _leaf_caches(inj_cache)
                 )
                 if _needs_shared_kv and not gated and inj_skv is not None:
                     if (
@@ -6609,8 +6611,10 @@ def _owned_decode_rounds_batch_body(
                         if inj_reread:
                             # Detach any zero-copy B=1 slab views before
                             # _join_injected_caches may release inj_cache.
-                            inj_skv = _materialize_shared_kv(
-                                inj_reread, detach=True
+                            inj_skv = (
+                                _materialize_shared_kv(inj_reread, detach=True)
+                                if inj_has_paged
+                                else inj_reread
                             )
                         else:
                             inj_valid = (
@@ -6625,7 +6629,7 @@ def _owned_decode_rounds_batch_body(
                                 left_align=True,
                                 left_padding=inj_lp,
                                 kv_valid_len=inj_valid,
-                                detach=True,
+                                detach=inj_has_paged,
                             )
                 if _needs_shared_kv and not gated and has_paged_layers(prompt_cache):
                     # Detach live shared_kv and drafter._shared_kv before

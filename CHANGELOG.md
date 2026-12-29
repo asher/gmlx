@@ -32,8 +32,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   window.
 - Exiting with an open batch generator no longer prints an ignored
   exception or hangs.
-- Speculative decode checkpoints now key against committed target tokens
-  (`generated[:-1]`) rather than including the unforwarded bonus token.
+- Speculative decode prompt checkpoints now key against committed target
+  tokens rather than including the final unforwarded bonus token, so
+  follow-up turns can reuse them.
 
 ## [0.6.0] - 2026-12-25
 
