@@ -33,10 +33,10 @@ from gmlx.tune.lora import (  # noqa: F401  (re-exported for callers and tests)
 from gmlx.tune.sft import (
     CHECKPOINT_DROPOUT,  # noqa: F401  (re-exported for callers and tests)
     SFTConfigError,
-    TemplatedChatDataset,
-    TemplatedCompletionsDataset,
     build_sft_optimizer,
     check_local_sft_dataset_compat,
+    sft_loss,
+    validate_and_cache_sft_dataset,
     validate_sft_config,
     validate_sft_template_controls,
     wrap_sft_dataset,
@@ -94,7 +94,7 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
         raise TrainRefused(str(e)) from None
 
     import mlx.core as mx
-    from gmlx._vendor.mlx_lm.tuner.datasets import CacheDataset, load_dataset
+    from gmlx._vendor.mlx_lm.tuner.datasets import load_dataset
     from gmlx._vendor.mlx_lm.tuner.trainer import TrainingArgs, train
 
     import gmlx.load.loadlog as loadlog
@@ -245,16 +245,8 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
                 f"validation dataset has {len(val_set)} examples, fewer than "
                 f"--batch-size {batch_size}"
             )
-        cached_train = CacheDataset(train_set)
-        cached_val = CacheDataset(val_set)
-        # Validate and materialize wrapped chat datasets before step 1 so a bad
-        # row never fails mid-run after burning GPU time.
-        if isinstance(train_set, (TemplatedChatDataset, TemplatedCompletionsDataset)):
-            for i in range(len(cached_train)):
-                _ = cached_train[i]
-        if isinstance(val_set, (TemplatedChatDataset, TemplatedCompletionsDataset)):
-            for i in range(len(cached_val)):
-                _ = cached_val[i]
+        cached_train = validate_and_cache_sft_dataset(train_set, split_name="train")
+        cached_val = validate_and_cache_sft_dataset(val_set, split_name="valid")
     except ValueError as e:
         raise TrainRefused(str(e)) from None
 
@@ -293,7 +285,14 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
                 steps_per_save=iters + 1,  # suppress the periodic safetensors snapshots
                 max_seq_length=max_seq_length, grad_checkpoint=False,
                 adapter_file=os.path.join(scratch, "mlx_lm_final.safetensors"))
-            train(model, opt, cached_train, cached_val, args=args)
+            train(
+                model,
+                opt,
+                cached_train,
+                cached_val,
+                args=args,
+                loss=sft_loss,
+            )
     except SFTConfigError as e:
         raise TrainRefused(str(e)) from None
     finally:

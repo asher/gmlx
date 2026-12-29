@@ -656,7 +656,7 @@ def _encode_chat_messages(
             add_generation_prompt=add_generation_prompt,
             **kw,
         )
-    except (TemplateError, ValueError, KeyError, IndexError) as exc:
+    except (TemplateError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise SFTConfigError(f"chat template rendering failed: {exc}") from exc
     return [int(t) for t in encode_prompt(tokenizer, rendered)]
 
@@ -725,9 +725,18 @@ class TemplatedChatDataset:
         self.max_seq_length = max_seq_length
 
     def process(self, d: dict[str, Any]) -> tuple[list[int], int]:
+        if not isinstance(d, dict) or self.chat_key not in d:
+            raise SFTConfigError(f"missing required key {self.chat_key!r}")
         messages = d[self.chat_key]
-        if not messages:
-            raise SFTConfigError("chat training record has empty 'messages'")
+        if not isinstance(messages, list) or not messages:
+            raise SFTConfigError("chat training record has empty or non-list 'messages'")
+        for m in messages:
+            if not isinstance(m, dict) or not isinstance(m.get("role"), str):
+                raise SFTConfigError(
+                    "each message must be an object with a string 'role'"
+                )
+            if "content" in m and m["content"] is None and not m.get("tool_calls"):
+                raise SFTConfigError("message 'content' must not be null")
         tools = d.get("tools", None)
         tokens = _encode_chat_messages(
             self.tokenizer,
@@ -736,6 +745,8 @@ class TemplatedChatDataset:
             add_generation_prompt=False,
             template_kwargs=self.template_kwargs,
         )
+        if len(tokens) < 2:
+            raise SFTConfigError("tokenized row has fewer than 2 tokens")
         if not self.mask_prompt:
             return (tokens, 0)
         if messages[-1].get("role") != "assistant":
@@ -788,10 +799,22 @@ class TemplatedCompletionsDataset:
         self.max_seq_length = max_seq_length
 
     def process(self, d: dict[str, Any]) -> tuple[list[int], int]:
+        if not isinstance(d, dict):
+            raise SFTConfigError("prompt/completion record must be a JSON object")
+        if self.prompt_key not in d:
+            raise SFTConfigError(f"missing required key {self.prompt_key!r}")
+        if self.completion_key not in d:
+            raise SFTConfigError(f"missing required key {self.completion_key!r}")
+        prompt_val = d[self.prompt_key]
+        comp_val = d[self.completion_key]
+        if not isinstance(prompt_val, str):
+            raise SFTConfigError(f"{self.prompt_key!r} must be a string")
+        if not isinstance(comp_val, str):
+            raise SFTConfigError(f"{self.completion_key!r} must be a string")
         tools = d.get("tools", None)
         messages = [
-            {"role": "user", "content": d[self.prompt_key]},
-            {"role": "assistant", "content": d[self.completion_key]},
+            {"role": "user", "content": prompt_val},
+            {"role": "assistant", "content": comp_val},
         ]
         tokens = _encode_chat_messages(
             self.tokenizer,
@@ -800,6 +823,8 @@ class TemplatedCompletionsDataset:
             add_generation_prompt=False,
             template_kwargs=self.template_kwargs,
         )
+        if len(tokens) < 2:
+            raise SFTConfigError("tokenized row has fewer than 2 tokens")
         if not self.mask_prompt:
             return (tokens, 0)
         offset = _masked_chat_offset(
@@ -891,6 +916,76 @@ def wrap_sft_dataset(
             max_seq_length=max_seq_length,
         )
     return dataset
+
+
+def validate_and_cache_sft_dataset(dataset: Any, *, split_name: str) -> Any:
+    """Wrap ``dataset`` in ``CacheDataset`` and validate every row before step 1.
+
+    Errors name ``split_name`` and the 1-based row number so malformed rows
+    fail cleanly before training starts instead of crashing mid-run.
+    """
+    from jinja2 import TemplateError
+
+    from gmlx._vendor.mlx_lm.tuner.datasets import (
+        CacheDataset,
+        ChatDataset,
+        CompletionsDataset,
+        ConcatenatedDataset,
+        TextDataset,
+    )
+
+    cached = CacheDataset(dataset)
+    if not isinstance(
+        dataset,
+        (
+            TemplatedChatDataset,
+            TemplatedCompletionsDataset,
+            ChatDataset,
+            CompletionsDataset,
+            TextDataset,
+            ConcatenatedDataset,
+        ),
+    ):
+        return cached
+    for idx in range(len(cached)):
+        try:
+            item = cached[idx]
+        except SFTConfigError as exc:
+            raise SFTConfigError(f"{split_name} row {idx + 1}: {exc}") from None
+        except KeyError as exc:
+            raise SFTConfigError(
+                f"{split_name} row {idx + 1}: missing required key {exc}"
+            ) from None
+        except (TypeError, ValueError, IndexError, TemplateError) as exc:
+            raise SFTConfigError(f"{split_name} row {idx + 1}: {exc}") from None
+        if isinstance(item, tuple) and len(item) == 2 and len(item[0]) < 2:
+            raise SFTConfigError(
+                f"{split_name} row {idx + 1}: tokenized row has fewer than 2 tokens"
+            )
+    return cached
+
+
+def sft_loss(model: Any, batch: Any, lengths: Any) -> tuple[Any, Any]:
+    """Cross-entropy loss over real target tokens, excluding padded slots.
+
+    Vendored ``default_loss`` uses ``steps <= lengths[:, 1:]`` where
+    ``lengths[:, 1]`` is the sequence length ``L``, which includes the first
+    padding token at target index ``L - 1`` whenever a batch is padded past
+    ``L``. Strict ``steps < lengths[:, 1:]`` scores only real target tokens
+    from ``offset`` through ``L - 1``.
+    """
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    inputs = batch[:, :-1]
+    targets = batch[:, 1:]
+    logits = model(inputs)
+    steps = mx.arange(1, targets.shape[1] + 1)
+    mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
+    ce = nn.losses.cross_entropy(logits, targets) * mask
+    ntoks = mask.sum()
+    ce = ce.astype(mx.float32).sum() / ntoks
+    return ce, ntoks
 
 
 def build_sft_lr_schedule(

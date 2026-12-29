@@ -595,7 +595,7 @@ def test_templated_datasets_mask_prompt_tools_and_history_guards():
 
     # Guard: empty messages, 1-message [assistant], non-assistant final role, zero completion tokens.
     for bad_msgs, match in [
-        ([], "empty 'messages'"),
+        ([], "empty or non-list 'messages'"),
         ([{"role": "assistant", "content": "solo"}], "at least one prompt message"),
         ([{"role": "user", "content": "only user"}], "end with an 'assistant' turn"),
     ]:
@@ -788,11 +788,12 @@ def test_train_lora_end_to_end_masked_keys_schedule_clip_and_guards(tmp_path, mo
     seen_run: dict = {}
     real_train = trainer.train
 
-    def _spy_train(m, opt, tr_ds, va_ds, args):
+    def _spy_train(m, opt, tr_ds, va_ds, args, loss=None):
         seen_run["opt"] = opt
+        seen_run["loss"] = loss
         seen_run["train_item0"] = tr_ds[0]
         seen_run["val_item0"] = va_ds[0]
-        real_train(m, opt, tr_ds, va_ds, args=args)
+        real_train(m, opt, tr_ds, va_ds, args=args, loss=loss)
         seen_run["final_lr"] = opt.learning_rate.item()
 
     monkeypatch.setattr(trainer, "train", _spy_train)
@@ -823,7 +824,8 @@ def test_train_lora_end_to_end_masked_keys_schedule_clip_and_guards(tmp_path, mo
         grad_clip=0.5,
     )
     assert written == out_path and n_mod == 4
-    # Verify optimizer schedule + clipping actually reached trainer.train.
+    # Verify custom padding-free loss, schedule, and clipping reached trainer.train.
+    assert seen_run["loss"] is sft.sft_loss
     assert seen_run["opt"]._max_norm == pytest.approx(0.5)
     assert seen_run["final_lr"] == pytest.approx(5e-3 * 0.2, rel=1e-4)
     # Verify mask_prompt produced non-zero offsets on BOTH train and val datasets.
@@ -929,6 +931,178 @@ def test_train_lora_end_to_end_masked_keys_schedule_clip_and_guards(tmp_path, mo
             mask_prompt=True,
             reasoning_effort="low",
         )
+
+    # 6. Malformed rows (missing 'messages' on row 2, null content on row 2, and bad
+    # valid.jsonl row 2) fail eagerly BEFORE trainer.train with split + 1-based row number.
+    bad_missing = tmp_path / "bad_missing"
+    bad_missing.mkdir()
+    (bad_missing / "train.jsonl").write_text(
+        _chat_row("ok1", "a1") + json.dumps({"wrong_key": "oops"}) + "\n",
+        encoding="utf-8",
+    )
+    m7, cfg7, _ = _tiny_llama()
+    monkeypatch.setattr(loader, "load_model", lambda p, hf_source=None: (m7, cfg7, tok))
+    with pytest.raises(train_cli.TrainRefused, match=r"train row 2:.*missing required key"):
+        train_cli.train_lora(
+            "base.gguf",
+            str(bad_missing),
+            str(tmp_path / "out_missing.gguf"),
+            iters=1,
+            batch_size=2,
+            mask_prompt=True,
+        )
+    # Also fails cleanly on row 2 when no SFT flags are set (plain ChatDataset path).
+    m7b, cfg7b, _ = _tiny_llama()
+    monkeypatch.setattr(loader, "load_model", lambda p, hf_source=None: (m7b, cfg7b, tok))
+    with pytest.raises(train_cli.TrainRefused, match=r"train row 2:.*missing required key"):
+        train_cli.train_lora(
+            "base.gguf",
+            str(bad_missing),
+            str(tmp_path / "out_missing_plain.gguf"),
+            iters=1,
+            batch_size=2,
+        )
+
+    bad_null = tmp_path / "bad_null"
+    bad_null.mkdir()
+    (bad_null / "train.jsonl").write_text(
+        _chat_row("ok1", "a1")
+        + json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": None},
+                    {"role": "assistant", "content": "a2"},
+                ]
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    m8, cfg8, _ = _tiny_llama()
+    monkeypatch.setattr(loader, "load_model", lambda p, hf_source=None: (m8, cfg8, tok))
+    with pytest.raises(train_cli.TrainRefused, match=r"train row 2:.*null"):
+        train_cli.train_lora(
+            "base.gguf",
+            str(bad_null),
+            str(tmp_path / "out_null.gguf"),
+            iters=1,
+            batch_size=2,
+            mask_prompt=True,
+        )
+
+    bad_val = tmp_path / "bad_val"
+    bad_val.mkdir()
+    (bad_val / "train.jsonl").write_text(
+        _chat_row("ok1", "a1") + _chat_row("ok2", "a2"), encoding="utf-8"
+    )
+    (bad_val / "valid.jsonl").write_text(
+        _chat_row("v1", "a1")
+        + json.dumps({"messages": [{"role": "user", "content": "no assistant"}]})
+        + "\n",
+        encoding="utf-8",
+    )
+    m9, cfg9, _ = _tiny_llama()
+    monkeypatch.setattr(loader, "load_model", lambda p, hf_source=None: (m9, cfg9, tok))
+    with pytest.raises(train_cli.TrainRefused, match=r"valid row 2:.*assistant"):
+        train_cli.train_lora(
+            "base.gguf",
+            str(bad_val),
+            str(tmp_path / "out_val.gguf"),
+            iters=1,
+            batch_size=2,
+            mask_prompt=True,
+        )
+
+
+@f32_exact
+def test_sft_loss_excludes_padding_tokens():
+    from mlx.utils import tree_flatten
+
+    model, _cfg, _names = _tiny_llama(vocab=32, hidden=16, layers=1)
+    seq = [1, 5, 6, 7, 8, 4]
+    seq_len = len(seq)
+
+    batch_unpadded = mx.array([seq], dtype=mx.int32)
+    batch_zero_pad = mx.array([seq + [0] * (33 - seq_len)], dtype=mx.int32)
+    batch_noise_pad = mx.array(
+        [seq + [19, 23, 17, 11] + [0] * (33 - seq_len - 4)], dtype=mx.int32
+    )
+
+    vg = nn.value_and_grad(model, sft.sft_loss)
+    for offset, expected_ntoks in ((0, seq_len - 1), (3, seq_len - 3)):
+        lengths = mx.array([[offset, seq_len]], dtype=mx.int32)
+        (loss_u, n_u), g_u = vg(model, batch_unpadded, lengths)
+        (loss_z, n_z), g_z = vg(model, batch_zero_pad, lengths)
+        (loss_n, n_n), g_n = vg(model, batch_noise_pad, lengths)
+        mx.eval(loss_u, n_u, loss_z, n_z, loss_n, n_n, g_u, g_z, g_n)
+
+        assert int(n_u.item()) == expected_ntoks
+        assert int(n_z.item()) == expected_ntoks
+        assert int(n_n.item()) == expected_ntoks
+        assert float(loss_z.item()) == pytest.approx(float(loss_u.item()), abs=1e-5)
+        assert float(loss_n.item()) == pytest.approx(float(loss_u.item()), abs=1e-5)
+
+        flat_u = dict(tree_flatten(g_u))
+        flat_z = dict(tree_flatten(g_z))
+        flat_n = dict(tree_flatten(g_n))
+        for k in flat_u:
+            assert mx.allclose(flat_z[k], flat_u[k], atol=1e-5), k
+            assert mx.allclose(flat_n[k], flat_u[k], atol=1e-5), k
+
+
+def test_templated_datasets_prevent_double_bos_and_validate_concatenated():
+    class _BosBackend:
+        bos_token_id = 1
+        eos_token_id = 2
+        eos_token_ids = [2]
+        all_special_ids = [0, 1, 2, 3, 4]
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            ids: list[int] = []
+            i = 0
+            while i < len(text):
+                if text.startswith("<|bos|>", i):
+                    ids.append(1)
+                    i += 7
+                elif text.startswith("<|eot|>", i):
+                    ids.append(4)
+                    i += 7
+                else:
+                    ids.append(5 + (ord(text[i]) % 25))
+                    i += 1
+            return [1, *ids] if add_special_tokens else ids
+
+    bos_tmpl = (
+        "<|bos|>"
+        "{%- for m in messages %}{{ m.role }}:{{ m.content }}<|eot|>{% endfor %}"
+        "{%- if add_generation_prompt %}assistant:{% endif %}"
+    )
+    tok = _JinjaTokenizer(bos_tmpl)
+    tok._tokenizer = _BosBackend()  # type: ignore[assignment]
+    tok.bos_token = "<|bos|>"
+
+    row = {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "yo"},
+        ]
+    }
+    raw = ChatDataset([row], tok, mask_prompt=True)
+    wrapped = sft.wrap_sft_dataset(raw, tok, mask_prompt=True, max_seq_length=64)
+    tokens, offset = wrapped.process(wrapped[0])
+    # Template already emits <|bos|> (id 1); encode_prompt must NOT prepend a second BOS.
+    assert tokens[0] == 1 and tokens[1] != 1
+    assert 0 < offset < len(tokens)
+    # Raw tokenizer.encode(rendered, add_special_tokens=True) would have doubled BOS.
+    raw_enc = tok.encode(tok.seen_rendered[0], add_special_tokens=True)
+    assert raw_enc[:2] == [1, 1] and tokens == raw_enc[1:]
+
+    # ConcatenatedDataset wrapping TemplatedChatDataset is eagerly validated with row numbers.
+    bad_chat = ChatDataset([{"messages": [{"role": "user", "content": "no asst"}]}], tok, mask_prompt=True)
+    concat = ConcatenatedDataset([raw, bad_chat])
+    wrapped_concat = sft.wrap_sft_dataset(concat, tok, mask_prompt=True, max_seq_length=64)
+    with pytest.raises(sft.SFTConfigError, match=r"train row 2:.*assistant"):
+        sft.validate_and_cache_sft_dataset(wrapped_concat, split_name="train")
 
 
 def test_cmd_train_forwards_all_sft_control_flags(tmp_path, monkeypatch):
