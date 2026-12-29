@@ -417,15 +417,22 @@ def _batch_cache_left_padding(prompt_cache: List[Any]) -> Optional[mx.array]:
             else:
                 yield entry
 
-    fallback = None
+    fallback_win = None
+    fallback_other = None
     for cache_entry in _leaves(prompt_cache):
         left_padding = getattr(cache_entry, "left_padding", None)
         if not isinstance(left_padding, mx.array):
+            continue
+        if hasattr(cache_entry, "advance") or (
+            hasattr(cache_entry, "cache") and not hasattr(cache_entry, "keys")
+        ):
             continue
         if not (
             hasattr(cache_entry, "keys")
             or getattr(cache_entry, "is_paged_batch", False)
         ):
+            if fallback_other is None:
+                fallback_other = left_padding
             continue
         is_win = (
             getattr(cache_entry, "max_size", None) is not None
@@ -434,9 +441,9 @@ def _batch_cache_left_padding(prompt_cache: List[Any]) -> Optional[mx.array]:
         )
         if not is_win:
             return left_padding
-        if fallback is None:
-            fallback = left_padding
-    return fallback
+        if fallback_win is None:
+            fallback_win = left_padding
+    return fallback_win if fallback_win is not None else fallback_other
 
 
 def _format_speculative_stats(draft_model: nn.Module) -> Optional[str]:

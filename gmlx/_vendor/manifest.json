@@ -1531,7 +1531,7 @@
   "mlx_vlm/server/schemas.py": {"sha256": "aa3d326955bf064a83a183e71dd20b851f8d05387288f33d1546fa8bb04d84aa", "status": "edited", "upstream": "80c863e32dd543ca878876e3b183559adfa1a27848d44599ae0852efe74fea68"},
   "mlx_vlm/speculative/__init__.py": {"status": "verbatim", "upstream": "1f98ff6655dc4629b8d8c5001a32d5a95d232e156722be5b1adac848ff6f0559"},
   "mlx_vlm/speculative/cache_state.py": {"sha256": "ea96eeff73cea2106e4b437aa8d8085528bf2ffca6a38b87499bb885a4dfb4c0", "status": "edited", "upstream": "39d35ef0aae0c9298f2fcd3ff6b91b106c6b6c1c3ab6becae216a8fafb2c5300"},
-  "mlx_vlm/speculative/common.py": {"sha256": "9403360f2a2742072f849a21d795a252b1ee036f9e3ab10cc9a500260b18b12f", "status": "edited", "upstream": "e3d3c0294a6d6fc915a32e96460370bfe57baef19539c5a290d4254525717cf1"},
+  "mlx_vlm/speculative/common.py": {"sha256": "3858ff3a1d1680ff8b31c2c2b61e6d9ddf756917a1c488daf5ba0a7248ea1097", "status": "edited", "upstream": "e3d3c0294a6d6fc915a32e96460370bfe57baef19539c5a290d4254525717cf1"},
   "mlx_vlm/speculative/ddtree.py": {"status": "verbatim", "upstream": "5e3651fe81aad1adee8ab6de7e15bd97d59845cf05724ae26d86af4eb982a342"},
   "mlx_vlm/speculative/dflash.py": {"sha256": "e9e170e81493d5d20e8a6631d0d337d4408e29eb65c93a24cf610ad36909f358", "status": "edited", "upstream": "39244ec611b38caacd706474722b2997e50954fe48219e26baf9017ade881ad0"},
   "mlx_vlm/speculative/drafters/__init__.py": {"sha256": "4583e8affa171aff2a117ef2646217ea28ca029592ea7854f3cdbbd2e1b04190", "status": "edited", "upstream": "7e9fd507dd4ec5aa880d7b0cd04a9f09fbc60ce34e7471b7fbc61863f68a714f"},

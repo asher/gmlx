@@ -7588,14 +7588,22 @@ def _eval_parked(drafter, contexts) -> None:
 
 def _batch_left_padding(prompt_cache: list) -> mx.array | None:
     """Extract left-padding from the first non-windowed KV batch cache,
-    recursing into CacheList containers and falling back to windowed KV batch
-    caches when none exists."""
-    fallback = None
+    recursing into CacheList containers, skipping recurrent array and
+    list-typed pooling caches, and falling back to windowed KV or minimal
+    array-padded caches when none exists."""
+    fallback_win = None
+    fallback_other = None
     for c in _leaf_caches(prompt_cache):
         lp = getattr(c, "left_padding", None)
         if not isinstance(lp, mx.array):
             continue
+        if hasattr(c, "advance") or (
+            hasattr(c, "cache") and not hasattr(c, "keys")
+        ):
+            continue
         if not (hasattr(c, "keys") or getattr(c, "is_paged_batch", False)):
+            if fallback_other is None:
+                fallback_other = lp
             continue
         is_win = (
             getattr(c, "max_size", None) is not None
@@ -7604,9 +7612,9 @@ def _batch_left_padding(prompt_cache: list) -> mx.array | None:
         )
         if not is_win:
             return lp
-        if fallback is None:
-            fallback = lp
-    return fallback
+        if fallback_win is None:
+            fallback_win = lp
+    return fallback_win if fallback_win is not None else fallback_other
 
 
 def _batch_row_offsets(prompt_cache: list) -> list | None:
