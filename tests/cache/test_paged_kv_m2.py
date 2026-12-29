@@ -3231,6 +3231,7 @@ class TestReviewRegressionFixes:
             pool.close()
 
 
+@_NEEDS_KQ_POOL
 def test_extent_size_restarts_when_the_pool_empties():
     """A pool that emptied sizes its next extent like a new pool, and a pool
     that still holds extents keeps growing along the schedule."""
