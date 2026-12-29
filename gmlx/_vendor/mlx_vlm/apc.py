@@ -3793,7 +3793,7 @@ class APCManager:
                 for key, entry in self._exact_cache.items():
                     if entry.extra_hash != extra_hash:
                         continue
-                    # gmlx: skip paged exact entries; GmlxAPCManager._lookup_exact_paged owns them.
+                    # gmlx: skip paged exact entries because GmlxAPCManager._lookup_exact_paged owns them.
                     if any(
                         hasattr(c, "span") and hasattr(c, "layer_idx")
                         for c in (entry.prompt_cache or ())

@@ -897,9 +897,14 @@ class Gemma4TextModel(nn.Module):
                     step_n = int(getattr(k_cache, "_last_step_len", 0) or 0)
                     extra_tail = max(0, step_n - 1)
                     is_win_cache = getattr(k_cache, "max_size", None) is not None
+                    from gmlx.cache.kv_cache import BufferedRotatingKVCache
+
                     if getattr(k_cache, "is_paged_batch", False):
                         ec_armed = any(
                             getattr(getattr(r, "lease", None), "explicit_commit", False)
+                            or isinstance(
+                                getattr(r, "_dense", None), BufferedRotatingKVCache
+                            )
                             for r in getattr(k_cache, "rows", ())
                         )
                     else:
@@ -908,6 +913,10 @@ class Gemma4TextModel(nn.Module):
                                 getattr(k_cache, "lease", None),
                                 "explicit_commit",
                                 False,
+                            )
+                            or isinstance(
+                                getattr(k_cache, "_dense", None),
+                                BufferedRotatingKVCache,
                             )
                         )
                     if is_win_cache and ec_armed and extra_tail > 0:

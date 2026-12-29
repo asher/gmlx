@@ -404,11 +404,23 @@ def _dflash_block_total(draft_model: nn.Module, draft_block_size: Optional[int])
 
 
 def _batch_cache_left_padding(prompt_cache: List[Any]) -> Optional[mx.array]:
+    # gmlx: prefer non-windowed batch caches whose left_padding is not shifted
+    # down by sliding-window wrap trims.
+    fallback = None
     for cache_entry in prompt_cache:
         left_padding = getattr(cache_entry, "left_padding", None)
-        if left_padding is not None:
+        if left_padding is None:
+            continue
+        is_win = (
+            getattr(cache_entry, "max_size", None) is not None
+            or getattr(cache_entry, "is_paged_window", False)
+            or hasattr(cache_entry, "rotated")
+        )
+        if not is_win:
             return left_padding
-    return None
+        if fallback is None:
+            fallback = left_padding
+    return fallback
 
 
 def _format_speculative_stats(draft_model: nn.Module) -> Optional[str]:

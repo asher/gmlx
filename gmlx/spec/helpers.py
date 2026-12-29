@@ -500,7 +500,7 @@ def _slice_shared_kv_batch(
     """Slice and per-row tail-zero shared_kv after batched reject.
 
     When an entry holds a live PagedKVView after rollback, materialize() already
-    reads the rolled-back layout; skip double-slicing and right-side masking
+    reads the rolled-back layout, so skip double-slicing and right-side masking
     that would erase newest valid tokens on shorter rows. When ``prefix_align``
     is True with ``pre_filter_positions``, each dense layer is normalized to
     column 0 using its own width so wrapped sliding windows and full layers

@@ -1647,6 +1647,7 @@ class PagePool:
                 self._quarantine_pages
                 or self._release_deque
                 or self._pending_evict_flush
+                or self._estimate_pending_drop_bytes_locked() > 0
             )
 
     def _estimate_pending_drop_bytes_locked(self) -> int:

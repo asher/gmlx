@@ -6059,6 +6059,13 @@ def _owned_decode_rounds_batch_body(
                 mx.array(b, dtype=token_dtype),
                 draft_sampler, token_dtype, **draft_kwargs)
 
+    # Drop startup-only inputs so prefill tensors do not stay pinned for the
+    # batch lifetime.
+    seed_tokens = None
+    handoff = None
+    retire_ctx0 = None
+    rope_deltas = None
+
     if gated:
         # Only draft_block reads hidden and only the drafter reads shared_kv;
         # dropping both frees the full prefill [B, L, D] and (on shared-KV
@@ -7383,7 +7390,39 @@ def _owned_decode_rounds_batch_body(
                     hasattr(c, "filter") for c in prompt_cache):
                 break
             empty = mx.array([], dtype=mx.int32)
+            empty_skv = None
+            if (
+                _needs_shared_kv
+                and not mixed
+                and not gated
+                and isinstance(next_shared_kv, dict)
+            ):
+                empty_skv = {
+                    k: (
+                        mx.zeros(
+                            (0, K_next.shape[1], 0, K_next.shape[3]),
+                            dtype=K_next.dtype,
+                        ),
+                        mx.zeros(
+                            (0, V_next.shape[1], 0, V_next.shape[3]),
+                            dtype=V_next.dtype,
+                        ),
+                    )
+                    for k, (K_next, V_next) in next_shared_kv.items()
+                }
+                K_next = None
+                V_next = None
+            empty_hidden = (
+                mx.zeros((0,) + tuple(hidden.shape[1:]), dtype=hidden.dtype)
+                if (not mixed and not gated and hidden is not None)
+                else None
+            )
             _release_drafter_shared_kv(drafter)
+            shared_kv = None
+            next_shared_kv = None
+            verify = None
+            mixed_round = None
+            hidden = None
             _filter_batch_rows_empty(prompt_cache)
             if row_deltas is not None:
                 row_deltas = row_deltas[:0]
@@ -7402,19 +7441,12 @@ def _owned_decode_rounds_batch_body(
                 _filter_drafter = getattr(drafter, "filter_batch", None)
                 if callable(_filter_drafter):
                     _filter_drafter(empty)
-                hidden = hidden[empty]
-                if _needs_shared_kv and isinstance(next_shared_kv, dict):
-                    for k in next_shared_kv:
-                        K_next, V_next = next_shared_kv[k]
-                        next_shared_kv[k] = (K_next[empty], V_next[empty])
-                    K_next = None
-                    V_next = None
-                    shared_kv = next_shared_kv
+                hidden = empty_hidden
+                shared_kv = empty_skv
             else:
                 shared_kv = None
-            mixed_round = None
-            verify = None
-            next_shared_kv = None
+            empty_hidden = None
+            empty_skv = None
             # The hook's row is finished: its budget contract is over. Clear
             # silently (no drop note) so the hook cannot leak onto the
             # adopted request and a leftover forced queue cannot stall the
@@ -7551,12 +7583,23 @@ def _eval_parked(drafter, contexts) -> None:
 
 
 def _batch_left_padding(prompt_cache: list) -> mx.array | None:
-    """Extract left-padding from the first BatchKVCache in the prompt cache."""
+    """Extract left-padding from the first non-windowed BatchKVCache, falling
+    back to rotating or windowed batch caches when none exists."""
+    fallback = None
     for c in prompt_cache:
         lp = getattr(c, "left_padding", None)
-        if lp is not None:
+        if lp is None:
+            continue
+        is_win = (
+            getattr(c, "max_size", None) is not None
+            or getattr(c, "is_paged_window", False)
+            or hasattr(c, "rotated")
+        )
+        if not is_win:
             return lp
-    return None
+        if fallback is None:
+            fallback = lp
+    return fallback
 
 
 def _batch_row_offsets(prompt_cache: list) -> list | None:

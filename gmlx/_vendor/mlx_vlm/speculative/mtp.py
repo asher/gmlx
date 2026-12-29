@@ -1087,6 +1087,7 @@ def _mtp_rounds_batch(
         _mark_explicit_commit(prompt_cache, True)
 
     try:
+        reread_init = None  # gmlx:
         if _has_paged_view_b:
             reread_init = _gmlx_shared_kv_from_cache(
                 lm, prompt_cache, prefix_align_paged_batch=True
@@ -1115,6 +1116,9 @@ def _mtp_rounds_batch(
                 None if init_reread_aligned else _batch_cache_left_padding(prompt_cache)
             ),
         )
+        # gmlx: drop prefill shared-KV refs so B=1 slab views do not stay pinned.
+        reread_init = None
+        shared_kv_states = None
 
         b = first_bonus.tolist()
         emitted = [1] * B

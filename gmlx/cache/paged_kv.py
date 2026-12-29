@@ -527,6 +527,11 @@ class PagedKVCache(KVCache):
             return 0.0, 0, 0.0
         return nb / off, off, 0.0
 
+    def prefix_cache_reserve(self, min_capacity_tokens: int):
+        if self._dense_fallback and self._dense is not None:
+            return self._dense.prefix_cache_reserve(min_capacity_tokens)
+        return ()
+
     # ---- Droppable build cursor snapshot/restore ----------------------------
 
     def snapshot_cursor(self) -> dict[str, Any]:
@@ -3142,6 +3147,14 @@ class PagedWindowKVCache(RotatingKVCache):
                     hasattr(r, "_can_trim") and not r._can_trim(drop)
                 ):
                     return None
+                if isinstance(r, BufferedRotatingKVCache) and (
+                    (
+                        r.start_position > 0
+                        and target < r.start_position + r.max_size
+                    )
+                    or (r._idx - drop < min(target, r.max_size))
+                ):
+                    return None
         for r, pl in zip(dense_rows, prefix_lens):
             target = int(pl)
             if int(r.offset) > target:
@@ -3426,8 +3439,6 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                         r.lease, new_off, prev_offset=prev, stream=cur_stream
                     )
                 object.__setattr__(self, "_idx", int(self._idx) + n)
-                if self._row_ends is not None:
-                    self._set_row_ends([e + n for e in self._row_ends])
                 self._rebind_offset()
                 from gmlx.cache.paged_sdpa import PagedKVView
 
@@ -3441,18 +3452,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             self, "_last_step_query_pads", step_pads if any(step_pads) else None
         )
         object.__setattr__(self, "_last_step_len", n)
-        pre_idx = int(self._idx)
-        pre_ends = list(self._row_ends) if self._row_ends is not None else None
         skipped_rp = object.__getattribute__(self, "_skipped_right_pad")
         for b, row_c in enumerate(self.rows):
             skip = step_pads[b]
             self._query_left_pad[b] -= skip
             rem_n = n - skip
-            row_end_rpad = (
-                max(0, pre_idx - int(pre_ends[b]))
-                if pre_ends is not None and b < len(pre_ends)
-                else 0
-            )
             if rem_n > 0:
                 cap_c = (
                     valid_ends[b]
@@ -3476,7 +3480,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     if skipped_rp is not None and b < len(skipped_rp)
                     else step_rpads[b]
                 )
-                eff_rpad = cum_rpad + row_end_rpad
+                eff_rpad = cum_rpad
                 if take > 0:
                     rk, rv = row_c.update_and_fetch(
                         keys[b : b + 1, :, skip : skip + take, :],
@@ -3520,7 +3524,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     if skipped_rp is not None and b < len(skipped_rp)
                     else step_rpads[b]
                 )
-                eff_rpad = cum_rpad + row_end_rpad
+                eff_rpad = cum_rpad
                 rk_e, rv_e = row_c._read_window_kv()
                 if rk_e is not None and rv_e is not None:
                     step_kv.append((b, rk_e, rv_e, eff_rpad))
@@ -3530,8 +3534,6 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             step_rpads if any(step_rpads) else None,
         )
         object.__setattr__(self, "_idx", int(self._idx) + n)
-        if self._row_ends is not None:
-            self._set_row_ends([e + n for e in self._row_ends])
         self._rebind_offset()
         # Defense-in-depth for refused or unbound layers where callers expect
         # dense tensors instead of PagedKVView.
@@ -3621,18 +3623,14 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         min_n = min(n_list)
         prev_idx = int(self._idx)
         object.__setattr__(self, "_idx", max(0, prev_idx - min_n))
-        if self._row_ends_armed:
-            ends = self._row_ends or [prev_idx] * b_size
-            self._set_row_ends([e - d for e, d in zip(ends, n_list)])
-        else:
-            new_pads = [p + (d - min_n) for p, d in zip(self._pads, n_list)]
-            min_p = min(new_pads) if new_pads else 0
-            if min_p > 0:
-                shift = min(min_p, max(0, int(self._idx)))
-                if shift > 0:
-                    new_pads = [p - shift for p in new_pads]
-                    object.__setattr__(self, "_idx", int(self._idx) - shift)
-            self._set_pads(new_pads)
+        new_pads = [p + (d - min_n) for p, d in zip(self._pads, n_list)]
+        min_p = min(new_pads) if new_pads else 0
+        if min_p > 0:
+            shift = min(min_p, max(0, int(self._idx)))
+            if shift > 0:
+                new_pads = [p - shift for p in new_pads]
+                object.__setattr__(self, "_idx", int(self._idx) - shift)
+        self._set_pads(new_pads)
         self._rebind_offset()
         return n_list
 
@@ -4429,12 +4427,6 @@ def ingest_dense_stack_for_paged_batch(
                     rp = getattr(cb, "_right_padding", None)
                     if rp is not None:
                         wrapped._right_padding = mx.array(rp, dtype=mx.int32)
-                    if getattr(cb, "_row_ends_armed", False):
-                        wrapped._row_ends_armed = True
-                    re_in = getattr(cb, "_row_ends", None)
-                    if re_in is not None:
-                        wrapped._set_row_ends(list(re_in))
-                        wrapped._rebind_offset()
                 else:
                     in_rows: list[PagedKVCache] = []
                     cb_has_keys = getattr(cb, "keys", None) is not None
