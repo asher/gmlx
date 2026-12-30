@@ -1107,6 +1107,8 @@ def _end_turn(state: ChatState, reply: str, canceled: bool, cache=None) -> None:
     }
     if "brain_before" in cp:      # assistant turns rewind by brain checkpoint
         entry["brain_before"] = cp["brain_before"]
+    if "dry_history_before" in cp:
+        entry["dry_history_before"] = cp["dry_history_before"]
     state.transcript.append(entry)
     ss = state.session_stats
     if ss is not None:
@@ -4333,10 +4335,40 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
     # The clips the drafted path prefilled into ``cache``: while it holds
     # every clip of the conversation, a turn with audio drafts too.
     cached_clips = 0
+    # Full conversation token history for DRY across cached multi-turn paths.
+    dry_history_ids: list[int] = []
+    spoken_steering_warned = False
+
+    def _turn_dry_prompt(
+        turn_ids: Any, starts_cache: bool
+    ) -> tuple[list[int] | None, list[int]]:
+        if dry_mult <= 0.0:
+            return None, []
+        if starts_cache:
+            dry_history_ids.clear()
+        if turn_ids is None:
+            return None, []
+        ids_list = [int(t) for t in turn_ids]
+        return list(dry_history_ids) + ids_list, ids_list
+
+    def _record_dry_turn(turn_ids_list: list[int], reply_text: str) -> None:
+        if dry_mult <= 0.0:
+            return
+        dry_history_ids.extend(turn_ids_list)
+        if reply_text:
+            try:
+                dry_history_ids.extend(
+                    tok.encode(reply_text, add_special_tokens=False)
+                )
+            except Exception as e:  # noqa: BLE001 - best-effort DRY history
+                import logging
+
+                logging.getLogger(__name__).debug("DRY history encode failed: %s", e)
 
     def _reset_conversation():
         nonlocal cache, first_turn, cached_clips
         cached_clips = 0
+        dry_history_ids.clear()
         if state.vlm:
             vlm_msgs.clear()
             vlm_images.clear()
@@ -4395,6 +4427,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         first_turn = entry.get("first_turn_before", first_turn)
         transcript.pop()
         state.ctx_used = (cp or None) if not rebuilt else None
+        if rebuilt or not transcript:
+            dry_history_ids.clear()
+        elif held and not _cache_tokens(cache):
+            dry_history_ids.clear()
+        else:
+            dhb = entry.get("dry_history_before")
+            if dhb is not None:
+                del dry_history_ids[dhb:]
         if rebuilt:
             # The fresh cache invalidates every recorded checkpoint; later
             # rewinds rebuild again rather than mis-trimming.
@@ -4584,6 +4624,8 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             first_turn=first_turn,
             vlm_lens=(len(vlm_msgs), len(vlm_images), len(vlm_audios)),
         )
+        if state.turn_checkpoint is not None:
+            state.turn_checkpoint["dry_history_before"] = len(dry_history_ids)
         s = state.sampling
         rep = s["repetition_penalty"]
         # 0 = uncapped ("until the model stops"): the local generation loops
@@ -4692,6 +4734,9 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 vlm_audios.extend(auds)
                 cached_clips += len(auds)
                 first_turn = False
+                vlm_mtp_dry_ids, vlm_mtp_turn_ids = _turn_dry_prompt(
+                    prompt, starts_cache
+                )
                 reply, _canceled = _stream_reply(
                     stream_generate_speculative(
                         model,
@@ -4725,6 +4770,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                             state, prompt_text, tokenizer=tok),
                         prompt_rows=rows,
                         prefill_step_size=args.prefill_step_size,
+                        dry_prompt_ids=vlm_mtp_dry_ids,
                     ),
                     state,
                     stops=args.stop,
@@ -4732,6 +4778,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     start_in_header=_opens_header(prompt_text),
                     drafter=drafter,
                 )
+                _record_dry_turn(vlm_mtp_turn_ids, reply)
                 if reply:
                     vlm_msgs.append(_vlm_message(model_type, reply, "assistant"))
                 _end_turn(state, reply, _canceled, cache=cache)
@@ -4815,6 +4862,19 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             vlm_audios.extend(auds)
             first_turn = False
             if speaking:
+                if not spoken_steering_warned and (
+                    any(r.bias != 0.0 for r in bias_rules)
+                    or dry_mult > 0.0
+                    or loop_damping > 0.0
+                    or soft_budget is not None
+                ):
+                    spoken_steering_warned = True
+                    print(
+                        "[chat] warning: spoken replies ignore --bias-rule, "
+                        "--text-bias, --dry-*, --thinking-loop-damping, and "
+                        "--thinking-soft-budget",
+                        file=sys.stderr,
+                    )
                 reply, _canceled = _spoken_reply(
                     state, model, processor, prompt, vlm_images, vlm_audios,
                     turn_sampling, logit_bias, resize_shape, kv_kwargs,
@@ -4942,6 +5002,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 tok, state, messages, starts_cache, template_kwargs)
             prompt = _encode_turn(tok, prompt_text, starts_cache)
             first_turn = False
+            mtp_dry_ids, mtp_turn_ids = _turn_dry_prompt(prompt, starts_cache)
             reply, canceled = _stream_reply(
                 stream_generate_speculative(
                     model,
@@ -4976,6 +5037,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     start_in_thinking=_prompt_opens_thinking_cfg(
                         state, prompt_text, tokenizer=tok),
                     prefill_step_size=args.prefill_step_size,
+                    dry_prompt_ids=mtp_dry_ids,
                 ),
                 state,
                 stops=args.stop,
@@ -4983,6 +5045,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 start_in_header=_opens_header(prompt_text),
                 drafter=drafter,
             )
+            _record_dry_turn(mtp_turn_ids, reply)
             _end_turn(state, reply, canceled, cache=cache)
             continue
 
@@ -5091,6 +5154,9 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 _chat_prompt_ids = encode_prompt(tok, prompt)
             except Exception:  # noqa: BLE001 - best-effort prompt encoding
                 _chat_prompt_ids = None
+        _chat_dry_ids, _chat_turn_ids = _turn_dry_prompt(
+            _chat_prompt_ids, starts_cache
+        )
         steering_procs = build_steering_processors(
             tok,
             bias_rules=bias_rules or None,
@@ -5107,6 +5173,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             thinking_end_token=state.thinking_end_token,
             prompt=prompt_text,
             prompt_ids=_chat_prompt_ids,
+            dry_prompt_ids=_chat_dry_ids,
         )
         if steering_procs:
             logits_processors = list(logits_processors) + steering_procs
@@ -5143,4 +5210,5 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             )
         finally:
             clear_finish_key_target()
+        _record_dry_turn(_chat_turn_ids, reply)
         _end_turn(state, reply, canceled, cache=cache)

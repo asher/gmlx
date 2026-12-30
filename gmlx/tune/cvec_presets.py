@@ -274,6 +274,26 @@ class CalibrationPoint:
     stderr: float
     same_top_p: float
     within_target: bool
+    trimmed_kld: float | None = None
+
+
+def _trimmed_mean(values: np.ndarray, frac: float = 0.10) -> float:
+    """Two-sided trimmed mean dropping ``frac`` of finite values from each
+    tail. Returns ``math.nan`` if any value is non-finite so overflow cannot
+    be masked by trimming."""
+    if values.size == 0:
+        return 0.0
+    if not np.all(np.isfinite(values)):
+        return math.nan
+    ordered = np.sort(values)
+    cut = int(ordered.size * frac)
+    if cut > 0 and 2 * cut < ordered.size:
+        ordered = ordered[cut:-cut]
+    return float(ordered.mean())
+
+
+def _calibration_drift(point: CalibrationPoint) -> float:
+    return point.trimmed_kld if point.trimmed_kld is not None else point.mean_kld
 
 
 def _auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
@@ -285,8 +305,9 @@ def _auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
 
 
 def _fisher_d(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
-    """Scale-invariant standardized separation (Cohen's d, clipped to [0, 20])
-    between positive and negative held-out projections."""
+    """Scale-invariant standardized separation (Cohen's d, uncapped) between
+    positive and negative held-out projections. Returns ``math.inf`` when
+    ``mean_diff > 0`` and pooled variance is effectively zero."""
     if pos_scores.size == 0 or neg_scores.size == 0:
         return 0.0
     mean_diff = float(pos_scores.mean() - neg_scores.mean())
@@ -296,8 +317,8 @@ def _fisher_d(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
     var_g = float(np.var(neg_scores)) if neg_scores.size > 1 else 0.0
     pooled = math.sqrt(0.5 * (var_p + var_g))
     if pooled <= 1e-12:
-        return 10.0
-    return min(20.0, mean_diff / pooled)
+        return math.inf
+    return mean_diff / pooled
 
 
 def layer_probe_stats(
@@ -377,6 +398,52 @@ def layer_probe_stats(
     return out
 
 
+def score_layer_stats(
+    raw_stats: list[tuple[int, float, float]] | list[tuple[int, float, float, float]],
+) -> list[tuple[int, float, float, float, float]]:
+    """Score per-layer probe stats as ``(layer, raw_l2, auroc, fisher, score)``.
+
+    Normalizes finite Fisher values by the largest finite Fisher score so a
+    zero-variance layer (``math.inf``) ranks at ``norm_f = 1.0`` without
+    collapsing finite layers to zero.
+    """
+    unpacked: list[tuple[int, float, float, float]] = []
+    has_fisher = False
+    for row in raw_stats:
+        if len(row) >= 4:
+            k, l2, auroc, fisher = int(row[0]), float(row[1]), float(row[2]), float(row[3])
+            has_fisher = True
+        else:
+            k, l2, auroc = int(row[0]), float(row[1]), float(row[2])
+            fisher = 0.0
+        unpacked.append((k, l2, auroc, fisher))
+
+    max_l2 = max((l2 for _k, l2, _a, _f in unpacked), default=0.0)
+    max_finite_f = max(
+        (f for _k, _l2, _a, f in unpacked if math.isfinite(f)), default=0.0
+    )
+    has_inf_f = any(math.isinf(f) and f > 0.0 for _k, _l2, _a, f in unpacked)
+
+    scored: list[tuple[int, float, float, float, float]] = []
+    for k, l2, auroc, fisher in unpacked:
+        norm_l2 = (l2 / max_l2) if max_l2 > 0.0 else 0.0
+        sep = max(0.0, auroc - 0.5) * 2.0
+        if l2 <= 0.0:
+            score = 0.0
+        elif has_fisher and (max_finite_f > 0.0 or has_inf_f):
+            if math.isinf(fisher) and fisher > 0.0:
+                norm_f = 1.0
+            elif max_finite_f > 0.0 and math.isfinite(fisher):
+                norm_f = fisher / max_finite_f
+            else:
+                norm_f = 0.0
+            score = 0.35 * sep + 0.50 * norm_f + 0.15 * norm_l2
+        else:
+            score = 0.7 * sep + 0.3 * norm_l2
+        scored.append((k, l2, auroc, fisher, score))
+    return scored
+
+
 def select_layer_band(
     raw_stats: list[tuple[int, float, float]] | list[tuple[int, float, float, float]],
     n_layer: int,
@@ -394,20 +461,7 @@ def select_layer_band(
     if not raw_stats:
         raise ValueError("no steerable layers available")
 
-    unpacked: list[tuple[int, float, float, float]] = []
-    has_fisher = False
-    for row in raw_stats:
-        if len(row) >= 4:
-            k, l2, auroc, fisher = int(row[0]), float(row[1]), float(row[2]), float(row[3])
-            has_fisher = True
-        else:
-            k, l2, auroc = int(row[0]), float(row[1]), float(row[2])
-            fisher = 0.0
-        unpacked.append((k, l2, auroc, fisher))
-
-    max_l2 = max((l2 for _k, l2, _a, _f in unpacked), default=0.0)
-    max_fisher = max((f for _k, _l2, _a, f in unpacked), default=0.0)
-    # Exclude block 0 always; on deeper models avoid extreme early/late layers.
+    # Exclude block 0 always. On deeper models avoid extreme early/late layers.
     if n_layer >= 8:
         lo_bound = max(1, int(round(0.15 * n_layer)))
         hi_bound = min(n_layer - 1, max(lo_bound, int(round(0.88 * (n_layer - 1)))))
@@ -415,18 +469,7 @@ def select_layer_band(
         lo_bound = 1
         hi_bound = n_layer - 1
 
-    scored: list[tuple[int, float, float, float, float]] = []
-    for k, l2, auroc, fisher in unpacked:
-        norm_l2 = (l2 / max_l2) if max_l2 > 0.0 else 0.0
-        sep = max(0.0, auroc - 0.5) * 2.0
-        if l2 <= 0.0:
-            score = 0.0
-        elif has_fisher and max_fisher > 0.0:
-            norm_f = fisher / max_fisher
-            score = 0.35 * sep + 0.50 * norm_f + 0.15 * norm_l2
-        else:
-            score = 0.7 * sep + 0.3 * norm_l2
-        scored.append((k, l2, auroc, fisher, score))
+    scored = score_layer_stats(raw_stats)
 
     cands = [row for row in scored if lo_bound <= row[0] <= hi_bound and row[1] > 0.0]
     if not cands:
@@ -562,12 +605,15 @@ def default_strength_grid(apply_mode: str = "add") -> tuple[float, ...]:
 def pick_recommended_strength(
     points: list[CalibrationPoint], *, target_kld: float = 0.01
 ) -> float | None:
-    """Return the largest-magnitude calibrated strength with
-    ``mean_kld <= target_kld``, or ``None`` if every candidate exceeds
-    ``target_kld``."""
+    """Return the largest-magnitude calibrated strength whose trimmed KLD
+    (falling back to ``mean_kld`` when unset) is ``<= target_kld``, or
+    ``None`` if every candidate exceeds ``target_kld``."""
     if not points:
         return None
-    passing = [p for p in points if p.mean_kld <= target_kld]
+    passing = [
+        p for p in points
+        if math.isfinite(_calibration_drift(p)) and _calibration_drift(p) <= target_kld
+    ]
     if passing:
         return max(passing, key=lambda p: abs(p.strength)).strength
     return None
@@ -687,21 +733,39 @@ def calibrate_cvec_kld(
 
                 def _measure(st_val: float) -> CalibrationPoint:
                     state.set_static_strengths([float(st_val)])
-                    sums = K.KldSums()
+                    kld_parts: list[np.ndarray] = []
+                    n_same = 0
                     pos = 0
                     for z in scorer.slices(chunk_arr):
                         take = len(z)
-                        sums.add(z, ref_all[pos : pos + take])
+                        kld_vec, same_vec = K.kld_rows(z, ref_all[pos : pos + take])
+                        kld_parts.append(kld_vec)
+                        n_same += int(same_vec.sum())
                         pos += take
-                    mean_kld, stderr = sums.mean_kld()
-                    same_top_p, _same_err = sums.same_top()
+                    all_kld = (
+                        np.concatenate(kld_parts, axis=0)
+                        if kld_parts
+                        else np.empty(0, dtype=np.float64)
+                    )
+                    n_pos = int(all_kld.size)
+                    mean_kld = float(all_kld.mean()) if n_pos else 0.0
+                    if n_pos > 10:
+                        var = float(all_kld.var())
+                        stderr = math.sqrt(var / (n_pos - 1)) if var > 0.0 else 0.0
+                    else:
+                        stderr = 0.0
+                    same_top_p = (n_same / n_pos) if n_pos else 0.0
+                    trimmed_kld = _trimmed_mean(all_kld, frac=0.10)
                     mx.clear_cache()
                     return CalibrationPoint(
                         strength=float(st_val),
-                        mean_kld=float(mean_kld),
-                        stderr=float(stderr),
-                        same_top_p=float(same_top_p),
-                        within_target=(float(mean_kld) <= target_kld),
+                        mean_kld=mean_kld,
+                        stderr=stderr,
+                        same_top_p=same_top_p,
+                        within_target=(
+                            math.isfinite(trimmed_kld) and trimmed_kld <= target_kld
+                        ),
+                        trimmed_kld=trimmed_kld,
                     )
 
                 for st in grid:

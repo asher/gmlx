@@ -1030,6 +1030,7 @@ def build_steering_processors(
     thinking_end_token: str | None = None,
     prompt: str | None = None,
     prompt_ids=None,
+    dry_prompt_ids=None,
 ) -> list:
     """Build the symbolic bias, DRY repetition, and thinking-steering logits
     processors shared across ``generate``, ``chat``, MTP speculative rounds,
@@ -1051,8 +1052,18 @@ def build_steering_processors(
             )
         )
     if dry_multiplier and dry_multiplier > 0.0:
-        from .penalties import make_dry_penalty
+        from .penalties import _coerce_prompt_ids, make_dry_penalty
 
+        dry_hist: tuple[int, ...] = ()
+        if dry_prompt_ids is not None:
+            dry_full = dry_prompt_ids
+            if prompt_ids is not None:
+                t_ids = _coerce_prompt_ids(prompt_ids)
+                d_ids = _coerce_prompt_ids(dry_prompt_ids)
+                if t_ids and len(d_ids) > len(t_ids) and d_ids[-len(t_ids) :] == t_ids:
+                    dry_hist = d_ids[: -len(t_ids)]
+        else:
+            dry_full = prompt_ids
         dry = make_dry_penalty(
             tokenizer,
             dry_multiplier=dry_multiplier,
@@ -1060,7 +1071,8 @@ def build_steering_processors(
             dry_allowed_length=dry_allowed_length,
             dry_penalty_last_n=dry_penalty_last_n,
             dry_sequence_breakers=dry_sequence_breakers,
-            prompt_ids=prompt_ids,
+            prompt_ids=dry_full,
+            history_prefix=dry_hist or None,
         )
         if dry is not None:
             out.append(dry)
@@ -1144,7 +1156,7 @@ def spec_sampling(tokenizer, *, temp, top_p, top_k, min_p,
                   thinking_loop_damping=0.0, thinking_soft_budget=None,
                   thinking_budget=None, start_in_thinking=False,
                   thinking_start_token=None, thinking_end_token=None,
-                  prompt=None, prompt_ids=None):
+                  prompt=None, prompt_ids=None, dry_prompt_ids=None):
     """The sampler and logits processors for the MTP rounds, from the
     settings plain decode takes (see generate)."""
     from gmlx._vendor.mlx_lm.sample_utils import make_logits_processors
@@ -1183,6 +1195,7 @@ def spec_sampling(tokenizer, *, temp, top_p, top_k, min_p,
         thinking_end_token=thinking_end_token,
         prompt=prompt if isinstance(prompt, str) else None,
         prompt_ids=prompt_ids,
+        dry_prompt_ids=dry_prompt_ids,
     )
     if steering:
         processors = list(processors) + steering
@@ -1842,6 +1855,7 @@ def _stream_generate_speculative_owned(
     start_in_thinking: bool | None = None,
     prompt_rows=None,
     prefill_step_size: int | None = None,
+    dry_prompt_ids=None,
 ):
     """Owned-engine body of :func:`stream_generate_speculative` (the REPL
     default; see the routing note there). Same ``_MTPStreamResponse``
@@ -1892,7 +1906,8 @@ def _stream_generate_speculative_owned(
         thinking_start_token=thinking_start_token,
         thinking_end_token=thinking_end_token,
         prompt=prompt if isinstance(prompt, str) else None,
-        prompt_ids=prompt_ids)
+        prompt_ids=prompt_ids,
+        dry_prompt_ids=dry_prompt_ids)
     block = _resolve_block_total(drafter, draft_block_size)
     eos_ids = set(getattr(tokenizer, "eos_token_ids", None) or [tokenizer.eos_token_id])
 
@@ -2009,6 +2024,7 @@ def _stream_generate_speculative(
     start_in_thinking: bool | None = None,
     prompt_rows=None,
     prefill_step_size: int | None = None,
+    dry_prompt_ids=None,
 ):
     """Streaming MTP speculative generation over a persistent prompt cache - the
     interactive-REPL sibling of :func:`generate_speculative`. Yields
@@ -2065,6 +2081,7 @@ def _stream_generate_speculative(
             start_in_thinking=start_in_thinking,
             prompt_rows=prompt_rows,
             prefill_step_size=prefill_step_size,
+            dry_prompt_ids=dry_prompt_ids,
         )
         return
 

@@ -534,13 +534,15 @@ When gmlx detects no markers, a `response_format` schema applies from the
 first token, and the thinking budget looks for `<think>`. Set both markers
 for a model whose reasoning text gmlx does not detect.
 
-In `bias_rules` and `text_bias`, a rule object takes `{preset, bias, scope}`
-or `{text, bias, scope, match}`. `scope` is `all` (default), `thinking`, or
-`answer`. For text rules, `match` is `auto` (default, expanding leading space
-and newline prefixes plus lowercase, uppercase, and sentence-case variants) or
-`exact` (matching only the literal text string). The `no_emoji` preset blocks
-Unicode emoji, pictograph, and dingbat blocks, including symbols such as check
-marks, stars, and checkboxes.
+In `bias_rules`, a rule object takes `{preset, bias, scope}` or
+`{text, bias, scope, match}`. In `text_bias`, each key is the text string and
+its value is a bias number or `{bias, scope, match}`. `scope` is `all`
+(default), `thinking`, or `answer`. For text rules, `match` is `auto` (default,
+expanding leading space and newline prefixes plus lowercase, uppercase,
+first-letter-lowercase such as `"As an AI"` -> `"as an AI"`, and sentence-case
+variants) or `exact` (matching only the literal text string). The `no_emoji`
+preset blocks Unicode emoji, pictograph, and dingbat blocks, including symbols
+such as check marks, stars, and checkboxes.
 
 ```yaml
 profiles:

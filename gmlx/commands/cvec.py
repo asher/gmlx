@@ -249,8 +249,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
             default=0.01,
             metavar="X",
             help=(
-                "Maximum held-out mean KLD used to pick the recommended "
-                "strength during calibration (default: 0.01)."
+                "Maximum held-out 10%% trimmed mean KLD used to pick the "
+                "recommended strength during calibration (default: 0.01)."
             ),
         )
         p.add_argument(
@@ -1187,24 +1187,18 @@ def _run_recipe(
                 if args.layers is not None:
                     selected = parse_layer_spec(args.layers, n_layer)
                     chosen_set = set(selected)
-                    from gmlx.tune.cvec_presets import LayerStat
+                    from gmlx.tune.cvec_presets import LayerStat, score_layer_stats
 
-                    max_l2 = max((l2 for _k, l2, _a, _f in raw_stats), default=0.0)
-                    max_f = max((f for _k, _l2, _a, f in raw_stats), default=0.0)
                     layer_stats = [
                         LayerStat(
                             layer=k,
                             raw_l2=l2,
                             auroc=auroc,
-                            score=(
-                                0.35 * max(0.0, auroc - 0.5) * 2.0
-                                + 0.50 * ((fisher / max_f) if max_f > 0 else 0.0)
-                                + 0.15 * ((l2 / max_l2) if max_l2 > 0 else 0.0)
-                            ),
+                            score=sc,
                             selected=(k in chosen_set),
                             fisher=fisher,
                         )
-                        for k, l2, auroc, fisher in raw_stats
+                        for k, l2, auroc, fisher, sc in score_layer_stats(raw_stats)
                     ]
                 else:
                     selected, layer_stats = select_layer_band(raw_stats, n_layer)
@@ -1271,7 +1265,7 @@ def _run_recipe(
                     "layer": s.layer,
                     "raw_l2": round(s.raw_l2, 6),
                     "auroc": round(s.auroc, 4),
-                    "fisher": round(s.fisher, 4),
+                    "fisher": round(s.fisher, 4) if math.isfinite(s.fisher) else None,
                     "selected": s.selected,
                 }
                 for s in layer_stats
@@ -1281,8 +1275,20 @@ def _run_recipe(
             "calibration": [
                 {
                     "strength": p.strength,
-                    "mean_kld": round(p.mean_kld, 6),
-                    "stderr": round(p.stderr, 6),
+                    "mean_kld": (
+                        round(p.mean_kld, 6) if math.isfinite(p.mean_kld) else None
+                    ),
+                    "trimmed_kld": (
+                        round(
+                            p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld,
+                            6,
+                        )
+                        if math.isfinite(
+                            p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld
+                        )
+                        else None
+                    ),
+                    "stderr": round(p.stderr, 6) if math.isfinite(p.stderr) else None,
                     "same_top_p": round(p.same_top_p, 4),
                     "within_target": p.within_target,
                 }
@@ -1315,14 +1321,19 @@ def _run_recipe(
     print("  layer   raw_l2   auroc  fisher  selected")
     for s in layer_stats:
         mark = "*" if s.selected else ""
-        print(f"  {s.layer:>5d}  {s.raw_l2:>8.4f}  {s.auroc:>6.3f}  {s.fisher:>6.2f}  {mark}")
+        fisher_s = f"{s.fisher:>6.2f}" if math.isfinite(s.fisher) else f"{'inf':>6s}"
+        print(f"  {s.layer:>5d}  {s.raw_l2:>8.4f}  {s.auroc:>6.3f}  {fisher_s}  {mark}")
     if cal_points:
-        print(f"\nKLD calibration (mode={args.mode}, target<={args.target_kld:g}):")
-        print("  strength  mean_kld   stderr  same_top_p  status")
+        print(
+            f"\nKLD calibration (mode={args.mode}, "
+            f"trimmed target<={args.target_kld:g}):"
+        )
+        print("  strength  mean_kld  trim_kld   stderr  same_top_p  status")
         for p in cal_points:
+            trim_v = p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld
             status = "ok" if p.within_target else "high-drift"
             print(
-                f"  {p.strength:>8.4g}  {p.mean_kld:>8.5f}  "
+                f"  {p.strength:>8.4g}  {p.mean_kld:>8.5f}  {trim_v:>8.5f}  "
                 f"{p.stderr:>7.5f}  {p.same_top_p * 100:>9.1f}%  {status}"
             )
     if rec_strength is not None:
@@ -1334,11 +1345,18 @@ def _run_recipe(
             f"--control-vector {args.out}:{rec_strength:g}{mode_flag}"
         )
     elif cal_points:
-        lowest = min(cal_points, key=lambda p: p.mean_kld)
+        lowest = min(
+            cal_points,
+            key=lambda p: p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld,
+        )
+        lowest_trim = (
+            lowest.trimmed_kld if lowest.trimmed_kld is not None else lowest.mean_kld
+        )
         print(
-            f"\nno tested strength stayed within target KLD <= {args.target_kld:g} "
-            f"(lowest drift: {lowest.strength:g} at mean_kld={lowest.mean_kld:.5f}); "
-            "raise --target-kld or pick a narrower --layers band"
+            f"\nno tested strength stayed within target trimmed KLD <= {args.target_kld:g} "
+            f"(lowest drift: {lowest.strength:g} at trim_kld={lowest_trim:.5f}, "
+            f"mean_kld={lowest.mean_kld:.5f}). Raise --target-kld or pick a "
+            "narrower --layers band"
         )
     return 0
 

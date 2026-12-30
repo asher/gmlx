@@ -1570,13 +1570,37 @@ def validate_thinking_steering(
 
 
 def _is_boundary_piece(text: str) -> bool:
-    """True when a decoded token ends a sentence or paragraph boundary."""
+    """True when a decoded token ends a sentence or paragraph boundary
+    (excluding a period that directly follows an ASCII digit, such as a
+    decimal point or list number)."""
     if not text:
         return False
     if "\n" in text:
         return True
     stripped = text.rstrip(" \t\"')]}*")
-    return bool(stripped) and stripped[-1] in (".", "!", "?", ":")
+    if not stripped:
+        return False
+    if stripped[-1] in ("!", "?", ":"):
+        return True
+    if stripped[-1] == ".":
+        return not (
+            len(stripped) >= 2
+            and stripped[-2].isascii()
+            and stripped[-2].isdigit()
+        )
+    return False
+
+
+def _is_dot_boundary_piece(text: str) -> bool:
+    """True when a decoded token begins with a period that needs the preceding
+    token checked so split decimals like ``37`` + ``.`` + ``6`` are skipped."""
+    if not text or "\n" in text or not text.startswith("."):
+        return False
+    return text.rstrip(" \t\"')]}*") == "."
+
+
+def _ends_with_ascii_digit(text: str) -> bool:
+    return bool(text) and text[-1].isascii() and text[-1].isdigit()
 
 
 def _compile_thinking_steering_tables(
@@ -1585,11 +1609,14 @@ def _compile_thinking_steering_tables(
 ) -> tuple[
     frozenset[int],
     frozenset[int],
+    frozenset[int],
+    frozenset[int],
     tuple[int, ...],
     dict[tuple[int, ...], tuple[int, ...]],
 ]:
-    """Compile ``(boundary_ids, whitespace_ids, pivot_ids, pivot_phrases)``
-    for ``tokenizer``, cached per tokenizer and opening-marker tail id."""
+    """Compile ``(boundary_ids, dot_boundary_ids, digit_end_ids,
+    whitespace_ids, pivot_ids, pivot_phrases)`` for ``tokenizer``, cached per
+    tokenizer and opening-marker tail id."""
     from .bias_rules import _VOCAB_LOCK, compile_text_rule, vocab_table
 
     tbl = vocab_table(tokenizer)
@@ -1604,12 +1631,19 @@ def _compile_thinking_steering_tables(
         exclude.add(cache_key)
 
     boundaries: set[int] = set()
+    dot_boundaries: set[int] = set()
+    digit_ends: set[int] = set()
     whitespace: set[int] = set()
     for tid, piece in tbl.texts.items():
         if tid in exclude or not piece:
             continue
+        if _ends_with_ascii_digit(piece):
+            digit_ends.add(tid)
         if _is_boundary_piece(piece):
-            boundaries.add(tid)
+            if _is_dot_boundary_piece(piece):
+                dot_boundaries.add(tid)
+            else:
+                boundaries.add(tid)
         elif not piece.strip(" \t"):
             whitespace.add(tid)
 
@@ -1638,6 +1672,8 @@ def _compile_thinking_steering_tables(
     }
     res = (
         frozenset(boundaries),
+        frozenset(dot_boundaries),
+        frozenset(digit_ends),
         frozenset(whitespace),
         tuple(sorted(pivot_static)),
         frozen_phrases,
@@ -1668,6 +1704,8 @@ class ThinkingSteeringProcessor:
         pivot_ids: tuple[int, ...],
         pivot_phrases: dict[tuple[int, ...], tuple[int, ...]],
         whitespace_ids: frozenset[int] = frozenset(),
+        dot_boundary_ids: frozenset[int] = frozenset(),
+        digit_end_ids: frozenset[int] = frozenset(),
         damping: float = 0.0,
         grace: int = _DEFAULT_LOOP_GRACE,
         soft_budget: int | None = None,
@@ -1676,6 +1714,8 @@ class ThinkingSteeringProcessor:
         self.tracker = tracker
         self.end_seq = tuple(int(t) for t in end_seq)
         self.boundary_ids = boundary_ids
+        self.dot_boundary_ids = dot_boundary_ids
+        self.digit_end_ids = digit_end_ids
         self.whitespace_ids = whitespace_ids
         self.pivot_ids = (
             pivot_ids if isinstance(pivot_ids, tuple) else tuple(int(t) for t in pivot_ids)
@@ -1717,6 +1757,8 @@ class ThinkingSteeringProcessor:
             end_seq=self.end_seq,
             boundary_ids=self.boundary_ids,
             whitespace_ids=self.whitespace_ids,
+            dot_boundary_ids=self.dot_boundary_ids,
+            digit_end_ids=self.digit_end_ids,
             pivot_ids=self.pivot_ids,
             pivot_phrases=self.pivot_phrases,
             damping=self.damping,
@@ -1725,13 +1767,27 @@ class ThinkingSteeringProcessor:
             hard_budget=self.hard_budget,
         )
 
-    def _at_boundary_pos(self, seq: list[int], end_exclusive: int) -> bool:
+    def _is_boundary_at(
+        self, seq: list[int], pos: int, prev_tid: int | None = None
+    ) -> bool:
+        tid = seq[pos]
+        if tid in self.boundary_ids:
+            return True
+        if tid in self.dot_boundary_ids:
+            if pos > 0:
+                return seq[pos - 1] not in self.digit_end_ids
+            return prev_tid is None or prev_tid not in self.digit_end_ids
+        return False
+
+    def _at_boundary_pos(
+        self, seq: list[int], end_exclusive: int, prev_tid: int | None = None
+    ) -> bool:
         """True when ``seq[:end_exclusive]`` ends on a sentence/paragraph
         boundary (skipping trailing horizontal whitespace tokens)."""
         pos = end_exclusive - 1
         while pos >= 0 and seq[pos] in self.whitespace_ids:
             pos -= 1
-        return pos >= 0 and seq[pos] in self.boundary_ids
+        return pos >= 0 and self._is_boundary_at(seq, pos, prev_tid=prev_tid)
 
     def _at_boundary(self, seq: list[int]) -> bool:
         return self._at_boundary_pos(seq, len(seq))
@@ -1753,6 +1809,7 @@ class ThinkingSteeringProcessor:
         block = gen_ids if seeded_mid_block else gen_ids[-block_count:]
         n_block = len(block)
         block_start_gen = len(gen_ids) - n_block
+        prompt_last_tid = prompt_tail[-1] if (seeded_mid_block and prompt_tail) else None
         initial_boundary = (
             self._at_boundary(prompt_tail) if seeded_mid_block else True
         )
@@ -1817,7 +1874,11 @@ class ThinkingSteeringProcessor:
                     phrase_at_boundary = (
                         initial_boundary
                         if pos < 0
-                        else (block[pos] in self.boundary_ids)
+                        else self._is_boundary_at(
+                            block,
+                            pos,
+                            prev_tid=block[pos - 1] if pos > 0 else prompt_last_tid,
+                        )
                     )
                     if not phrase_at_boundary:
                         continue
@@ -1828,7 +1889,11 @@ class ThinkingSteeringProcessor:
             if matched:
                 hits += 1
                 last_hit_idx = i
-            if tid in self.boundary_ids:
+            if self._is_boundary_at(
+                block,
+                i,
+                prev_tid=block[i - 1] if i > 0 else prompt_last_tid,
+            ):
                 prev_boundary = True
             elif tid not in self.whitespace_ids:
                 prev_boundary = False
@@ -1857,15 +1922,15 @@ class ThinkingSteeringProcessor:
             span = max(64, self.soft_budget // 2)
         return min(1.0, (block_count - self.soft_budget) / max(1, span))
 
-    def _end_prefix_next(self, ids: list[int]) -> int | None:
+    def _end_prefix_next(self, ids: list[int]) -> tuple[int, int] | None:
         """If ``ids`` ends with a proper prefix of a multi-token ``end_seq``,
-        return the next token id needed to complete the close marker."""
+        return ``(prefix_len, next_token_id)`` to complete the close marker."""
         k = len(self.end_seq)
         if k <= 1 or not ids:
             return None
         for m in range(k - 1, 0, -1):
             if len(ids) >= m and tuple(ids[-m:]) == self.end_seq[:m]:
-                return self.end_seq[m]
+                return m, self.end_seq[m]
         return None
 
     def __call__(self, tokens, logits: mx.array) -> mx.array:
@@ -1884,10 +1949,15 @@ class ThinkingSteeringProcessor:
             return logits
 
         recent = gen if gen else prompt_tail
+        recent_prev_tid: int | None = None
         if len(gen) <= max(self._phrase_max_len, len(self.end_seq), 4) + 2 and prompt_tail:
             recent = prompt_tail + gen
+        elif gen and prompt_tail:
+            recent_prev_tid = prompt_tail[-1]
 
-        at_boundary = self._at_boundary(recent)
+        at_boundary = self._at_boundary_pos(
+            recent, len(recent), prev_tid=recent_prev_tid
+        )
         vocab = logits.shape[-1]
 
         # 1. Adaptive backtrack damping (escalates past grace occurrences).
@@ -1906,10 +1976,36 @@ class ThinkingSteeringProcessor:
             fixed_boost = _SOFT_CLOSE_MIN_BOOST + (
                 _SOFT_CLOSE_MAX_BOOST - _SOFT_CLOSE_MIN_BOOST
             ) * progress
-            cont = self._end_prefix_next(recent)
-            target_close = cont if cont is not None else (
-                self.end_seq[0] if at_boundary else None
-            )
+            cont_info = self._end_prefix_next(recent)
+            cont = None
+            if cont_info is not None:
+                m_len, next_id = cont_info
+                prefix_pos = len(recent) - m_len
+                scan_pos = prefix_pos - 1
+                while scan_pos >= 0 and recent[scan_pos] in self.whitespace_ids:
+                    scan_pos -= 1
+                block_start_in_recent = len(recent) - block_count
+                prefix_at_boundary = (
+                    (
+                        block_count <= len(gen)
+                        and prefix_pos >= block_start_in_recent
+                        and scan_pos < block_start_in_recent
+                    )
+                    or (
+                        scan_pos >= 0
+                        and self._is_boundary_at(
+                            recent, scan_pos, prev_tid=recent_prev_tid
+                        )
+                    )
+                )
+                if prefix_at_boundary or progress >= 1.0:
+                    cont = next_id
+            if cont is not None:
+                target_close = cont
+            elif cont_info is not None:
+                target_close = None
+            else:
+                target_close = self.end_seq[0] if at_boundary else None
             if target_close is not None and 0 <= target_close < vocab:
                 top_f32 = mx.max(logits.astype(mx.float32), axis=-1)
                 cur_f32 = logits[..., target_close].astype(mx.float32)
@@ -1969,7 +2065,12 @@ class ThinkingSteeringProcessor:
                         and pstart >= block_start_in_recent
                         and pos < block_start_in_recent
                     )
-                    or (pos >= 0 and recent[pos] in self.boundary_ids)
+                    or (
+                        pos >= 0
+                        and self._is_boundary_at(
+                            recent, pos, prev_tid=recent_prev_tid
+                        )
+                    )
                 )
                 if not at_phrase_start:
                     continue
@@ -2035,7 +2136,7 @@ def make_thinking_steering_processor(
         count_seed=seed,
         prompt_ids=prompt_ids,
     )
-    boundary_ids, whitespace_ids, pivot_ids, pivot_phrases = (
+    boundary_ids, dot_boundary_ids, digit_end_ids, whitespace_ids, pivot_ids, pivot_phrases = (
         _compile_thinking_steering_tables(tokenizer, start_seq)
     )
     hard = None if (thinking_budget is None or thinking_budget < 0) else int(thinking_budget)
@@ -2044,6 +2145,8 @@ def make_thinking_steering_processor(
         end_seq=tuple(end_seq),
         boundary_ids=boundary_ids,
         whitespace_ids=whitespace_ids,
+        dot_boundary_ids=dot_boundary_ids,
+        digit_end_ids=digit_end_ids,
         pivot_ids=pivot_ids,
         pivot_phrases=pivot_phrases,
         damping=damping,

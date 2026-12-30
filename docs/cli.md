@@ -1474,7 +1474,7 @@ gmlx cvec auto model.gguf --pos pos.jsonl --neg neg.jsonl --mode clamp --out ste
 | `--list` | Off | With `preset`, list built-in presets and exit without loading a model. |
 | `--pos-system TEXT`, `--neg-system TEXT` | None | With `auto`, optional contrasting system prompts for `--pos` and `--neg`. |
 | `--mode {add,project,clamp}` | `add` | Application mode used during the KLD strength sweep. |
-| `--target-kld X` | `0.01` | Maximum held-out mean KLD used to pick the recommended strength. |
+| `--target-kld X` | `0.01` | Maximum held-out 10% trimmed mean KLD used to pick the recommended strength. |
 | `--no-calibrate` | Off | Skip the KLD strength-calibration sweep after writing the GGUF. |
 | `--text FILE` | Built-in passage | Optional UTF-8 text file scored during KLD calibration. |
 | `--limit N` | All | Cap the number of contrast prompts captured per side. |

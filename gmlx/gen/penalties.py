@@ -361,6 +361,7 @@ class DRYPenalty:
         penalty_last_n: int = DEFAULT_DRY_PENALTY_LAST_N,
         breaker_ids: Sequence[int] | frozenset[int] = (),
         prompt_ids: Any = None,
+        history_prefix: Any = None,
     ):
         mult, b, alen, last_n, _ = validate_dry_params(
             dry_multiplier=multiplier,
@@ -374,6 +375,7 @@ class DRYPenalty:
         self.penalty_last_n = last_n
         self.breaker_ids: frozenset[int] = frozenset(int(t) for t in breaker_ids)
         self._init_prompt_ids: tuple[int, ...] = _coerce_prompt_ids(prompt_ids)
+        self._init_history_prefix: tuple[int, ...] = _coerce_prompt_ids(history_prefix)
         # Bound backward match length so worst-case work is strictly bounded
         # with identical penalty values (exponents past saturation yield
         # _DRY_MAX_PENALTY).
@@ -399,6 +401,7 @@ class DRYPenalty:
             self.penalty_last_n,
             self.breaker_ids,
             prompt_ids=self._init_prompt_ids or None,
+            history_prefix=self._init_history_prefix or None,
         )
 
     def _push_tokens(self, new_tokens: Sequence[int]) -> None:
@@ -472,8 +475,8 @@ class DRYPenalty:
         if not self._init_done:
             # Chunked-prefill callers (mlx_lm.generate_step, single-stream VLM)
             # pass only [prompt_ids[-1]] on step 0, whereas serve and MTP pass
-            # the full prompt. Attach the omitted prompt prefix once so CLI and
-            # serve scan the same full context.
+            # the full turn prompt. On multi-turn cached chat, history_prefix
+            # holds the earlier turns missing from the current turn's input_ids.
             if len(self._init_prompt_ids) >= 2 and raw_len == 1:
                 first = _slice_range(tokens, 0, 1)
                 if first and first[0] == self._init_prompt_ids[-1]:
@@ -482,6 +485,23 @@ class DRYPenalty:
                         pref = pref[-self.penalty_last_n :]
                     self._prefix = list(pref)
                     self._push_tokens(self._prefix)
+            elif self._init_history_prefix and self._init_prompt_ids:
+                hist_len = len(self._init_history_prefix)
+                turn_len = len(self._init_prompt_ids) - hist_len
+                if turn_len > 0 and raw_len >= turn_len:
+                    already_full = (
+                        raw_len >= len(self._init_prompt_ids)
+                        and tuple(_slice_range(tokens, 0, len(self._init_prompt_ids)))
+                        == self._init_prompt_ids
+                    )
+                    if not already_full:
+                        head = _slice_range(tokens, 0, turn_len)
+                        if head and tuple(head) == self._init_prompt_ids[hist_len:]:
+                            pref = self._init_history_prefix
+                            if self.penalty_last_n > 0 and len(pref) > self.penalty_last_n:
+                                pref = pref[-self.penalty_last_n :]
+                            self._prefix = list(pref)
+                            self._push_tokens(self._prefix)
             self._init_done = True
 
         pref_len = len(self._prefix)
@@ -636,6 +656,7 @@ def make_dry_penalty(
     dry_penalty_last_n: int = DEFAULT_DRY_PENALTY_LAST_N,
     dry_sequence_breakers: Sequence[str] | None = None,
     prompt_ids: Any = None,
+    history_prefix: Any = None,
 ) -> DRYPenalty | None:
     """Build a :class:`DRYPenalty` processor, or ``None`` when disabled."""
     mult, base, alen, last_n, breakers = validate_dry_params(
@@ -655,4 +676,5 @@ def make_dry_penalty(
         penalty_last_n=last_n,
         breaker_ids=breaker_ids,
         prompt_ids=prompt_ids,
+        history_prefix=history_prefix,
     )

@@ -1430,12 +1430,13 @@ def preview_bias_rule(tokenizer: Any, raw_rule: Any) -> RulePreview:
         static_rows = tuple(
             (tid, tbl.texts.get(tid, ""), spec.bias) for tid in static_ids
         )
+        active_guard = bool(guard) and spec.bias != 0.0
         return RulePreview(
             rule=spec,
             static_tokens=static_rows,
             phrase_sequences=(),
-            has_utf8_guard=bool(guard),
-            utf8_guard_prefixes=len(guard),
+            has_utf8_guard=active_guard,
+            utf8_guard_prefixes=len(guard) if active_guard else 0,
         )
     assert spec.text is not None
     static_map, phrases = compile_text_rule(

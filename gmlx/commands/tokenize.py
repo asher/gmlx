@@ -1,8 +1,8 @@
 """``gmlx tokenize``: offline GGUF tokenization, detokenization, and symbolic
-bias-rule preview without loading model weights.
+bias-rule preview.
 
 Reads only the GGUF header metadata to construct the model's exact tokenizer,
-so it runs in milliseconds even on 100+ GB GGUF checkpoints.
+without loading model weights.
 """
 
 from __future__ import annotations

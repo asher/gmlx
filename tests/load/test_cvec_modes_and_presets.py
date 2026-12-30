@@ -1033,3 +1033,56 @@ def test_cvec_recipe_preflight_same_file_and_streaming_teardown(tmp_path: Path, 
     assert "release:True" in calls
     assert "pagecache:True" in calls
 
+
+def test_fisher_uncapped_monotonic_and_trimmed_kld_resists_outliers():
+    """_fisher_d stays uncapped past 20, returns math.inf on zero variance
+    without collapsing finite layers in score_layer_stats, and
+    pick_recommended_strength uses trimmed_kld when present so sparse outlier
+    spikes do not force calibration to fail."""
+    import math
+
+    from gmlx.tune.cvec_presets import _fisher_d, _trimmed_mean, score_layer_stats
+
+    rng = np.random.default_rng(7)
+    noise = rng.standard_normal(40)
+    d_mod = _fisher_d(noise + 25.0, noise)
+    d_hi = _fisher_d(noise + 80.0, noise)
+    assert d_hi > d_mod > 20.0
+
+    # Zero-variance perfect separation ranks monotonically above finite layers
+    # while keeping finite layers discriminated in score_layer_stats.
+    d_inf = _fisher_d(np.ones(10), np.zeros(10))
+    assert math.isinf(d_inf) and d_inf > d_hi
+
+    scored = score_layer_stats([
+        (1, 1.0, 1.0, 0.0),
+        (2, 1.0, 1.0, 25.0),
+        (3, 1.0, 1.0, 80.0),
+        (4, 1.0, 1.0, d_inf),
+    ])
+    by_layer = {row[0]: row[4] for row in scored}
+    assert by_layer[4] == pytest.approx(by_layer[3])
+    assert by_layer[3] > by_layer[2] > by_layer[1]
+
+    # 10% two-sided trimmed mean drops 10/381 massive spikes while refusing
+    # non-finite NaN/Inf overflow rather than masking it in the trimmed tail.
+    vals = np.full(381, 0.002, dtype=np.float64)
+    vals[:10] = 4.0
+    assert vals.mean() > 0.1
+    assert _trimmed_mean(vals, frac=0.10) == pytest.approx(0.002, abs=1e-9)
+    vals_nan = vals.copy()
+    vals_nan[0] = math.nan
+    assert math.isnan(_trimmed_mean(vals_nan, frac=0.10))
+
+    pts = [
+        CalibrationPoint(0.5, 0.12, 0.02, 0.97, True, trimmed_kld=0.003),
+        CalibrationPoint(1.0, 0.18, 0.03, 0.95, True, trimmed_kld=0.008),
+        CalibrationPoint(1.5, 0.25, 0.04, 0.85, False, trimmed_kld=0.03),
+        CalibrationPoint(2.0, math.nan, 0.0, 0.5, False, trimmed_kld=math.nan),
+    ]
+    assert pick_recommended_strength(pts, target_kld=0.01) == 1.0
+    # When trimmed_kld is omitted, falls back to mean_kld.
+    legacy = [CalibrationPoint(0.5, 0.05, 0.01, 0.9, False)]
+    assert pick_recommended_strength(legacy, target_kld=0.01) is None
+
+
