@@ -18,10 +18,11 @@ import numpy as np
 from gmlx.load.gguf_meta import read_string
 from gmlx.load.headerscan import scan_gguf
 from gmlx.load.loader import preflight
-from gmlx.load.tokenizer import bundled_chat_template_for_arch
+from gmlx.load.tokenizer import bundled_chat_template_for_arch, load_tokenizer_from_gguf
 from gmlx.tui.reasoning import describe_template_controls
 from gmlx.tune.lora import resolve_model_arg
 from gmlx.tune.rl import RLConfig, eval_rl_model, validate_reasoning_effort_for_template
+from gmlx.tune.sft import SFTConfigError, validate_sft_template_controls
 
 from .task_registry import export_prompts_jsonl, task_map
 from .tasks_retention import get_retention_tasks
@@ -30,6 +31,68 @@ from .verifier import extract_python_code, run_child_verifier
 HERE = Path(__file__).resolve().parent
 CHILD_EVAL = str(HERE / "child_eval.py")
 ENV_WORKER = str(HERE / "env_worker.py")
+
+
+def select_reasoning_controls(
+    tmpl: str | None,
+    *,
+    arch: str = "",
+    preferred_effort: str = "low",
+    bos_token: str = "",
+    eos_token: str = "",
+) -> dict[str, Any]:
+    """Select reasoning_effort or thinking kwargs compatible with both Stage 1 SFT and Stage 2 RL."""
+    tc = describe_template_controls(tmpl)
+    if not tc["has_template"] or not tmpl:
+        return {"reasoning_effort": None, "thinking": None, "arch": arch, "template_controls": tc}
+
+    levels = tc.get("reasoning_effort_levels") or ()
+    numeric_ok = False
+    if preferred_effort and tc.get("supports_numeric_effort"):
+        try:
+            float(preferred_effort)
+            numeric_ok = True
+        except ValueError:
+            numeric_ok = False
+    effort_allowed = (
+        not tc.get("reasoning_effort_constrained")
+        or preferred_effort in levels
+        or numeric_ok
+    )
+    if preferred_effort and tc.get("reasoning_effort_var") and effort_allowed:
+        try:
+            validate_reasoning_effort_for_template(
+                preferred_effort, tmpl, bos_token=bos_token, eos_token=eos_token
+            )
+            validate_sft_template_controls(
+                tmpl,
+                reasoning_effort=preferred_effort,
+                mask_prompt=True,
+                bos_token=bos_token,
+                eos_token=eos_token,
+            )
+            return {
+                "reasoning_effort": preferred_effort,
+                "thinking": None,
+                "arch": arch,
+                "template_controls": tc,
+            }
+        except (ValueError, SFTConfigError):
+            pass
+
+    if "off" in (tc.get("thinking_modes") or ()):
+        try:
+            validate_sft_template_controls(
+                tmpl,
+                thinking="off",
+                mask_prompt=True,
+                bos_token=bos_token,
+                eos_token=eos_token,
+            )
+            return {"reasoning_effort": None, "thinking": "off", "arch": arch, "template_controls": tc}
+        except SFTConfigError:
+            pass
+    return {"reasoning_effort": None, "thinking": None, "arch": arch, "template_controls": tc}
 
 
 def detect_reasoning_controls(model_path: str, preferred_effort: str = "low") -> dict[str, Any]:
@@ -42,25 +105,18 @@ def detect_reasoning_controls(model_path: str, preferred_effort: str = "low") ->
     kv = scan.kv
     arch = read_string(kv, "general.architecture") or str(kv.get("general.architecture", ""))
     tmpl = bundled_chat_template_for_arch(arch) or read_string(kv, "tokenizer.chat_template")
-    tc = describe_template_controls(tmpl)
-    if not tc["has_template"]:
-        return {"reasoning_effort": None, "thinking": None, "arch": arch, "template_controls": tc}
-
-    if preferred_effort and tc["reasoning_effort_var"]:
+    bos = ""
+    eos = ""
+    if tmpl:
         try:
-            validate_reasoning_effort_for_template(preferred_effort, tmpl)
-            return {
-                "reasoning_effort": preferred_effort,
-                "thinking": None,
-                "arch": arch,
-                "template_controls": tc,
-            }
-        except ValueError:
-            pass
-
-    if "off" in (tc.get("thinking_modes") or ()):
-        return {"reasoning_effort": None, "thinking": "off", "arch": arch, "template_controls": tc}
-    return {"reasoning_effort": None, "thinking": None, "arch": arch, "template_controls": tc}
+            tok = load_tokenizer_from_gguf(kv, arch, chat_template_override=tmpl)
+            bos = str(getattr(tok, "bos_token", None) or "")
+            eos = str(getattr(tok, "eos_token", None) or "")
+        except (KeyError, ValueError, RuntimeError):
+            bos, eos = "", ""
+    return select_reasoning_controls(
+        tmpl, arch=arch, preferred_effort=preferred_effort, bos_token=bos, eos_token=eos
+    )
 
 
 def wilson_ci(k: int, n: int, z: float = 1.959964) -> tuple[float, float]:
@@ -291,7 +347,13 @@ def eval_multiturn_split(
     rewards = ev_res["rewards"]
     valid = ev_res["valid"]
     n_errs = int(ev_res["n_errors"])
-    ver_s = float((ev_res.get("summary") or {}).get("verify_s", 0.0))
+    summ = ev_res.get("summary") or {}
+    ver_s = max(
+        0.0,
+        float(summ.get("eval_s", 0.0))
+        - float(summ.get("prefill_s", 0.0))
+        - float(summ.get("decode_s", 0.0)),
+    )
 
     wall_s = time.perf_counter() - t0
     mx.synchronize()
@@ -363,6 +425,15 @@ def eval_multiturn_split(
                     best_r = r_t
                     audit = res_t
         pillar = str(meta.get("pillar") or ("vjp" if "vjp" in str(meta.get("family", "")) else "perf"))
+        loss_mask = getattr(tr, "loss_mask", None)
+        asst_tokens = (
+            sum(1 for m in loss_mask if m)
+            if loss_mask is not None
+            else len(tr.completion_ids)
+        )
+        t0_thinking_chars = (
+            int(turns[0]["thinking_chars"]) if turns else len(tr.thinking_text or "")
+        )
         items.append(
             {
                 "task_id": str(meta["task_id"]),
@@ -379,8 +450,8 @@ def eval_multiturn_split(
                 "best_functional_code": best_func_code,
                 "n_turns": n_turns,
                 "finish_reason": tr.finish_reason,
-                "completion_tokens": len(tr.completion_ids),
-                "thinking_chars": len(tr.thinking_text or ""),
+                "completion_tokens": asst_tokens,
+                "thinking_chars": t0_thinking_chars,
                 "final_verify": audit,
                 "turns": turns,
             }

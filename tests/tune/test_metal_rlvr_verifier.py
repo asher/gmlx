@@ -1171,48 +1171,107 @@ def test_vjp_bwd_parallel_reduce_and_tight_ood_grad_checks():
 
 
 def test_eval_harness_routes_through_eval_rl_model(monkeypatch, tmp_path):
-    """Verify eval_multiturn_split and eval_retention pass valid eval_only RLConfigs to eval_rl_model."""
+    """Verify eval_multiturn_split and eval_retention validate full RL inputs and metrics cleanly."""
     from types import SimpleNamespace
 
-    from gmlx.tune.rl import validate_rl_config
+    from gmlx.tune.rl import validate_rl_inputs
     from metal_rlvr import eval_harness as eh
 
     seen_cfgs = []
 
-    def _fake_eval_rl_model(model, tokenizer, model_config, *, prompts, config, **kwargs):
-        validate_rl_config(config)
+    def _fake_eval_rl_model(
+        model,
+        tokenizer,
+        model_config,
+        *,
+        prompts,
+        config,
+        reward_fn=None,
+        reward_worker=None,
+        env_step_fn=None,
+        env_worker=None,
+        **kwargs,
+    ):
+        has_reward = reward_fn is not None or reward_worker is not None or config.reward_cmd is not None
+        has_env = env_step_fn is not None or env_worker is not None or config.env_cmd is not None
+        validate_rl_inputs(config, prompts=prompts, dpo_pairs=None, has_reward=has_reward, has_env=has_env)
         seen_cfgs.append(config)
         trajs = []
         for idx, item in enumerate(prompts):
             meta = item.get("meta") or {}
             fn_name = str(meta.get("fn_name") or "f")
             code_txt = f"```python\ndef {fn_name}(*a):\n    return 0\n```"
-            trajs.append(
-                SimpleNamespace(
-                    prompt_idx=idx,
-                    meta=meta,
-                    num_turns=1,
-                    finish_reason="env_done" if config.env_cmd else "stop",
-                    completion_ids=[1, 2, 3],
-                    thinking_text="plan",
-                    answer_text=code_txt,
-                    turns=[
-                        {
-                            "turn": 0,
-                            "finish_reason": "stop",
-                            "thinking_text": "plan",
-                            "answer_text": code_txt,
-                            "done": True,
-                            "reward": 1.0,
-                            "observation": "",
-                        }
-                    ],
+            if has_env and idx == 0 and config.seed == 101:
+                # Simulate a 2-turn repair: long Turn-0 thought + masked obs + concise Turn-1 thought.
+                trajs.append(
+                    SimpleNamespace(
+                        prompt_idx=idx,
+                        meta=meta,
+                        num_turns=2,
+                        finish_reason="env_done",
+                        completion_ids=[1, 2, 3, 4, 5, 6, 7],
+                        loss_mask=[1, 1, 0, 0, 0, 1, 1],
+                        thinking_text="fix",
+                        answer_text=code_txt,
+                        turns=[
+                            {
+                                "turn": 0,
+                                "finish_reason": "stop",
+                                "thinking_text": "detailed initial kernel plan",
+                                "answer_text": "```python\ndef broken(): pass\n```",
+                                "done": False,
+                                "reward": 0.0,
+                                "observation": "Verification failed (stage=partial).",
+                            },
+                            {
+                                "turn": 1,
+                                "finish_reason": "stop",
+                                "thinking_text": "fix",
+                                "answer_text": code_txt,
+                                "done": True,
+                                "reward": 0.94,
+                                "observation": "",
+                            },
+                        ],
+                    )
                 )
-            )
+            else:
+                trajs.append(
+                    SimpleNamespace(
+                        prompt_idx=idx,
+                        meta=meta,
+                        num_turns=1,
+                        finish_reason="env_done" if has_env else "stop",
+                        completion_ids=[1, 2, 3],
+                        loss_mask=[1, 1, 1],
+                        thinking_text="plan",
+                        answer_text=code_txt,
+                        turns=[
+                            {
+                                "turn": 0,
+                                "finish_reason": "stop",
+                                "thinking_text": "plan",
+                                "answer_text": code_txt,
+                                "done": True,
+                                "reward": 1.0,
+                                "observation": "",
+                            }
+                        ],
+                    )
+                )
         return {
-            "summary": {"verify_s": 0.05},
+            "summary": {
+                "eval_s": 1.25,
+                "prefill_s": 0.20,
+                "decode_s": 0.80,
+                "eval_reward_mean": 1.0,
+                "eval_mean_len": 3.0,
+                "eval_trunc_frac": 0.0,
+                "eval_err_frac": 0.0,
+                "eval_mean_turns": 1.0,
+            },
             "trajectories": trajs,
-            "rewards": [1.0] * len(prompts),
+            "rewards": [0.94 if (has_env and config.seed == 101) else 1.0] * len(prompts),
             "valid": [True] * len(prompts),
             "n_errors": 0,
         }
@@ -1258,6 +1317,7 @@ def test_eval_harness_routes_through_eval_rl_model(monkeypatch, tmp_path):
         metrics_out=tmp_path / "met.jsonl",
     )
     assert r_greedy["pass_t0"] == 1 and r_greedy["pass_any"] == 1
+    assert r_greedy["verify_s"] == pytest.approx(0.25)
     assert seen_cfgs[-1].eval_only is True
     assert seen_cfgs[-1].temperature == 0.0 and seen_cfgs[-1].top_p == 1.0
     assert seen_cfgs[-1].rollouts_out == str(tmp_path / "roll.jsonl")
@@ -1275,8 +1335,50 @@ def test_eval_harness_routes_through_eval_rl_model(monkeypatch, tmp_path):
         top_p=0.95,
         seed=101,
     )
-    assert r_samp["pass_any"] == 1
+    assert r_samp["pass_t0"] == 0 and r_samp["pass_any"] == 1
+    # Assistant tokens exclude masked observation tokens (4, not 7), and thinking_chars uses Turn 0.
+    assert r_samp["items"][0]["completion_tokens"] == 4
+    assert r_samp["items"][0]["thinking_chars"] == len("detailed initial kernel plan")
     assert seen_cfgs[-1].temperature == 0.6 and seen_cfgs[-1].top_p == 0.95
 
-    r_ret = eh.eval_retention(object(), object(), {}, init_adapter=tmp_path / "ad.gguf", reasoning_effort="low")
+    r_ret = eh.eval_retention(object(), object(), {}, init_adapter=ad_path, reasoning_effort="low")
     assert r_ret["passed"] == r_ret["n"] and seen_cfgs[-1].eval_only is True and seen_cfgs[-1].temperature == 0.0
+
+
+def test_select_reasoning_controls_matches_sft_and_rl_across_templates():
+    """Verify select_reasoning_controls never returns a control that Stage 1 SFT or Stage 2 RL refuses."""
+    from gmlx.load.tokenizer import bundled_chat_template_for_arch
+    from gmlx.tune.rl import validate_reasoning_effort_for_template
+    from gmlx.tune.sft import validate_sft_template_controls
+    from metal_rlvr.eval_harness import select_reasoning_controls
+
+    fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures"
+    templates = {p.name: p.read_text(encoding="utf-8") for p in sorted(fixtures_dir.glob("*.jinja"))}
+    ds41 = bundled_chat_template_for_arch("deepseek41")
+    if ds41:
+        templates["bundled_deepseek41"] = ds41
+
+    for name, tmpl in templates.items():
+        for pref in ("low", "medium"):
+            ctrl = select_reasoning_controls(tmpl, preferred_effort=pref)
+            eff = ctrl["reasoning_effort"]
+            thk = ctrl["thinking"]
+            if eff is not None:
+                validate_reasoning_effort_for_template(eff, tmpl)
+            if eff is not None or thk is not None:
+                validate_sft_template_controls(
+                    tmpl,
+                    thinking=thk,
+                    reasoning_effort=eff,
+                    mask_prompt=True,
+                )
+
+    # Specific regression checks on constrained-fallback and generation-only templates.
+    ds4 = select_reasoning_controls(templates["deepseek_v4_template.jinja"], preferred_effort="low")
+    assert ds4["reasoning_effort"] is None and ds4["thinking"] == "off", ds4
+    k2 = select_reasoning_controls(templates["k2_horizon_template.jinja"], preferred_effort="low")
+    assert k2["reasoning_effort"] is None and k2["thinking"] is None, k2
+    glm5 = select_reasoning_controls(templates["glm5_template.jinja"], preferred_effort="medium")
+    assert glm5["reasoning_effort"] is None, glm5
+    q3 = select_reasoning_controls(templates["qwen3_template.jinja"], preferred_effort="low")
+    assert q3["reasoning_effort"] is None and q3["thinking"] == "off", q3

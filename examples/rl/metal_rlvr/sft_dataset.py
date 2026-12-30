@@ -394,12 +394,12 @@ def load_gguf_tokenizer(model_path: str) -> tuple[Any, str]:
 
 
 def detect_adapter_targets(model_path: str) -> dict[str, Any]:
-    """Inspect a GGUF header and return exact adaptable dense keys and layer count.
+    """Inspect a GGUF header and return adaptable dense keys and decoder layer count.
 
     Stage 1 (`gmlx train --num-layers N --keys all`) and Stage 2 (`gmlx rl --keys all`)
-    now auto-discover exportable dense projections natively via `--keys all`; this
-    helper reads the transformer layer count (subtracting MTP `nextn_predict_layers`)
-    so `gmlx train` adapts all decoder layers to match `gmlx rl`.
+    auto-discover exportable dense projections natively via `--keys all`. This helper
+    reads the decoder layer count (subtracting MTP `nextn_predict_layers`) so `gmlx
+    train` adapts all decoder layers to match `gmlx rl`.
     """
     cand, _note, err = resolve_model_arg(model_path)
     resolved = os.path.expanduser(cand) if not err else os.path.expanduser(model_path)
@@ -1399,8 +1399,8 @@ def check_stage1_promotion_gate(
     s_p1 = int(sft_dev.get("pass_t0", 0))
     b_mt = int(base_dev.get("pass_any", 0))
     s_mt = int(sft_dev.get("pass_any", 0))
-    # Require unlocking at least one cold-start vjp/perf_gemm task when Base has headroom there;
-    # otherwise require improving pass@1 or pass@mt without regression.
+    # Require unlocking at least one cold-start vjp/perf_gemm task when the base has headroom there.
+    # Otherwise require improving pass@1 or pass@mt without regression.
     if b_vg < vg_total:
         prog_ok = (s_mt >= b_mt) and (s_vg > b_vg)
     else:

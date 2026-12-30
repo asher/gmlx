@@ -17,7 +17,7 @@ dataset downloads.
 | `multiturn-env-rlvr.ipynb` | Teach a 4-turn binary-search game from interactive feedback (Python env, JSONL `--env-cmd`, `kld`). |
 | `adapter-types-and-cvec-rl.ipynb` | Compare size, drift, and steering across `lora`, `vera`, `tinylora`, and `cvec` (DPO, `kld`, RLVR). |
 | `decision-steering-lora.ipynb` | Train `/v1/systemone` rank-4 DPO adapters (`triage` and `autonomy`) on 90 balanced pairs with validation tracking, 30-shot comparison, strength sweeps, and `kld`. |
-| `metal-kernel-rlvr.ipynb` | Train stacked LoRA via Stage 1 RFT (`gmlx train --mask-prompt --keys all`) and Stage 2 3-turn `dapo` RLVR (`--prompt-order stratified`, `--best-adapter-out`, `--env-cmd`). |
+| `metal-kernel-rlvr.ipynb` | Train stacked LoRA via Stage 1 RFT (`gmlx train --mask-prompt --keys all`) and Stage 2 3-turn `dapo` RLVR (`--prompt-order stratified`, `--env-cmd`). |
 
 ## Quick setup
 
