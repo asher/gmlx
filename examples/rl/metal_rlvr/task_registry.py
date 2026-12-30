@@ -57,6 +57,22 @@ def _interleave(a: list[TaskSpec], b: list[TaskSpec]) -> list[TaskSpec]:
     return out
 
 
+def _stratify_by_family(tasks: list[TaskSpec]) -> list[TaskSpec]:
+    """Spread families evenly so sequential RLVR steps stay mixed across the schedule."""
+    groups: dict[str, list[TaskSpec]] = {}
+    for t in tasks:
+        groups.setdefault(t.family, []).append(t)
+    fam_order = sorted(groups, key=lambda f: (-len(groups[f]), f))
+    ranked: list[tuple[float, int, int, TaskSpec]] = []
+    for fam_idx, fam in enumerate(fam_order):
+        bucket = groups[fam]
+        n = len(bucket)
+        for i, task in enumerate(bucket):
+            ranked.append(((i + 0.5) / n, fam_idx, i, task))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in ranked]
+
+
 def get_sft_train_tasks() -> list[TaskSpec]:
     """Return 140 Stage-1 cold-start SFT tasks (70 VJP + 70 Perf), disjoint from rl_train/dev/test_ood."""
     vjp_base = [
@@ -96,7 +112,10 @@ def get_rl_train_tasks() -> list[TaskSpec]:
         for t in (*get_perf_factory_a_tasks(), *get_perf_factory_b_tasks())
         if t.split == "rl_train"
     ]
-    return _interleave([*vjp_base, *vjp_fac], [*perf_base, *perf_fac])
+    return _interleave(
+        _stratify_by_family([*vjp_base, *vjp_fac]),
+        _stratify_by_family([*perf_base, *perf_fac]),
+    )
 
 
 def get_train_tasks() -> list[TaskSpec]:

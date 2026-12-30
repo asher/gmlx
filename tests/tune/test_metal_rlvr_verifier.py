@@ -94,6 +94,19 @@ def test_split_counts_and_disjoint_ids():
     assert all(t.speed_bench is not None and t.speed_bench.continuous_reward for t in perf_tasks)
     assert all(t.speed_bench is None for t in vjp_tasks)
 
+    # Every 4-prompt RLVR step alternates VJP/Perf with distinct Perf families, and
+    # every 10-step window covers all 4 Perf families and at least 5 of 6 VJP families.
+    for step_idx in range(0, len(rl), 4):
+        batch = rl[step_idx : step_idx + 4]
+        vjp_b = [t for t in batch if "vjp" in t.family]
+        perf_b = [t for t in batch if "vjp" not in t.family]
+        assert len(vjp_b) == 2 and len(perf_b) == 2
+        assert len({t.family for t in perf_b}) == 2
+    for start in range(0, len(rl) - 39, 20):
+        window = rl[start : start + 40]
+        assert len({t.family for t in window if "vjp" not in t.family}) == 4
+        assert len({t.family for t in window if "vjp" in t.family}) >= 5
+
 
 def test_sft_replay_disjoint_and_verified(monkeypatch):
     _verify_replay_examples()
