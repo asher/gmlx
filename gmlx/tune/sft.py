@@ -71,21 +71,17 @@ def _require_float(value: Any, name: str) -> float:
 
 def normalize_sft_keys(keys: Iterable[str] | None) -> tuple[str, ...] | None:
     """Validate and normalize LoRA target module keys for ``gmlx train``."""
+    from gmlx.tune.lora import is_all_keys, validate_keys_arg
+
     if keys is None:
         return None
-    if isinstance(keys, str):
-        raw = [p.strip() for p in keys.split(",")]
-    else:
-        raw = []
-        for item in keys:
-            if not isinstance(item, str):
-                raise SFTConfigError(
-                    f"--keys entries must be strings, got {type(item).__name__}"
-                )
-            raw.append(item.strip())
-    parts = tuple(p for p in raw if p)
-    if not parts:
-        raise SFTConfigError("--keys list must not be empty")
+    try:
+        parts = validate_keys_arg(keys, flag="--keys")
+    except ValueError as exc:
+        raise SFTConfigError(str(exc)) from None
+    assert parts is not None
+    if is_all_keys(parts):
+        return parts
     bad = [
         k
         for k in parts

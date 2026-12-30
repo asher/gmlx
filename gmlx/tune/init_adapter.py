@@ -53,6 +53,7 @@ from gmlx.tune.lora import (
     _set_module,
     collect_expert_down_targets,
     lora_scale,
+    resolve_dense_keys,
     validate_expert_down_target,
 )
 
@@ -455,7 +456,10 @@ def prepare_lora_student_from_init(
         for layer in layers:
             layer.apply_to_modules(_collect_dense)
     else:
-        key_set = set(keys)
+        resolved = resolve_dense_keys(
+            model, keys, num_layers=num_layers, allow_empty=True
+        )
+        key_set = set(resolved or ())
 
     if key_set:
         for layer in target_layers:

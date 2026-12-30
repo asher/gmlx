@@ -18,7 +18,7 @@ import mlx.nn as nn
 from mlx.utils import tree_unflatten
 
 from gmlx.tune.checkpoint import layer_list
-from gmlx.tune.lora import _all_switch_types
+from gmlx.tune.lora import _all_switch_types, resolve_dense_keys
 
 _FORBIDDEN_HEAD_KEYS = frozenset({"lm_head", "output.weight"})
 
@@ -257,7 +257,10 @@ def _collect_dense_targets(
         for layer in layers:
             layer.apply_to_modules(_collect)
     else:
-        key_set = set(keys)
+        resolved = resolve_dense_keys(
+            model, keys, num_layers=num_layers, allow_empty=True
+        )
+        key_set = set(resolved or ())
 
     found: list[tuple[Any, str, Any]] = []
     seen_ids: set[int] = set()

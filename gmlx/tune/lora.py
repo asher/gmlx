@@ -27,6 +27,172 @@ _A, _B = ".lora_a", ".lora_b"
 LORA_KEYS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
              "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 
+ALL_KEYS_SENTINEL = "all"
+
+_CANONICAL_KEY_RANK = {k: i for i, k in enumerate(LORA_KEYS)}
+_NON_ADAPTABLE_KEY_EXACT = frozenset(
+    {
+        "lm_head",
+        "output",
+        "output.weight",
+        "embed_tokens",
+        "token_embd",
+        "token_embd.weight",
+    }
+)
+_NON_ADAPTABLE_KEY_SUFFIXES = (
+    ".lm_head",
+    ".output",
+    ".output.weight",
+    ".embed_tokens",
+    ".token_embd",
+    ".token_embd.weight",
+)
+
+
+def validate_keys_arg(
+    keys: Iterable[str] | None,
+    *,
+    flag: str = "--keys",
+    allow_empty: bool = False,
+) -> tuple[str, ...] | None:
+    """Validate and normalize a target module key list.
+
+    Accepts ``("all",)`` (or ``"all"``) to request architecture-aware dense
+    linear discovery, and refuses mixing ``all`` with any other key.
+    """
+    if keys is None:
+        return None
+    if isinstance(keys, str):
+        raw = [p.strip() for p in keys.split(",")]
+    else:
+        raw = []
+        for item in keys:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"{flag} entries must be strings, got {type(item).__name__}"
+                )
+            raw.append(item.strip())
+    parts = tuple(p for p in raw if p)
+    if not parts:
+        if allow_empty:
+            return ()
+        raise ValueError(f"{flag} list must not be empty")
+    if any(p == ALL_KEYS_SENTINEL for p in parts):
+        if len(parts) > 1:
+            raise ValueError(
+                f"{flag} 'all' cannot be combined with other keys (got {list(parts)}); "
+                f"pass '{flag} all' alone or list specific module paths"
+            )
+        return (ALL_KEYS_SENTINEL,)
+    return parts
+
+
+def is_all_keys(keys: Iterable[str] | None) -> bool:
+    """Return True when ``keys`` is the ``('all',)`` auto-discovery sentinel."""
+    if keys is None or isinstance(keys, str):
+        return keys == ALL_KEYS_SENTINEL
+    return tuple(keys) == (ALL_KEYS_SENTINEL,)
+
+
+def _canonical_dense_key_order(keys: Iterable[str]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            set(keys),
+            key=lambda k: (
+                0 if k in _CANONICAL_KEY_RANK else 1,
+                _CANONICAL_KEY_RANK.get(k, 0),
+                k,
+            ),
+        )
+    )
+
+
+def discover_adaptable_dense_keys(
+    model: Any, *, num_layers: int | None = None
+) -> tuple[str, ...]:
+    """Discover all adaptable dense linear layer-relative paths on ``model``.
+
+    Inspects decoder layers under ``model`` (or ``model.language_model``),
+    excluding ``lm_head``, embeddings, norms, MoE switch/expert projections,
+    private fused child slots, and MTP ``nextn_predict_layers``. Returns paths
+    in deterministic canonical order.
+    """
+    import mlx.nn as nn
+    from mlx_kquant.nn import KQuantEmbedding, KQuantLinear
+
+    from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
+    from gmlx.tune.kquant_lora import (
+        KQuantLoRASwitchLinear,
+        StackedLoRALinear,
+        StackedLoRASwitchLinear,
+    )
+
+    layers = _layer_list(model)
+    target_layers = (
+        layers if num_layers is None else layers[-max(int(num_layers), 0) :]
+    )
+    switch_types = _all_switch_types() + (
+        KQuantLoRASwitchLinear,
+        StackedLoRASwitchLinear,
+    )
+    emb_types = (nn.Embedding, nn.QuantizedEmbedding, KQuantEmbedding)
+    linear_types = (nn.Linear, nn.QuantizedLinear, KQuantLinear)
+    lora_dense_types = (LoRALinear, StackedLoRALinear)
+
+    found: set[str] = set()
+    for layer in target_layers:
+        skip_prefixes: list[str] = []
+        for k, m in layer.named_modules():
+            if not k:
+                continue
+            if any(k.startswith(p) for p in skip_prefixes):
+                continue
+            segs = k.split(".")
+            if any(s.startswith("_") for s in segs):
+                skip_prefixes.append(k + ".")
+                continue
+            if "nextn_predict_layers" in segs:
+                skip_prefixes.append(k + ".")
+                continue
+            if k in _NON_ADAPTABLE_KEY_EXACT or k.endswith(_NON_ADAPTABLE_KEY_SUFFIXES):
+                skip_prefixes.append(k + ".")
+                continue
+            if isinstance(m, switch_types) or isinstance(m, emb_types):
+                skip_prefixes.append(k + ".")
+                continue
+            if isinstance(m, lora_dense_types):
+                if isinstance(getattr(m, "linear", None), linear_types):
+                    found.add(k)
+                skip_prefixes.append(k + ".")
+                continue
+            if isinstance(m, linear_types):
+                found.add(k)
+                skip_prefixes.append(k + ".")
+    return _canonical_dense_key_order(found)
+
+
+def resolve_dense_keys(
+    model: Any,
+    keys: Iterable[str] | None,
+    *,
+    num_layers: int | None = None,
+    allow_empty: bool = False,
+) -> tuple[str, ...] | None:
+    """Resolve ``('all',)`` against ``model``; pass other key lists through."""
+    if keys is None:
+        return None
+    norm = validate_keys_arg(keys, allow_empty=allow_empty)
+    if is_all_keys(norm):
+        discovered = discover_adaptable_dense_keys(model, num_layers=num_layers)
+        if not discovered:
+            raise ValueError(
+                "no adaptable dense linear modules found in the target layers "
+                "for --keys all"
+            )
+        return discovered
+    return norm
+
 
 def lora_scale(
     rank: int,
@@ -306,7 +472,10 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
         for layer in layers:
             layer.apply_to_modules(collect_dense)
     else:
-        key_set = set(keys)
+        resolved = resolve_dense_keys(
+            model, keys, num_layers=num_layers, allow_empty=True
+        )
+        key_set = set(resolved or ())
 
     if key_set:
         for layer in target_layers:

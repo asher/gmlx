@@ -105,8 +105,11 @@ itself.
 
 The adapter covers every dense linear layer in the top `--num-layers`
 layers by default, or only the layer-relative projections named by
-`--keys` (for example `self_attn.q_proj,self_attn.k_proj,mlp.down_proj`).
-`--keys` refuses output head, embedding, routed-expert, and unmatched keys.
+`--keys` (for example `self_attn.q_proj,self_attn.k_proj,mlp.down_proj`,
+or `--keys all` to auto-discover every adaptable dense linear projection
+in canonical order matching `gmlx rl --keys all`).
+`--keys` refuses output head, embedding, routed-expert, mixed `all`, and
+unmatched keys.
 `gmlx train` adapts dense linear projections only (for MoE routed expert
 stacks, see `gmlx rl --expert-lora` in [RL reference](rl-reference.md)).
 On SenseNova Loop, which runs some layers twice, each layer counts once and

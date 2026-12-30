@@ -25,9 +25,11 @@ from types import SimpleNamespace
 
 from gmlx.tune.lora import (  # noqa: F401  (re-exported for callers and tests)
     adapter_refusals,
+    is_all_keys,
     lora_modules_to_gguf,
     prepare_lora_student,
     probe_writable,
+    resolve_dense_keys,
     resolve_model_arg,
     save_trained_adapter,
 )
@@ -163,20 +165,34 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
         except SFTConfigError as e:
             raise TrainRefused(str(e)) from None
 
+    resolved_keys = norm_keys
+    if is_all_keys(norm_keys):
+        try:
+            resolved_keys = resolve_dense_keys(
+                model, norm_keys, num_layers=num_layers
+            )
+        except ValueError as e:
+            raise TrainRefused(str(e)) from None
+        assert resolved_keys is not None
+        print(
+            f"[train] --keys all resolved to {len(resolved_keys)} keys: "
+            f"{', '.join(resolved_keys)}"
+        )
+
     try:
         n_adapted = prepare_lora_student(
             model, rank=rank, scale=scale, dropout=dropout,
-            num_layers=num_layers, keys=norm_keys)
+            num_layers=num_layers, keys=resolved_keys)
     except ValueError as e:
         raise TrainRefused(str(e)) from None
     if n_adapted == 0:
-        if norm_keys is not None:
+        if resolved_keys is not None:
             raise TrainRefused(
-                f"--keys {list(norm_keys)} matched no adaptable dense modules in the "
+                f"--keys {list(resolved_keys)} matched no adaptable dense modules in the "
                 f"top {num_layers} layers"
             )
         raise TrainRefused("no adaptable modules found in the target layers")
-    if norm_keys is not None and n_adapted is not None:
+    if resolved_keys is not None and n_adapted is not None:
         from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
         from gmlx.tune.checkpoint import layer_list
         from gmlx.tune.kquant_lora import KQuantLoRASwitchLinear
@@ -192,7 +208,7 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
         adapted_keys.update(
             p for p, mod in model.named_modules() if isinstance(mod, adapted_types)
         )
-        unmatched = [k for k in norm_keys if k not in adapted_keys]
+        unmatched = [k for k in resolved_keys if k not in adapted_keys]
         if unmatched:
             raise TrainRefused(
                 f"--keys {unmatched} matched no adaptable dense modules in the "
@@ -365,10 +381,12 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
     p.add_argument("--num-layers", type=int, default=8, metavar="N",
                    help="Number of top transformer layers to adapt (default 8).")
     p.add_argument("--keys", type=_parse_keys, default=None, metavar="LIST",
-                   help="Comma-separated layer-relative module paths to adapt, "
-                        "such as self_attn.q_proj,mlp.down_proj. Output head, "
-                        "embedding, and unmatched keys are refused (default: "
-                        "all dense projections in the target layers).")
+                   help="Comma-separated layer-relative module paths to adapt "
+                        "(such as self_attn.q_proj,mlp.down_proj), or 'all' to "
+                        "auto-discover every adaptable dense linear projection "
+                        "in the target layers. Output head, embedding, mixed "
+                        "'all', and unmatched keys are refused (default: all "
+                        "dense projections in the target layers).")
     p.add_argument("--rank", type=_rank, default=8,
                    help="LoRA rank (default 8).")
     p.add_argument("--scale", type=float, default=20.0,
