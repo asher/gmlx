@@ -40,8 +40,12 @@ def format_control_vector(path: str, strength: float) -> str:
 
 
 def add_cvec_flags(p: argparse.ArgumentParser, *, help: str,
-                   range_help: str | None = None) -> None:
-    """Add ``--control-vector`` and ``--control-vector-layer-range``."""
+                   range_help: str | None = None,
+                   mode_help: str | None = None) -> None:
+    """Add ``--control-vector``, ``--control-vector-layer-range``, and
+    ``--control-vector-mode``."""
+    from gmlx.load.cvec import CVEC_APPLY_MODES
+
     p.add_argument(
         "--control-vector",
         action="append",
@@ -61,6 +65,19 @@ def add_cvec_flags(p: argparse.ArgumentParser, *, help: str,
             "Apply control vectors only to 0-based blocks START..END "
             "inclusive (valid range 1..n_layer-1, matching llama.cpp, "
             "default: all layers in the file). Requires --control-vector."
+        ),
+    )
+    p.add_argument(
+        "--control-vector-mode",
+        choices=CVEC_APPLY_MODES,
+        default=None,
+        help=mode_help
+        or (
+            "How to apply --control-vector to each steered residual stream: "
+            "add (h + s*v, default), project (h - s*(h.u)*u, directional "
+            "orthogonalization), or clamp (h - s*max(0, h.u)*u for s >= 0, "
+            "suppressing only activations aligned with the direction). "
+            "Requires --control-vector."
         ),
     )
 

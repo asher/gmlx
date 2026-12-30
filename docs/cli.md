@@ -21,6 +21,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Models | [`gmlx sync-models`](#gmlx-sync-models) | Reconcile a config with the files on disk. |
 | Models | [`gmlx rm`](#gmlx-rm) | Delete a model's files and config entry. |
 | Models | [`gmlx profiles`](#gmlx-profiles) | Show the family sampling defaults and intents. |
+| Models | [`gmlx tokenize`](#gmlx-tokenize) | Tokenize or decode text offline from a GGUF and preview symbolic bias rules. |
 | Server | [`gmlx serve`](#gmlx-serve) | Run the OpenAI and Anthropic compatible server. |
 | Server | [`gmlx stop`](#gmlx-stop) | Stop a background server. |
 | Server | [`gmlx restart`](#gmlx-restart) | Stop and relaunch a background server. |
@@ -169,6 +170,7 @@ the [`sampling` keys](config.md#sampling):
 | `--adapter PATH[:STRENGTH]` | None | Load this GGUF LoRA adapter, for text only, at this default strength, 1 when left out. A request can set its own. Repeat the flag for more. |
 | `--control-vector PATH[:STRENGTH]` | None | Load this GGUF control vector, for text only, at this default strength, 1 when left out. A request can set its own. Repeat for more. |
 | `--control-vector-layer-range START END` | All in file | Apply `--control-vector` only to 0-based blocks START..END inclusive (`1..n_layer-1`, matching llama.cpp). |
+| `--control-vector-mode {add,project,clamp}` | `add` | Apply `--control-vector` as additive steering (`add`), orthogonal projection (`project`), or one-sided clamped suppression (`clamp`). |
 | `--profile NAME` | None | Apply a built-in intent such as `coding` or `reasoning-high`, resolved for the model's family. |
 | `--system-prompt STR` | None | Use this system prompt when the request has none. |
 | `--thinking-budget N` | Unlimited | Cap reasoning tokens for each request. `0` closes thinking at once, and `-1` sets no budget. |
@@ -373,6 +375,15 @@ These flags control generation:
 | `--presence-penalty F`, `--frequency-penalty F` | `0` | Set the presence and frequency penalties. |
 | `--xtc-probability F`, `--xtc-threshold F` | `0` | Set XTC sampling, which works on the text path only. |
 | `--logit-bias JSON` | None | Add these biases to the logits, given as a map from token id to bias. |
+| `--bias-rule RULE` | None | Apply a tokenizer-agnostic preset (`no_emoji`, `ascii_only`, `no_cjk`, or `PRESET:SCOPE` with scope `all`, `thinking`, or `answer`). Repeat for more rules. |
+| `--text-bias JSON` | None | Compile a JSON map of text strings or phrases to logit biases against this model's tokenizer. |
+| `--dry-multiplier F` | `0` | Set the DRY n-gram repetition penalty multiplier. `0` disables it. |
+| `--dry-base F` | `1.75` | Set the DRY exponential base (must be at least 1.0). |
+| `--dry-allowed-length N` | `2` | Minimum repeated token span length before DRY penalizes continuations. |
+| `--dry-penalty-last-n N` | `-1` | Recent context tokens scanned by DRY (`-1` scans all tokens, `0` disables). |
+| `--dry-sequence-breaker STR` | Newline, `:`, `"`, `*` | Reset DRY sequence matching at tokens matching this text. Repeat to replace defaults. |
+| `--thinking-loop-damping F` | `0` | Adaptive damping inside thinking blocks for repeated backtrack pivots (`Wait`, `Hmm`, `Actually`, ...). `0` disables it. |
+| `--thinking-soft-budget N` | Off | Start nudging the thinking close marker at sentence boundaries after N reasoning tokens. `-1` disables it. |
 | `--stop STR` | None | Stop at this sequence. Repeat the flag for more sequences. |
 | `--seed N` | None | Seed the sampler. |
 | `--reasoning {show,hide,raw}` | `show` | `show` styles the thinking, `hide` prints only the answer, and `raw` passes everything through. |
@@ -415,6 +426,7 @@ These flags control loading:
 | `--adapter PATH[:STRENGTH]` | None | Apply this GGUF LoRA adapter at load at this strength, 1 when left out, for text only. Repeat for more adapters. |
 | `--control-vector PATH[:STRENGTH]` | None | Apply this GGUF control vector at load, for text only, at this strength (default 1, negative inverts). Repeat to sum vectors. |
 | `--control-vector-layer-range START END` | All in file | Restrict `--control-vector` to 0-based blocks START..END inclusive (`1..n_layer-1`, matching llama.cpp). |
+| `--control-vector-mode {add,project,clamp}` | `add` | Apply `--control-vector` as additive steering (`add`), orthogonal projection (`project`), or one-sided clamped suppression (`clamp`). |
 
 These flags control multimodal input, as [Vision and audio](vlm.md)
 describes. Under `--mmproj`, the bench and report flags and `--stream-cpu`
@@ -579,10 +591,13 @@ These [`gmlx run`](#gmlx-run) flags mean the same as they do there:
 | Group | Flags shared with `run` |
 |-------|-------------------------|
 | Generation | `--system-prompt`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--min-p`, `--seed`, `--stop`, `--logit-bias`, `--xtc-probability`, `--xtc-threshold` |
+| Bias rules | `--bias-rule`, `--text-bias` |
 | Penalties | `--repetition-penalty`, `--repetition-context-size`, `--presence-penalty`, `--frequency-penalty` |
+| DRY penalty | `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`, `--dry-sequence-breaker` |
 | Reasoning | `--reasoning`, `--thinking`, `--reasoning-effort`, `--thinking-budget`, `--thinking-start-token`, `--thinking-end-token` |
+| Thinking steering | `--thinking-soft-budget`, `--thinking-loop-damping` |
 | Loading | `--arch`, `--hf-source`, `--chat-template`, `--no-chat-template`, `--chat-template-config`, `--no-remap`, `--no-zero-copy` |
-| Adapters and steering | `--adapter`, `--control-vector`, `--control-vector-layer-range` |
+| Adapters and steering | `--adapter`, `--control-vector`, `--control-vector-layer-range`, `--control-vector-mode` |
 | Memory | `--max-kv-size`, `--kv-bits`, `--kv-group-size`, `--kv-quant-scheme`, `--kv-tail-tokens`, `--quantized-kv-start`, `--prefill-step-size`, `--dtype` |
 | Multimodal | `--mmproj`, `--no-mmproj`, `--asr`, `--no-asr`, `--resize-shape` |
 | Speculation | `--speculative`, `--mtp`, `--no-speculative`, `--no-mtp`, `--draft-gguf`, `--native-mtp`, `--draft-block-size` |
@@ -1328,6 +1343,7 @@ count is the GGUF's block count less its nextn layers.
 | `--adapter PATH[:STRENGTH]` | The entry's, else none | Capture with this GGUF LoRA adapter at this strength, 1 when left out. Repeat for more adapters. |
 | `--control-vector PATH[:STRENGTH]` | The entry's, else none | Capture with this GGUF control vector applied at this strength, 1 when left out. Repeat for more vectors. |
 | `--control-vector-layer-range START END` | All in file | Restrict `--control-vector` to 0-based blocks START..END inclusive (`1..n_layer-1`). |
+| `--control-vector-mode {add,project,clamp}` | `add` | Apply `--control-vector` as additive steering (`add`), orthogonal projection (`project`), or one-sided clamped suppression (`clamp`). |
 | `--json` | Off | Print one JSON line for each prompt and a last result line. |
 | `-v`, `--verbose` | Off | Print the full load diagnostics. |
 | `--stream-experts`, `--stream-cpu` | Off | Stream a model bigger than memory, as in [run](#streaming-flags). |
@@ -1436,6 +1452,68 @@ Omitting `:WEIGHT` uses weight `1.0`, and negative weights subtract.
 `gmlx cvec inspect CVEC` prints `model_hint`, `layer_count`, `n_embd`,
 `sha256`, and per-layer L2 norm, min and max (`--json` outputs JSON).
 
+`gmlx cvec preset PRESET MODEL --out FILE` runs a built-in contrast prompt
+pack (`concise`, `direct`, `terse-thinking`, `formal`) on MODEL in one load,
+automatically selects the highest-separation contiguous layer band from
+held-out linear-probe AUROC and `raw_l2`, writes the GGUF, and calibrates
+recommended strengths with KLD. `gmlx cvec auto MODEL --pos POS.jsonl --neg
+NEG.jsonl --out FILE` runs the same automatic pipeline on custom JSONL prompt
+files.
+
+```sh
+gmlx cvec preset --list
+gmlx cvec preset concise model.gguf --out concise.gguf
+gmlx cvec auto model.gguf --pos pos.jsonl --neg neg.jsonl --mode clamp --out steer.gguf
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--list` | Off | With `preset`, list built-in presets and exit without loading a model. |
+| `--pos-system TEXT`, `--neg-system TEXT` | None | With `auto`, optional contrasting system prompts for `--pos` and `--neg`. |
+| `--mode {add,project,clamp}` | `add` | Application mode used during the KLD strength sweep. |
+| `--target-kld X` | `0.01` | Maximum held-out mean KLD used to pick the recommended strength. |
+| `--no-calibrate` | Off | Skip the KLD strength-calibration sweep after writing the GGUF. |
+| `--text FILE` | Built-in passage | Optional UTF-8 text file scored during KLD calibration. |
+| `--limit N` | All | Cap the number of contrast prompts captured per side. |
+| `--think`, `--no-think` | Preset default | Render prompts with thinking on or off through the template switch. |
+| `--chat-template STR_OR_PATH` | The GGUF's | Override the chat template for prompt rendering. |
+| `--config FILE` | First default location | Resolve a configured model id when MODEL is not a file path. |
+| `--stream-experts`, `--stream-cpu` | Resident | Stream MoE experts from disk or run streamed on CPU. |
+| `--dtype {auto,bfloat16,float16}` | `auto` | Set the activation width. |
+| `-v`, `--verbose` | Off | Print full load diagnostics. |
+
+## gmlx tokenize
+
+`gmlx tokenize` encodes or decodes text offline using a GGUF file's header
+tokenizer without loading model weights, and previews which tokens symbolic
+bias rules or text-bias maps match.
+
+```sh
+gmlx tokenize model.gguf "Hello, world!"
+gmlx tokenize model.gguf --chat --no-think "Explain hash tables."
+gmlx tokenize model.gguf --decode 128000,9906,11,1917,0
+gmlx tokenize model.gguf --preview-rule no_emoji --limit 20
+gmlx tokenize model.gguf --text-bias '{"Wait": -1.5, "As an AI": -100}'
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `MODEL`, positional | Required | GGUF path, or a model id or alias from the server config. |
+| `TEXT`, positional | None | Input text to tokenize, or `-` for stdin. |
+| `--file PATH` | None | Read input text from PATH instead of positional TEXT. |
+| `--decode IDS` | None | Decode comma- or space-separated token ids back to text. |
+| `--chat` | Off | Render input through the GGUF chat template before tokenizing. |
+| `--system TEXT` | None | System prompt used with `--chat`. |
+| `--think`, `--no-think` | Template default | With `--chat`, toggle the template's thinking switch. |
+| `--chat-template STR_OR_PATH` | The GGUF's | Override the chat template used with `--chat`. |
+| `--special`, `--no-special` | `--no-special` | Include special tokens such as BOS when encoding plain text. |
+| `--preview-rule RULE` | None | Preview a symbolic preset (`no_emoji`, `ascii_only`, `no_cjk`, or `PRESET:SCOPE`) against the model's vocabulary. Repeatable. |
+| `--text-bias JSON` | None | Preview single-token and multi-token phrase matches for a text-bias JSON object. |
+| `--limit N` | `25` | Maximum matched static tokens printed per previewed rule (`0` shows all). |
+| `--export-logit-bias` | Off | Print the compiled static `{token_id: bias}` JSON map ready for `--logit-bias`. |
+| `--config FILE` | First default location | Resolve a configured model id when MODEL is not a file path. |
+| `--json` | Off | Print structured JSON output instead of text tables. |
+
 ## gmlx distill
 
 `gmlx distill` trains a LoRA adapter for a small GGUF on a larger model's
@@ -1495,6 +1573,7 @@ stops before any load.
 | `--adapter PATH[:STRENGTH]` | None | Score MODEL with this GGUF LoRA adapter at this strength, 1 when left out. Repeat for more points. |
 | `--control-vector PATH[:STRENGTH]` | None | Score MODEL with this GGUF control vector at this strength, 1 when left out. Repeat for more points. |
 | `--control-vector-layer-range START END` | All in file | Restrict `--control-vector` points to 0-based blocks START..END inclusive (`1..n_layer-1`). |
+| `--control-vector-mode {add,project,clamp}` | `add` | Apply `--control-vector` points as additive steering (`add`), orthogonal projection (`project`), or one-sided clamped suppression (`clamp`). |
 | `--text FILE` | Required | Score this UTF-8 text. One trailing newline is dropped, as llama.cpp does. Repeat to score several texts in one model load. |
 | `--ctx N` | `512` | Cut the text into chunks of N tokens. |
 | `--chunks N` | Every whole chunk | Score at most N chunks. |

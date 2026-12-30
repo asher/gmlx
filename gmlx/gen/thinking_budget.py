@@ -357,6 +357,38 @@ def prompt_opens_thinking(prompt, start_token: str | None = None,
     ) is not None
 
 
+def prompt_opens_thinking_any(
+    prompt,
+    prompt_ids=None,
+    start_token: str | None = None,
+    end_token: str | None = None,
+    tokenizer=None,
+) -> bool:
+    """Like :func:`prompt_opens_thinking`, also supporting pre-tokenized
+    ``prompt_ids`` (1D/2D list, numpy array, or MLX array) of arbitrary length."""
+    if isinstance(prompt, str):
+        return prompt_opens_thinking(
+            prompt, start_token, end_token, tokenizer=tokenizer
+        )
+    toks = _flat_ids(prompt_ids if prompt_ids is not None else prompt)
+    if not toks or tokenizer is None:
+        return False
+    try:
+        start_seq, end_seq = _thinking_token_seqs(
+            tokenizer, start_token, end_token, toks
+        )
+    except Exception:  # noqa: BLE001 - best-effort marker probe
+        return False
+    if not start_seq or not end_seq:
+        return False
+    end_seqs = (tuple(end_seq),) + alias_end_seqs(tokenizer, end_seq)
+    last_start = rfind_seq(toks, list(start_seq))
+    if last_start < 0:
+        return False
+    rest = toks[last_start + len(start_seq):]
+    return not any(s and rfind_seq(rest, list(s)) >= 0 for s in end_seqs)
+
+
 def _opens_marker(tail, seq) -> bool:
     """Whether ``tail`` ends partway into the multi-token marker ``seq``.
     The leading pieces of a start marker (ATEM's ``<|start|>assistant``)
@@ -411,7 +443,14 @@ def _flat_ids(ids) -> list:
     if ids is None:
         return []
     flat = ids.flatten() if hasattr(ids, "flatten") else ids
-    return [int(t) for t in (flat.tolist() if hasattr(flat, "tolist") else flat)]
+    raw = flat.tolist() if hasattr(flat, "tolist") else flat
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, (list, tuple)):
+            out.extend(int(t) for t in item)
+        else:
+            out.append(int(item))
+    return out
 
 
 def prompt_reasoning_tokens(ids, start_seq, end_seqs) -> int:
@@ -1453,6 +1492,486 @@ def make_thinking_budget_processor(
         alt_end_seqs=alt_end_seqs,
         soft_end_seqs=soft_end_seqs(tokenizer, start_seq),
         count_seed=seed,
+    )
+
+
+# --- Thinking-loop damping and soft thinking budget --------------------------
+
+_THINKING_PIVOT_WORDS: tuple[str, ...] = (
+    "Wait",
+    "Wait,",
+    "Hmm",
+    "Hmm,",
+    "Hm",
+    "Actually",
+    "Actually,",
+    "Alternatively",
+    "Alternatively,",
+    "However",
+    "However,",
+)
+
+_THINKING_PIVOT_PHRASES: tuple[str, ...] = (
+    "Wait, let me",
+    "Let me double check",
+    "Let me double-check",
+    "Let me verify",
+    "Let me re-check",
+    "Hold on",
+    "On second thought",
+    "But wait",
+)
+
+_DEFAULT_LOOP_GRACE: int = 2
+_SOFT_CLOSE_MIN_BOOST: float = 0.5
+_SOFT_CLOSE_MAX_BOOST: float = 4.5
+_SOFT_PIVOT_MIN_PENALTY: float = 0.5
+_SOFT_PIVOT_MAX_PENALTY: float = 2.0
+
+
+def validate_thinking_steering(
+    *,
+    thinking_loop_damping: float | int | None = 0.0,
+    thinking_soft_budget: int | None = None,
+) -> tuple[float, int | None]:
+    """Validate ``thinking_loop_damping`` and ``thinking_soft_budget``."""
+    import math
+
+    if thinking_loop_damping is None:
+        damping = 0.0
+    elif (
+        isinstance(thinking_loop_damping, bool)
+        or not isinstance(thinking_loop_damping, (int, float))
+        or not math.isfinite(float(thinking_loop_damping))
+        or float(thinking_loop_damping) < 0.0
+    ):
+        raise ValueError(
+            "thinking_loop_damping must be a finite number >= 0, got "
+            f"{thinking_loop_damping!r}"
+        )
+    else:
+        damping = float(thinking_loop_damping)
+
+    if thinking_soft_budget is None:
+        soft = None
+    elif (
+        isinstance(thinking_soft_budget, bool)
+        or not isinstance(thinking_soft_budget, int)
+        or thinking_soft_budget < -1
+    ):
+        raise ValueError(
+            "thinking_soft_budget must be an integer of -1 or more, got "
+            f"{thinking_soft_budget!r}"
+        )
+    else:
+        soft = None if thinking_soft_budget < 0 else int(thinking_soft_budget)
+
+    return damping, soft
+
+
+def _is_boundary_piece(text: str) -> bool:
+    """True when a decoded token ends a sentence or paragraph boundary."""
+    if not text:
+        return False
+    if "\n" in text:
+        return True
+    stripped = text.rstrip(" \t\"')]}*")
+    return bool(stripped) and stripped[-1] in (".", "!", "?", ":")
+
+
+def _compile_thinking_steering_tables(
+    tokenizer,
+    start_seq: tuple[int, ...] | None,
+) -> tuple[
+    frozenset[int],
+    frozenset[int],
+    tuple[int, ...],
+    dict[tuple[int, ...], tuple[int, ...]],
+]:
+    """Compile ``(boundary_ids, whitespace_ids, pivot_ids, pivot_phrases)``
+    for ``tokenizer``."""
+    from .bias_rules import compile_text_rule, vocab_table
+
+    tbl = vocab_table(tokenizer)
+    exclude = set(tbl.special_ids)
+    if start_seq:
+        exclude.add(int(start_seq[-1]))
+
+    boundaries: set[int] = set()
+    whitespace: set[int] = set()
+    for tid, piece in tbl.texts.items():
+        if tid in exclude or not piece:
+            continue
+        if _is_boundary_piece(piece):
+            boundaries.add(tid)
+        elif not piece.strip(" \t"):
+            whitespace.add(tid)
+
+    pivot_static: set[int] = set()
+    phrase_map: dict[tuple[int, ...], set[int]] = {}
+    for word in _THINKING_PIVOT_WORDS:
+        s_map, _p_list = compile_text_rule(
+            tokenizer, word, -1.0, match="auto", table=tbl
+        )
+        # Keep only single-token matches for pivot words so punctuation-split
+        # forms like "Wait," never turn "," into a mid-sentence phrase rule.
+        pivot_static.update(s_map.keys())
+
+    for phrase in _THINKING_PIVOT_PHRASES:
+        s_map, p_list = compile_text_rule(
+            tokenizer, phrase, -1.0, match="auto", table=tbl
+        )
+        pivot_static.update(s_map.keys())
+        for pref, final, _b in p_list:
+            phrase_map.setdefault(pref, set()).add(final)
+
+    frozen_phrases = {
+        pref: tuple(sorted(finals))
+        for pref, finals in phrase_map.items()
+        if finals
+    }
+    return (
+        frozenset(boundaries),
+        frozenset(whitespace),
+        tuple(sorted(pivot_static)),
+        frozen_phrases,
+    )
+
+
+class ThinkingSteeringProcessor:
+    """Thinking-scoped loop damping and soft thinking-budget wrap-up ramp.
+
+    Runs only while inside an open thinking block (via
+    :class:`gmlx.gen.bias_rules.ThinkingStateTracker`). Outside thinking it is
+    a no-op so final answers are never perturbed. Purely history-based over
+    ``tokens``, so it works identically on plain decode, batched serve, and MTP
+    speculative verify rounds.
+    """
+
+    def __init__(
+        self,
+        *,
+        tracker,
+        end_seq: tuple[int, ...],
+        boundary_ids: frozenset[int],
+        pivot_ids: tuple[int, ...],
+        pivot_phrases: dict[tuple[int, ...], tuple[int, ...]],
+        whitespace_ids: frozenset[int] = frozenset(),
+        damping: float = 0.0,
+        grace: int = _DEFAULT_LOOP_GRACE,
+        soft_budget: int | None = None,
+        hard_budget: int | None = None,
+    ):
+        self.tracker = tracker
+        self.end_seq = tuple(int(t) for t in end_seq)
+        self.boundary_ids = boundary_ids
+        self.whitespace_ids = whitespace_ids
+        self.pivot_ids = tuple(int(t) for t in pivot_ids)
+        self.pivot_set = frozenset(self.pivot_ids)
+        self.pivot_phrases = pivot_phrases
+        self._pivot_phrase_finals: dict[tuple[int, ...], frozenset[int]] = {
+            pref: frozenset(finals) for pref, finals in pivot_phrases.items() if finals
+        }
+        self.damping = float(damping)
+        self.grace = max(0, int(grace))
+        self.soft_budget = soft_budget
+        self.hard_budget = hard_budget
+        self._pivot_arr = (
+            mx.array(list(self.pivot_ids), dtype=mx.int32)
+            if self.pivot_ids
+            else None
+        )
+        self._phrase_lengths: tuple[int, ...] = tuple(
+            sorted({len(p) for p, finals in pivot_phrases.items() if finals})
+        )
+        self._phrase_max_len: int = (
+            max(self._phrase_lengths) if self._phrase_lengths else 0
+        )
+        # Incremental O(1) pivot-hit cache keyed by tracker._block_epoch.
+        self._hits_epoch: int = -1
+        self._hits_block_len: int = 0
+        self._hits_count: int = 0
+        self._hits_prev_boundary: bool = True
+        self._hits_last_idx: int = -1
+
+    def clone(self) -> ThinkingSteeringProcessor:
+        return ThinkingSteeringProcessor(
+            tracker=self.tracker.clone(),
+            end_seq=self.end_seq,
+            boundary_ids=self.boundary_ids,
+            whitespace_ids=self.whitespace_ids,
+            pivot_ids=self.pivot_ids,
+            pivot_phrases=self.pivot_phrases,
+            damping=self.damping,
+            grace=self.grace,
+            soft_budget=self.soft_budget,
+            hard_budget=self.hard_budget,
+        )
+
+    def _at_boundary_pos(self, seq: list[int], end_exclusive: int) -> bool:
+        """True when ``seq[:end_exclusive]`` ends on a sentence/paragraph
+        boundary (skipping trailing horizontal whitespace tokens)."""
+        pos = end_exclusive - 1
+        while pos >= 0 and seq[pos] in self.whitespace_ids:
+            pos -= 1
+        return pos >= 0 and seq[pos] in self.boundary_ids
+
+    def _at_boundary(self, seq: list[int]) -> bool:
+        return self._at_boundary_pos(seq, len(seq))
+
+    def _block_pivot_hits(
+        self, gen_ids: list[int], block_count: int, prompt_tail: list[int]
+    ) -> int:
+        """Count boundary-preceded backtrack pivot tokens and multi-token
+        backtrack phrases in the active thinking block (O(1) incremental on
+        forward decode, full rescan on rollback or new block)."""
+        if block_count <= 0 or not gen_ids or (
+            not self.pivot_set and not self._pivot_phrase_finals
+        ):
+            return 0
+        # When len(gen_ids) < block_count, the active block started inside the
+        # prompt (count_seed > 0), so boundary state at gen_ids[0] comes from
+        # prompt_tail rather than assuming block start.
+        seeded_mid_block = len(gen_ids) < block_count
+        block = gen_ids if seeded_mid_block else gen_ids[-block_count:]
+        n_block = len(block)
+        initial_boundary = (
+            self._at_boundary(prompt_tail) if seeded_mid_block else True
+        )
+        epoch = getattr(self.tracker, "_block_epoch", -1)
+        if epoch >= 0 and epoch == self._hits_epoch and n_block >= self._hits_block_len:
+            start_i = self._hits_block_len
+            hits = self._hits_count
+            prev_boundary = self._hits_prev_boundary
+            last_hit_idx = self._hits_last_idx
+        else:
+            start_i = 0
+            hits = 0
+            prev_boundary = initial_boundary
+            last_hit_idx = -1
+        phrase_lens = self._phrase_lengths
+        phrase_finals = self._pivot_phrase_finals
+        for i in range(start_i, n_block):
+            tid = block[i]
+            matched = False
+            if prev_boundary and tid in self.pivot_set:
+                matched = True
+            elif phrase_lens and i > 0:
+                for length in phrase_lens:
+                    if i < length:
+                        break
+                    pstart = i - length
+                    # Do not double-count a phrase overlapping a pivot hit
+                    # already counted inside its prefix (e.g. "Wait, let me").
+                    if last_hit_idx >= pstart:
+                        continue
+                    # Require the phrase itself to begin at the start of the
+                    # block (if not mid-block seeded) or after a boundary,
+                    # skipping any leading horizontal whitespace tokens.
+                    pos = pstart - 1
+                    while pos >= 0 and block[pos] in self.whitespace_ids:
+                        pos -= 1
+                    phrase_at_boundary = (
+                        initial_boundary
+                        if pos < 0
+                        else (block[pos] in self.boundary_ids)
+                    )
+                    if not phrase_at_boundary:
+                        continue
+                    finals = phrase_finals.get(tuple(block[pstart:i]))
+                    if finals and tid in finals:
+                        matched = True
+                        break
+            if matched:
+                hits += 1
+                last_hit_idx = i
+            if tid in self.boundary_ids:
+                prev_boundary = True
+            elif tid not in self.whitespace_ids:
+                prev_boundary = False
+        self._hits_epoch = epoch
+        self._hits_block_len = n_block
+        self._hits_count = hits
+        self._hits_prev_boundary = prev_boundary
+        self._hits_last_idx = last_hit_idx
+        return hits
+
+    def _soft_progress(self, block_count: int) -> float | None:
+        if self.soft_budget is None or block_count < self.soft_budget:
+            return None
+        if self.hard_budget is not None and self.hard_budget > self.soft_budget:
+            span = self.hard_budget - self.soft_budget
+        else:
+            span = max(256, self.soft_budget // 2)
+        return min(1.0, (block_count - self.soft_budget) / max(1, span))
+
+    def _end_prefix_next(self, ids: list[int]) -> int | None:
+        """If ``ids`` ends with a proper prefix of a multi-token ``end_seq``,
+        return the next token id needed to complete the close marker."""
+        k = len(self.end_seq)
+        if k <= 1 or not ids:
+            return None
+        for m in range(k - 1, 0, -1):
+            if len(ids) >= m and tuple(ids[-m:]) == self.end_seq[:m]:
+                return self.end_seq[m]
+        return None
+
+    def __call__(self, tokens, logits: mx.array) -> mx.array:
+        import bisect
+
+        in_thinking, block_count, gen, prompt_tail = self.tracker.state_with_gen(
+            tokens
+        )
+        if not in_thinking:
+            return logits
+
+        recent = gen if gen else prompt_tail
+        if len(gen) <= max(self._phrase_max_len, len(self.end_seq), 4) + 2 and prompt_tail:
+            recent = prompt_tail + gen
+
+        at_boundary = self._at_boundary(recent)
+        vocab = logits.shape[-1]
+
+        # 1. Adaptive backtrack damping (escalates past grace occurrences).
+        pivot_penalty = 0.0
+        if self.damping > 0.0 and block_count > 0:
+            hits = self._block_pivot_hits(gen, block_count, prompt_tail)
+            if hits >= self.grace:
+                step = hits - self.grace
+                pivot_penalty = min(50.0, self.damping * min(8.0, 1.0 + 0.75 * step))
+
+        # 2. Soft thinking-budget wrap-up ramp.
+        progress = self._soft_progress(block_count)
+        if progress is not None:
+            close_boost = _SOFT_CLOSE_MIN_BOOST + (
+                _SOFT_CLOSE_MAX_BOOST - _SOFT_CLOSE_MIN_BOOST
+            ) * progress
+            cont = self._end_prefix_next(recent)
+            target_close = cont if cont is not None else (
+                self.end_seq[0] if at_boundary else None
+            )
+            if target_close is not None and 0 <= target_close < vocab:
+                logits = logits.at[..., target_close].add(
+                    mx.array(close_boost, dtype=logits.dtype)
+                )
+            if at_boundary:
+                soft_pivot = _SOFT_PIVOT_MIN_PENALTY + (
+                    _SOFT_PIVOT_MAX_PENALTY - _SOFT_PIVOT_MIN_PENALTY
+                ) * progress
+                pivot_penalty = max(pivot_penalty, soft_pivot)
+
+        # Apply single-token pivot penalty at sentence/paragraph boundaries.
+        if pivot_penalty > 0.0 and at_boundary and self._pivot_arr is not None:
+            idx = self._pivot_arr
+            if self.pivot_ids[-1] >= vocab:
+                cut = bisect.bisect_left(self.pivot_ids, vocab)
+                if cut == 0:
+                    idx = None
+                else:
+                    idx = idx[:cut]
+            if idx is not None and idx.size > 0:
+                logits = logits.at[..., idx].add(
+                    mx.array(-pivot_penalty, dtype=logits.dtype)
+                )
+
+        # Apply multi-token backtrack phrase penalty once per unique target
+        # token, only when the matched phrase begins at a block or sentence
+        # boundary (skipping horizontal whitespace) so mid-sentence phrases
+        # are not suppressed.
+        if pivot_penalty > 0.0 and self._phrase_max_len > 0 and recent:
+            n_recent = len(recent)
+            block_start_in_recent = n_recent - block_count
+            block_started_in_gen = block_count <= len(gen)
+            matched_finals: set[int] = set()
+            for length in self._phrase_lengths:
+                if n_recent < length:
+                    break
+                pstart = n_recent - length
+                pos = pstart - 1
+                while pos >= 0 and recent[pos] in self.whitespace_ids:
+                    pos -= 1
+                at_phrase_start = (
+                    (block_started_in_gen and pos < block_start_in_recent)
+                    or (pos >= 0 and recent[pos] in self.boundary_ids)
+                )
+                if not at_phrase_start:
+                    continue
+                finals = self.pivot_phrases.get(tuple(recent[pstart:]))
+                if finals:
+                    matched_finals.update(t for t in finals if 0 <= t < vocab)
+            if matched_finals:
+                idx = mx.array(sorted(matched_finals), dtype=mx.int32)
+                logits = logits.at[..., idx].add(
+                    mx.array(-pivot_penalty, dtype=logits.dtype)
+                )
+
+        return logits
+
+
+def make_thinking_steering_processor(
+    tokenizer,
+    *,
+    thinking_loop_damping: float = 0.0,
+    thinking_soft_budget: int | None = None,
+    thinking_budget: int | None = None,
+    start_in_thinking: bool = True,
+    start_token: str | None = None,
+    end_token: str | None = None,
+    prompt: str | None = None,
+    prompt_ids=None,
+    grace: int = _DEFAULT_LOOP_GRACE,
+) -> ThinkingSteeringProcessor | None:
+    """Build a :class:`ThinkingSteeringProcessor`, or ``None`` when both loop
+    damping and soft budget are off or the model has no thinking markers."""
+    damping, soft = validate_thinking_steering(
+        thinking_loop_damping=thinking_loop_damping,
+        thinking_soft_budget=thinking_soft_budget,
+    )
+    if damping == 0.0 and soft is None:
+        return None
+    start_seq, end_seq = _thinking_token_seqs(
+        tokenizer, start_token, end_token,
+        prompt if prompt is not None else prompt_ids,
+    )
+    if not end_seq:
+        return None
+    from .bias_rules import ThinkingStateTracker
+
+    alt_end = alias_end_seqs(tokenizer, end_seq)
+    soft_end = soft_end_seqs(tokenizer, start_seq)
+    all_ends = (tuple(end_seq),) + alt_end
+    if start_in_thinking:
+        if prompt_ids is not None:
+            seed = prompt_reasoning_tokens(prompt_ids, start_seq, all_ends)
+        else:
+            seed = _prompt_text_reasoning_tokens(
+                tokenizer, prompt, start_seq, all_ends
+            )
+    else:
+        seed = 0
+    tracker = ThinkingStateTracker(
+        start_seq=start_seq,
+        end_seq=end_seq,
+        start_in_thinking=start_in_thinking,
+        alt_end_seqs=alt_end,
+        soft_end_seqs=soft_end,
+        count_seed=seed,
+    )
+    boundary_ids, whitespace_ids, pivot_ids, pivot_phrases = (
+        _compile_thinking_steering_tables(tokenizer, start_seq)
+    )
+    hard = None if (thinking_budget is None or thinking_budget < 0) else int(thinking_budget)
+    return ThinkingSteeringProcessor(
+        tracker=tracker,
+        end_seq=tuple(end_seq),
+        boundary_ids=boundary_ids,
+        whitespace_ids=whitespace_ids,
+        pivot_ids=pivot_ids,
+        pivot_phrases=pivot_phrases,
+        damping=damping,
+        grace=grace,
+        soft_budget=soft,
+        hard_budget=hard,
     )
 
 

@@ -154,7 +154,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelstypical_accept"></a>`typical_accept` | `null` | [Typical acceptance](speculative-decoding.md#typical-acceptance) threshold in 0 to 1, such as `0.15`. `null` inherits `server.typical_accept`, `0` disables it. |
 | <a id="modelsadapters"></a>`adapters` | none | [LoRA](lora.md) GGUFs, each a path or `{path, strength}`, strength 1 by default. A path listed twice is an error. |
 | <a id="modelsadapter"></a>`adapter` | none | Shorthand for one `adapters` entry at strength 1. Set `adapter` or `adapters`, not both. |
-| <a id="modelscontrol_vectors"></a>`control_vectors` | none | Control-vector GGUFs, each a path or `{path, strength, layer_range}`, strength 1 by default and optional `[start, end]` blocks in `1..n_layer-1`. |
+| <a id="modelscontrol_vectors"></a>`control_vectors` | none | Control-vector GGUFs: a path or `{path, strength, layer_range, mode}` (`mode`: `add`, `project`, or `clamp`). |
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
@@ -515,6 +515,15 @@ profiles:
 | <a id="samplingfrequency_penalty"></a>`frequency_penalty` | off | Lowers the chance of each token in proportion to how often it was generated |
 | <a id="samplingxtc_probability"></a>`xtc_probability` | off | Chance that XTC removes the most likely candidates, to vary the text |
 | <a id="samplingxtc_threshold"></a>`xtc_threshold` | `0.0` | XTC removes candidates whose probability is above this value |
+| <a id="samplingbias_rules"></a>`bias_rules` | none | List of tokenizer-agnostic presets (`no_emoji`, `ascii_only`, `no_cjk`, or `PRESET:SCOPE`) or rule objects `{preset|text, bias, scope, match}` compiled per loaded tokenizer |
+| <a id="samplingtext_bias"></a>`text_bias` | none | Map of words or multi-token phrases to biases (or `{bias, scope, match}` objects), compiled per tokenizer |
+| <a id="samplingdry_multiplier"></a>`dry_multiplier` | off | DRY n-gram repetition penalty multiplier (`0` disables it) |
+| <a id="samplingdry_base"></a>`dry_base` | `1.75` | Exponential growth base for DRY repetition penalties (at least `1.0`) |
+| <a id="samplingdry_allowed_length"></a>`dry_allowed_length` | `2` | Minimum repeated token span length before DRY penalizes continuations |
+| <a id="samplingdry_penalty_last_n"></a>`dry_penalty_last_n` | `-1` | Recent tokens scanned by DRY (`-1` scans the full context, `0` disables it) |
+| <a id="samplingdry_sequence_breakers"></a>`dry_sequence_breakers` | newline, `:`, `"`, `*` | List of strings whose matching tokens reset DRY n-gram matching |
+| <a id="samplingthinking_loop_damping"></a>`thinking_loop_damping` | off | Adaptive penalty scale inside thinking blocks for repeated backtrack pivots (`Wait`, `Hmm`, `Actually`, ...) after two free occurrences |
+| <a id="samplingthinking_soft_budget"></a>`thinking_soft_budget` | off | Start nudging the thinking close marker at sentence boundaries after this many reasoning tokens (`-1` disables it) |
 | <a id="samplingenable_thinking"></a>`enable_thinking` | the template's | Whether the chat template opens a thinking block. A profile's [`thinking`](#profilesthinking) sets it on any family. |
 | <a id="samplingthinking_budget"></a>`thinking_budget` | no limit | Close the thinking block after this many reasoning tokens. `-1` sets no budget. |
 | <a id="samplingthinking_budget_message"></a>`thinking_budget_message` | none | Serve only. Text written in the thinking block ahead of the end marker when the budget runs out. |

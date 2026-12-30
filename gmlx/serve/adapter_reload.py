@@ -361,6 +361,7 @@ def reload_model_adapters(
                         config=live_config,
                         mode="rows",
                         slot_offset=n_lora,
+                        apply_modes=live_state.apply_modes or None,
                     )
                     for cvec_idx, row_slot, display_id, old_sha, new_cv in cvec_to_apply:
                         live_ids[row_slot] = new_state.identities[cvec_idx]

@@ -599,6 +599,8 @@ def load(args):
         arch = (header_meta(args.gguf) or {}).get("arch")
         lr = resolve_layer_range(getattr(args, "control_vector_layer_range", None))
         per_ranges = getattr(args, "_cvec_ranges", None)
+        per_modes = getattr(args, "_cvec_modes", None)
+        cli_mode = getattr(args, "control_vector_mode", None) or "add"
         trunk = getattr(model, "language_model", model)
         apply_gguf_control_vectors(
             trunk,
@@ -609,6 +611,8 @@ def load(args):
             layer_ranges=per_ranges,
             mode="rows",
             slot_offset=len(adapters),
+            apply_mode=cli_mode,
+            apply_modes=per_modes,
         )
     return model, processor, config
 
@@ -842,15 +846,18 @@ def cvec_metadata(model, cvecs: list[tuple[str, float]] | None) -> list[dict]:
     cv_st = cvec_state(getattr(model, "language_model", model))
     identities = tuple(cv_st.identities) if cv_st is not None else ()
     items = list(cvecs or ())
-    return [
-        {
+    out = []
+    for ident, (_p, st) in zip(identities, items):
+        entry: dict = {
             "file": os.path.basename(ident.path),
             "strength": float(st),
             "sha256": ident.sha256,
             "layers": list(ident.active_layers),
         }
-        for ident, (_p, st) in zip(identities, items)
-    ]
+        if getattr(ident, "apply_mode", "add") != "add":
+            entry["mode"] = ident.apply_mode
+        out.append(entry)
+    return out
 
 
 def save(path: str, arrays: dict, metadata: dict) -> None:
@@ -934,6 +941,10 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
             return 2
         if getattr(args, "control_vector_layer_range", None) is not None and not cvecs:
             print("error: --control-vector-layer-range requires --control-vector",
+                  file=sys.stderr)
+            return 2
+        if getattr(args, "control_vector_mode", None) is not None and not cvecs:
+            print("error: --control-vector-mode requires --control-vector",
                   file=sys.stderr)
             return 2
         ignored = [k for k in _IGNORED if getattr(args, k) is not None]

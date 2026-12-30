@@ -40,7 +40,13 @@ from gmlx.models.vlm_text_only import trunk_owner
 from gmlx.tune.capture import capture_layers
 from gmlx.upstream.patching import link, wrapped_with
 
-from .cvec import ControlVector, cvec_arch_refusal, load_control_vector
+from .cvec import (
+    CVEC_MODE_TO_CODE,
+    ControlVector,
+    cvec_arch_refusal,
+    load_control_vector,
+    validate_cvec_apply_mode,
+)
 
 _LAYER_FLAG = "_gmlx_cvec_layer"
 _TRUNK_FLAG = "_gmlx_cvec_trunk"
@@ -54,6 +60,7 @@ class CvecIdentity(NamedTuple):
     path: str
     sha256: str
     active_layers: tuple[int, ...]
+    apply_mode: str = "add"
 
 
 class _Tracker(threading.local):
@@ -77,10 +84,14 @@ class CvecState:
     n_layer: int
     n_embd: int
     steered_indices: tuple[int, ...]
-    layers: dict[int, mx.array] = field(default_factory=dict)     # static: k -> [D] f32
+    layers: dict[int, mx.array] = field(default_factory=dict)     # static add: k -> [D] f32
+    proj_ops: dict[int, list[tuple[str, float, mx.array]]] = field(default_factory=dict)
     stacked: dict[int, mx.array] = field(default_factory=dict)    # rows: k -> [S, D] f32
+    unit_stacked: dict[int, mx.array] = field(default_factory=dict)  # rows: k -> [S, D] unit f32
     slots: tuple[int, ...] = ()                                   # lora_rows slot indices
     sources: list[tuple[ControlVector, float]] = field(default_factory=list)
+    apply_modes: tuple[str, ...] = ()
+    default_mode_codes: mx.array | None = None
     identities: tuple[CvecIdentity, ...] = ()
     enabled: bool = True
     _saved_gemma_next: list[tuple[Any, Any]] = field(default_factory=list)
@@ -93,12 +104,17 @@ class CvecState:
         if not self.enabled or not self.steered_indices:
             return False
         if self.mode == "static":
-            return bool(self.layers)
+            return bool(self.layers or self.proj_ops)
         if self.mode == "train":
             return True
         if lora_rows.mode() != "rows":
             return False
         return not lora_rows.all_off(self.slots)
+
+    def _rebuild_static(self) -> None:
+        modes = self.apply_modes or ("add",) * len(self.sources)
+        self.layers, self.proj_ops = _combine_static_ops(self.sources, modes)
+        _invalidate_muse_records()
 
     def set_static_strengths(self, strengths: list[float] | tuple[float, ...]) -> None:
         """Update per-source strengths in ``static`` mode without reloading."""
@@ -108,10 +124,25 @@ class CvecState:
             raise ValueError(
                 f"expected {len(self.sources)} strength(s), got {len(strengths)}"
             )
-        new_sources = [(cv, float(s)) for (cv, _), s in zip(self.sources, strengths)]
-        self.sources = new_sources
-        self.layers = _combine_static_layers(new_sources)
-        _invalidate_muse_records()
+        self.sources = [(cv, float(s)) for (cv, _), s in zip(self.sources, strengths)]
+        self._rebuild_static()
+
+    def set_static_modes(self, modes: list[str] | tuple[str, ...]) -> None:
+        """Update per-source application modes (add/project/clamp) in static
+        mode without reloading."""
+        if self.mode != "static":
+            raise RuntimeError("set_static_modes requires static mode")
+        if len(modes) != len(self.sources):
+            raise ValueError(
+                f"expected {len(self.sources)} mode(s), got {len(modes)}"
+            )
+        validated = tuple(validate_cvec_apply_mode(m) for m in modes)
+        self.apply_modes = validated
+        self.identities = tuple(
+            CvecIdentity(cv.path, cv.sha256, cv.active_layers, m)
+            for (cv, _), m in zip(self.sources, validated)
+        )
+        self._rebuild_static()
 
 
 def _invalidate_muse_records() -> None:
@@ -120,40 +151,88 @@ def _invalidate_muse_records() -> None:
         mod.invalidate()
 
 
-def _combine_static_layers(
+def _unit_f32(vec: mx.array) -> mx.array:
+    v = vec.astype(mx.float32)
+    norm = mx.sqrt(mx.sum(v * v))
+    u = mx.where(norm > 0.0, v / mx.maximum(norm, 1e-12), mx.zeros_like(v))
+    u = mx.contiguous(u)
+    mx.eval(u)
+    return u
+
+
+def _combine_static_ops(
     sources: list[tuple[ControlVector, float]],
-) -> dict[int, mx.array]:
-    """Linearly combine ``[(ControlVector, strength), ...]`` into one f32
-    vector per active layer. Zero-strength sources contribute nothing."""
-    combined: dict[int, mx.array] = {}
-    for cv, strength in sources:
+    apply_modes: tuple[str, ...],
+) -> tuple[dict[int, mx.array], dict[int, list[tuple[str, float, mx.array]]]]:
+    """Build per-layer static ops preserving exact source order.
+
+    Layers with only ``add`` sources collapse into a single summed vector in
+    ``layers[k]`` (fast path). Layers that contain any ``project`` or ``clamp``
+    source keep an ordered op list in ``proj_ops[k]`` (coalescing only adjacent
+    ``add`` ops) so static mode matches ``rows`` mode bit-for-bit when
+    non-commuting operations stack.
+    """
+    raw_ops: dict[int, list[tuple[str, float, mx.array]]] = {}
+    for (cv, strength), amode in zip(sources, apply_modes):
         s = float(strength)
         if s == 0.0:
             continue
         for k, vec in cv.layers.items():
-            term = vec * s
-            combined[k] = term if k not in combined else (combined[k] + term)
-    for k, vec in list(combined.items()):
-        v = mx.contiguous(vec.astype(mx.float32))
-        mx.eval(v)
-        combined[k] = v
-    return combined
+            ops = raw_ops.setdefault(k, [])
+            if amode == "add":
+                term = (vec * s).astype(mx.float32)
+                if ops and ops[-1][0] == "add":
+                    ops[-1] = ("add", 1.0, ops[-1][2] + term)
+                else:
+                    ops.append(("add", 1.0, term))
+            else:
+                ops.append((amode, s, _unit_f32(vec)))
+
+    combined: dict[int, mx.array] = {}
+    proj_ops: dict[int, list[tuple[str, float, mx.array]]] = {}
+    for k, ops in raw_ops.items():
+        if len(ops) == 1 and ops[0][0] == "add":
+            v = mx.contiguous(ops[0][2].astype(mx.float32))
+            mx.eval(v)
+            combined[k] = v
+        else:
+            final_ops: list[tuple[str, float, mx.array]] = []
+            for amode, s, arr in ops:
+                v = mx.contiguous(arr.astype(mx.float32))
+                mx.eval(v)
+                final_ops.append((amode, s, v))
+            proj_ops[k] = final_ops
+    return combined, proj_ops
+
+
+def _combine_static_layers(
+    sources: list[tuple[ControlVector, float]],
+) -> dict[int, mx.array]:
+    """Linearly combine additive ``[(ControlVector, strength), ...]`` sources."""
+    return _combine_static_ops(sources, ("add",) * len(sources))[0]
 
 
 def _stack_rows_layers(
     vectors: list[ControlVector],
-) -> tuple[dict[int, mx.array], tuple[int, ...]]:
-    """Build per-layer ``(S_cvec, n_embd)`` float32 matrices across slots."""
+) -> tuple[dict[int, mx.array], dict[int, mx.array], tuple[int, ...]]:
+    """Build per-layer ``(S_cvec, n_embd)`` raw and unit-normalized float32
+    matrices across slots."""
     all_k = sorted({k for cv in vectors for k in cv.layers})
     n_embd = vectors[0].n_embd
     stacked: dict[int, mx.array] = {}
+    unit_stacked: dict[int, mx.array] = {}
     zero = mx.zeros((n_embd,), dtype=mx.float32)
     for k in all_k:
         rows = [cv.layers.get(k, zero) for cv in vectors]
         mat = mx.contiguous(mx.stack(rows, axis=0).astype(mx.float32))
-        mx.eval(mat)
+        norms = mx.sqrt(mx.sum(mat * mat, axis=-1, keepdims=True))
+        umat = mx.contiguous(
+            mx.where(norms > 0.0, mat / mx.maximum(norms, 1e-12), mx.zeros_like(mat))
+        )
+        mx.eval(mat, umat)
         stacked[k] = mat
-    return stacked, tuple(all_k)
+        unit_stacked[k] = umat
+    return stacked, unit_stacked, tuple(all_k)
 
 
 def _model_trunk(model):
@@ -230,55 +309,145 @@ def has_static_cvec(model) -> bool:
         state is not None
         and state.enabled
         and state.mode == "static"
-        and bool(state.layers)
+        and bool(state.layers or state.proj_ops)
     )
 
 
+def _apply_projection_static(
+    h_f32: mx.array, ops: list[tuple[str, float, mx.array]]
+) -> mx.array:
+    for amode, s, u in ops:
+        u3 = u[None, None, :]
+        if amode == "add":
+            h_f32 = h_f32 + u3
+            continue
+        dot = mx.sum(h_f32 * u3, axis=-1, keepdims=True)
+        if amode == "project":
+            h_f32 = h_f32 - (s * dot) * u3
+        else:  # "clamp"
+            gated = mx.maximum(dot, 0.0) if s >= 0.0 else mx.minimum(dot, 0.0)
+            h_f32 = h_f32 - (abs(s) * gated) * u3
+    return h_f32
+
+
+def _apply_rows_general(
+    h_f32: mx.array,
+    mat: mx.array,
+    umat: mx.array,
+    scales: mx.array,
+    apply_modes: tuple[str, ...],
+    row_modes: mx.array | None,
+    default_codes: mx.array | None,
+) -> mx.array:
+    n_slots = mat.shape[0]
+    eff = None
+    if row_modes is not None:
+        defs = (
+            default_codes
+            if default_codes is not None
+            else mx.zeros((1, n_slots), dtype=mx.int8)
+        )
+        eff = mx.where(row_modes >= 0, row_modes, defs)
+    for j in range(n_slots):
+        s_j = scales[:, j : j + 1, None]
+        v_j = mat[j][None, None, :]
+        if eff is None:
+            amode = apply_modes[j] if j < len(apply_modes) else "add"
+            if amode == "add":
+                h_f32 = h_f32 + s_j * v_j
+            else:
+                u_j = umat[j][None, None, :]
+                dot = mx.sum(h_f32 * u_j, axis=-1, keepdims=True)
+                if amode == "project":
+                    h_f32 = h_f32 - (s_j * dot) * u_j
+                else:  # "clamp"
+                    gated = mx.where(
+                        s_j >= 0.0, mx.maximum(dot, 0.0), mx.minimum(dot, 0.0)
+                    )
+                    h_f32 = h_f32 - (mx.abs(s_j) * gated) * u_j
+        else:
+            u_j = umat[j][None, None, :]
+            dot = mx.sum(h_f32 * u_j, axis=-1, keepdims=True)
+            gated = mx.where(s_j >= 0.0, mx.maximum(dot, 0.0), mx.minimum(dot, 0.0))
+            d_add = s_j * v_j
+            d_proj = -(s_j * dot) * u_j
+            d_clamp = -(mx.abs(s_j) * gated) * u_j
+            m_j = eff[:, j : j + 1, None]
+            delta_j = mx.where(m_j == 2, d_clamp, mx.where(m_j == 1, d_proj, d_add))
+            h_f32 = h_f32 + delta_j
+    return h_f32
+
+
 def _apply_layer_delta(state: CvecState, idx: int, out, train_vec: mx.array | None = None):
+    h0 = out[0] if isinstance(out, tuple) else out
     if state.mode == "static":
         vec = state.layers.get(idx)
-        if vec is None:
+        ops = state.proj_ops.get(idx)
+        if vec is None and not ops:
             return out
-        delta = vec[None, None, :]
-    elif state.mode == "train":
-        if train_vec is None:
-            return out
-        delta = train_vec[None, None, :]
-    else:
-        if lora_rows.all_off(state.slots):
-            return out
-        mat = state.stacked.get(idx)
-        if mat is None:
-            return out
-        h0 = out[0] if isinstance(out, tuple) else out
         if h0.ndim != 3:
             raise RuntimeError(
                 f"control vector on {state.base_arch!r} layer {idx} expected "
                 f"3D residual [B, T, D], got shape {tuple(h0.shape)}"
             )
-        scales = lora_rows.cvec_row_scales(state.slots, int(h0.shape[0]))
-        if scales is None:
+        if _tracker.depth > 0 and _tracker.state is state and idx in _tracker.counts:
+            _tracker.counts[idx] += 1
+        h_f32 = h0.astype(mx.float32)
+        if vec is not None:
+            h_f32 = h_f32 + vec[None, None, :]
+        if ops:
+            h_f32 = _apply_projection_static(h_f32, ops)
+        h_steered = h_f32.astype(h0.dtype)
+        return (h_steered, *out[1:]) if isinstance(out, tuple) else h_steered
+
+    if state.mode == "train":
+        if train_vec is None:
             return out
-        delta = (scales @ mat)[:, None, :]
-
-    if _tracker.depth > 0 and _tracker.state is state and idx in _tracker.counts:
-        _tracker.counts[idx] += 1
-
-    if isinstance(out, tuple):
-        h = out[0]
-        if h.ndim != 3:
+        if h0.ndim != 3:
             raise RuntimeError(
                 f"control vector on {state.base_arch!r} layer {idx} expected "
-                f"3D residual [B, T, D], got shape {tuple(h.shape)}"
+                f"3D residual [B, T, D], got shape {tuple(h0.shape)}"
             )
-        h_steered = (h.astype(mx.float32) + delta).astype(h.dtype)
-        return (h_steered, *out[1:])
-    if out.ndim != 3:
+        if _tracker.depth > 0 and _tracker.state is state and idx in _tracker.counts:
+            _tracker.counts[idx] += 1
+        delta = train_vec[None, None, :]
+        h_steered = (h0.astype(mx.float32) + delta).astype(h0.dtype)
+        return (h_steered, *out[1:]) if isinstance(out, tuple) else h_steered
+
+    # rows mode
+    if lora_rows.all_off(state.slots):
+        return out
+    mat = state.stacked.get(idx)
+    if mat is None:
+        return out
+    if h0.ndim != 3:
         raise RuntimeError(
             f"control vector on {state.base_arch!r} layer {idx} expected "
-            f"3D residual [B, T, D], got shape {tuple(out.shape)}"
+            f"3D residual [B, T, D], got shape {tuple(h0.shape)}"
         )
-    return (out.astype(mx.float32) + delta).astype(out.dtype)
+    scales = lora_rows.cvec_row_scales(state.slots, int(h0.shape[0]))
+    if scales is None:
+        return out
+    if _tracker.depth > 0 and _tracker.state is state and idx in _tracker.counts:
+        _tracker.counts[idx] += 1
+    row_modes = lora_rows.cvec_row_modes(state.slots, int(h0.shape[0]))
+    all_add = row_modes is None and all(m == "add" for m in state.apply_modes)
+    if all_add:
+        delta = (scales @ mat)[:, None, :]
+        h_steered = (h0.astype(mx.float32) + delta).astype(h0.dtype)
+    else:
+        umat = state.unit_stacked[idx]
+        h_f32 = _apply_rows_general(
+            h0.astype(mx.float32),
+            mat,
+            umat,
+            scales,
+            state.apply_modes,
+            row_modes,
+            state.default_mode_codes,
+        )
+        h_steered = h_f32.astype(h0.dtype)
+    return (h_steered, *out[1:]) if isinstance(out, tuple) else h_steered
 
 
 def _wrap_layer_call(fn):
@@ -321,7 +490,7 @@ def _wrap_trunk_call(fn):
             _tracker.steered = steered_now
             if steered_now:
                 active_keys = (
-                    state.layers.keys()
+                    set(state.layers.keys()) | set(state.proj_ops.keys())
                     if state.mode == "static"
                     else state.steered_indices
                 )
@@ -380,6 +549,7 @@ def install_control_vectors(
     config: Any = None,
     mode: str = "static",
     slot_offset: int = 0,
+    apply_modes: list[str] | tuple[str, ...] | None = None,
 ) -> CvecState:
     """Attach one or more loaded ``ControlVector`` objects to ``model``.
 
@@ -393,11 +563,14 @@ def install_control_vectors(
         Canonical GGUF ``general.architecture`` from preflight/header metadata
         (checked directly against ``SUPPORTED_CVEC_ARCHES``).
     mode:
-        ``"static"`` (linearly combined per layer) or ``"rows"`` (per-row
+        ``"static"`` (applied directly per layer) or ``"rows"`` (per-row
         scaling via ``lora_rows`` starting at ``slot_offset``).
     slot_offset:
         First ``lora_rows`` column index assigned to these control vectors in
         ``"rows"`` mode (typically ``n_lora_adapters``).
+    apply_modes:
+        Optional per-vector application modes (``"add"``, ``"project"``, or
+        ``"clamp"``). Defaults to ``"add"`` for every vector.
     """
     refusal = cvec_arch_refusal(base_arch)
     if refusal is not None:
@@ -406,6 +579,14 @@ def install_control_vectors(
         raise ValueError(f"cvec mode must be 'static' or 'rows', got {mode!r}")
     if not vectors:
         raise ValueError("install_control_vectors requires at least one vector")
+    if apply_modes is None:
+        resolved_modes = ("add",) * len(vectors)
+    else:
+        if len(apply_modes) != len(vectors):
+            raise ValueError(
+                f"expected {len(vectors)} apply_mode(s), got {len(apply_modes)}"
+            )
+        resolved_modes = tuple(validate_cvec_apply_mode(m) for m in apply_modes)
 
     trunk = _model_trunk(model)
     _check_not_looped(trunk, base_arch)
@@ -435,11 +616,12 @@ def install_control_vectors(
         remove_control_vectors(model)
 
     identities = tuple(
-        CvecIdentity(cv.path, cv.sha256, cv.active_layers) for cv, _ in vectors
+        CvecIdentity(cv.path, cv.sha256, cv.active_layers, amode)
+        for (cv, _), amode in zip(vectors, resolved_modes)
     )
     saved_gemma_next: list[tuple[Any, Any]] = []
     if mode == "static":
-        combined = _combine_static_layers(vectors)
+        combined, proj_ops = _combine_static_ops(vectors, resolved_modes)
         steered_indices = tuple(sorted({k for cv, _ in vectors for k in cv.layers}))
         state = CvecState(
             mode="static",
@@ -448,16 +630,22 @@ def install_control_vectors(
             n_embd=n_embd,
             steered_indices=steered_indices,
             layers=combined,
+            proj_ops=proj_ops,
             sources=[(cv, float(s)) for cv, s in vectors],
+            apply_modes=resolved_modes,
             identities=identities,
             _model=model,
             _trunk=trunk,
         )
     else:
         cv_list = [cv for cv, _ in vectors]
-        stacked, steered_indices = _stack_rows_layers(cv_list)
+        stacked, unit_stacked, steered_indices = _stack_rows_layers(cv_list)
         slots = tuple(range(int(slot_offset), int(slot_offset) + len(cv_list)))
         lora_rows.ensure_rows(int(slot_offset) + len(cv_list))
+        default_codes = mx.array(
+            [[CVEC_MODE_TO_CODE[m] for m in resolved_modes]], dtype=mx.int8
+        )
+        mx.eval(default_codes)
         state = CvecState(
             mode="rows",
             base_arch=base_arch,
@@ -465,8 +653,11 @@ def install_control_vectors(
             n_embd=n_embd,
             steered_indices=steered_indices,
             stacked=stacked,
+            unit_stacked=unit_stacked,
             slots=slots,
             sources=[(cv, float(s)) for cv, s in vectors],
+            apply_modes=resolved_modes,
+            default_mode_codes=default_codes,
             identities=identities,
             _model=model,
             _trunk=trunk,
@@ -510,6 +701,8 @@ def apply_gguf_control_vectors(
     layer_ranges: list[tuple[int, int] | None] | None = None,
     mode: str = "static",
     slot_offset: int = 0,
+    apply_mode: str = "add",
+    apply_modes: list[str] | tuple[str, ...] | None = None,
 ) -> CvecState:
     """Load and attach ``[(path, strength), ...]`` control vectors to ``model``."""
     refusal = cvec_arch_refusal(base_arch)
@@ -527,6 +720,10 @@ def apply_gguf_control_vectors(
             layer_range=lr,
         )
         loaded.append((cv, float(strength)))
+    if apply_modes is None:
+        amodes: tuple[str, ...] = (validate_cvec_apply_mode(apply_mode),) * len(loaded)
+    else:
+        amodes = tuple(validate_cvec_apply_mode(m) for m in apply_modes)
     return install_control_vectors(
         model,
         loaded,
@@ -534,6 +731,7 @@ def apply_gguf_control_vectors(
         config=config,
         mode=mode,
         slot_offset=slot_offset,
+        apply_modes=amodes,
     )
 
 

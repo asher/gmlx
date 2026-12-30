@@ -31,7 +31,17 @@ drafter with a narrower vocab than its target shares the processor.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
+from typing import Any
+
 import mlx.core as mx
+
+DEFAULT_DRY_BASE: float = 1.75
+DEFAULT_DRY_ALLOWED_LENGTH: int = 2
+DEFAULT_DRY_PENALTY_LAST_N: int = -1
+DEFAULT_DRY_SEQUENCE_BREAKERS: tuple[str, ...] = ("\n", ":", '"', "*")
+_DRY_MAX_PENALTY: float = 1e6
 
 
 class OutputPenalty:
@@ -186,3 +196,271 @@ class OutputPenalty:
         counts = counts[:logits.shape[-1]]
         hits = counts if self.frequency else counts > 0
         return logits - hits.astype(logits.dtype) * self.penalty
+
+
+def validate_dry_params(
+    *,
+    dry_multiplier: Any = 0.0,
+    dry_base: Any = DEFAULT_DRY_BASE,
+    dry_allowed_length: Any = DEFAULT_DRY_ALLOWED_LENGTH,
+    dry_penalty_last_n: Any = DEFAULT_DRY_PENALTY_LAST_N,
+    dry_sequence_breakers: Any = None,
+) -> tuple[float, float, int, int, tuple[str, ...]]:
+    """Validate DRY repetition penalty knobs and return normalized values."""
+    if (
+        isinstance(dry_multiplier, bool)
+        or not isinstance(dry_multiplier, (int, float))
+        or not math.isfinite(float(dry_multiplier))
+        or float(dry_multiplier) < 0.0
+    ):
+        raise ValueError(
+            f"dry_multiplier must be a finite number >= 0, got {dry_multiplier!r}"
+        )
+    mult = float(dry_multiplier)
+
+    if (
+        isinstance(dry_base, bool)
+        or not isinstance(dry_base, (int, float))
+        or not math.isfinite(float(dry_base))
+        or float(dry_base) < 1.0
+    ):
+        raise ValueError(
+            f"dry_base must be a finite number >= 1.0, got {dry_base!r}"
+        )
+    base = float(dry_base)
+
+    if (
+        isinstance(dry_allowed_length, bool)
+        or not isinstance(dry_allowed_length, int)
+        or dry_allowed_length < 1
+    ):
+        raise ValueError(
+            "dry_allowed_length must be an integer >= 1, got "
+            f"{dry_allowed_length!r}"
+        )
+
+    if (
+        isinstance(dry_penalty_last_n, bool)
+        or not isinstance(dry_penalty_last_n, int)
+        or dry_penalty_last_n < -1
+    ):
+        raise ValueError(
+            "dry_penalty_last_n must be an integer >= -1, got "
+            f"{dry_penalty_last_n!r}"
+        )
+
+    if dry_sequence_breakers is None:
+        breakers = DEFAULT_DRY_SEQUENCE_BREAKERS
+    elif isinstance(dry_sequence_breakers, Sequence) and not isinstance(
+        dry_sequence_breakers, (str, bytes, bytearray)
+    ):
+        items: list[str] = []
+        for i, b in enumerate(dry_sequence_breakers):
+            if not isinstance(b, str) or not b:
+                raise ValueError(
+                    f"dry_sequence_breakers[{i}] must be a non-empty string, "
+                    f"got {b!r}"
+                )
+            items.append(b)
+        breakers = tuple(items)
+    else:
+        raise ValueError(
+            "dry_sequence_breakers must be a list of non-empty strings, got "
+            f"{type(dry_sequence_breakers).__name__}"
+        )
+
+    return mult, base, int(dry_allowed_length), int(dry_penalty_last_n), breakers
+
+
+def resolve_dry_breakers(
+    tokenizer: Any,
+    sequence_breakers: Sequence[str] = DEFAULT_DRY_SEQUENCE_BREAKERS,
+) -> frozenset[int]:
+    """Resolve DRY sequence-breaker strings onto ``tokenizer``'s token ids."""
+    if tokenizer is None:
+        return frozenset()
+    from .bias_rules import vocab_table
+
+    tbl = vocab_table(tokenizer)
+    ids: set[int] = set(tbl.special_ids)
+    breaker_set = set(sequence_breakers)
+    has_newline = "\n" in breaker_set
+
+    for b in sequence_breakers:
+        for probe in (b, " " + b):
+            try:
+                enc = tokenizer.encode(probe, add_special_tokens=False)
+            except TypeError:
+                enc = tokenizer.encode(probe)
+            except Exception:  # noqa: BLE001 - best-effort encode
+                enc = []
+            if len(enc) == 1:
+                ids.add(int(enc[0]))
+
+    for tid, text in tbl.texts.items():
+        if not text:
+            continue
+        if has_newline and "\n" in text:
+            ids.add(tid)
+            continue
+        stripped = text.lstrip(" ")
+        if text in breaker_set or stripped in breaker_set:
+            ids.add(tid)
+    return frozenset(ids)
+
+
+class DRYPenalty:
+    """Don't Repeat Yourself (DRY) n-gram repetition penalty.
+
+    Penalizes only tokens that would extend a repeated suffix of length
+    ``>= allowed_length`` within the recent ``penalty_last_n`` tokens, stopping
+    matches at ``breaker_ids``. The penalty grows exponentially as
+    ``multiplier * base ** (match_len - allowed_length)``.
+
+    Purely stateless over the passed ``tokens`` history, so it works identically
+    on plain decode, batched serving, and MTP speculative verify rounds.
+    """
+
+    def __init__(
+        self,
+        multiplier: float,
+        base: float = DEFAULT_DRY_BASE,
+        allowed_length: int = DEFAULT_DRY_ALLOWED_LENGTH,
+        penalty_last_n: int = DEFAULT_DRY_PENALTY_LAST_N,
+        breaker_ids: Sequence[int] | frozenset[int] = (),
+    ):
+        mult, b, alen, last_n, _ = validate_dry_params(
+            dry_multiplier=multiplier,
+            dry_base=base,
+            dry_allowed_length=allowed_length,
+            dry_penalty_last_n=penalty_last_n,
+        )
+        self.multiplier = mult
+        self.base = b
+        self.allowed_length = alen
+        self.penalty_last_n = last_n
+        self.breaker_ids: frozenset[int] = frozenset(int(t) for t in breaker_ids)
+        # Bound backward match length so worst-case work is strictly O(L) with
+        # identical penalty values (exponents past saturation yield _DRY_MAX_PENALTY).
+        if mult <= 0.0 or b <= 1.0:
+            max_exp = 0
+        else:
+            ratio = _DRY_MAX_PENALTY / max(mult, 1e-12)
+            max_exp = min(64, max(0, math.ceil(math.log(max(1.0, ratio), b))))
+        self._max_match_len = alen + max_exp
+
+    def clone(self) -> DRYPenalty:
+        return DRYPenalty(
+            self.multiplier,
+            self.base,
+            self.allowed_length,
+            self.penalty_last_n,
+            self.breaker_ids,
+        )
+
+    def __call__(self, tokens: Any, logits: mx.array) -> mx.array:
+        if self.multiplier == 0.0 or self.penalty_last_n == 0 or tokens is None:
+            return logits
+        if isinstance(tokens, mx.array):
+            flat = tokens.reshape(-1)
+            n_total = flat.shape[0]
+            if n_total <= self.allowed_length:
+                return logits
+            if self.penalty_last_n > 0 and n_total > self.penalty_last_n:
+                flat = flat[n_total - self.penalty_last_n :]
+            raw_list: Any = flat.tolist()
+            seq = (
+                [int(t) for t in raw_list]
+                if isinstance(raw_list, list)
+                else [int(raw_list)]
+            )
+        else:
+            seq = [int(t) for t in tokens]
+            if self.penalty_last_n > 0 and len(seq) > self.penalty_last_n:
+                seq = seq[-self.penalty_last_n :]
+
+        n = len(seq)
+        if n <= self.allowed_length:
+            return logits
+        end = n - 1
+        last_tok = seq[end]
+        breakers = self.breaker_ids
+        if last_tok in breakers:
+            return logits
+
+        max_match: dict[int, int] = {}
+        allowed = self.allowed_length
+        max_len = self._max_match_len
+        for i in range(end - 1, -1, -1):
+            if seq[i] != last_tok:
+                continue
+            next_tok = seq[i + 1]
+            if next_tok in breakers:
+                continue
+            m = 1
+            while (
+                m < max_len
+                and i - m >= 0
+                and seq[i - m] == seq[end - m]
+                and seq[i - m] not in breakers
+            ):
+                m += 1
+            if m >= allowed:
+                prev = max_match.get(next_tok, 0)
+                if m > prev:
+                    max_match[next_tok] = m
+
+        if not max_match:
+            return logits
+
+        vocab = logits.shape[-1]
+        cap = 1e4 if logits.dtype == mx.float16 else _DRY_MAX_PENALTY
+        indices: list[int] = []
+        penalties: list[float] = []
+        for tid, m in sorted(max_match.items()):
+            if not (0 <= tid < vocab):
+                continue
+            exp = m - allowed
+            try:
+                pen = self.multiplier * (self.base ** min(exp, 64))
+            except OverflowError:
+                pen = cap
+            if not math.isfinite(pen) or pen > cap:
+                pen = cap
+            indices.append(tid)
+            penalties.append(-pen)
+
+        if not indices:
+            return logits
+        idx_arr = mx.array(indices, dtype=mx.int32)
+        val_arr = mx.array(penalties, dtype=logits.dtype)
+        return logits.at[..., idx_arr].add(val_arr)
+
+
+def make_dry_penalty(
+    tokenizer: Any,
+    *,
+    dry_multiplier: float = 0.0,
+    dry_base: float = DEFAULT_DRY_BASE,
+    dry_allowed_length: int = DEFAULT_DRY_ALLOWED_LENGTH,
+    dry_penalty_last_n: int = DEFAULT_DRY_PENALTY_LAST_N,
+    dry_sequence_breakers: Sequence[str] | None = None,
+) -> DRYPenalty | None:
+    """Build a :class:`DRYPenalty` processor, or ``None`` when disabled."""
+    mult, base, alen, last_n, breakers = validate_dry_params(
+        dry_multiplier=dry_multiplier,
+        dry_base=dry_base,
+        dry_allowed_length=dry_allowed_length,
+        dry_penalty_last_n=dry_penalty_last_n,
+        dry_sequence_breakers=dry_sequence_breakers,
+    )
+    if mult == 0.0 or last_n == 0:
+        return None
+    breaker_ids = resolve_dry_breakers(tokenizer, breakers)
+    return DRYPenalty(
+        multiplier=mult,
+        base=base,
+        allowed_length=alen,
+        penalty_last_n=last_n,
+        breaker_ids=breaker_ids,
+    )

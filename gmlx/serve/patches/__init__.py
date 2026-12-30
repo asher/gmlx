@@ -150,6 +150,7 @@ from .sampling import (
     install_short_lived_mark,
     install_thinking_budget_fields,
     install_thinking_budget_route,
+    install_decode_steering,
     install_xtc_sampling,
 )
 
@@ -219,6 +220,7 @@ __all__ = [
     "install_stream_timings",
     "install_thinking_budget_fix",
     "install_vanilla_stream_chunks",
+    "install_decode_steering",
     "install_xtc_sampling",
     "spawn_preload_warm",
     "uvicorn_log_config",
@@ -253,6 +255,7 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     install_thinking_budget_fields()
     install_vanilla_stream_chunks()
     install_xtc_sampling()
+    install_decode_steering()
     if os.environ.get("GMLX_STEP_LOG"):
         from ..step_timing import install_step_timing
         install_step_timing()

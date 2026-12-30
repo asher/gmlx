@@ -488,6 +488,9 @@ def cvec_listing(rm, pool=None) -> list:
         }
         if getattr(ref, "layer_range", None) is not None:
             entry_dict["layer_range"] = list(ref.layer_range)
+        amode = getattr(ref, "apply_mode", "add")
+        if amode and amode != "add":
+            entry_dict["mode"] = amode
         out.append(entry_dict)
     return out
 

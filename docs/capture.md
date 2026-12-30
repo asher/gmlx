@@ -395,22 +395,46 @@ gmlx validate combined.gguf
 ```
 
 3. Score drift with `gmlx kld` (see below), then apply one or more vectors at
-   inference, chat or serve. Repeating `--control-vector` sums vectors
-   linearly, negative strengths invert steering, and
+   inference, chat or serve. Repeating `--control-vector` sums additive vectors
+   linearly, negative strengths invert steering,
    `--control-vector-layer-range START END` restricts all CLI control vectors
-   to blocks `START..END`:
+   to blocks `START..END`, and `--control-vector-mode` chooses how each vector
+   modifies the residual stream:
+
+   - `add` (default): adds `strength * v` to every token.
+   - `project`: orthogonalizes along the unit direction `u` via
+     `h - strength * (h . u) * u` (`strength=1.0` removes the component).
+   - `clamp`: suppresses only activations aligned with `u` via
+     `h - strength * max(0, h . u) * u` for positive strengths (and the
+     symmetric negative side for negative strengths), leaving unaligned tokens
+     unchanged.
 
 ```sh
 gmlx run model.gguf --control-vector mood.gguf:1.5 --prompt "Write a short greeting."
+gmlx run model.gguf --control-vector mood.gguf:1.0 --control-vector-mode clamp \
+    --prompt "Write a short greeting."
 gmlx run model.gguf --control-vector mood.gguf:-1.5 --control-vector-layer-range 12 18 \
     --prompt "Write a short greeting."
 gmlx chat model.gguf --control-vector mood.gguf:1.0
 gmlx serve model.gguf --control-vector mood.gguf:1.5
 ```
 
-In `gmlx chat`, `/cvec` prints the current strengths, `/cvec STRENGTH` sets
-every loaded vector to `STRENGTH`, `/cvec on` restores command-line
-strengths, and `/cvec off` sets them to 0 without reloading the model.
+In `gmlx chat`, `/cvec` prints the current strengths and active mode,
+`/cvec STRENGTH` sets every loaded vector to `STRENGTH`,
+`/cvec mode add|project|clamp` switches the application mode live,
+`/cvec on` restores command-line strengths, and `/cvec off` sets them to 0
+without reloading the model.
+
+To skip manual capture, layer selection and KLD sweeps, run `gmlx cvec preset`
+(built-in contrast packs `concise`, `direct`, `terse-thinking`, `formal`) or
+`gmlx cvec auto` (custom positive and negative JSONL files) in a single model
+load:
+
+```sh
+gmlx cvec preset --list
+gmlx cvec preset concise model.gguf --out concise.gguf
+gmlx cvec auto model.gguf --pos pos.jsonl --neg neg.jsonl --mode clamp --out steer.gguf
+```
 
 Positional `gmlx serve` with `--control-vector` also exposes `<id>-base`
 unsteered on the same loaded model. In `gmlx.yaml`, configure

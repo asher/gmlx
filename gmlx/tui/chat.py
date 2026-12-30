@@ -444,9 +444,10 @@ class ChatState:
     # --adapter strengths, and the strengths /adapter put in effect.
     adapter_strengths: tuple | None = None
     adapter_live: tuple | None = None
-    # --control-vector strengths, live strengths, and bound model for /cvec.
+    # --control-vector strengths, live strengths, modes, and bound model for /cvec.
     cvec_strengths: tuple | None = None
     cvec_live: tuple | None = None
+    cvec_modes: tuple | None = None
     cvec_model: Any = None
 
     # staged input for the next turn
@@ -925,7 +926,7 @@ def _print_shim_help(state: ChatState) -> None:
     print("- '/thinking [on|off|adaptive|default]' the model's reasoning switch")
     print("- '/thinking-budget [N|off]' cap thinking tokens per reply")
     print("- '/adapter [on|off|STRENGTH]' set the --adapter strength live")
-    print("- '/cvec [on|off|STRENGTH]' set the --control-vector strength live")
+    print("- '/cvec [on|off|STRENGTH|mode add|project|clamp]' set --control-vector live")
     print(
         "- '/reasoning [show|hide|raw]' control how thinking is displayed "
         "(Ctrl-O collapses/expands it live during a reply)"
@@ -1476,9 +1477,10 @@ def _slash_adapter(cmd, arg, state):
 
 
 def _slash_cvec(cmd, arg, state):
-    """Set the --control-vector strength for the next turns without a reload.
-    ``on`` restores the command-line strength, ``off`` sets 0, and a number
-    applies to every loaded control vector."""
+    """Set the --control-vector strength or application mode for the next turns
+    without a reload. ``on`` restores the command-line strength, ``off`` sets 0,
+    a number sets every loaded vector's strength, and ``mode add|project|clamp``
+    changes how vectors apply to the residual stream."""
     import math
 
     if state.cvec_strengths is None:
@@ -1486,8 +1488,30 @@ def _slash_cvec(cmd, arg, state):
               "--control-vector PATH[:STRENGTH]")
         return None
     if not arg:
+        mode_note = ""
+        if getattr(state, "cvec_modes", None):
+            uniq = list(dict.fromkeys(state.cvec_modes))
+            if uniq != ["add"]:
+                mode_note = f" (mode: {', '.join(uniq)})"
         print(f"[chat] cvec strength: "
-              f"{_adapter_strength_text(state.cvec_live)}")
+              f"{_adapter_strength_text(state.cvec_live)}{mode_note}")
+        return None
+    parts = arg.split()
+    if parts[0] == "mode":
+        from gmlx.load.cvec import CVEC_APPLY_MODES
+
+        if len(parts) != 2 or parts[1] not in CVEC_APPLY_MODES:
+            print(f"[chat] usage: /cvec mode {'|'.join(CVEC_APPLY_MODES)}")
+            return None
+        new_modes = (parts[1],) * len(state.cvec_strengths)
+        from gmlx.load.cvec_runtime import cvec_state
+
+        model = getattr(state, "cvec_model", None)
+        st = cvec_state(model) if model is not None else None
+        if st is not None:
+            st.set_static_modes(new_modes)
+        state.cvec_modes = new_modes
+        print(f"[chat] cvec mode: {parts[1]}")
         return None
     if arg == "on":
         live = state.cvec_strengths
@@ -1499,7 +1523,7 @@ def _slash_cvec(cmd, arg, state):
         except ValueError:
             value = math.nan
         if not math.isfinite(value) or "_" in arg:
-            print("[chat] usage: /cvec [on|off|STRENGTH]")
+            print("[chat] usage: /cvec [on|off|STRENGTH|mode add|project|clamp]")
             return None
         live = (value,) * len(state.cvec_strengths)
     from gmlx.load.cvec_runtime import cvec_state
@@ -3763,6 +3787,35 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             assistant_extra["stop"] = list(args.stop)
         if logit_bias:
             assistant_extra["logit_bias"] = logit_bias
+        from gmlx.gen.bias_rules import normalize_bias_rules
+        from gmlx.gen.penalties import validate_dry_params
+        from gmlx.gen.thinking_budget import validate_thinking_steering
+
+        bias_rules = normalize_bias_rules(args.bias_rules, args.text_bias)
+        dry_mult, dry_base, dry_alen, dry_last_n, dry_breakers = validate_dry_params(
+            dry_multiplier=args.dry_multiplier,
+            dry_base=args.dry_base,
+            dry_allowed_length=args.dry_allowed_length,
+            dry_penalty_last_n=args.dry_penalty_last_n,
+            dry_sequence_breakers=args.dry_sequence_breakers,
+        )
+        loop_damping, soft_budget = validate_thinking_steering(
+            thinking_loop_damping=args.thinking_loop_damping,
+            thinking_soft_budget=args.thinking_soft_budget,
+        )
+        if bias_rules:
+            assistant_extra["bias_rules"] = [r.to_dict() for r in bias_rules]
+        if dry_mult > 0.0:
+            assistant_extra["dry_multiplier"] = dry_mult
+            assistant_extra["dry_base"] = dry_base
+            assistant_extra["dry_allowed_length"] = dry_alen
+            assistant_extra["dry_penalty_last_n"] = dry_last_n
+            if args.dry_sequence_breakers is not None:
+                assistant_extra["dry_sequence_breakers"] = list(dry_breakers)
+        if loop_damping > 0.0:
+            assistant_extra["thinking_loop_damping"] = loop_damping
+        if soft_budget is not None:
+            assistant_extra["thinking_soft_budget"] = soft_budget
         template_kwargs = {}
         # A 1- or 2-int list, which mlx-vlm's normalize_resize_shape takes.
         resize_shape: Any = None
@@ -3971,6 +4024,26 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             args, parse_template_config(args.chat_template_config),
             prefill=True)
         logit_bias = parse_logit_bias(args.logit_bias)
+        from gmlx.gen.bias_rules import normalize_bias_rules
+        from gmlx.gen.penalties import validate_dry_params
+        from gmlx.gen.thinking_budget import validate_thinking_steering
+
+        bias_rules = normalize_bias_rules(args.bias_rules, args.text_bias)
+        dry_mult, dry_base, dry_alen, dry_last_n, dry_breakers = validate_dry_params(
+            dry_multiplier=args.dry_multiplier,
+            dry_base=args.dry_base,
+            dry_allowed_length=args.dry_allowed_length,
+            dry_penalty_last_n=args.dry_penalty_last_n,
+            dry_sequence_breakers=args.dry_sequence_breakers,
+        )
+        loop_damping, soft_budget = validate_thinking_steering(
+            thinking_loop_damping=args.thinking_loop_damping,
+            thinking_soft_budget=args.thinking_soft_budget,
+        )
+        if getattr(args, "control_vector_mode", None) is not None and not args.control_vector:
+            print("error: --control-vector-mode requires --control-vector",
+                  file=sys.stderr)
+            return 2
         resize_shape = parse_resize_shape(args.resize_shape)
 
     state = _wire_input(no_history=args.no_history)
@@ -3986,6 +4059,12 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
     if args.control_vector:
         state.cvec_strengths = tuple(float(st) for _p, st in args.control_vector)
         state.cvec_live = state.cvec_strengths
+        per_modes = getattr(args, "_cvec_modes", None)
+        if per_modes:
+            state.cvec_modes = tuple(per_modes)
+        else:
+            m = getattr(args, "control_vector_mode", None) or "add"
+            state.cvec_modes = (m,) * len(args.control_vector)
     from gmlx.commands.cli import is_speech_encoder
     if is_speech_encoder(args.mmproj):
         from gmlx.models.nemotron_h.transcription import transcription_instruction
@@ -4150,12 +4229,15 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         state.session_meta["arch"] = (
             state.model_info.get("arch") or args.arch)
         state.cvec_model = model
-        if state.cvec_live is not None and model is not None:
+        if (state.cvec_live is not None or state.cvec_modes is not None) and model is not None:
             from gmlx.load.cvec_runtime import cvec_state
 
             st = cvec_state(model)
             if st is not None:
-                st.set_static_strengths(state.cvec_live)
+                if state.cvec_live is not None:
+                    st.set_static_strengths(state.cvec_live)
+                if state.cvec_modes is not None:
+                    st.set_static_modes(state.cvec_modes)
 
     state.session_meta = {
         "path": model_key,
@@ -4618,6 +4700,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                         presence_penalty=s["presence_penalty"],
                         frequency_penalty=s["frequency_penalty"],
                         logit_bias=logit_bias,
+                        bias_rules=bias_rules or None,
+                        dry_multiplier=dry_mult,
+                        dry_base=dry_base,
+                        dry_allowed_length=dry_alen,
+                        dry_penalty_last_n=dry_last_n,
+                        dry_sequence_breakers=dry_breakers,
+                        thinking_loop_damping=loop_damping,
+                        thinking_soft_budget=soft_budget,
                         draft_block_size=args.draft_block_size,
                         thinking_budget=state.thinking_budget,
                         thinking_start_token=state.thinking_start_token,
@@ -4730,6 +4820,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             # budget-less interruptible processor rides along only so ^T can
             # close a thinking block (mlx-vlm's generate_step applies extra
             # logits_processors with the same (tokens, logits) contract).
+            from gmlx.gen.generation import build_steering_processors
             from gmlx.gen.thinking_budget import (
                 clear_finish_key_target,
                 make_thinking_budget_processor,
@@ -4740,18 +4831,36 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             )
 
             vtok = think_tokenizer_for(processor)
+            vlm_start_in = isinstance(prompt, str) and prompt_opens_thinking(
+                prompt, state.thinking_start_token,
+                state.thinking_end_token, tokenizer=vtok)
+            vlm_procs = build_steering_processors(
+                vtok,
+                bias_rules=bias_rules or None,
+                dry_multiplier=dry_mult,
+                dry_base=dry_base,
+                dry_allowed_length=dry_alen,
+                dry_penalty_last_n=dry_last_n,
+                dry_sequence_breakers=dry_breakers,
+                thinking_loop_damping=loop_damping,
+                thinking_soft_budget=soft_budget,
+                thinking_budget=state.thinking_budget,
+                start_in_thinking=vlm_start_in,
+                thinking_start_token=state.thinking_start_token,
+                thinking_end_token=state.thinking_end_token,
+                prompt=prompt if isinstance(prompt, str) else None,
+            )
             tbp = make_thinking_budget_processor(
                 vtok,
                 None,
-                start_in_thinking=isinstance(prompt, str)
-                and prompt_opens_thinking(
-                    prompt, state.thinking_start_token,
-                    state.thinking_end_token, tokenizer=vtok),
+                start_in_thinking=vlm_start_in,
                 interruptible=True,
                 start_token=state.thinking_start_token,
                 end_token=state.thinking_end_token,
                 prompt=prompt if isinstance(prompt, str) else None,
             )
+            if tbp is not None:
+                vlm_procs.append(tbp)
             set_finish_key_target(tbp)
             try:
                 reply, _canceled = _stream_reply(
@@ -4781,7 +4890,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                             state.thinking_start_token,
                             state.thinking_end_token, processor,
                             prompt if isinstance(prompt, str) else None),
-                        logits_processors=[tbp] if tbp is not None else None,
+                        logits_processors=vlm_procs or None,
                         **kv_kwargs,
                     ),
                     state,
@@ -4834,6 +4943,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     presence_penalty=s["presence_penalty"],
                     frequency_penalty=s["frequency_penalty"],
                     logit_bias=logit_bias,
+                    bias_rules=bias_rules or None,
+                    dry_multiplier=dry_mult,
+                    dry_base=dry_base,
+                    dry_allowed_length=dry_alen,
+                    dry_penalty_last_n=dry_last_n,
+                    dry_sequence_breakers=dry_breakers,
+                    thinking_loop_damping=loop_damping,
+                    thinking_soft_budget=soft_budget,
                     draft_block_size=args.draft_block_size,
                     thinking_budget=state.thinking_budget,
                     thinking_start_token=state.thinking_start_token,
@@ -4934,11 +5051,9 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             presence_penalty=s["presence_penalty"] or None,
             frequency_penalty=s["frequency_penalty"] or None,
         )
-        # Thinking-token cap (fresh per turn - the processor is stateful). Honored
-        # regardless of enable_thinking; seed the in-thinking state from whether
-        # the rendered prompt actually opens a <think> block (see generation.generate).
-        # Built even with no budget set (interruptible): it never trips on its
-        # own, but ^T can close the thinking block through it mid-reply.
+        # Symbolic bias rules, DRY repetition penalty, and thinking-loop
+        # damping / soft budget run ahead of the hard thinking-budget cap.
+        from gmlx.gen.generation import build_steering_processors
         from gmlx.gen.thinking_budget import (
             clear_finish_key_target,
             make_thinking_budget_processor,
@@ -4946,12 +5061,32 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             set_finish_key_target,
         )
 
+        _chat_start_in = prompt_opens_thinking(
+            prompt_text, state.thinking_start_token, state.thinking_end_token
+        )
+        steering_procs = build_steering_processors(
+            tok,
+            bias_rules=bias_rules or None,
+            dry_multiplier=dry_mult,
+            dry_base=dry_base,
+            dry_allowed_length=dry_alen,
+            dry_penalty_last_n=dry_last_n,
+            dry_sequence_breakers=dry_breakers,
+            thinking_loop_damping=loop_damping,
+            thinking_soft_budget=soft_budget,
+            thinking_budget=state.thinking_budget,
+            start_in_thinking=_chat_start_in,
+            thinking_start_token=state.thinking_start_token,
+            thinking_end_token=state.thinking_end_token,
+            prompt=prompt_text,
+        )
+        if steering_procs:
+            logits_processors = list(logits_processors) + steering_procs
+
         tbp = make_thinking_budget_processor(
             tok,
             state.thinking_budget,
-            start_in_thinking=prompt_opens_thinking(
-                prompt_text, state.thinking_start_token,
-                state.thinking_end_token),
+            start_in_thinking=_chat_start_in,
             interruptible=True,
             start_token=state.thinking_start_token,
             end_token=state.thinking_end_token,

@@ -74,6 +74,11 @@ _GMLX_CONSUMED = frozenset({
     # the budget message, and llama-server's names for the two budget fields
     "thinking_budget_message", "reasoning_budget_tokens",
     "reasoning_budget_message",
+    # tokenizer-agnostic bias rules, DRY repetition penalty, and thinking steering
+    "bias_rules", "text_bias",
+    "dry_multiplier", "dry_base", "dry_allowed_length",
+    "dry_penalty_last_n", "dry_sequence_breakers",
+    "thinking_loop_damping", "thinking_soft_budget",
 })
 
 # /v1/chat/completions (openai.py chat_completions_endpoint + the gmlx stop

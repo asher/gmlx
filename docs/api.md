@@ -173,6 +173,15 @@ and 0 or no value counts all of them. The other fields differ by route:
 | `tool_parser` | Honored | Honored | Honored | Names the tool-call parser in place of template inference. An unknown name fails the request. |
 | `output_config` | Ignored | Ignored | Honored | Anthropic `json_schema` format, mapped onto structured output |
 | `logit_bias` | Honored | Honored | Honored | Keyed by token id |
+| `bias_rules` | Honored | Honored | Honored | Tokenizer-agnostic presets (`no_emoji`, `ascii_only`, `no_cjk`) and scoped rule objects |
+| `text_bias` | Honored | Honored | Honored | Map of text words or multi-token phrases to biases, compiled per tokenizer |
+| `dry_multiplier` | Honored | Honored | Honored | DRY n-gram repetition penalty multiplier (`0` disables) |
+| `dry_base` | Honored | Honored | Honored | DRY exponential growth base (`>= 1.0`, default `1.75`) |
+| `dry_allowed_length` | Honored | Honored | Honored | Minimum repeated token span before DRY penalizes (default `2`) |
+| `dry_penalty_last_n` | Honored | Honored | Honored | Recent tokens scanned by DRY (`-1` full context, `0` off) |
+| `dry_sequence_breakers` | Honored | Honored | Honored | Strings whose matching tokens reset DRY matching |
+| `thinking_loop_damping` | Honored | Honored | Honored | Adaptive backtrack-word damping inside thinking blocks (`0` disables) |
+| `thinking_soft_budget` | Honored | Honored | Honored | Soft wrap-up ramp on the close-thinking marker after N reasoning tokens |
 | `seed` | Honored | Honored | Honored | Sampling seed for one request. Explicit `null` counts as unset. |
 | `stream_options` | Honored | Ignored | Ignored | `include_usage` adds a final usage chunk |
 | `timings_per_token` | Honored | Ignored | Ignored | Streamed chunks carry `timings.predicted_n`, the output-token count so far, as in llama.cpp |
@@ -232,9 +241,12 @@ an adapter its model does not load, gets a 400.
 rules.
 
 A model entry with [`control_vectors`](config.md#modelscontrol_vectors) also
-accepts `"control_vectors": [{"id": "mood.gguf", "strength": 1.5}]` (or a
-bare id string for strength `1`, or an object omitting `strength` for `1`)
-on the same six routes. `id` matches the config relative path, unique file
+accepts `"control_vectors": [{"id": "mood.gguf", "strength": 1.5, "mode": "clamp"}]`
+(or a bare id string for strength `1`, or an object omitting `strength` for `1`
+and `mode` for the configured default)
+on the same six routes. `mode` may be `add`, `project`, or `clamp`, and rows
+with different modes share one loaded resident copy while isolating prompt
+cache entries. `id` matches the config relative path, unique file
 name or stem, or a relative path inside `server.model_dirs`. Absolute paths,
 `~`, `..`, unknown or duplicate ids, strengths outside `-100` to `100`, or a
 non-empty list on a model with no configured control vectors return 400.

@@ -8,6 +8,24 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Tokenizer-agnostic logit bias rules (`bias_rules` presets `no_emoji`,
+  `ascii_only`, `no_cjk` with UTF-8 byte-fallback guards; `text_bias` word and
+  multi-token phrase biases; `all`, `thinking`, and `answer` scopes) across
+  `gmlx.yaml` profiles, CLI (`--bias-rule`, `--text-bias`), serve APIs, Python
+  `generate()`, and MTP speculative decoding.
+- DRY n-gram repetition penalty (`dry_multiplier`, `dry_base`,
+  `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers`) across
+  CLI, `gmlx.yaml` profiles, serve APIs, Python `generate()`, and MTP.
+- Thinking-loop backtrack damping (`thinking_loop_damping`) and soft
+  thinking-budget wrap-up ramps (`thinking_soft_budget`) scoped inside thinking
+  blocks across CLI, `gmlx.yaml` profiles, serve APIs, and MTP.
+- Control-vector `project` and `clamp` residual-stream modes
+  (`--control-vector-mode`, `control_vectors[].mode` in `gmlx.yaml` and serve
+  requests, `/cvec mode` in chat) alongside one-command `gmlx cvec preset` and
+  `gmlx cvec auto` recipes with automatic layer selection and KLD calibration.
+- Offline `gmlx tokenize` CLI subcommand for header-only GGUF tokenization,
+  decoding, chat-template inspection, and `--preview-rule` / `--text-bias`
+  matching.
 - Opt-in paged KV cache (`GMLX_KV_PAGED=dense`, `window`, or `all`, plus
   `GMLX_KV_PAGED_HIT_POLICY` and `GMLX_KV_PAGED_AUDIT=1`) for full-attention
   and sliding-window serve caches with shared prefix pages and a unified

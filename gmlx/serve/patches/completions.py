@@ -834,7 +834,7 @@ async def _scoring_completion(request, http_request, runtime, gen_mod,
             return [[] for _ in prep.rows]
         _mem_policy.preflight_scoring(
             prep.rg, longest, score_reader.reader_for(prep.rg))
-        scope = lora_rows.rows_scope(lora.scales)
+        scope = lora_rows.rows_scope(lora.scales, modes=lora.modes)
         rows = [row.ids for row in prep.rows]
 
         def job(engine_rg, should_stop):

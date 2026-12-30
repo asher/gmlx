@@ -525,6 +525,75 @@ def add_sampling_args(parser: argparse.ArgumentParser) -> None:
         help="JSON token-id->bias map, e.g. '{\"128001\": -100}'.",
     )
     ap.add_argument(
+        "--bias-rule",
+        action="append",
+        dest="bias_rules",
+        default=None,
+        metavar="RULE",
+        help="Tokenizer-agnostic bias preset: no_emoji, ascii_only, no_cjk, "
+        "or PRESET:SCOPE (scope: all, thinking, answer). Repeatable.",
+    )
+    ap.add_argument(
+        "--text-bias",
+        default=None,
+        metavar="JSON",
+        help="JSON text->bias map compiled against this model's tokenizer, "
+        "e.g. '{\"Wait\": -1.5, \"As an AI\": -100}'.",
+    )
+    ap.add_argument(
+        "--dry-multiplier",
+        type=float,
+        default=0.0,
+        metavar="X",
+        help="DRY n-gram repetition penalty multiplier, e.g. 0.8 (default 0 = off).",
+    )
+    ap.add_argument(
+        "--dry-base",
+        type=float,
+        default=1.75,
+        metavar="B",
+        help="DRY exponential growth base >= 1.0 (default 1.75).",
+    )
+    ap.add_argument(
+        "--dry-allowed-length",
+        type=int,
+        default=2,
+        metavar="N",
+        help="Minimum repeated token span before DRY penalizes (default 2).",
+    )
+    ap.add_argument(
+        "--dry-penalty-last-n",
+        type=int,
+        default=-1,
+        metavar="N",
+        help="Recent tokens scanned by DRY (-1 = whole context, 0 = off; default -1).",
+    )
+    ap.add_argument(
+        "--dry-sequence-breaker",
+        action="append",
+        dest="dry_sequence_breakers",
+        default=None,
+        metavar="STR",
+        help="Token text that resets DRY sequence matching. Repeatable "
+        "(default: newline, ':', '\"', '*').",
+    )
+    ap.add_argument(
+        "--thinking-loop-damping",
+        type=float,
+        default=0.0,
+        metavar="X",
+        help="Adaptive damping inside thinking blocks for repeated backtrack "
+        "words (Wait, Hmm, Actually, ...), e.g. 1.0 (default 0 = off).",
+    )
+    ap.add_argument(
+        "--thinking-soft-budget",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Start nudging the thinking close marker at sentence boundaries "
+        "after N reasoning tokens (-1 or unset = off).",
+    )
+    ap.add_argument(
         "--seed",
         type=int,
         default=None,
@@ -1668,10 +1737,13 @@ def _apply_cli_cvec(args, model, config) -> None:
 
     trunk = getattr(model, "language_model", model)
     per_ranges = getattr(args, "_cvec_ranges", None)
+    per_modes = getattr(args, "_cvec_modes", None)
+    cli_mode = getattr(args, "control_vector_mode", None) or "add"
     key = (
         tuple((os.path.abspath(os.path.expanduser(p)), float(st)) for p, st in items),
         tuple(getattr(args, "control_vector_layer_range", None) or ()),
         tuple(per_ranges) if per_ranges is not None else None,
+        tuple(per_modes) if per_modes is not None else cli_mode,
     )
     if trunk.__dict__.get("_kq_cli_cvec") == key:
         return
@@ -1686,12 +1758,19 @@ def _apply_cli_cvec(args, model, config) -> None:
         layer_range=lr,
         layer_ranges=per_ranges,
         mode="static",
+        apply_mode=cli_mode,
+        apply_modes=per_modes,
     )
     import gmlx.load.loadlog as loadlog
 
     desc = ", ".join(f"{os.path.basename(p)}:{st:g}" for p, st in items)
+    mode_note = (
+        f", mode={cli_mode}"
+        if per_modes is None and cli_mode != "add"
+        else (f", modes={','.join(per_modes)}" if per_modes and any(m != "add" for m in per_modes) else "")
+    )
     loadlog.note(
-        f"[cvec] applied {len(items)} control vector(s) ({desc}) over "
+        f"[cvec] applied {len(items)} control vector(s) ({desc}{mode_note}) over "
         f"{len(state.steered_indices)} layer(s)"
     )
     object.__setattr__(trunk, "_kq_cli_cvec", key)
@@ -1876,10 +1955,26 @@ def _run_generate(args) -> int:
     from gmlx.load.loader import load_model
     from .tool_preflight import args_kv_fp16, check_or_exit
 
-    # Parse before the model load so a JSON typo fails fast.
+    # Parse before the model load so a JSON/rule typo fails fast.
     template_kwargs = fold_thinking_flag(
         args, parse_template_config(args.chat_template_config))
     logit_bias = parse_logit_bias(args.logit_bias)
+    from gmlx.gen.bias_rules import normalize_bias_rules
+    from gmlx.gen.penalties import validate_dry_params
+    from gmlx.gen.thinking_budget import validate_thinking_steering
+
+    bias_rules = normalize_bias_rules(args.bias_rules, args.text_bias)
+    dry_mult, dry_base, dry_alen, dry_last_n, dry_breakers = validate_dry_params(
+        dry_multiplier=args.dry_multiplier,
+        dry_base=args.dry_base,
+        dry_allowed_length=args.dry_allowed_length,
+        dry_penalty_last_n=args.dry_penalty_last_n,
+        dry_sequence_breakers=args.dry_sequence_breakers,
+    )
+    loop_damping, soft_budget = validate_thinking_steering(
+        thinking_loop_damping=args.thinking_loop_damping,
+        thinking_soft_budget=args.thinking_soft_budget,
+    )
     check_or_exit(args.gguf,
                   streaming=getattr(args, "stream_experts", False),
                   kv_fp16=args_kv_fp16(args))
@@ -1951,6 +2046,14 @@ def _run_generate(args) -> int:
             presence_penalty=args.presence_penalty,
             frequency_penalty=args.frequency_penalty,
             logit_bias=logit_bias,
+            bias_rules=bias_rules or None,
+            dry_multiplier=dry_mult,
+            dry_base=dry_base,
+            dry_allowed_length=dry_alen,
+            dry_penalty_last_n=dry_last_n,
+            dry_sequence_breakers=dry_breakers,
+            thinking_loop_damping=loop_damping,
+            thinking_soft_budget=soft_budget,
             draft_block_size=args.draft_block_size,
             apply_chat_template=not args.no_chat_template,
             system_prompt=args.system_prompt,
@@ -2021,6 +2124,14 @@ def _run_generate(args) -> int:
         presence_penalty=args.presence_penalty,
         frequency_penalty=args.frequency_penalty,
         logit_bias=logit_bias,
+        bias_rules=bias_rules or None,
+        dry_multiplier=dry_mult,
+        dry_base=dry_base,
+        dry_allowed_length=dry_alen,
+        dry_penalty_last_n=dry_last_n,
+        dry_sequence_breakers=dry_breakers,
+        thinking_loop_damping=loop_damping,
+        thinking_soft_budget=soft_budget,
         stop=args.stop,
         system_prompt=args.system_prompt,
         template_kwargs=template_kwargs,
@@ -2066,10 +2177,26 @@ def _run_vlm(args) -> int:
     )
     from gmlx.load.vlm import load_vlm_model
 
-    # Parse before the model load so a JSON typo fails fast.
+    # Parse before the model load so a JSON/rule typo fails fast.
     template_kwargs = fold_thinking_flag(
         args, parse_template_config(args.chat_template_config))
     logit_bias = parse_logit_bias(args.logit_bias)
+    from gmlx.gen.bias_rules import normalize_bias_rules
+    from gmlx.gen.penalties import validate_dry_params
+    from gmlx.gen.thinking_budget import validate_thinking_steering
+
+    bias_rules = normalize_bias_rules(args.bias_rules, args.text_bias)
+    dry_mult, dry_base, dry_alen, dry_last_n, dry_breakers = validate_dry_params(
+        dry_multiplier=args.dry_multiplier,
+        dry_base=args.dry_base,
+        dry_allowed_length=args.dry_allowed_length,
+        dry_penalty_last_n=args.dry_penalty_last_n,
+        dry_sequence_breakers=args.dry_sequence_breakers,
+    )
+    loop_damping, soft_budget = validate_thinking_steering(
+        thinking_loop_damping=args.thinking_loop_damping,
+        thinking_soft_budget=args.thinking_soft_budget,
+    )
     if args.seed is not None:
         import mlx.core as mx
 
@@ -2167,23 +2294,46 @@ def _run_vlm(args) -> int:
     # logits_processors with the mlx-lm (tokens, logits) contract, so the
     # budget-less interruptible processor rides along (mlx-vlm's own criteria
     # still enforces --thinking-budget).
+    from gmlx.gen.generation import build_steering_processors
     from gmlx.gen.thinking_budget import (
         clear_finish_key_target,
         install_finish_thinking_key,
         make_thinking_budget_processor,
+        prompt_opens_thinking,
         set_finish_key_target,
         think_tokenizer_for,
     )
 
     install_finish_thinking_key()
+    vlm_tok = think_tokenizer_for(processor)
+    vlm_procs = build_steering_processors(
+        vlm_tok,
+        bias_rules=bias_rules or None,
+        dry_multiplier=dry_mult,
+        dry_base=dry_base,
+        dry_allowed_length=dry_alen,
+        dry_penalty_last_n=dry_last_n,
+        dry_sequence_breakers=dry_breakers,
+        thinking_loop_damping=loop_damping,
+        thinking_soft_budget=soft_budget,
+        thinking_budget=args.thinking_budget,
+        start_in_thinking=prompt_opens_thinking(
+            prompt, args.thinking_start_token, args.thinking_end_token,
+            tokenizer=vlm_tok),
+        thinking_start_token=args.thinking_start_token,
+        thinking_end_token=args.thinking_end_token,
+        prompt=prompt,
+    )
     tbp = make_thinking_budget_processor(
-        think_tokenizer_for(processor), None, interruptible=True,
+        vlm_tok, None, interruptible=True,
         start_token=args.thinking_start_token,
         end_token=args.thinking_end_token,
         prompt=prompt,
     )
     if tbp is not None:
-        extra["logits_processors"] = [tbp]
+        vlm_procs.append(tbp)
+    if vlm_procs:
+        extra["logits_processors"] = vlm_procs
 
     speech = speech_audio(args)
     why = unfit_request(
@@ -2242,6 +2392,22 @@ def _run_vlm_mtp(args) -> int:
         mx.random.seed(args.seed)
 
     logit_bias = parse_logit_bias(args.logit_bias)  # fail fast on a typo
+    from gmlx.gen.bias_rules import normalize_bias_rules
+    from gmlx.gen.penalties import validate_dry_params
+    from gmlx.gen.thinking_budget import validate_thinking_steering
+
+    bias_rules = normalize_bias_rules(args.bias_rules, args.text_bias)
+    dry_mult, dry_base, dry_alen, dry_last_n, dry_breakers = validate_dry_params(
+        dry_multiplier=args.dry_multiplier,
+        dry_base=args.dry_base,
+        dry_allowed_length=args.dry_allowed_length,
+        dry_penalty_last_n=args.dry_penalty_last_n,
+        dry_sequence_breakers=args.dry_sequence_breakers,
+    )
+    loop_damping, soft_budget = validate_thinking_steering(
+        thinking_loop_damping=args.thinking_loop_damping,
+        thinking_soft_budget=args.thinking_soft_budget,
+    )
     template_kwargs = fold_thinking_flag(
         args, parse_template_config(args.chat_template_config))
     clips = speech_clips(args)
@@ -2328,6 +2494,14 @@ def _run_vlm_mtp(args) -> int:
         presence_penalty=args.presence_penalty,
         frequency_penalty=args.frequency_penalty,
         logit_bias=logit_bias,
+        bias_rules=bias_rules or None,
+        dry_multiplier=dry_mult,
+        dry_base=dry_base,
+        dry_allowed_length=dry_alen,
+        dry_penalty_last_n=dry_last_n,
+        dry_sequence_breakers=dry_breakers,
+        thinking_loop_damping=loop_damping,
+        thinking_soft_budget=soft_budget,
         draft_block_size=args.draft_block_size,
         apply_chat_template=not args.no_chat_template and rows is None,
         system_prompt=args.system_prompt,
@@ -2373,6 +2547,15 @@ _CFG_SAMPLING_TO_ARG = {
     "stop": "stop",
     "xtc_probability": "xtc_probability",
     "xtc_threshold": "xtc_threshold",
+    "bias_rules": "bias_rules",
+    "text_bias": "text_bias",
+    "dry_multiplier": "dry_multiplier",
+    "dry_base": "dry_base",
+    "dry_allowed_length": "dry_allowed_length",
+    "dry_penalty_last_n": "dry_penalty_last_n",
+    "dry_sequence_breakers": "dry_sequence_breakers",
+    "thinking_loop_damping": "thinking_loop_damping",
+    "thinking_soft_budget": "thinking_soft_budget",
     # Thinking keys: same names as the served sampling keys, so one family
     # card or model entry caps and delimits reasoning on every verb.
     "thinking_budget": "thinking_budget",
@@ -2486,6 +2669,13 @@ def _apply_resolved_to_args(args, rm, explicit: set) -> list[str]:
                          "control_vector_layer_range")
                 else:
                     args._cvec_ranges = ranges
+        if "control_vector_mode" not in explicit:
+            modes = [getattr(c, "apply_mode", "add") or "add" for c in cvec_items]
+            if any(m != "add" for m in modes):
+                if len(set(modes)) == 1:
+                    _set("control_vector_mode", modes[0], "control_vector_mode")
+                else:
+                    args._cvec_modes = modes
     _set("draft_gguf", rm.draft_gguf, "draft_gguf")
     _set("typical_accept", getattr(rm, "typical_accept", None), "typical_accept")
     if not getattr(args, "no_asr", False):
@@ -3492,6 +3682,10 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
+    if getattr(args, "control_vector_mode", None) is not None and not args.control_vector:
+        print("error: --control-vector-mode requires --control-vector",
+              file=sys.stderr)
+        return 2
     normalize_kv_scheme(args)
     rc = apply_family_defaults(args, parser, argv)
     if rc is not None:
@@ -3609,6 +3803,7 @@ _VERBS = (
     "rl",
     "capture",
     "cvec",
+    "tokenize",
     "distill",
     "kld",
     "image",
@@ -3655,7 +3850,8 @@ def _print_umbrella_help(prog: str = "gmlx") -> None:
         "  train        finetune a LoRA adapter on a GGUF base (writes a GGUF adapter)\n"
         "  rl           RLVR, DPO, and SimPO post-training on a resident GGUF base\n"
         "  capture      record the residual stream after each block over prompt files\n"
-        "  cvec         build, merge, and inspect llama.cpp-compatible control-vector GGUFs\n"
+        "  cvec         build, merge, inspect, and run preset control-vector GGUFs\n"
+        "  tokenize     tokenize or decode text offline and preview bias rules\n"
         "  distill      offline distillation: cache a teacher, align, train, eval\n"
         "  kld          KL divergence over a text from a reference GGUF to a model\n"
         "  image        generate images from GGUF diffusion models\n"
@@ -3836,6 +4032,10 @@ def _umbrella_impl(argv: list[str] | None = None) -> int:
             from .cvec import main as cmd_cvec
 
             return cmd_cvec(rest, prog=f"{prog} cvec")
+        if verb == "tokenize":
+            from .tokenize import cmd_tokenize
+
+            return cmd_tokenize(rest, prog=f"{prog} tokenize")
         if verb == "distill":
             from .distill import cmd_distill
 

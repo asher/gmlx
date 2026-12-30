@@ -298,9 +298,12 @@ CLAIMS: tuple[Claim, ...] = (
                     "gmlx.serve.patches.sampling")),
     Claim("gmlx._vendor.mlx_vlm.server.generation",
           "ResponseGenerator._make_logits_processors",
-          "patches.spec_processors (puts the deferred processors back "
-          "before the row's processors are built)",
-          wrappers=("gmlx.serve.patches.spec_processors",)),
+          "patches.sampling.install_decode_steering (appends symbolic bias "
+          "rules, DRY repetition penalty, and thinking-loop steering after "
+          "the stock chain); patches.spec_processors (puts the deferred "
+          "processors back before the row's processors are built)",
+          wrappers=("gmlx.serve.patches.sampling",
+                    "gmlx.serve.patches.spec_processors")),
     Claim("gmlx._vendor.mlx_vlm.server.generation", "ResponseGenerator._step",
           "patches.row_failed (permanently failed rows delivered "
           "to their response queues on the engine thread)",

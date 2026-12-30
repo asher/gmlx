@@ -69,6 +69,10 @@ SAMPLING_KEYS = frozenset({
     "repetition_context_size", "enable_thinking", "thinking_budget",
     "thinking_budget_message", "thinking_start_token", "thinking_end_token",
     "stop", "xtc_probability", "xtc_threshold",
+    "bias_rules", "text_bias",
+    "dry_multiplier", "dry_base", "dry_allowed_length",
+    "dry_penalty_last_n", "dry_sequence_breakers",
+    "thinking_loop_damping", "thinking_soft_budget",
 })
 
 # Load-param key -> the env var mlx-vlm's server reads at model-build time
@@ -161,7 +165,7 @@ _IMAGE_MODEL_KEYS = frozenset({"path", "family", "variant", "encoder",
 _IMAGE_DEFAULTS_KEYS = frozenset({"size", "steps", "guidance", "sampler",
                                   "negative_prompt", "int8"})
 _IMAGE_ADAPTER_KEYS = frozenset({"path", "strength"})
-_CVEC_KEYS = frozenset({"path", "strength", "layer_range"})
+_CVEC_KEYS = frozenset({"path", "strength", "layer_range", "mode"})
 # An image_models adapter entry also declares the adapter's schedule
 # (gmlx.image.lora.schedule).
 _IMAGE_SCHEDULE_KEYS = frozenset({"sigmas", "heads", "size"})
@@ -752,7 +756,7 @@ class ModelCfg:
 
     def cvec_paths(self) -> tuple:
         """The control-vector paths as written, in config order."""
-        return tuple(p for p, _st, _lr in self.control_vectors)
+        return tuple(item[0] for item in self.control_vectors)
 
 
 @dataclass
@@ -1398,11 +1402,13 @@ class AdapterRef:
 @dataclass(frozen=True)
 class ControlVectorRef:
     """One control vector of a text entry: written path, resolved path,
-    default strength, and optional 0-based inclusive layer_range."""
+    default strength, optional 0-based inclusive layer_range, and application
+    mode (``add``, ``project``, or ``clamp``)."""
     written: str
     path: str
     strength: float
     layer_range: tuple[int, int] | None = None
+    apply_mode: str = "add"
 
 
 @dataclass
@@ -2279,11 +2285,23 @@ def _resolve_adapter_list(model: ModelCfg, model_dirs) -> tuple:
     return refs
 
 
+def _unpack_cvec_cfg(item) -> tuple[str, float, tuple[int, int] | None, str]:
+    """Unpack a 3-tuple ``(path, strength, lr)`` or 4-tuple ``(..., mode)``."""
+    if len(item) == 4:
+        written, st, lr, amode = item
+        return str(written), float(st), lr, str(amode or "add")
+    written, st, lr = item
+    return str(written), float(st), lr, "add"
+
+
 def _resolve_cvec_list(model: ModelCfg, model_dirs) -> tuple:
     """The entry's control vectors as :class:`ControlVectorRef` in config order."""
     refs = tuple(
-        ControlVectorRef(written, resolve_path(written, model_dirs), float(st), lr)
-        for written, st, lr in getattr(model, "control_vectors", ()) or ()
+        ControlVectorRef(written, resolve_path(written, model_dirs), st, lr, amode)
+        for written, st, lr, amode in (
+            _unpack_cvec_cfg(item)
+            for item in (getattr(model, "control_vectors", ()) or ())
+        )
     )
     seen: dict = {}
     for i, ref in enumerate(refs):
@@ -2745,8 +2763,8 @@ def _validate_stop(where: str, sampling: dict) -> None:
 
 
 def _validate_thinking_budget(where: str, sampling: dict) -> None:
-    """``sampling.thinking_budget`` must be an integer of -1 or more, and
-    ``sampling.thinking_budget_message`` a string, at load time."""
+    """Validate thinking-budget, DRY, loop-damping, and symbolic bias keys
+    in a ``sampling`` block at config load time (pure Python, no MLX import)."""
     budget = sampling.get("thinking_budget")
     if budget is not None and (isinstance(budget, bool)
                                or not isinstance(budget, int) or budget < -1):
@@ -2758,6 +2776,75 @@ def _validate_thinking_budget(where: str, sampling: dict) -> None:
         raise ConfigError(
             f"{where} sampling.thinking_budget_message must be a string "
             f"(got {message!r})")
+    soft = sampling.get("thinking_soft_budget")
+    if soft is not None and (isinstance(soft, bool)
+                             or not isinstance(soft, int) or soft < -1):
+        raise ConfigError(
+            f"{where} sampling.thinking_soft_budget must be an integer of -1 "
+            f"or more (got {soft!r}); -1 means off")
+    damp = sampling.get("thinking_loop_damping")
+    if damp is not None and (
+        isinstance(damp, bool)
+        or not isinstance(damp, (int, float))
+        or not math.isfinite(float(damp))
+        or float(damp) < 0.0
+    ):
+        raise ConfigError(
+            f"{where} sampling.thinking_loop_damping must be a finite number "
+            f">= 0 (got {damp!r})")
+
+    # DRY repetition penalty keys
+    dm = sampling.get("dry_multiplier")
+    if dm is not None and (
+        isinstance(dm, bool)
+        or not isinstance(dm, (int, float))
+        or not math.isfinite(float(dm))
+        or float(dm) < 0.0
+    ):
+        raise ConfigError(
+            f"{where} sampling.dry_multiplier must be a finite number >= 0 "
+            f"(got {dm!r})")
+    db = sampling.get("dry_base")
+    if db is not None and (
+        isinstance(db, bool)
+        or not isinstance(db, (int, float))
+        or not math.isfinite(float(db))
+        or float(db) < 1.0
+    ):
+        raise ConfigError(
+            f"{where} sampling.dry_base must be a finite number >= 1.0 "
+            f"(got {db!r})")
+    da = sampling.get("dry_allowed_length")
+    if da is not None and (isinstance(da, bool) or not isinstance(da, int) or da < 1):
+        raise ConfigError(
+            f"{where} sampling.dry_allowed_length must be an integer >= 1 "
+            f"(got {da!r})")
+    dn = sampling.get("dry_penalty_last_n")
+    if dn is not None and (isinstance(dn, bool) or not isinstance(dn, int) or dn < -1):
+        raise ConfigError(
+            f"{where} sampling.dry_penalty_last_n must be an integer >= -1 "
+            f"(got {dn!r})")
+    dbr = sampling.get("dry_sequence_breakers")
+    if dbr is not None:
+        if not isinstance(dbr, list) or any(not isinstance(b, str) or not b for b in dbr):
+            raise ConfigError(
+                f"{where} sampling.dry_sequence_breakers must be a list of "
+                f"non-empty strings (got {dbr!r})")
+
+    # Symbolic bias rules and text_bias
+    br = sampling.get("bias_rules")
+    tb = sampling.get("text_bias")
+    if br is not None or tb is not None:
+        from gmlx.gen.bias_rules import normalize_bias_rules
+
+        try:
+            normalize_bias_rules(
+                br, tb,
+                where_rules=f"{where} sampling.bias_rules",
+                where_text=f"{where} sampling.text_bias",
+            )
+        except ValueError as e:
+            raise ConfigError(str(e)) from None
 
 
 def _embeddings_mmproj(value):
@@ -3435,8 +3522,10 @@ def _parse_profile(name: str, raw: dict) -> Profile:
 
 
 def _parse_cvec_list(where: str, raw) -> tuple:
-    """Parse ``control_vectors:`` as ``(path, strength, layer_range)`` triples."""
-    from gmlx.load.cvec import parse_layer_range
+    """Parse ``control_vectors:`` as ``(path, strength, layer_range)`` triples
+    (or 4-tuples ``(path, strength, layer_range, mode)`` when ``mode`` is not
+    ``add``)."""
+    from gmlx.load.cvec import CVEC_APPLY_MODES, parse_layer_range
 
     out = []
     seen: set = set()
@@ -3468,13 +3557,24 @@ def _parse_cvec_list(where: str, raw) -> tuple:
                 lr = parse_layer_range(lr_raw[0], lr_raw[1])
             except ValueError as e:
                 raise ConfigError(f"{here}.layer_range: {e}") from None
+        mode_raw = entry.get("mode", "add")
+        if mode_raw is None:
+            mode_raw = "add"
+        if not isinstance(mode_raw, str) or mode_raw not in CVEC_APPLY_MODES:
+            raise ConfigError(
+                f"{here}.mode: expected one of {', '.join(CVEC_APPLY_MODES)}, "
+                f"got {mode_raw!r}"
+            )
         norm = os.path.normpath(entry["path"])
         if norm in seen:
             raise ConfigError(
                 f"{here}: path {entry['path']!r} is listed twice"
             )
         seen.add(norm)
-        out.append((entry["path"], strength, lr))
+        if mode_raw == "add":
+            out.append((entry["path"], strength, lr))
+        else:
+            out.append((entry["path"], strength, lr, mode_raw))
     return tuple(out)
 
 
