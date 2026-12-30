@@ -61,10 +61,59 @@ _STATS: dict[str, Any] = {
 _LIVE_KV: dict[int, tuple] = {}
 
 
+def _non_paged_cache_nbytes(prompt_cache) -> float:
+    """Bytes held by non-paged layers (and dense-fallback paged rows) in a
+    prompt cache stack. Active paged rows are already owned by kv_pool."""
+    if not prompt_cache:
+        return 0.0
+    from gmlx.serve.memtrace import _leaf_caches
+
+    total = 0.0
+    for c in _leaf_caches(prompt_cache):
+        if getattr(c, "cluster_remote", False):
+            continue
+        if getattr(c, "is_paged_batch", False):
+            for r in getattr(c, "rows", ()):
+                if getattr(r, "_dense_fallback", False):
+                    total += float(getattr(r, "nbytes", 0.0) or 0.0)
+            continue
+        if getattr(c, "is_paged", False):
+            if getattr(c, "_dense_fallback", False):
+                total += float(getattr(c, "nbytes", 0.0) or 0.0)
+            continue
+        acct: Any = getattr(c, "admit_bytes", None)
+        if callable(acct):
+            acct_res: Any = acct()
+            per_token, depth, row_bytes = acct_res
+            total += float(per_token * depth + row_bytes)
+            continue
+        for a in _cache_arrays(c):
+            total += float(a.nbytes)
+    return total
+
+
 def _sample_live_kv(gen, rows_bytes: float | None) -> None:
+    has_pool = getattr(gen, "kv_pool", None) is not None
     prompt = getattr(gen, "_prompt_batch", None)
-    prompt_b = 0 if prompt is None else int(_joined_bytes(prompt))
-    rows_b = int(rows_bytes or 0)
+    if prompt is None:
+        prompt_b = 0
+    elif has_pool:
+        try:
+            prompt_b = int(
+                _non_paged_cache_nbytes(getattr(prompt, "prompt_cache", None))
+            )
+        except Exception:
+            prompt_b = 0
+    else:
+        prompt_b = int(_joined_bytes(prompt))
+    if not rows_bytes:
+        rows_b = 0
+    elif has_pool:
+        batch = getattr(gen, "_generation_batch", None)
+        pc = getattr(batch, "prompt_cache", None) if batch is not None else None
+        rows_b = int(_non_paged_cache_nbytes(pc)) if pc else int(rows_bytes)
+    else:
+        rows_b = int(rows_bytes)
     try:
         ref = weakref.ref(gen)
     except TypeError:
@@ -279,25 +328,32 @@ def cover_admission_shortfall(
         except Exception:
             spec_avail = 0
     kv_pool = getattr(gen, "kv_pool", None)
+    if kv_pool is None and apc_mgr is not None:
+        kv_pool = getattr(apc_mgr, "kv_pool", None)
     pool_avail = 0
+    pool_os_rec = 0
     if kv_pool is not None:
-        try:
-            os_rec = (
-                max(0, int(kv_pool.os_reclaimable_bytes() or 0))
-                if callable(getattr(kv_pool, "os_reclaimable_bytes", None))
-                else 0
-            )
-            os_ev = (
-                max(0, int(kv_pool.os_evictable_bytes() or 0))
-                if callable(getattr(kv_pool, "os_evictable_bytes", None))
-                else 0
-            )
-            # Only count whole extents droppable back to the OS (never free
-            # slots trapped inside live extents); apc_avail excludes paged
-            # spans/handles when kv_pool is attached.
-            pool_avail = max(os_rec, os_ev)
-        except Exception:
-            pool_avail = 0
+        from gmlx.cache.page_pool import iter_pools
+
+        for p in iter_pools(kv_pool):
+            try:
+                os_rec = (
+                    max(0, int(p.os_reclaimable_bytes() or 0))
+                    if callable(getattr(p, "os_reclaimable_bytes", None))
+                    else 0
+                )
+                os_ev = (
+                    max(0, int(p.os_evictable_bytes() or 0))
+                    if callable(getattr(p, "os_evictable_bytes", None))
+                    else 0
+                )
+                # project_admission already credited os_rec into headroom, so
+                # only additional evictable extents (os_ev - os_rec) increase
+                # net headroom here.
+                pool_os_rec += os_rec
+                pool_avail += max(0, os_ev - os_rec)
+            except Exception:
+                continue
 
     if mlx_avail + audio_avail + peer_recl + apc_avail + spec_avail + pool_avail < need_more:
         return False, pending_peer > 0
@@ -329,35 +385,206 @@ def cover_admission_shortfall(
             waiting = (pending_peer + pending_new) > 0
             return freed_sync > 0, waiting
 
-    need_d = int(rem + max(0.0, float(slack_bytes)))
+    # Dropping already-credited empty extents (pool_os_rec) produces 0 net
+    # headroom gain, so ask step d for pool_os_rec in addition to rem + slack.
+    need_d = int(rem + max(0.0, float(slack_bytes))) + pool_os_rec
     if need_d <= 0:
         return freed_sync > 0, (pending_peer + pending_new) > 0
 
+    pool_pending_seen: dict[int, int] = {}
+
+    def _flush_pools_direct(pools_to_flush) -> None:
+        nonlocal direct, left, pending_new
+        for p in pools_to_flush:
+            try:
+                has_w = getattr(p, "has_flushable_work", None)
+                if callable(has_w) and not has_w():
+                    continue
+                flush_res = getattr(p, "flush_reclaimed_extents_result", None)
+                if callable(flush_res):
+                    res_f = flush_res()
+                    if isinstance(res_f, tuple) and len(res_f) == 2:
+                        ff_i = max(0, int(res_f[0] or 0))
+                        fp_i = max(0, int(res_f[1] or 0))
+                    else:
+                        ff_i, fp_i = 0, 0
+                    if ff_i > 0:
+                        direct += ff_i
+                        left = max(0, left - ff_i)
+                    if fp_i > 0:
+                        pid = id(p)
+                        prev_p = pool_pending_seen.get(pid, 0)
+                        dp = max(0, fp_i - prev_p)
+                        pool_pending_seen[pid] = max(prev_p, fp_i)
+                        if dp > 0:
+                            pending_new += dp
+                            left = max(0, left - dp)
+                else:
+                    before_p = int(p.slab_bytes() or 0)
+                    p.drain()
+                    p.compact_idle()
+                    p.drop_empty_extents()
+                    dropped_p = max(0, before_p - int(p.slab_bytes() or 0))
+                    if dropped_p > 0:
+                        direct += dropped_p
+                        left = max(0, left - dropped_p)
+            except Exception:
+                _log.debug("[memory] flush kv_pool failed", exc_info=True)
+
     _reclaim._maybe_register_apc(gen)
-    fd, pd_b = _reclaim.run_step_d(need_d)
-    freed_d = fd + pd_b
-    left = max(0, need_d - freed_d)
+    step_d_pool_pending: dict[int, int] = {}
+    try:
+        fd, pd_b = _reclaim.run_step_d(
+            need_d, pool_pending_out=step_d_pool_pending
+        )
+    except TypeError:
+        fd, pd_b = _reclaim.run_step_d(need_d)
+    freed_d = fd
+    pending_new += pd_b
+    left = max(0, need_d - fd - pd_b)
+    if step_d_pool_pending:
+        for pid, credited_p in step_d_pool_pending.items():
+            if credited_p > 0:
+                pool_pending_seen[pid] = int(credited_p)
     direct = 0
     if left > 0 and apc_mgr is not None and callable(getattr(apc_mgr, "evict_bytes", None)):
         try:
-            got = max(0, int(apc_mgr.evict_bytes(left) or 0))
+            apc_kv_pool = getattr(apc_mgr, "kv_pool", None)
+            if kv_pool is None and apc_kv_pool is not None:
+                kv_pool = apc_kv_pool
+            apc_ev = apc_mgr.evict_bytes
+            if apc_kv_pool is not None:
+                from gmlx.cache.page_pool import iter_pools
+
+                pools = iter_pools(apc_kv_pool)
+                evictable_pools = {
+                    id(p)
+                    for p in pools
+                    if callable(getattr(p, "os_evictable_bytes", None))
+                    and int(p.os_evictable_bytes() or 0) > 0
+                }
+                if evictable_pools:
+                    if _reclaim._accepts_kwarg(apc_ev, "evictable_pools"):
+                        got = max(
+                            0,
+                            int(
+                                apc_ev(
+                                    left,
+                                    include_paged=True,
+                                    evictable_pools=evictable_pools,
+                                )
+                                or 0
+                            ),
+                        )
+                    else:
+                        got = (
+                            max(0, int(apc_ev(left) or 0))
+                            if len(evictable_pools) == len(pools)
+                            else 0
+                        )
+                else:
+                    rec_fn = getattr(apc_mgr, "reclaimable_bytes", None)
+                    if callable(rec_fn):
+                        rec_val = rec_fn()
+                        has_dense = (
+                            isinstance(rec_val, (int, float))
+                            and int(rec_val) > 0
+                        )
+                    else:
+                        has_dense = True
+                    if has_dense and _reclaim._accepts_kwarg(apc_ev, "include_paged"):
+                        got = max(0, int(apc_ev(left, include_paged=False) or 0))
+                    else:
+                        got = 0
+            else:
+                got = max(0, int(apc_ev(left) or 0))
             direct += got
             left = max(0, left - got)
         except Exception:
             _log.debug("[memory] direct apc evict_bytes failed", exc_info=True)
+        if kv_pool is not None:
+            from gmlx.cache.page_pool import iter_pools
+
+            _flush_pools_direct(iter_pools(kv_pool))
     if left > 0 and spec_cache is not None and callable(getattr(spec_cache, "evict_bytes", None)):
         try:
-            got = max(0, int(spec_cache.evict_bytes(left) or 0))
+            sc_ev = spec_cache.evict_bytes
+            if kv_pool is not None:
+                from gmlx.cache.page_pool import iter_pools
+
+                pools = iter_pools(kv_pool)
+                evictable_pools = {
+                    id(p)
+                    for p in pools
+                    if callable(getattr(p, "os_evictable_bytes", None))
+                    and int(p.os_evictable_bytes() or 0) > 0
+                }
+                if evictable_pools:
+                    if _reclaim._accepts_kwarg(sc_ev, "evictable_pools"):
+                        got = max(
+                            0,
+                            int(
+                                sc_ev(
+                                    left,
+                                    include_paged=True,
+                                    evictable_pools=evictable_pools,
+                                )
+                                or 0
+                            ),
+                        )
+                    else:
+                        got = (
+                            max(0, int(sc_ev(left) or 0))
+                            if len(evictable_pools) == len(pools)
+                            else 0
+                        )
+                else:
+                    got = (
+                        max(0, int(sc_ev(left, include_paged=False) or 0))
+                        if _reclaim._accepts_kwarg(sc_ev, "include_paged")
+                        else 0
+                    )
+            else:
+                got = max(0, int(sc_ev(left) or 0))
             direct += got
             left = max(0, left - got)
         except Exception:
             _log.debug("[memory] direct spec_prefix evict_bytes failed", exc_info=True)
-    if left > 0 and kv_pool is not None and callable(getattr(kv_pool, "evict_bytes", None)):
-        try:
-            got = max(0, int(kv_pool.evict_bytes(left) or 0))
-            direct += got
-        except Exception:
-            _log.debug("[memory] direct kv_pool evict_bytes failed", exc_info=True)
+        if kv_pool is not None:
+            from gmlx.cache.page_pool import iter_pools
+
+            _flush_pools_direct(iter_pools(kv_pool))
+    if left > 0 and kv_pool is not None:
+        from gmlx.cache.page_pool import iter_pools
+
+        all_pools = iter_pools(kv_pool)
+        for p in all_pools:
+            if left <= 0:
+                break
+            ev_res: Any = getattr(p, "evict_bytes_result", None)
+            ev_fn: Any = getattr(p, "evict_bytes", None)
+            if not callable(ev_res) and not callable(ev_fn):
+                continue
+            try:
+                if ev_res is not None and callable(ev_res):
+                    pid = id(p)
+                    prev_p = pool_pending_seen.get(pid, 0)
+                    res_ev: Any = ev_res(left + prev_p)
+                    got_f = max(0, int(res_ev[0] or 0))
+                    got_p = max(0, int(res_ev[1] or 0))
+                    dp = max(0, got_p - prev_p)
+                    pool_pending_seen[pid] = max(prev_p, got_p)
+                    direct += got_f
+                    pending_new += dp
+                    left = max(0, left - got_f - dp)
+                elif ev_fn is not None and callable(ev_fn):
+                    raw_got: Any = ev_fn(left)
+                    got = max(0, int(raw_got or 0))
+                    direct += got
+                    left = max(0, left - got)
+                _flush_pools_direct([sib for sib in all_pools if sib is not p])
+            except Exception:
+                _log.debug("[memory] direct kv_pool evict_bytes failed", exc_info=True)
     if direct > 0:
         _clear_cache()
     total = freed_sync + freed_d + direct
@@ -552,24 +779,59 @@ def check_cache_copy(
         return True
     if cache is not None and hasattr(cache, "evict_bytes"):
         deficit = int(max(0.0, need - room))
+        kv_pool = getattr(cache, "kv_pool", None)
+        pool_ev = 0
+        if kv_pool is not None:
+            from gmlx.cache.page_pool import iter_pools
+
+            for p in iter_pools(kv_pool):
+                if callable(getattr(p, "os_evictable_bytes", None)):
+                    pool_ev += max(0, int(p.os_evictable_bytes() or 0))
         # For a cache copy (alloc > 0), do not evict saved prompts if the cache
         # cannot free enough bytes to cover the shortfall.
         if alloc > 0:
             if hasattr(cache, "reclaimable_bytes"):
-                avail = int(cache.reclaimable_bytes())
+                avail = int(cache.reclaimable_bytes()) + pool_ev
             elif hasattr(cache, "governor_bytes"):
-                avail = int(cache.governor_bytes())
+                avail = int(cache.governor_bytes()) + pool_ev
             else:
                 avail = None
             if avail is not None and avail < deficit:
                 return False
         if deficit > 0:
-            freed = int(cache.evict_bytes(deficit) or 0)
+            freed = 0
+            ev_fn = cache.evict_bytes
+            if kv_pool is not None:
+                if _reclaim._accepts_kwarg(ev_fn, "include_paged"):
+                    freed = int(ev_fn(deficit, include_paged=False) or 0)
+            else:
+                freed = int(ev_fn(deficit) or 0)
             if freed > 0:
                 _reclaim._clear_mlx_cache_measured()
                 room = _read_room()
                 if room is None or room >= need:
                     return True
+            if kv_pool is not None and pool_ev > 0:
+                from gmlx.cache.page_pool import iter_pools
+
+                rem_def = int(max(0.0, need - (room if room is not None else 0.0)))
+                pool_freed = 0
+                for p in iter_pools(kv_pool):
+                    if rem_def <= 0:
+                        break
+                    if (
+                        callable(getattr(p, "os_evictable_bytes", None))
+                        and int(p.os_evictable_bytes() or 0) > 0
+                        and callable(getattr(p, "evict_bytes", None))
+                    ):
+                        got_p = max(0, int(p.evict_bytes(rem_def) or 0))
+                        pool_freed += got_p
+                        rem_def = max(0, rem_def - got_p)
+                if pool_freed > 0:
+                    _reclaim._clear_mlx_cache_measured()
+                    room = _read_room()
+                    if room is None or room >= need:
+                        return True
     return False
 
 
@@ -1878,6 +2140,7 @@ def update_kv_rates(gen, fold: bool = True) -> None:
     # state per row: the layer a regrow or a finish holds twice.
     layer = (0.0, None, 1.0, False)
     layer_state = 0.0
+    rect_live_bytes = 0.0
     for c in _leaf_caches(pc):
         if getattr(c, "cluster_remote", False):
             # Remote layers hold their KV on the follower (local nbytes == 0),
@@ -1897,10 +2160,16 @@ def update_kv_rates(gen, fold: bool = True) -> None:
         if callable(acct):
             acct_res: Any = acct()
             per_token, depth, row_bytes = acct_res
-            nbytes = per_token * depth + row_bytes
-            if not nbytes:
+            rect_nb = per_token * depth + row_bytes
+            nbytes = (
+                float(getattr(c, "nbytes", rect_nb))
+                if getattr(c, "is_paged_batch", False)
+                else rect_nb
+            )
+            if not nbytes and not rect_nb:
                 continue
             live_bytes += nbytes
+            rect_live_bytes += rect_nb
             max_cache_bytes = max(max_cache_bytes, float(nbytes))
             n_caches += 1
             state_row_bytes += row_bytes
@@ -1923,6 +2192,7 @@ def update_kv_rates(gen, fold: bool = True) -> None:
         if not nbytes:
             continue
         live_bytes += nbytes
+        rect_live_bytes += nbytes
         max_cache_bytes = max(max_cache_bytes, float(nbytes))
         n_caches += 1
         off = _cache_depth(c)
@@ -1957,6 +2227,7 @@ def update_kv_rates(gen, fold: bool = True) -> None:
             "rate": (spec_depth_bytes + spec_shared) / live_depth / rows,
             "window": None}
     live_bytes += spec_depth_bytes + spec_row_const
+    rect_live_bytes += spec_depth_bytes + spec_row_const
     gen._kq_admit_spec_shared = spec_shared
     if fold:
         if fresh:
@@ -1989,6 +2260,7 @@ def update_kv_rates(gen, fold: bool = True) -> None:
                 except Exception:  # noqa: S110 - model may reject dynamic attrs
                     pass
     gen._kq_admit_live_bytes = live_bytes
+    gen._kq_admit_rect_live_bytes = rect_live_bytes
     gen._kq_admit_live_depth = live_depth
     row_const = spec_row_const + state_row_bytes
     gen._kq_admit_spec_row_const = row_const / rows if row_const else 0.0
@@ -2013,6 +2285,9 @@ def live_cache_bytes(gen) -> float:
             continue
         acct: Any = getattr(c, "admit_bytes", None)
         if callable(acct):
+            if getattr(c, "is_paged_batch", False):
+                total += float(getattr(c, "nbytes", 0.0))
+                continue
             acct_res: Any = acct()
             per_token, depth, row_bytes = acct_res
             total += float(per_token * depth + row_bytes)
@@ -2066,11 +2341,18 @@ def project_admission(gen, candidates):
     if head is None:
         return None
     kv_pool = getattr(gen, "kv_pool", None)
-    if kv_pool is not None and callable(getattr(kv_pool, "os_reclaimable_bytes", None)):
-        try:
-            head = head + max(0, int(kv_pool.os_reclaimable_bytes() or 0))
-        except Exception:  # noqa: S110 - best-effort paged OS-droppable room
-            pass
+    if kv_pool is None:
+        apc_mgr_p = getattr(gen, "apc_manager", None)
+        kv_pool = getattr(apc_mgr_p, "kv_pool", None) if apc_mgr_p is not None else None
+    if kv_pool is not None:
+        from gmlx.cache.page_pool import iter_pools
+
+        for p in iter_pools(kv_pool):
+            if callable(getattr(p, "os_reclaimable_bytes", None)):
+                try:
+                    head = head + max(0, int(p.os_reclaimable_bytes() or 0))
+                except Exception:  # noqa: S110 - best-effort paged OS-droppable room
+                    pass
     cand_tokens = []
     prompts = []
     for s in candidates:
@@ -2114,7 +2396,10 @@ def project_admission(gen, candidates):
             capped = live_depth if w is None else min(live_depth, _round_block(w))
         model_now += k["rate"] * rows * capped
     scale = 1.0
-    measured = live_bytes + shared
+    rect_live = (
+        getattr(gen, "_kq_admit_rect_live_bytes", live_bytes) if rows else 0.0
+    )
+    measured = rect_live + shared
     if measured > 0 and model_now > 0 and not (
             measured / _MODEL_NOW_TOL <= model_now
             <= _MODEL_NOW_TOL * measured):
@@ -2124,6 +2409,66 @@ def project_admission(gen, candidates):
             "[admit] projection rescaled x%.3f: model %.1f GB vs measured"
             " %.1f GB", scale, model_now / 1e9, measured / 1e9)
     kv_new = max(0.0, kv_total - live_bytes)
+    # Free/reclaimable slots already resident inside live paged extents can
+    # absorb new paged KV on this model's pool without allocating OS memory
+    # (never credited toward transient scores, reserve, or non-paged layers).
+    if kv_pool is not None and kv_new > 0.0:
+        from gmlx.cache.page_pool import iter_pools
+
+        in_pool_credit = 0.0
+        for p in iter_pools(kv_pool):
+            if not getattr(p, "supports_paged_view", False):
+                continue
+            try:
+                room_p = (
+                    max(0, int(p.reclaimable_room_bytes() or 0))
+                    if callable(getattr(p, "reclaimable_room_bytes", None))
+                    else 0
+                )
+                os_rec_p = (
+                    max(0, int(p.os_reclaimable_bytes() or 0))
+                    if callable(getattr(p, "os_reclaimable_bytes", None))
+                    else 0
+                )
+                free_in_live = max(0, room_p - os_rec_p)
+                if free_in_live <= 0:
+                    continue
+                p_kind = getattr(p, "pool_kind", "dense")
+                # Cap credit by the pool's own layer tier share of kv_new
+                # (excluding FixedRows/StepTokens/Arrays/spec state and
+                # subtracting already-live paged tier bytes).
+                tier_total = 0.0
+                tier_live = 0.0
+                for name, k in rates.items():
+                    if name == "_spec_state":
+                        continue
+                    w = k.get("window")
+                    if isinstance(w, (bool, FixedRows, StepTokens)):
+                        continue
+                    is_win_rate = type(w) is int and w > 0
+                    if p_kind == "window":
+                        matched = is_win_rate
+                    else:
+                        matched = w is None and "Window" not in name
+                    if not matched:
+                        continue
+                    tier_total += _priced_rate(k) * width * _span(k, tokens)
+                    if rows > 0 and live_depth > 0:
+                        capped_now = (
+                            live_depth
+                            if w is None
+                            else min(live_depth, _round_block(w))
+                        )
+                        tier_live += k["rate"] * rows * capped_now
+                tier_new = max(
+                    0.0, tier_total * scale - min(live_bytes, tier_live * scale)
+                )
+                tier_cap = min(kv_new, tier_new) if tier_new > 0.0 else 0.0
+                in_pool_credit += min(float(free_in_live), tier_cap)
+            except Exception:
+                continue
+        if in_pool_credit > 0.0:
+            kv_new = max(0.0, kv_new - in_pool_credit)
     with cluster_bound(cluster_split_of(getattr(gen, "model", None))):
         transient = score_transient_bytes(
             gen.model, getattr(gen._generation_batch, "prompt_cache", None),

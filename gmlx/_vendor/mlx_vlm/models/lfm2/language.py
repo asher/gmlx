@@ -477,11 +477,12 @@ class LanguageModel(nn.Module):
             if not is_batch:
                 continue
             extra_trim = [max_accepted - value for value in accepted_values]
+            # gmlx: uniform batch acceptance needs no per-row tail clearing.
+            if not any(extra_trim):
+                continue
             prepare = getattr(cache, "prepare", None)
             finalize = getattr(cache, "finalize", None)
-            keys = getattr(cache, "keys", None)
-            values = getattr(cache, "values", None)
-            if any(extra_trim) and callable(prepare) and callable(finalize):
+            if callable(prepare) and callable(finalize):
                 prepare(right_padding=extra_trim)
                 finalize()
                 continue
@@ -490,6 +491,10 @@ class LanguageModel(nn.Module):
             # width, so clear rejected tails inside the committed window.
             if not hasattr(cache, "_idx"):
                 continue
+            # gmlx: defer reading .keys/.values until after prepare/finalize so
+            # paged batch caches do not materialize dense copies on rollback.
+            keys = getattr(cache, "keys", None)
+            values = getattr(cache, "values", None)
             if not isinstance(keys, mx.array) or not isinstance(values, mx.array):
                 raise NotImplementedError(
                     "Ragged LFM2 DSpark rollback currently requires dense KV caches."

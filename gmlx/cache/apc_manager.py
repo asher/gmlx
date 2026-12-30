@@ -36,6 +36,7 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from gmlx._vendor.mlx_vlm import apc as _apc
 from gmlx._vendor.mlx_vlm.apc_storage import KVBlockHandle
@@ -302,7 +303,7 @@ class GmlxAPCManager(_apc.APCManager):
                 )
                 if reclaimable < need_cap:
                     return False
-                if self.evict_bytes(need_cap) < need_cap:
+                if self.evict_bytes(need_cap, include_paged=False) < need_cap:
                     if int(self.governor_bytes()) + retain > max_b:
                         return False
         mem_res = max(0, int(getattr(self, "memory_reserve_bytes", 0) or 0))
@@ -441,15 +442,20 @@ class GmlxAPCManager(_apc.APCManager):
             return
         from gmlx.serve.memtrace import _arrays, _leaf_caches
 
+        has_pool = getattr(self, "kv_pool", None) is not None
+
         def entry_bytes(e):
             # _leaf_caches unwraps CacheList layers (deepseek_v4 wraps
             # local + pools per layer); walking the wrapper's vars sees
-            # cache objects, not arrays, and counts zero.
+            # cache objects, not arrays, and counts zero. When kv_pool is
+            # attached, paged PageSpans are governed by PagePool's unified
+            # 0.65 idle budget rather than this legacy exact-tier cap.
             total = 0
             seen = set()
             for c in _leaf_caches(e.prompt_cache):
                 if getattr(c, "span", None) is not None and hasattr(c, "layer_idx"):
-                    total += int(getattr(c, "nbytes", 0) or 0)
+                    if not has_pool:
+                        total += int(getattr(c, "nbytes", 0) or 0)
                     continue
                 for v in vars(c).values():
                     for a in _arrays(v):
@@ -494,23 +500,32 @@ class GmlxAPCManager(_apc.APCManager):
             snap[key] = int(getattr(self.stats, key, 0))
         kv_pool = getattr(self, "kv_pool", None)
         if kv_pool is not None:
-            snap["kv_pool"] = {
-                "page_size": int(getattr(kv_pool, "page_size", 0)),
-                "supports_paged_view": bool(
-                    getattr(kv_pool, "supports_paged_view", False)
-                ),
-                "live_pages": int(kv_pool.live_page_count()),
-                "slab_bytes": int(kv_pool.slab_bytes()),
-                "pool_unclosed_leases": int(
-                    getattr(kv_pool, "pool_unclosed_leases", 0)
-                ),
-                "pool_rollback_moves": int(
-                    getattr(kv_pool, "pool_rollback_moves", 0)
-                ),
-                "pool_hit_maps": int(getattr(kv_pool, "pool_hit_maps", 0)),
-                "pool_hit_adopts": int(getattr(kv_pool, "pool_hit_adopts", 0)),
-                "pool_hit_copies": int(getattr(kv_pool, "pool_hit_copies", 0)),
-            }
+            def _pool_snap(p):
+                return {
+                    "page_size": int(getattr(p, "page_size", 0)),
+                    "supports_paged_view": bool(
+                        getattr(p, "supports_paged_view", False)
+                    ),
+                    "live_pages": int(p.live_page_count()),
+                    "slab_bytes": int(p.slab_bytes()),
+                    "pool_unclosed_leases": int(
+                        getattr(p, "pool_unclosed_leases", 0)
+                    ),
+                    "pool_rollback_moves": int(
+                        getattr(p, "pool_rollback_moves", 0)
+                    ),
+                    "pool_hit_maps": int(getattr(p, "pool_hit_maps", 0)),
+                    "pool_hit_adopts": int(getattr(p, "pool_hit_adopts", 0)),
+                    "pool_hit_copies": int(getattr(p, "pool_hit_copies", 0)),
+                }
+
+            if getattr(kv_pool, "pool_kind", "dense") == "window":
+                snap["window_kv_pool"] = _pool_snap(kv_pool)
+            else:
+                snap["kv_pool"] = _pool_snap(kv_pool)
+                wp = getattr(kv_pool, "window_pool", None)
+                if wp is not None and wp is not kv_pool:
+                    snap["window_kv_pool"] = _pool_snap(wp)
         return snap
 
     def reset_stats(self) -> None:
@@ -556,10 +571,12 @@ class GmlxAPCManager(_apc.APCManager):
         # lifetime and its pinned snapshots must not survive a reset.
         clear_all_spec_prefix_caches()
         kv_pool = getattr(self, "kv_pool", None)
-        if kv_pool is not None and callable(
-            getattr(kv_pool, "flush_reclaimed_extents", None)
-        ):
-            kv_pool.flush_reclaimed_extents()
+        if kv_pool is not None:
+            from .page_pool import iter_pools
+
+            for p in iter_pools(kv_pool):
+                if callable(getattr(p, "flush_reclaimed_extents", None)):
+                    p.flush_reclaimed_extents()
 
     def governor_bytes(self) -> int:
         """Resident GPU bytes this manager holds: committed pool blocks
@@ -586,8 +603,11 @@ class GmlxAPCManager(_apc.APCManager):
             idx = getattr(self, "_kq_ckpt_records", None)
             for rec in (idx or {}).values():
                 nb = int(getattr(rec, "nbytes", 0) or 0)
-                if has_pool and getattr(rec, "kv_span", None) is not None:
-                    nb = max(0, nb - int(getattr(rec.kv_span, "nbytes", 0) or 0))
+                if has_pool:
+                    for span_attr in ("kv_span", "rot_span"):
+                        sp = getattr(rec, span_attr, None)
+                        if sp is not None:
+                            nb = max(0, nb - int(getattr(sp, "nbytes", 0) or 0))
                 total += nb
         return total
 
@@ -603,7 +623,9 @@ class GmlxAPCManager(_apc.APCManager):
         # Ckpt records first: releasing them unpins their blocks, so the
         # pool eviction below can reclaim those in the same pass. Without
         # this the pinned share is invisible to red-band reclaim.
+        from .page_pool import LayerPageSpan
         from .snapshot import ckpt_governor_release
+        has_pool = getattr(self, "kv_pool", None) is not None
         freed += ckpt_governor_release(self, fraction)
         with self.lock:
             n = len(self._exact_cache)
@@ -612,6 +634,8 @@ class GmlxAPCManager(_apc.APCManager):
                     break
                 _, e = self._exact_cache.popitem(last=False)
                 for c in e.prompt_cache:
+                    if has_pool and isinstance(c, LayerPageSpan):
+                        continue
                     nb = getattr(c, "nbytes", 0)
                     freed += int(nb) if isinstance(nb, int) else 0
                 _release_exact_entry(e)
@@ -626,7 +650,9 @@ class GmlxAPCManager(_apc.APCManager):
                 head = self._free_head
                 if head is None:
                     break
-                had_slabs = head.kv_handle() is not None
+                handle = head.kv_handle()
+                had_slabs = handle is not None
+                is_paged_blk = has_pool and bool(getattr(handle, "is_paged", False))
                 nb = head.resident_bytes()
                 b = self._evict_lru()
                 if b is None:
@@ -636,7 +662,8 @@ class GmlxAPCManager(_apc.APCManager):
                 # among committed blocks).
                 self._free_push(b)
                 if had_slabs:
-                    freed += nb
+                    if not is_paged_blk:
+                        freed += nb
                     evicted += 1
         if freed:
             _invalidate_free_ram()
@@ -658,8 +685,11 @@ class GmlxAPCManager(_apc.APCManager):
             idx = getattr(self, "_kq_ckpt_records", None)
             for rec in (idx or {}).values():
                 nb = int(getattr(rec, "nbytes", 0) or 0)
-                if has_pool and getattr(rec, "kv_span", None) is not None:
-                    nb = max(0, nb - int(getattr(rec.kv_span, "nbytes", 0) or 0))
+                if has_pool:
+                    for span_attr in ("kv_span", "rot_span"):
+                        sp = getattr(rec, span_attr, None)
+                        if sp is not None:
+                            nb = max(0, nb - int(getattr(sp, "nbytes", 0) or 0))
                 total += nb
                 for blocks in (rec.main_blocks, rec.bounded_blocks):
                     for b in blocks or ():
@@ -688,21 +718,29 @@ class GmlxAPCManager(_apc.APCManager):
         self._free_head = b
 
     def _evict_idle_blocks_split(
-        self, want: int, *, include_paged: bool = True
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
     ) -> tuple[int, int]:
         """Evict idle blocks from the head of the free queue until progress
-        reaches ``want`` (counting ``os_freed + paged_unpinned`` when
-        ``include_paged`` is True, or ``os_freed`` alone when False). When
-        ``include_paged`` is False, paged blocks are skipped and restored to
-        the head in their original LRU order without unpinning."""
+        reaches ``want``. Paged blocks excluded by ``include_paged=False`` or
+        ``evictable_pools`` (and non-paged blocks when
+        ``include_non_paged=False``) are skipped and restored to the head in
+        their original LRU order without unpinning."""
+        if not include_paged and not include_non_paged:
+            return 0, 0
         has_pool = getattr(self, "kv_pool", None) is not None
         os_freed = 0
         unpinned = 0
-        skipped_paged: list = []
+        skipped: list = []
         guard = len(self.pool)
         try:
             while (
-                (os_freed + unpinned) if include_paged else os_freed
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
             ) < want and guard > 0:
                 guard -= 1
                 head = self._free_head
@@ -710,9 +748,17 @@ class GmlxAPCManager(_apc.APCManager):
                     break
                 h = head.kv_handle()
                 is_paged = has_pool and h is not None and getattr(h, "is_paged", False)
-                if is_paged and not include_paged:
+                if is_paged:
+                    if not include_paged or (
+                        evictable_pools is not None
+                        and id(getattr(h, "pool", None)) not in evictable_pools
+                    ):
+                        self._free_remove(head)
+                        skipped.append(head)
+                        continue
+                elif not include_non_paged:
                     self._free_remove(head)
-                    skipped_paged.append(head)
+                    skipped.append(head)
                     continue
                 nb = head.resident_bytes()
                 b = self._evict_lru()
@@ -727,30 +773,49 @@ class GmlxAPCManager(_apc.APCManager):
                 else:
                     os_freed += nb
         finally:
-            for sb in reversed(skipped_paged):
+            for sb in reversed(skipped):
                 self._free_push_head(sb)
         return os_freed, unpinned
 
-    def _evict_idle_blocks(self, want: int) -> int:
+    def _evict_idle_blocks(
+        self, want: int, *, include_paged: bool = True
+    ) -> int:
         """Evict idle blocks up to ``want`` bytes; return non-paged OS bytes freed."""
-        return self._evict_idle_blocks_split(want)[0]
+        return self._evict_idle_blocks_split(
+            want, include_paged=include_paged
+        )[0]
 
-    def _exact_entry_bytes_split(self, prompt_cache, has_pool: bool) -> tuple[int, int]:
+    def _exact_entry_bytes_split(
+        self,
+        prompt_cache,
+        has_pool: bool,
+        *,
+        evictable_pools: set[int] | None = None,
+    ) -> tuple[int, int]:
         from .page_pool import LayerPageSpan
 
         os_b = 0
-        paged_b = 0
+        elig_paged_b = 0
         for c in prompt_cache:
             nb = getattr(c, "nbytes", 0)
             nb_i = int(nb) if isinstance(nb, int) else 0
             if has_pool and isinstance(c, LayerPageSpan):
-                paged_b += nb_i
+                if (
+                    evictable_pools is None
+                    or id(c.span.pool) in evictable_pools
+                ):
+                    elig_paged_b += nb_i
             else:
                 os_b += nb_i
-        return os_b, paged_b
+        return os_b, elig_paged_b
 
     def evict_idle_blocks_bytes(
-        self, want: int, *, include_paged: bool = True
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
     ) -> int:
         """Evict coldest idle pool blocks up to ``want`` bytes. Returns actual
         non-paged OS bytes freed (paged handles are accounted by PagePool)."""
@@ -759,34 +824,55 @@ class GmlxAPCManager(_apc.APCManager):
             return 0
         with self.lock:
             freed, _ = self._evict_idle_blocks_split(
-                want, include_paged=include_paged
+                want,
+                include_paged=include_paged,
+                include_non_paged=include_non_paged,
+                evictable_pools=evictable_pools,
             )
         if freed:
             _invalidate_free_ram()
         return freed
 
     def evict_exact_bytes(
-        self, want: int, *, include_paged: bool = True
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
     ) -> int:
         """Evict oldest exact-prefix entries up to ``want`` bytes. Returns
         actual non-paged OS bytes freed (LayerPageSpans are accounted by PagePool)."""
         want = int(want)
-        if want <= 0:
+        if want <= 0 or (not include_paged and not include_non_paged):
             return 0
         has_pool = getattr(self, "kv_pool", None) is not None
         os_freed = 0
         unpinned = 0
         with self.lock:
             while (
-                (os_freed + unpinned) if include_paged else os_freed
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
             ) < want and self._exact_cache:
                 victim_key = None
                 victim_split = (0, 0)
                 for k, cand in self._exact_cache.items():
                     eb_os, eb_paged = self._exact_entry_bytes_split(
-                        cand.prompt_cache, has_pool
+                        cand.prompt_cache,
+                        has_pool,
+                        evictable_pools=evictable_pools,
                     )
-                    if include_paged or eb_os > 0:
+                    if (include_non_paged and eb_os > 0) or (
+                        include_paged
+                        and (
+                            eb_paged > 0
+                            if (
+                                evictable_pools is not None
+                                or not include_non_paged
+                            )
+                            else True
+                        )
+                    ):
                         victim_key = k
                         victim_split = (eb_os, eb_paged)
                         break
@@ -802,21 +888,32 @@ class GmlxAPCManager(_apc.APCManager):
         return os_freed
 
     def evict_ckpt_bytes(
-        self, want: int, *, include_paged: bool = True
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
     ) -> int:
         """Evict coldest ckpt records (and blocks they unpin) up to ``want``
         bytes. Returns actual non-paged OS bytes freed."""
         want = int(want)
-        if want <= 0:
+        if want <= 0 or (not include_paged and not include_non_paged):
             return 0
         from .snapshot import ckpt_release_coldest_split
 
         os_freed = 0
         unpinned = 0
         with self.lock:
-            while ((os_freed + unpinned) if include_paged else os_freed) < want:
+            while (
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
+            ) < want:
                 res = ckpt_release_coldest_split(
-                    self, include_paged=include_paged
+                    self,
+                    include_paged=include_paged,
+                    include_non_paged=include_non_paged,
+                    evictable_pools=evictable_pools,
                 )
                 if res is None:
                     break
@@ -824,11 +921,17 @@ class GmlxAPCManager(_apc.APCManager):
                 os_freed += own_os
                 unpinned += span_paged
                 self.stats.memory_evictions += 1
-                progress = (os_freed + unpinned) if include_paged else os_freed
+                progress = (
+                    (os_freed if include_non_paged else 0)
+                    + (unpinned if include_paged else 0)
+                )
                 rem = max(0, want - progress)
                 if rem > 0:
                     bf_os, bf_paged = self._evict_idle_blocks_split(
-                        rem, include_paged=include_paged
+                        rem,
+                        include_paged=include_paged,
+                        include_non_paged=include_non_paged,
+                        evictable_pools=evictable_pools,
                     )
                     os_freed += bf_os
                     unpinned += bf_paged
@@ -836,31 +939,54 @@ class GmlxAPCManager(_apc.APCManager):
             _invalidate_free_ram()
         return os_freed
 
-    def evict_bytes(self, want: int, *, include_paged: bool = True) -> int:
+    def evict_bytes(
+        self,
+        want: int,
+        *,
+        include_paged: bool = True,
+        include_non_paged: bool = True,
+        evictable_pools: set[int] | None = None,
+    ) -> int:
         """Evict at least ``want`` bytes, the coldest first, and return actual
         non-paged OS bytes freed (paged handles and spans are unpinned for
         PagePool to reclaim/drop). Idle pool blocks go first, exact-prefix
         clones follow, and ckpt records last. Rows in flight never lose blocks."""
         want = int(want)
-        if want <= 0:
+        if want <= 0 or (not include_paged and not include_non_paged):
             return 0
         from .snapshot import ckpt_release_coldest_split
 
         has_pool = getattr(self, "kv_pool", None) is not None
         with self.lock:
             os_freed, unpinned = self._evict_idle_blocks_split(
-                want, include_paged=include_paged
+                want,
+                include_paged=include_paged,
+                include_non_paged=include_non_paged,
+                evictable_pools=evictable_pools,
             )
             while (
-                (os_freed + unpinned) if include_paged else os_freed
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
             ) < want and self._exact_cache:
                 victim_key = None
                 victim_split = (0, 0)
                 for k, cand in self._exact_cache.items():
                     eb_os, eb_paged = self._exact_entry_bytes_split(
-                        cand.prompt_cache, has_pool
+                        cand.prompt_cache,
+                        has_pool,
+                        evictable_pools=evictable_pools,
                     )
-                    if include_paged or eb_os > 0:
+                    if (include_non_paged and eb_os > 0) or (
+                        include_paged
+                        and (
+                            eb_paged > 0
+                            if (
+                                evictable_pools is not None
+                                or not include_non_paged
+                            )
+                            else True
+                        )
+                    ):
                         victim_key = k
                         victim_split = (eb_os, eb_paged)
                         break
@@ -871,9 +997,15 @@ class GmlxAPCManager(_apc.APCManager):
                 unpinned += victim_split[1]
                 _release_exact_entry(e)
                 self.stats.memory_evictions += 1
-            while ((os_freed + unpinned) if include_paged else os_freed) < want:
+            while (
+                (os_freed if include_non_paged else 0)
+                + (unpinned if include_paged else 0)
+            ) < want:
                 res = ckpt_release_coldest_split(
-                    self, include_paged=include_paged
+                    self,
+                    include_paged=include_paged,
+                    include_non_paged=include_non_paged,
+                    evictable_pools=evictable_pools,
                 )
                 if res is None:
                     break
@@ -881,11 +1013,17 @@ class GmlxAPCManager(_apc.APCManager):
                 os_freed += own_os
                 unpinned += span_paged
                 self.stats.memory_evictions += 1
-                progress = (os_freed + unpinned) if include_paged else os_freed
+                progress = (
+                    (os_freed if include_non_paged else 0)
+                    + (unpinned if include_paged else 0)
+                )
                 rem = max(0, want - progress)
                 if rem > 0:
                     bf_os, bf_paged = self._evict_idle_blocks_split(
-                        rem, include_paged=include_paged
+                        rem,
+                        include_paged=include_paged,
+                        include_non_paged=include_non_paged,
+                        evictable_pools=evictable_pools,
                     )
                     os_freed += bf_os
                     unpinned += bf_paged
@@ -915,22 +1053,58 @@ class GmlxAPCManager(_apc.APCManager):
         extra = extra_hash ^ self._exact_extra_salt
         for salt, lo, hi in salt_windows(extra, min_prefix_tokens,
                                          max_prefix_tokens):
-            paged_hit = self._lookup_exact_paged(
-                token_ids, salt, max_prefix_tokens=hi, min_prefix_tokens=lo
+            paged_cache, paged_len = self._lookup_exact_paged(
+                token_ids,
+                salt,
+                max_prefix_tokens=hi,
+                min_prefix_tokens=lo,
+                record_stats=False,
             )
-            if paged_hit[0] is not None:
-                return paged_hit
-            got = super().lookup_exact_cache(
-                token_ids, salt, max_prefix_tokens=hi, min_prefix_tokens=lo)
-            if got[0] is not None:
-                return got
+            got_cache = None
+            returned = False
+            try:
+                stock_lo = max(lo, paged_len) if paged_cache is not None else lo
+                got_cache, got_len = super().lookup_exact_cache(
+                    token_ids, salt, max_prefix_tokens=hi, min_prefix_tokens=stock_lo)
+                if got_cache is not None and got_len > paged_len:
+                    if paged_cache is not None:
+                        from .kv_cache import release_prompt_cache
+
+                        pc_rel, paged_cache = paged_cache, None
+                        release_prompt_cache(pc_rel)
+                    ret_got, got_cache = got_cache, None
+                    returned = True
+                    return ret_got, got_len
+                if got_cache is not None:
+                    from .kv_cache import release_prompt_cache
+
+                    gc_rel, got_cache = got_cache, None
+                    release_prompt_cache(gc_rel)
+                if paged_cache is not None:
+                    with self.lock:
+                        self.stats.exact_hits += 1
+                        self.stats.hits += 1
+                        self.stats.matched_tokens += paged_len
+                    ret_paged, paged_cache = paged_cache, None
+                    returned = True
+                    return ret_paged, paged_len
+            finally:
+                if not returned:
+                    from .kv_cache import release_prompt_cache
+
+                    if paged_cache is not None:
+                        release_prompt_cache(paged_cache)
+                    if got_cache is not None:
+                        release_prompt_cache(got_cache)
         return None, 0
 
     def _lookup_exact_paged(self, token_ids, extra_hash: int,
-                            *, max_prefix_tokens=None, min_prefix_tokens=0):
-        """Zero-copy exact-tier lookup for entries backed by LayerPageSpan."""
+                            *, max_prefix_tokens=None, min_prefix_tokens=0,
+                            record_stats: bool = True):
+        """Zero-copy exact-tier lookup for entries backed by LayerPageSpan
+        (supporting dense-only, window-only, or hybrid dense+window spans)."""
         from .page_pool import LayerPageSpan
-        from .paged_kv import PagedKVCache
+        from .paged_kv import PagedKVCache, PagedWindowKVCache
 
         token_tuple = tuple(int(t) for t in token_ids)
         max_len = len(token_tuple) - 1
@@ -939,94 +1113,144 @@ class GmlxAPCManager(_apc.APCManager):
         if max_len <= min_prefix_tokens:
             return None, 0
 
-        best_key = None
-        best_entry = None
-        prefix_len = 0
-        pinned_spans: list = []
-        with self.lock:
-            for key, entry in self._exact_cache.items():
-                if entry.extra_hash != extra_hash or not _exact_entry_is_paged(entry):
-                    continue
-                trimmable = all(
-                    isinstance(c, LayerPageSpan) for c in entry.prompt_cache
-                )
-                cand_len = _apc._checkpoint_match_len(
-                    token_tuple,
-                    entry.token_ids,
-                    max_len,
-                    self.block_size,
-                    trimmable,
-                )
-                if cand_len <= max(min_prefix_tokens, prefix_len):
-                    continue
-                best_key = key
-                best_entry = entry
-                prefix_len = cand_len
-            if best_entry is None or best_key is None:
-                return None, 0
-            seen_s: set[int] = set()
-            for item in best_entry.prompt_cache:
-                if isinstance(item, LayerPageSpan) and id(item.span) not in seen_s:
-                    seen_s.add(id(item.span))
-                    if not item.span.pin():
-                        for prev in pinned_spans:
-                            prev.unpin()
-                        return None, 0
-                    pinned_spans.append(item.span)
-            self._exact_cache.move_to_end(best_key)
-            stored_items = list(best_entry.prompt_cache)
-
-        warm: list = []
-        pending_clones: list = []
-        ok = False
-        try:
-            first_span = next(
-                item.span for item in stored_items if isinstance(item, LayerPageSpan)
-            )
-            pool = first_span.pool
-            lease = pool.create_lease()
-            for item in stored_items:
-                if isinstance(item, LayerPageSpan):
-                    pc = PagedKVCache.create(pool, lease, item.layer_idx)
-                    pc.set_pending_span(item.span, prefix_len)
-                    warm.append(pc)
-                else:
-                    cloned = _apc._clone_cache_entry_for_apc(
-                        item, min_capacity_tokens=None, eval_targets=pending_clones
+        failed_entries: list[Any] = []
+        failed_ids: set[int] = set()
+        while True:
+            best_key = None
+            best_entry = None
+            prefix_len = 0
+            pinned_spans: list = []
+            evicted_dead = None
+            stored_items: list = []
+            with self.lock:
+                for key, entry in self._exact_cache.items():
+                    if id(entry) in failed_ids:
+                        continue
+                    if entry.extra_hash != extra_hash or not _exact_entry_is_paged(entry):
+                        continue
+                    trimmable = all(
+                        isinstance(c, LayerPageSpan)
+                        and not (
+                            c.span.window_size > 0
+                            and (
+                                len(entry.token_ids)
+                                > int(getattr(c, "max_size", 0) or c.span.window_size)
+                                or int(c.span.window_start_pos) > 0
+                                or int(c.span.layer_valid_start_pos(c.layer_idx)) > 0
+                            )
+                        )
+                        for c in entry.prompt_cache
                     )
-                    if cloned is None:
-                        return None, 0
-                    warm.append(cloned)
-            if pending_clones:
-                import mlx.core as mx
+                    cand_len = _apc._checkpoint_match_len(
+                        token_tuple,
+                        entry.token_ids,
+                        max_len,
+                        self.block_size,
+                        trimmable,
+                    )
+                    if cand_len <= max(min_prefix_tokens, prefix_len):
+                        continue
+                    best_key = key
+                    best_entry = entry
+                    prefix_len = cand_len
+                if best_entry is None or best_key is None:
+                    return None, 0
+                seen_s: set[int] = set()
+                pin_ok = True
+                for item in best_entry.prompt_cache:
+                    if isinstance(item, LayerPageSpan) and id(item.span) not in seen_s:
+                        seen_s.add(id(item.span))
+                        if not item.span.pin():
+                            for prev in pinned_spans:
+                                prev.unpin()
+                            pinned_spans.clear()
+                            pin_ok = False
+                            break
+                        pinned_spans.append(item.span)
+                if not pin_ok:
+                    if self._exact_cache.get(best_key) is best_entry:
+                        evicted_dead = self._exact_cache.pop(best_key, None)
+                    failed_entries.append(best_entry)
+                    failed_ids.add(id(best_entry))
+                else:
+                    self._exact_cache.move_to_end(best_key)
+                    stored_items = list(best_entry.prompt_cache)
+            if not pin_ok:
+                if evicted_dead is not None:
+                    _release_exact_entry(evicted_dead)
+                continue
 
-                mx.eval(*pending_clones)
-            ok = True
-        finally:
-            if not ok and warm:
-                from .kv_cache import release_prompt_cache
+            warm: list = []
+            pending_clones: list = []
+            ok = False
+            retry_stale = False
+            leases_by_span: dict[int, Any] = {}
+            try:
+                for item in stored_items:
+                    if isinstance(item, LayerPageSpan):
+                        sp = item.span
+                        lease = leases_by_span.get(id(sp))
+                        if lease is None:
+                            lease = sp.pool.create_lease(window_size=sp.window_size)
+                            leases_by_span[id(sp)] = lease
+                        if sp.window_size > 0:
+                            w_c = int(getattr(item, "max_size", 0) or sp.window_size)
+                            pc: Any = PagedWindowKVCache.create(
+                                sp.pool, lease, item.layer_idx, w_c
+                            )
+                        else:
+                            pc = PagedKVCache.create(sp.pool, lease, item.layer_idx)
+                        pc.set_pending_span(sp, prefix_len)
+                        warm.append(pc)
+                    else:
+                        cloned = _apc._clone_cache_entry_for_apc(
+                            item,
+                            min_capacity_tokens=len(token_tuple),
+                            eval_targets=pending_clones,
+                        )
+                        if cloned is None:
+                            evicted_stale = None
+                            with self.lock:
+                                if self._exact_cache.get(best_key) is best_entry:
+                                    evicted_stale = self._exact_cache.pop(best_key, None)
+                            if evicted_stale is not None:
+                                _release_exact_entry(evicted_stale)
+                            failed_entries.append(best_entry)
+                            failed_ids.add(id(best_entry))
+                            retry_stale = True
+                            break
+                        warm.append(cloned)
+                if not retry_stale:
+                    if pending_clones:
+                        import mlx.core as mx
 
-                release_prompt_cache(warm)
-            for sp in pinned_spans:
-                sp.unpin()
+                        mx.eval(*pending_clones)
+                    ok = True
+            finally:
+                if not ok:
+                    if warm:
+                        from .kv_cache import release_prompt_cache
 
-        with self.lock:
-            self.stats.exact_hits += 1
-            self.stats.hits += 1
-            self.stats.matched_tokens += prefix_len
-        return warm, prefix_len
+                        release_prompt_cache(warm)
+                    for lease in leases_by_span.values():
+                        lease.release()
+                for sp in pinned_spans:
+                    sp.unpin()
+            if retry_stale:
+                continue
+
+            if record_stats:
+                with self.lock:
+                    self.stats.exact_hits += 1
+                    self.stats.hits += 1
+                    self.stats.matched_tokens += prefix_len
+            return warm, prefix_len
 
     def store_exact_cache(self, token_ids, prompt_cache, *, extra_hash=0,
                           materialize=None, retire: bool = False):
+        if any(getattr(c, "is_paged_batch", False) for c in prompt_cache):
+            return False
         salt = salt_at(extra_hash, len(token_ids)) ^ self._exact_extra_salt
-        if materialize is None and any(
-            getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
-            for c in prompt_cache
-        ):
-            return self._store_exact_paged(
-                token_ids, prompt_cache, extra_hash=extra_hash, salt=salt,
-                retire=retire,
-            )
         has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
         if has_remote:
             if materialize is not None and any(
@@ -1039,6 +1263,30 @@ class GmlxAPCManager(_apc.APCManager):
             from gmlx.cluster.cache import watch_prefix_cache
 
             watch_prefix_cache(self, prompt_cache)
+        if materialize is None and any(
+            getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
+            for c in prompt_cache
+        ):
+            out = self._store_exact_paged(
+                token_ids, prompt_cache, extra_hash=extra_hash, salt=salt,
+                retire=retire, has_remote=has_remote,
+            )
+            if out and has_remote:
+                from gmlx.cluster.cache import drop_evicted_prefix_entries
+
+                key = _apc._sequence_hash(
+                    tuple(int(t) for t in token_ids), salt, self.block_size)
+                seen_segs_p: set[int] = set()
+                for c in prompt_cache:
+                    seg = getattr(c, "segment", None)
+                    if (getattr(c, "cluster_remote", False) and seg is not None
+                            and id(seg) not in seen_segs_p):
+                        seen_segs_p.add(id(seg))
+                        drop_evicted_prefix_entries(self, seg)
+                with self.lock:
+                    if key not in self._exact_cache:
+                        out = False
+            return out
         out = super().store_exact_cache(
             token_ids, prompt_cache, extra_hash=salt, materialize=materialize)
         if out:
@@ -1062,60 +1310,187 @@ class GmlxAPCManager(_apc.APCManager):
         return out
 
     def _store_exact_paged(
-        self, token_ids, prompt_cache, *, extra_hash, salt: int, retire: bool = False
+        self,
+        token_ids,
+        prompt_cache,
+        *,
+        extra_hash,
+        salt: int,
+        retire: bool = False,
+        has_remote: bool = False,
     ) -> bool:
-        """Zero-copy exact-tier store holding a PageSpan for paged layers and
-        cloning remaining non-paged layers (such as SwitchRouterCache)."""
+        """Zero-copy exact-tier store holding one PageSpan per distinct
+        (pool, lease) group (dense and/or window) and cloning remaining
+        non-paged layers (such as SwitchRouterCache)."""
         from .page_pool import LayerPageSpan
 
         if len(token_ids) < self.exact_cache_min_tokens:
             return False
-        if (self._exact_cache_max <= 0 and self.disk is None) or not token_ids:
+        can_disk = self.disk is not None and not has_remote
+        if (self._exact_cache_max <= 0 and not can_disk) or not token_ids:
             return False
-        paged = [
-            c for c in prompt_cache
-            if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
-        ]
-        if not paged or len({id(c.pool) for c in paged}) != 1 or len({id(c.lease) for c in paged}) != 1:
+        if any(getattr(c, "is_paged_batch", False) for c in prompt_cache):
             return False
-        pool = paged[0].pool
-        lease = paged[0].lease
+        # Group active paged layers by (pool, lease) and refuse multiple distinct
+        # leases on the same pool (ambiguous ownership).
+        groups: dict[int, tuple[Any, Any, list[Any]]] = {}
+        for c in prompt_cache:
+            if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+                pid = id(c.pool)
+                grp = groups.get(pid)
+                if grp is None:
+                    groups[pid] = (c.pool, c.lease, [c])
+                else:
+                    if grp[1] is not c.lease:
+                        return False
+                    grp[2].append(c)
+        if not groups:
+            return False
         token_tuple = tuple(int(t) for t in token_ids)
-        page_sz = int(pool.page_size)
-        n_full_pages = len(token_tuple) // page_sz
-        salted_hashes = (
-            tuple(h for _, h in block_chain(token_tuple, extra_hash, n_full_pages, page_sz))
-            if n_full_pages > 0
-            else None
-        )
-        # Start with holder_refs=1 (this scope's local ref); each LayerPageSpan
-        # adds its own ref so partial failure never leaks any ref.
-        was_retired = bool(lease.retired)
-        span = pool.capture_span(
-            lease,
-            len(token_tuple),
-            retire=bool(retire),
-            salted_page_hashes=salted_hashes,
-            layer_indices=tuple(int(c.layer_idx) for c in paged),
-            holder_refs=1,
-        )
-        if span is None:
-            return False
+        plen = len(token_tuple)
+        from .kv_cache import KVCache, RotatingKVCache, is_truncatable_kv_layer
+
+        all_plain_kv = all(is_truncatable_kv_layer(c) for c in prompt_cache)
+        for _pid, (_pool, _lease, layers) in groups.items():
+            offsets = {int(getattr(c, "offset", 0) or 0) for c in layers}
+            if len(offsets) != 1:
+                return False
+            layer_off = next(iter(offsets))
+            if _lease.window_size > 0:
+                if layer_off != plen:
+                    return False
+            else:
+                if layer_off < plen or (layer_off > plen and not all_plain_kv):
+                    return False
+        spans_by_pool: dict[int, Any] = {}
+        retire_undos: list[tuple[Any, Any]] = []
         stored_items: list = []
         pending_clones: list = []
         stored_mem = False
         stored_disk = False
         key = _apc._sequence_hash(token_tuple, salt, self.block_size)
         try:
+            for pid, (pool, lease, layers) in groups.items():
+                page_sz = int(pool.page_size)
+                n_full_pages = len(token_tuple) // page_sz
+                salted_hashes = (
+                    tuple(h for _, h in block_chain(token_tuple, extra_hash, n_full_pages, page_sz))
+                    if n_full_pages > 0 and lease.window_size == 0
+                    else None
+                )
+                was_retired = bool(lease.retired)
+                span = pool.capture_span(
+                    lease,
+                    len(token_tuple),
+                    retire=bool(retire),
+                    salted_page_hashes=salted_hashes,
+                    layer_indices=tuple(int(c.layer_idx) for c in layers),
+                    holder_refs=1,
+                )
+                if span is None:
+                    return False
+                span_cov = (
+                    int(span.window_offset)
+                    if span.window_size > 0
+                    else int(span.length)
+                )
+                if span_cov != len(token_tuple):
+                    span.release()
+                    if retire and not was_retired:
+                        pool.unretire_lease(lease)
+                    return False
+                spans_by_pool[pid] = span
+                if retire and not was_retired:
+                    retire_undos.append((pool, lease))
+
             for c in prompt_cache:
                 if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
-                    span.add_holder_ref()
-                    stored_items.append(LayerPageSpan(span, c.layer_idx))
+                    sp = spans_by_pool[id(c.pool)]
+                    sp.add_holder_ref()
+                    stored_items.append(
+                        LayerPageSpan(
+                            sp,
+                            c.layer_idx,
+                            max_size=int(getattr(c, "max_size", 0) or 0),
+                        )
+                    )
                 else:
+                    miss_flag: list[bool] = []
                     cloned = _apc._clone_cache_entry_for_apc(
-                        c, min_capacity_tokens=None, eval_targets=pending_clones
+                        c,
+                        min_capacity_tokens=None,
+                        eval_targets=pending_clones,
+                        _remote_miss=miss_flag,
                     )
                     if cloned is None:
+                        with self.lock:
+                            if miss_flag:
+                                self.stats.record_reject(
+                                    "remote_unavailable",
+                                    token_len=len(token_tuple),
+                                )
+                            else:
+                                self.stats.record_reject(
+                                    "unclonable",
+                                    types=[type(x).__name__ for x in prompt_cache],
+                                    token_len=len(token_tuple),
+                                )
+                        return False
+                    plen = len(token_tuple)
+
+                    def _exact_offset_ok(entry: Any) -> bool:
+                        subs = getattr(entry, "caches", None)
+                        if subs is not None:
+                            return all(_exact_offset_ok(sub) for sub in subs)
+                        off_e = getattr(entry, "offset", None)
+                        if isinstance(off_e, int):
+                            return off_e == plen
+                        return True
+
+                    is_trunc_plain = (
+                        all_plain_kv
+                        and isinstance(cloned, KVCache)
+                        and is_truncatable_kv_layer(cloned)
+                    )
+                    if isinstance(cloned, RotatingKVCache):
+                        if int(getattr(cloned, "offset", 0) or 0) != plen:
+                            return False
+                    elif is_trunc_plain:
+                        cl_off = int(getattr(cloned, "offset", 0) or 0)
+                        if cl_off > plen:
+                            import mlx.core as mx
+
+                            if (
+                                type(cloned) is KVCache
+                                and cloned.keys is not None
+                                and cloned.values is not None
+                            ):
+                                tk = mx.contiguous(cloned.keys[..., :plen, :])
+                                tv = mx.contiguous(cloned.values[..., :plen, :])
+                                cloned.keys = tk
+                                cloned.values = tv
+                                cloned.offset = plen
+                                pending_clones.extend((tk, tv))
+                            else:
+                                if int(cloned.trim(cl_off - plen)) != cl_off - plen:
+                                    return False
+                                st = cloned.state
+                                if isinstance(st, tuple):
+                                    compacted = tuple(
+                                        mx.contiguous(a)
+                                        if isinstance(a, mx.array)
+                                        else a
+                                        for a in st
+                                    )
+                                    cloned.state = compacted
+                                    pending_clones.extend(
+                                        a
+                                        for a in compacted
+                                        if isinstance(a, mx.array)
+                                    )
+                        elif cl_off != plen:
+                            return False
+                    elif not _exact_offset_ok(cloned):
                         return False
                     stored_items.append(cloned)
             if pending_clones:
@@ -1124,6 +1499,16 @@ class GmlxAPCManager(_apc.APCManager):
                 mx.eval(*pending_clones)
             if self._exact_cache_max > 0:
                 with self.lock:
+                    if any(
+                        getattr(c, "cluster_remote", False)
+                        and getattr(c, "evicted", False)
+                        for c in stored_items
+                    ):
+                        self.stats.record_reject(
+                            "remote_unavailable",
+                            token_len=len(token_tuple),
+                        )
+                        return False
                     old = self._exact_cache.pop(key, None)
                     if old is not None:
                         _release_exact_entry(old)
@@ -1139,21 +1524,43 @@ class GmlxAPCManager(_apc.APCManager):
                     self.stats.exact_stores += 1
                     self.kq_record("exact", key)
                     stored_mem = True
-            if self.disk is not None:
+            if can_disk and self.disk is not None:
                 try:
-                    from .kv_cache import KVCache
+                    from gmlx.eval_guard import guard
+
+                    from .kv_cache import KVCache, RotatingKVCache
 
                     disk_cache = []
+                    disk_eval: list[Any] = []
                     for item in stored_items:
                         if isinstance(item, LayerPageSpan):
                             k, v, off = item.materialize()
-                            kc = KVCache()
-                            kc.keys = k
-                            kc.values = v
-                            kc.offset = off
-                            disk_cache.append(kc)
+                            disk_eval.extend((k, v))
+                            if item.span.window_size > 0:
+                                w_c = int(
+                                    getattr(item, "max_size", 0)
+                                    or item.span.window_size
+                                )
+                                rc = RotatingKVCache(max_size=w_c, keep=0)
+                                rc.keys = k
+                                rc.values = v
+                                rc.offset = off
+                                rc._idx = int(k.shape[2])
+                                disk_cache.append(rc)
+                            else:
+                                kc = KVCache()
+                                kc.keys = k
+                                kc.values = v
+                                kc.offset = off
+                                disk_cache.append(kc)
                         else:
                             disk_cache.append(item)
+                    if disk_eval:
+                        guard.eval(
+                            *disk_eval,
+                            site="apc-paged-exact-disk",
+                            owner="scratch",
+                        )
                     if self.disk.save_exact_cache(key, token_tuple, salt, disk_cache):
                         stored_disk = True
                         if not stored_mem:
@@ -1166,12 +1573,13 @@ class GmlxAPCManager(_apc.APCManager):
                 for item in stored_items:
                     if isinstance(item, LayerPageSpan):
                         item.release()
-            if retire and not was_retired and not (stored_mem or stored_disk):
-                pool.unretire_lease(lease)
-            # Drop this scope's local placeholder ref.
-            span.release()
+                for pool, lease in retire_undos:
+                    pool.unretire_lease(lease)
+            for sp in spans_by_pool.values():
+                sp.release()
         if stored_mem:
-            pool.enforce_idle_budget()
+            first_pool = next(iter(groups.values()))[0]
+            first_pool.enforce_idle_budget()
             self._trim_exact_to_budget()
         return stored_mem or stored_disk
 
@@ -1192,9 +1600,19 @@ class GmlxAPCManager(_apc.APCManager):
         h = _store_helpers()
         if h is None or not paged_caches:
             return []
+        if any(
+            getattr(c, "is_paged_window", False)
+            or getattr(c, "is_paged_batch", False)
+            for c in paged_caches
+        ):
+            return []
         pool = paged_caches[0].pool
         lease = paged_caches[0].lease
-        if not lease.admitted:
+        if (
+            not lease.admitted
+            or int(getattr(lease, "window_size", 0)) > 0
+            or getattr(pool, "pool_kind", "dense") != "dense"
+        ):
             return []
         layer_indices = [int(c.layer_idx) for c in paged_caches]
         bs = int(self.block_size)
@@ -1222,100 +1640,132 @@ class GmlxAPCManager(_apc.APCManager):
         new_blocks = []
         disk_blocks = []
         disk_span = None
+        evicted_b = None
 
-        with self.lock:
-            parent = _seed_parent
-            for i in range(skip_full):
-                chunk = tuple(int(t) for t in token_ids[i * bs:(i + 1) * bs])
-                parent = _hash_tokens(parent, chunk, salt_at(extra_hash, (i + 1) * bs))
+        try:
+            with self.lock:
+                parent = _seed_parent
+                for i in range(skip_full):
+                    chunk = tuple(int(t) for t in token_ids[i * bs:(i + 1) * bs])
+                    parent = _hash_tokens(parent, chunk, salt_at(extra_hash, (i + 1) * bs))
 
-            for i in range(skip_full, n_full):
-                chunk = tuple(int(t) for t in token_ids[i * bs:(i + 1) * bs])
-                block_salt = salt_at(extra_hash, (i + 1) * bs)
-                h2 = _hash_tokens(parent, chunk, block_salt)
-                if allow_disk and not self.disk.has(h2):
-                    self.kq_record("disk", int(h2))
-                    disk_blocks.append(
-                        _disk_block_cls(
-                            block_hash=int(h2),
-                            parent_hash=int(parent),
-                            extra_hash=int(block_salt),
-                            token_ids=chunk,
-                            source_block_idx=i,
+                for i in range(skip_full, n_full):
+                    chunk = tuple(int(t) for t in token_ids[i * bs:(i + 1) * bs])
+                    block_salt = salt_at(extra_hash, (i + 1) * bs)
+                    h2 = _hash_tokens(parent, chunk, block_salt)
+                    if allow_disk and not self.disk.has(h2):
+                        self.kq_record("disk", int(h2))
+                        disk_blocks.append(
+                            _disk_block_cls(
+                                block_hash=int(h2),
+                                parent_hash=int(parent),
+                                extra_hash=int(block_salt),
+                                token_ids=chunk,
+                                source_block_idx=i,
+                            )
                         )
+                    existing = self.hash_table.get(h2)
+                    if existing is not None and existing.token_ids == chunk:
+                        new_blocks.append(self._acquire_existing(existing))
+                        parent = h2
+                        continue
+                    if self._kernel_floor_hit():
+                        self.stats.record_reject("kernel_floor", block=i, n_full=n_full)
+                        if not allow_disk:
+                            break
+                        parent = h2
+                        continue
+                    b = self._evict_lru()
+                    if b is None:
+                        if not allow_disk:
+                            break
+                        parent = h2
+                        continue
+                    evicted_b = b
+                    tok_start = i * bs
+                    page_idx = tok_start // page_sz
+                    row_off = tok_start % page_sz
+                    handle = pool.attach_block_handle(
+                        lease, page_idx, row_off, bs, layer_indices
                     )
-                existing = self.hash_table.get(h2)
-                if existing is not None and existing.token_ids == chunk:
-                    new_blocks.append(self._acquire_existing(existing))
-                    parent = h2
-                    continue
-                if self._kernel_floor_hit():
-                    self.stats.record_reject("kernel_floor", block=i, n_full=n_full)
-                    if not allow_disk:
+                    if handle is None:
+                        self._free_push(b)
+                        evicted_b = None
                         break
+                    b.set_kv_handle(handle)
+                    b.block_hash = h2
+                    b.token_ids = chunk
+                    b.ref_cnt = 1
+                    self.hash_table[h2] = b
+                    new_blocks.append(b)
+                    evicted_b = None
+                    self.kq_record("block", h2, b)
+                    self.stats.stores += 1
+                    self.stats.stored_tokens += bs
                     parent = h2
-                    continue
-                b = self._evict_lru()
-                if b is None:
-                    if not allow_disk:
-                        break
-                    parent = h2
-                    continue
-                tok_start = i * bs
-                page_idx = tok_start // page_sz
-                row_off = tok_start % page_sz
-                handle = pool.attach_block_handle(
-                    lease, page_idx, row_off, bs, layer_indices
-                )
-                if handle is None:
-                    self._free_push(b)
-                    break
-                b.set_kv_handle(handle)
-                b.block_hash = h2
-                b.token_ids = chunk
-                b.ref_cnt = 1
-                self.hash_table[h2] = b
-                self.kq_record("block", h2, b)
-                new_blocks.append(b)
-                self.stats.stores += 1
-                self.stats.stored_tokens += bs
-                parent = h2
 
-            if allow_disk and disk_blocks:
-                disk_span = pool.capture_span(
-                    lease,
-                    n_full * bs,
-                    retire=False,
-                    layer_indices=layer_indices,
-                )
+                if allow_disk and disk_blocks:
+                    disk_span = pool.capture_span(
+                        lease,
+                        n_full * bs,
+                        retire=False,
+                        layer_indices=layer_indices,
+                    )
 
-            self.stats.pool_used = sum(
-                1 for x in self.pool if x.block_hash is not None
-            )
-            self.stats.pool_bytes = int(pool.pool_bytes())  # pyright: ignore[reportAttributeAccessIssue]
+                self.stats.pool_used = sum(
+                    1 for x in self.pool if x.block_hash is not None
+                )
+                self.stats.pool_bytes = int(pool.pool_bytes())  # pyright: ignore[reportAttributeAccessIssue]
 
-        # Schedule disk writes outside self.lock so mx.eval / queue.Full
-        # backpressure never blocks concurrent governor or lookup threads.
-        if disk_span is not None:
-            try:
-                self.disk.save_layer_major_blocks(
-                    disk_blocks,
-                    [],
-                    [],
-                    bs,
-                    paged=True,
-                    page_span=disk_span,
-                    layer_indices=layer_indices,
-                )
-            except Exception as e:
-                _apc.logger.warning(
-                    "APC paged disk save scheduling failed: %s", e
-                )
-            finally:
+            # Schedule disk writes outside self.lock so mx.eval / queue.Full
+            # backpressure never blocks concurrent governor or lookup threads.
+            if disk_span is not None:
+                sp_d, disk_span = disk_span, None
+                try:
+                    self.disk.save_layer_major_blocks(
+                        disk_blocks,
+                        [],
+                        [],
+                        bs,
+                        paged=True,
+                        page_span=sp_d,
+                        layer_indices=layer_indices,
+                    )
+                except Exception as e:
+                    _apc.logger.warning(
+                        "APC paged disk save scheduling failed: %s", e
+                    )
+                finally:
+                    sp_d.release()
+
+            pool.enforce_idle_budget()
+            return new_blocks
+        except BaseException:
+            if evicted_b is not None:
+                with self.lock:
+                    if (
+                        evicted_b.block_hash is not None
+                        and self.hash_table.get(evicted_b.block_hash) is evicted_b
+                    ):
+                        self.hash_table.pop(evicted_b.block_hash, None)
+                    evicted_b.release_components()
+                    evicted_b.block_hash = None
+                    evicted_b.token_ids = ()
+                    evicted_b.ref_cnt = 0
+                    self._free_push(evicted_b)
+                    evicted_b = None
+            if disk_span is not None:
                 disk_span.release()
-
-        pool.enforce_idle_budget()
-        return new_blocks
+                disk_span = None
+            if new_blocks:
+                self.release(new_blocks)
+                new_blocks.clear()
+            with self.lock:
+                self.stats.pool_used = sum(
+                    1 for x in self.pool if x.block_hash is not None
+                )
+                self.stats.pool_bytes = int(pool.pool_bytes())  # pyright: ignore[reportAttributeAccessIssue]
+            raise
 
     def lookup_prefix(self, token_ids, extra_hash=0):
         """The stock walk. A prompt with images walks ``block_chain``."""
@@ -1340,11 +1790,22 @@ class GmlxAPCManager(_apc.APCManager):
 
     def lookup_prefix_disk_cache(self, token_ids, extra_hash=0,
                                  max_prefix_tokens=None, min_prefix_tokens=0,
-                                 allow_memory_overlap=False):
+                                 allow_memory_overlap=False,
+                                 *, dense_only: bool = False):
         """The stock disk restore. A prompt with images walks
         ``block_chain`` and checks each shard block's salt against the
         salt at its end."""
-        if not isinstance(extra_hash, MediaSalt) and getattr(self, "kv_pool", None) is None:
+        pool = getattr(self, "kv_pool", None)
+        use_pool = (
+            pool
+            if (
+                not dense_only
+                and pool is not None
+                and getattr(pool, "pool_kind", "dense") == "dense"
+            )
+            else None
+        )
+        if not isinstance(extra_hash, MediaSalt) and use_pool is None:
             from gmlx.memory.peaks import gpu_work_scope
 
             with gpu_work_scope(self, "apc"):
@@ -1411,7 +1872,7 @@ class GmlxAPCManager(_apc.APCManager):
                                                    (i + 1) * bs))):
                 return None, 0
         warm = _apc.make_warm_kv_cache_from_layers(
-            keys, values, matched, kv_pool=getattr(self, "kv_pool", None)
+            keys, values, matched, kv_pool=use_pool
         )
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             warm, matched)
@@ -1605,6 +2066,9 @@ class GmlxAPCManager(_apc.APCManager):
                     entry_salt = int(salt_at(extra_hash,
                                              layer_major_prefix_tokens))
                     key = _seq_hash(token_tuple, entry_salt, self.block_size)
+                    old = self._exact_cache.pop(key, None)
+                    if old is not None:
+                        _release_exact_entry(old)
                     self._exact_cache[key] = _entry_cls(
                         token_ids=token_tuple,
                         extra_hash=entry_salt,
@@ -1635,6 +2099,8 @@ class GmlxAPCManager(_apc.APCManager):
 
             # Deferred-eval accumulator (the only change vs stock).
             pending = []
+            unflushed_blocks = []
+            evicted_b = None
 
             def _flush_pending(force=False):
                 if not pending:
@@ -1651,116 +2117,154 @@ class GmlxAPCManager(_apc.APCManager):
                     else:
                         mx.eval(pending)
                     pending.clear()
+                    unflushed_blocks.clear()
 
-            for i in range(skip_full, n_full):
-                chunk = tuple(
-                    int(t)
-                    for t in token_ids[
-                        i * self.block_size:(i + 1) * self.block_size]
-                )
-                block_salt = salt_at(extra_hash, (i + 1) * self.block_size)
-                h2 = _hash_tokens(parent, chunk, block_salt)
-                if allow_disk and not self.disk.has(h2):
-                    self.kq_record("disk", int(h2))
-                    disk_blocks.append(
-                        _disk_block_cls(
-                            block_hash=int(h2),
-                            parent_hash=int(parent),
-                            extra_hash=int(block_salt),
-                            token_ids=chunk,
-                            source_block_idx=i,
+            try:
+                for i in range(skip_full, n_full):
+                    chunk = tuple(
+                        int(t)
+                        for t in token_ids[
+                            i * self.block_size:(i + 1) * self.block_size]
+                    )
+                    block_salt = salt_at(extra_hash, (i + 1) * self.block_size)
+                    h2 = _hash_tokens(parent, chunk, block_salt)
+                    if allow_disk and not self.disk.has(h2):
+                        self.kq_record("disk", int(h2))
+                        disk_blocks.append(
+                            _disk_block_cls(
+                                block_hash=int(h2),
+                                parent_hash=int(parent),
+                                extra_hash=int(block_salt),
+                                token_ids=chunk,
+                                source_block_idx=i,
+                            )
                         )
-                    )
-                if layer_major_stored:
+                    if layer_major_stored:
+                        parent = h2
+                        continue
+                    existing = self.hash_table.get(h2)
+                    if existing is not None and existing.token_ids == chunk:
+                        acquired = self._acquire_existing(existing)
+                        new_blocks.append(acquired)
+                        parent = h2
+                        continue
+                    if memory_slots <= 0:
+                        parent = h2
+                        continue
+                    if (
+                        self._max_pool_tensors > 0
+                        and per_block_tensors > 0
+                        and (len(self.hash_table) + 1) * per_block_tensors
+                        > self._max_pool_tensors
+                    ):
+                        _apc.logger.debug(
+                            "APC pool tensor limit reached; skipping memory "
+                            "store at block %d/%d",
+                            i,
+                            n_full,
+                        )
+                        if not allow_disk:
+                            break
+                        parent = h2
+                        continue
+                    if self._kernel_floor_hit():
+                        self.stats.record_reject(
+                            "kernel_floor", block=i, n_full=n_full)
+                        _apc.logger.warning(
+                            "APC store stopped at block %d/%d: memory not "
+                            "wired below the governor floor", i, n_full)
+                        if not allow_disk:
+                            break
+                        parent = h2
+                        continue
+                    b = self._evict_lru()
+                    if b is None:
+                        _apc.logger.debug(
+                            "APC pool exhausted; skipping memory store at "
+                            "block %d/%d",
+                            i,
+                            n_full,
+                        )
+                        if not allow_disk:
+                            break
+                        parent = h2
+                        continue
+                    evicted_b = b
+                    start = i * self.block_size
+                    end = start + self.block_size
+                    # set_kv copies the slices into the block's own stacked
+                    # buffer, decoupled from the caller's cache, which
+                    # mlx.clear_cache may release after generation. The copies
+                    # are lazy here; _flush_pending materializes them in chunks
+                    # and always before return.
+                    b.set_kv([k[..., start:end, :] for k in layer_keys],
+                             [v[..., start:end, :] for v in layer_values])
+                    pending.extend(b.kv_handle().parts or ())
+                    _flush_pending()
+                    b.block_hash = h2
+                    b.token_ids = chunk
+                    b.ref_cnt = 1
+                    self.hash_table[h2] = b
+                    new_blocks.append(b)
+                    if pending:
+                        unflushed_blocks.append(b)
+                    evicted_b = None
+                    self.kq_record("block", h2, b)
+                    memory_slots -= 1
+                    self.stats.stores += 1
+                    self.stats.stored_tokens += self.block_size
                     parent = h2
-                    continue
-                existing = self.hash_table.get(h2)
-                if existing is not None and existing.token_ids == chunk:
-                    acquired = self._acquire_existing(existing)
-                    new_blocks.append(acquired)
-                    parent = h2
-                    continue
-                if memory_slots <= 0:
-                    parent = h2
-                    continue
-                if (
-                    self._max_pool_tensors > 0
-                    and per_block_tensors > 0
-                    and (len(self.hash_table) + 1) * per_block_tensors
-                    > self._max_pool_tensors
-                ):
-                    _apc.logger.debug(
-                        "APC pool tensor limit reached; skipping memory "
-                        "store at block %d/%d",
-                        i,
-                        n_full,
-                    )
-                    if not allow_disk:
-                        break
-                    parent = h2
-                    continue
-                if self._kernel_floor_hit():
-                    self.stats.record_reject(
-                        "kernel_floor", block=i, n_full=n_full)
-                    _apc.logger.warning(
-                        "APC store stopped at block %d/%d: memory not "
-                        "wired below the governor floor", i, n_full)
-                    if not allow_disk:
-                        break
-                    parent = h2
-                    continue
-                b = self._evict_lru()
-                if b is None:
-                    _apc.logger.debug(
-                        "APC pool exhausted; skipping memory store at "
-                        "block %d/%d",
-                        i,
-                        n_full,
-                    )
-                    if not allow_disk:
-                        break
-                    parent = h2
-                    continue
-                start = i * self.block_size
-                end = start + self.block_size
-                # set_kv copies the slices into the block's own stacked
-                # buffer, decoupled from the caller's cache, which
-                # mlx.clear_cache may release after generation. The copies
-                # are lazy here; _flush_pending materializes them in chunks
-                # and always before return.
-                b.set_kv([k[..., start:end, :] for k in layer_keys],
-                         [v[..., start:end, :] for v in layer_values])
-                pending.extend(b.kv_handle().parts or ())
-                _flush_pending()
-                b.block_hash = h2
-                b.token_ids = chunk
-                b.ref_cnt = 1
-                self.hash_table[h2] = b
-                self.kq_record("block", h2, b)
-                memory_slots -= 1
-                new_blocks.append(b)
-                self.stats.stores += 1
-                self.stats.stored_tokens += self.block_size
-                parent = h2
-            _flush_pending(force=True)
-            if allow_disk and disk_blocks:
-                try:
-                    # The shard crosses to the disk writer thread; hand it
-                    # evaluated arrays only (loop paths that skip the slab
-                    # copies leave these lazy). Owned survivors: the slices
-                    # are the live generation's KV, retained by the prompt
-                    # cache; the guard drains before this handler continues.
-                    # The writer counts disk_writes through its callbacks.
-                    from gmlx.eval_guard import guard
-                    guard.eval(*(list(layer_keys) + list(layer_values)),
-                               site="apc-disk-save", owner="owned")
-                    self.disk.save_layer_major_blocks(
-                        disk_blocks, layer_keys, layer_values, self.block_size,
-                        paged=bool(paged),
-                    )
-                except Exception as e:
-                    _apc.logger.warning(
-                        "APC disk save scheduling failed: %s", e)
+                _flush_pending(force=True)
+                if allow_disk and disk_blocks:
+                    try:
+                        # The shard crosses to the disk writer thread; hand it
+                        # evaluated arrays only (loop paths that skip the slab
+                        # copies leave these lazy). Owned survivors: the slices
+                        # are the live generation's KV, retained by the prompt
+                        # cache; the guard drains before this handler continues.
+                        # The writer counts disk_writes through its callbacks.
+                        from gmlx.eval_guard import guard
+                        guard.eval(*(list(layer_keys) + list(layer_values)),
+                                   site="apc-disk-save", owner="owned")
+                        self.disk.save_layer_major_blocks(
+                            disk_blocks, layer_keys, layer_values, self.block_size,
+                            paged=bool(paged),
+                        )
+                    except Exception as e:
+                        _apc.logger.warning(
+                            "APC disk save scheduling failed: %s", e)
+            except BaseException:
+                if evicted_b is not None:
+                    if (
+                        evicted_b.block_hash is not None
+                        and self.hash_table.get(evicted_b.block_hash) is evicted_b
+                    ):
+                        self.hash_table.pop(evicted_b.block_hash, None)
+                    evicted_b.release_components()
+                    evicted_b.block_hash = None
+                    evicted_b.token_ids = ()
+                    evicted_b.ref_cnt = 0
+                    self._free_push(evicted_b)
+                    evicted_b = None
+                for ub in unflushed_blocks:
+                    if (
+                        ub.block_hash is not None
+                        and self.hash_table.get(ub.block_hash) is ub
+                        and ub.ref_cnt == 1
+                    ):
+                        self.hash_table.pop(ub.block_hash, None)
+                        ub.block_hash = None
+                        ub.token_ids = ()
+                        ub.release_components()
+                for nb in new_blocks:
+                    self._release_one(nb)
+                new_blocks.clear()
+                self.stats.pool_used = sum(
+                    1 for x in self.pool if x.block_hash is not None)
+                self.stats.pool_bytes = int(  # pyright: ignore[reportAttributeAccessIssue]
+                    self.stats.pool_used * self.block_size
+                    * getattr(self, "_pool_per_token_bytes", 0))
+                raise
             self.stats.pool_used = sum(
                 1 for x in self.pool if x.block_hash is not None)
             self.stats.pool_bytes = int(  # pyright: ignore[reportAttributeAccessIssue]
@@ -1792,9 +2296,11 @@ def _max_pool_tensors() -> int:
                                      _MAX_POOL_TENSORS)))
 
 
-def _cache_room_bytes(budget: float) -> float:
+def _cache_room_bytes(budget: float, *, exclude_bytes: float = 0.0) -> float:
     """The working budget left to the prompt cache: ``budget`` less the
-    weights held now. The pool's share is _POOL_BUDGET_FRACTION of this."""
+    weights held now (optionally excluding ``exclude_bytes`` already owned by
+    the caller's resident slabs before clamping at zero). The pool's share is
+    _POOL_BUDGET_FRACTION of this."""
     import mlx.core as mx
 
     from gmlx.gen.prefill_decay import (
@@ -1807,7 +2313,8 @@ def _cache_room_bytes(budget: float) -> float:
     # A table held in memory is room: a reclaim drops it before the
     # prompt cache gives any (``_make_room``).
     held = (float(mx.get_active_memory()) + untracked_weight_bytes()
-            - streamed_tracked_bytes() - reclaimable_bytes())
+            - streamed_tracked_bytes() - reclaimable_bytes()
+            - max(0.0, float(exclude_bytes)))
     return max(0.0, budget - held)
 
 

@@ -63,6 +63,14 @@ def install_apc_lone_harvest() -> None:
     def harvest_blocks_from_batch_cache(
         apc_manager, batch_caches, full_token_ids,
         *, batch_idx=None, extra_hash=0, skip_first_n_tokens=0):
+        from gmlx.cache.kv_cache import BatchRotatingKVCache, RotatingKVCache
+
+        if any(
+            getattr(c, "is_paged_window", False)
+            or isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
+            for c in (batch_caches or ())
+        ):
+            return []
         row = 0 if batch_idx is None else int(batch_idx)
         # Zero-copy paged block harvest for either a lone PagedKVCache stack or
         # any row of a PagedBatchKVCache stack.
@@ -73,6 +81,7 @@ def install_apc_lone_harvest() -> None:
                 and all(
                     getattr(c, "is_paged", False)
                     and not getattr(c, "is_paged_batch", False)
+                    and not getattr(c, "is_paged_window", False)
                     and not getattr(c, "_dense_fallback", False)
                     and hasattr(c, "pool")
                     and hasattr(c, "lease")
@@ -84,6 +93,7 @@ def install_apc_lone_harvest() -> None:
                 paged_row_caches = batch_caches
             elif all(
                 getattr(c, "is_paged_batch", False)
+                and not getattr(c, "is_paged_window", False)
                 and 0 <= row < len(getattr(c, "rows", ()))
                 for c in batch_caches
             ):
@@ -91,6 +101,7 @@ def install_apc_lone_harvest() -> None:
                 if (
                     all(
                         getattr(r, "is_paged", False)
+                        and not getattr(r, "is_paged_window", False)
                         and not getattr(r, "_dense_fallback", False)
                         for r in rc
                     )

@@ -325,5 +325,11 @@ class PromptCacheState:
 
     def update(self, token_ids: list, kv_cache: list):
         """Store the full token sequence and corresponding KV cache."""
+        # gmlx: release any displaced paged RowLeases before overwriting self.cache.
+        old = self.cache
+        if old is not None and old is not kv_cache:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(old, exclude=kv_cache)
         self.token_ids = list(token_ids)
         self.cache = kv_cache

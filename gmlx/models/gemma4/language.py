@@ -618,11 +618,23 @@ class Gemma4TextModel(nn.Module):
         # gmlx: from the trim on, each layer takes the last keep_last rows
         # of its mask. One sliced mask per mask object, so the layers of a
         # type still share one. A string mask is end aligned and stands.
+        from gmlx.cache.paged_sdpa import (
+            is_registered_paged_mask,
+            register_paged_mask,
+        )
+
         rows = {}
         kept = []
         for m in masks[trim:]:
             if isinstance(m, mx.array):
-                m = rows.setdefault(id(m), m[..., -keep_last:, :])
+                mid = id(m)
+                sliced = rows.get(mid)
+                if sliced is None:
+                    sliced = m[..., -keep_last:, :]
+                    if is_registered_paged_mask(m):
+                        register_paged_mask(sliced)
+                    rows[mid] = sliced
+                m = sliced
             kept.append(m)
         return masks[:trim] + kept
 
@@ -822,7 +834,15 @@ class Gemma4TextModel(nn.Module):
                 if pli is not None and pli.shape[1] != h.shape[1]:
                     pli = pli[:, -h.shape[1] :, :]
                 if isinstance(m, mx.array) and m.shape[-2] != h.shape[1]:
+                    from gmlx.cache.paged_sdpa import (
+                        is_registered_paged_mask,
+                        register_paged_mask,
+                    )
+
+                    _was_paged_mask = is_registered_paged_mask(m)
                     m = m[..., -h.shape[1] :, :]
+                    if _was_paged_mask:
+                        register_paged_mask(m)
             if trimmed_prefix:
                 offset = offset + trimmed_prefix
             h, kvs, offset = layer(
@@ -837,15 +857,92 @@ class Gemma4TextModel(nn.Module):
 
         if shared_kv_sink is not None:
             from gmlx.cache.kv_append import release_ring
+            from gmlx.cache.page_pool import owned_copy as _owned_copy
+            from gmlx.spec.helpers import _unwrap_shared_kv_pair
 
+            last_src_by_type: dict[str, int] = {}
             for idx, layer in enumerate(self.layers):
                 kvs, _ = intermediates[idx]
                 if kvs is not None:
-                    # gmlx: handed-out KV tensors may be retained past this step,
-                    # so release rotating-ring ownership on the source cache.
                     if cache[idx] is not None:
-                        release_ring(cache[idx])
+                        last_src_by_type[layer.layer_type] = idx
                     shared_kv_sink[layer.layer_type] = kvs
+            # gmlx: handed-out KV tensors may be retained past this step, so
+            # release rotating-ring ownership on the surviving source caches
+            # and unwrap/detach paged handles or slab views before commit or
+            # audit NaN-fill can mutate backing slabs in place.
+            paged_types: set[str] = set()
+            for lt, src_idx in last_src_by_type.items():
+                c_src = cache[src_idx]
+                if c_src is not None:
+                    release_ring(c_src)
+                    if (
+                        getattr(c_src, "is_paged", False)
+                        and not getattr(c_src, "_dense_fallback", False)
+                        and not (
+                            getattr(c_src, "is_paged_batch", False)
+                            and all(
+                                getattr(r, "_dense_fallback", False)
+                                for r in getattr(c_src, "rows", ())
+                            )
+                        )
+                    ):
+                        paged_types.add(lt)
+            detached_views: list[mx.array] = []
+            for lt, pair in list(shared_kv_sink.items()):
+                if pair is None:
+                    continue
+                if hasattr(pair[0], "materialize") or hasattr(pair[1], "materialize"):
+                    k_cache = getattr(pair[0], "cache", None)
+                    step_n = int(getattr(k_cache, "_last_step_len", 0) or 0)
+                    extra_tail = max(0, step_n - 1)
+                    is_win_cache = getattr(k_cache, "max_size", None) is not None
+                    from gmlx.cache.kv_cache import BufferedRotatingKVCache
+
+                    if getattr(k_cache, "is_paged_batch", False):
+                        ec_armed = any(
+                            getattr(getattr(r, "lease", None), "explicit_commit", False)
+                            or isinstance(
+                                getattr(r, "_dense", None), BufferedRotatingKVCache
+                            )
+                            for r in getattr(k_cache, "rows", ())
+                        )
+                    else:
+                        ec_armed = bool(
+                            getattr(
+                                getattr(k_cache, "lease", None),
+                                "explicit_commit",
+                                False,
+                            )
+                            or isinstance(
+                                getattr(k_cache, "_dense", None),
+                                BufferedRotatingKVCache,
+                            )
+                        )
+                    if is_win_cache and ec_armed and extra_tail > 0:
+                        if getattr(k_cache, "is_paged_batch", False):
+                            uk, uv = k_cache._materialize_padded_kv(
+                                left_align=False, extra_tail=extra_tail
+                            )
+                        else:
+                            uk, uv = k_cache._read_window_kv(extra_tail=extra_tail)
+                    else:
+                        uk, uv = _unwrap_shared_kv_pair(pair)
+                    if uk is None or uv is None:
+                        shared_kv_sink.pop(lt, None)
+                        continue
+                    if getattr(getattr(k_cache, "lease", None), "single_run", False):
+                        uk = _owned_copy(uk)
+                        uv = _owned_copy(uv)
+                    detached_views.extend((uk, uv))
+                    shared_kv_sink[lt] = (uk, uv)
+                elif lt in paged_types:
+                    dk = _owned_copy(pair[0])
+                    dv = _owned_copy(pair[1])
+                    detached_views.extend((dk, dv))
+                    shared_kv_sink[lt] = (dk, dv)
+            if detached_views:
+                mx.async_eval(*detached_views)
 
         # Match HF's `_can_record_outputs={"hidden_states": Gemma4TextDecoderLayer}`
         # so the recorded value is the LAST decoder layer's output, captured
@@ -1030,33 +1127,95 @@ class LanguageModel(nn.Module):
         is_batch = accepted.size > 1
         valid_ends = accepted + 1
 
+        if is_batch and max_a > 0:
+            ve = valid_ends.tolist()
+            if any(int(ve[bi]) < n for bi in range(accepted.shape[0])):
+                for c in caches:
+                    if c is None or not hasattr(c, "_idx"):
+                        continue
+                    has_kv = (
+                        not c.empty()
+                        if getattr(c, "is_paged_batch", False)
+                        or getattr(c, "is_paged", False)
+                        else c.keys is not None
+                    )
+                    if has_kv:
+                        raise RuntimeError(
+                            "Gemma 4 batched speculative rollback requires uniform "
+                            f"per-row acceptance; got ragged accepts {accepted.tolist()}. "
+                            "Zeroing a rejected row's KV tail leaves phantom keys "
+                            "attended (issue #1962); set "
+                            "requires_uniform_batch_acceptance on the drafter or target "
+                            "so accepts are clamped before rollback."
+                        )
+
+        if trim > 0:
+            from gmlx.cache.kv_cache import (
+                BatchRotatingKVCache,
+                BufferedRotatingKVCache,
+                RotatingKVCache,
+            )
+
+            for c in caches:
+                if c is None or not hasattr(c, "trim"):
+                    continue
+                # Stock dense RotatingKVCache / BatchRotatingKVCache without
+                # _mtp_undo still execute trim() on Gemma 4's uniform batch
+                # path, so check trim depth on host ints without GPU syncs.
+                if (
+                    isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
+                    and not isinstance(c, BufferedRotatingKVCache)
+                    and not getattr(c, "is_paged", False)
+                    and not getattr(c, "is_paged_batch", False)
+                    and not getattr(c, "_dense_fallback", False)
+                    and getattr(c, "_mtp_undo", None) is None
+                ):
+                    total = (
+                        int(c._offset)
+                        if isinstance(c, BatchRotatingKVCache)
+                        else int(c.offset)
+                    )
+                    if total > 0 and (
+                        total < trim
+                        or (c.keys is not None and int(getattr(c, "_idx", 0)) < trim)
+                    ):
+                        raise RuntimeError(
+                            f"Gemma 4 speculative rollback: {type(c).__name__} "
+                            f"cannot trim {trim} tokens at offset {total}"
+                        )
+                    continue
+                can_trim = getattr(c, "_can_trim", None)
+                if not callable(can_trim) or can_trim(trim):
+                    continue
+                off_c = getattr(c, "offset", None)
+                max_off = (
+                    int(off_c.max().item())
+                    if isinstance(off_c, mx.array) and off_c.size > 0
+                    else (int(off_c) if isinstance(off_c, int) else 0)
+                )
+                if max_off > 0:
+                    raise RuntimeError(
+                        f"Gemma 4 speculative rollback: {type(c).__name__} cannot "
+                        f"trim {trim} tokens at offset {max_off}"
+                    )
         for c in caches:
             if c is None:
                 continue
 
             if trim > 0 and hasattr(c, "trim"):
-                c.trim(trim)
-            has_kv = (
-                not c.empty()
-                if getattr(c, "is_paged_batch", False)
-                else c.keys is not None
-            )
-            if is_batch and hasattr(c, "_idx") and has_kv and max_a > 0:
-                kv_len = c._idx
-                ve = valid_ends.tolist()
-                verify_start = kv_len - n
-                if any(
-                    verify_start + int(ve[bi]) < kv_len
-                    for bi in range(accepted.shape[0])
-                ):
-                    raise RuntimeError(
-                        "Gemma 4 batched speculative rollback requires uniform "
-                        f"per-row acceptance; got ragged accepts {accepted.tolist()}. "
-                        "Zeroing a rejected row's KV tail leaves phantom keys "
-                        "attended (issue #1962); set "
-                        "requires_uniform_batch_acceptance on the drafter or target "
-                        "so accepts are clamped before rollback."
+                dropped = c.trim(trim)
+                if dropped != trim:
+                    off_c = getattr(c, "offset", None)
+                    max_off = (
+                        int(off_c.max().item())
+                        if isinstance(off_c, mx.array) and off_c.size > 0
+                        else (int(off_c) if isinstance(off_c, int) else 0)
                     )
+                    if max_off > 0:
+                        raise RuntimeError(
+                            f"Gemma 4 speculative rollback: {type(c).__name__}.trim({trim}) "
+                            f"returned {dropped}; cache layers are now desynchronized"
+                        )
         return max_a
 
     def sanitize(self, weights):

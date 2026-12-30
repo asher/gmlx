@@ -53,8 +53,28 @@ def _on_gpu() -> bool:
 
 
 def _cache_in_order(cache) -> bool:
+    if getattr(cache, "_dense_fallback", False):
+        dense = getattr(cache, "_dense", None)
+        return dense is not None and _cache_in_order(dense)
     if type(cache) in (RotatingKVCache, BufferedRotatingKVCache):
         return cache.keep == 0
+    if getattr(cache, "is_paged_window", False):
+        if getattr(cache, "is_paged_batch", False):
+            if (
+                cache.batch_size != 1
+                or cache._right_padding is not None
+                or any(p > 0 for p in cache._pads)
+            ):
+                return False
+            row0 = cache.rows[0]
+            if getattr(row0, "_dense_fallback", False):
+                return False
+            return (not row0.lease.admitted) or bool(row0.lease.single_run)
+        if getattr(cache, "_dense_fallback", False):
+            return False
+        return int(getattr(cache, "keep", 0) or 0) == 0 and (
+            (not cache.lease.admitted) or bool(cache.lease.single_run)
+        )
     # A right-padded batch (APC mixed prefill) holds pad keys between rows'
     # valid keys until finalize() rolls them out.
     return type(cache) is BatchRotatingKVCache and cache._lengths is None
@@ -62,7 +82,8 @@ def _cache_in_order(cache) -> bool:
 
 def _window_route_applies(queries, keys, cache) -> bool:
     return (
-        _cache_in_order(cache)
+        isinstance(keys, mx.array)
+        and _cache_in_order(cache)
         and queries.ndim == 4
         and queries.shape[2] >= _MIN_ROWS
         and queries.shape[3] in _HD_OK

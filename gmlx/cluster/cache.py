@@ -154,7 +154,12 @@ def drop_evicted_prefix_entries(manager, segment: "SegmentRef") -> int:
             if not isinstance(index, dict):
                 continue
             keys = [k for k, e in index.items() if _holds_evicted(stack(e) or (), segment)]
-            gone.extend(index.pop(k) for k in keys)
+            gone.extend((stack(e), e) for e in (index.pop(k) for k in keys))
+    from gmlx.cache.kv_cache import release_prompt_cache
+
+    for caches_g, _entry in gone:
+        if caches_g:
+            release_prompt_cache(caches_g)
     n = len(gone)
     del gone
     return n

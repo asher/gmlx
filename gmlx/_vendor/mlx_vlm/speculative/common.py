@@ -404,11 +404,46 @@ def _dflash_block_total(draft_model: nn.Module, draft_block_size: Optional[int])
 
 
 def _batch_cache_left_padding(prompt_cache: List[Any]) -> Optional[mx.array]:
-    for cache_entry in prompt_cache:
+    # gmlx: recurse into CacheList/tuple containers, ignore non-KV recurrent or
+    # pooling caches, and prefer non-windowed KV batch caches whose
+    # left_padding is not shifted down by sliding-window wrap trims.
+    def _leaves(caches):
+        for entry in caches or ():
+            members = getattr(entry, "caches", None)
+            if isinstance(members, (tuple, list)):
+                yield from _leaves(members)
+            elif isinstance(entry, tuple):
+                yield from _leaves(entry)
+            else:
+                yield entry
+
+    fallback_win = None
+    fallback_other = None
+    for cache_entry in _leaves(prompt_cache):
         left_padding = getattr(cache_entry, "left_padding", None)
-        if left_padding is not None:
+        if not isinstance(left_padding, mx.array):
+            continue
+        if hasattr(cache_entry, "advance") or (
+            hasattr(cache_entry, "cache") and not hasattr(cache_entry, "keys")
+        ):
+            continue
+        if not (
+            hasattr(cache_entry, "keys")
+            or getattr(cache_entry, "is_paged_batch", False)
+        ):
+            if fallback_other is None:
+                fallback_other = left_padding
+            continue
+        is_win = (
+            getattr(cache_entry, "max_size", None) is not None
+            or getattr(cache_entry, "is_paged_window", False)
+            or hasattr(cache_entry, "rotated")
+        )
+        if not is_win:
             return left_padding
-    return None
+        if fallback_win is None:
+            fallback_win = left_padding
+    return fallback_win if fallback_win is not None else fallback_other
 
 
 def _format_speculative_stats(draft_model: nn.Module) -> Optional[str]:

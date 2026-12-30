@@ -65,6 +65,7 @@ import numpy as np
 
 from gmlx import mlx_guards
 from gmlx.envflags import env_bool, env_int
+from gmlx.loaded_modules import loaded
 
 from . import loadlog
 
@@ -1091,7 +1092,7 @@ def _drop_verify_records(model, block_ids) -> None:
     """Release now the recorded verify graphs (qwen4_exp) of the layers
     that hold the blocks ``block_ids``: they keep the planes as
     constants, and their next use would drop them only then."""
-    q4 = sys.modules.get("gmlx.models.qwen4_exp.model")
+    q4 = loaded("gmlx.models.qwen4_exp.model")
     if q4 is None:
         return
     layers = [m for _, m in model.named_modules()

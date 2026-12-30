@@ -48,6 +48,14 @@ def _layer_has_content(snap: Any) -> bool:
         return snap.size() > 0 or getattr(snap, "remainder", 0) > 0
     if getattr(snap, "kv_quant_scheme", None) == "kvarn":  # no `keys` either
         return snap.size() > 0
+    if getattr(snap, "is_paged", False) and not getattr(snap, "_dense_fallback", False):
+        off = int(getattr(snap, "offset", 0) or 0)
+        lease = getattr(snap, "lease", None)
+        return off > 0 and (
+            bool(getattr(lease, "admitted", False))
+            or getattr(lease, "pending_span", None) is not None
+            or getattr(lease, "pending_blocks", None) is not None
+        )
     off = getattr(snap, "offset", None)
     if isinstance(off, int):
         return off > 0 and getattr(snap, "keys", None) is not None
@@ -262,7 +270,9 @@ def _row_view(cache: Any):
 def extracts_rows(cache: Any) -> bool:
     """Whether ``cache.extract`` takes a row: it has one, and so does each
     member of a cache list (whose extract asks its members)."""
-    if getattr(cache, "is_plain_kv", False):
+    if getattr(cache, "is_plain_kv", False) or getattr(
+        cache, "_is_single_row_cache", False
+    ):
         return False
     if not callable(getattr(cache, "extract", None)):
         return False
@@ -798,8 +808,11 @@ def rotating_canonical_window(cache):
     buffer cannot faithfully produce the canonical form.
     """
     from .kv_append import release_ring
+    from .kv_cache import BufferedRotatingKVCache
 
     release_ring(cache)
+    if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
+        cache = cache._dense
     keys, values = cache.keys, cache.values
     if keys is None:
         return None
@@ -808,9 +821,12 @@ def rotating_canonical_window(cache):
     offset = int(cache.offset)
     idx = int(cache._idx)
     buflen = keys.shape[2]
+    # BufferedRotatingKVCache stores rows [0, _idx) linearly (never rotated).
+    if isinstance(cache, BufferedRotatingKVCache):
+        tk, tv = keys[..., :idx, :], values[..., :idx, :]
     # Temporal order, mirroring RotatingKVCache._temporal_order's three
     # regimes: contiguous (concat mode), rotated ring, partial in-place fill.
-    if idx == buflen:
+    elif idx == buflen:
         tk, tv = keys, values
     elif idx < offset:
         import mlx.core as mx
@@ -949,9 +965,10 @@ def _rec_nbytes(rec) -> int:
              + _caches_nbytes(rec.rot_tails))
     for a in _iter_arrays(getattr(rec, "qsa", None)):
         total += int(a.nbytes)
-    kv_span = getattr(rec, "kv_span", None)
-    if kv_span is not None:
-        total += int(getattr(kv_span, "nbytes", 0) or 0)
+    for span_attr in ("kv_span", "rot_span"):
+        sp = getattr(rec, span_attr, None)
+        if sp is not None:
+            total += int(getattr(sp, "nbytes", 0) or 0)
     return total
 
 
@@ -1105,8 +1122,8 @@ class _CkptRecord:
     # the window chain's whole blocks, one clone per rotating layer.
     __slots__ = ("ids", "extra_hash", "p", "b_full", "layout",
                  "main_blocks", "bounded_blocks", "rot_meta", "states",
-                 "tails", "rot_tails", "qsa", "kv_span", "nbytes", "kind",
-                 "spared", "stood_in", "short")
+                 "tails", "rot_tails", "qsa", "kv_span", "rot_span", "nbytes",
+                 "kind", "spared", "stood_in", "short")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -1299,6 +1316,8 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
     store runs unless the boundary makes it redundant."""
     if manager is None or token_ids is None:
         return False
+    pinned_kv_span = None
+    pinned_rot_span = None
     try:
         ids = tuple(int(t) for t in token_ids)[:-1]
         p = len(ids)
@@ -1318,6 +1337,30 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
             if rec is None or rec.kind != "replay":
                 return False
             promote = "arr" in rec.layout
+            # Pin paged spans before mutating idx if promotion will run a
+            # disk write; if a pin fails, decline promotion cleanly.
+            rot_span_off_grid = (
+                rec.rot_span is not None
+                and rec.rot_meta is not None
+                and int(rec.rot_meta[3]) > 0
+                and int(rec.rot_meta[3]) % int(manager.block_size) != 0
+            )
+            want_disk_write = (
+                promote
+                and prompt_cache is not None
+                and rec.states is not None
+                and getattr(manager, "disk", None) is not None
+                and not rec.rot_tails
+                and not rot_span_off_grid
+            )
+            if want_disk_write and rec.kv_span is not None:
+                if not rec.kv_span.pin():
+                    return False
+                pinned_kv_span = rec.kv_span
+            if want_disk_write and rec.rot_span is not None:
+                if not rec.rot_span.pin():
+                    return False
+                pinned_rot_span = rec.rot_span
             if promote:
                 # Out of the index unreleased, then in again as a boundary.
                 idx.pop(key)
@@ -1344,69 +1387,168 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                 win = list(rec.bounded_blocks)
                 for b in win:
                     manager._acquire_existing(b)
-            # Pin paged kv_span inside manager.lock so concurrent eviction
-            # cannot release its pages before unlocked disk-tail gather.
-            pinned_kv_span = None
-            if (promote and prompt_cache is not None and snap.states is not None
-                    and not snap.rot_tails and snap.kv_span is not None):
-                if snap.kv_span.pin():
-                    pinned_kv_span = snap.kv_span
         _log.info("APC ckpt post-prefill store skipped: the replay at %d "
                   "stands in%s", p, " as a boundary" if promote else "")
-        try:
-            if win:
-                _window_to_disk(manager, snap, win)
-            if (promote and prompt_cache is not None and snap.states is not None
-                    and not snap.rot_tails):
-                disk_b_full = snap.b_full
-                disk_tail_len = snap.p - snap.b_full
-                disk_tails = snap.tails
-                if getattr(snap, "kv_span", None) is not None:
-                    if pinned_kv_span is None:
-                        return False
-                    bs = int(manager.block_size)
-                    disk_b_full = _ckpt_block_prefix(snap.p, bs)
-                    disk_tail_len = snap.p - disk_b_full
-                    if disk_tail_len > 0:
-                        from .kv_cache import KVCache
+        if win:
+            _window_to_disk(manager, snap, win)
+        if want_disk_write:
+            disk_b_full = snap.b_full
+            disk_tail_len = snap.p - snap.b_full
+            disk_tails = snap.tails
+            if getattr(snap, "kv_span", None) is not None:
+                if pinned_kv_span is None:
+                    return False
+                bs = int(manager.block_size)
+                disk_b_full = _ckpt_block_prefix(snap.p, bs)
+                disk_tail_len = snap.p - disk_b_full
+                sp = pinned_kv_span
+                n_kv = sum(1 for t in snap.layout if _is_chain(t))
+                layer_ids = (
+                    sp.layer_indices
+                    if getattr(sp, "layer_indices", None)
+                    else tuple(range(n_kv))
+                )
+                if getattr(manager, "disk", None) is not None and disk_b_full > 0:
+                    try:
+                        from gmlx._vendor.mlx_vlm import apc as _apc
 
-                        sp = pinned_kv_span
-                        n_kv = sum(1 for t in snap.layout if _is_chain(t))
-                        layer_ids = (
-                            sp.layer_indices
-                            if getattr(sp, "layer_indices", None)
-                            else tuple(range(n_kv))
-                        )
-                        disk_tails = []
-                        for li in layer_ids:
-                            tk, tv = sp.pool.gather_pages_layer(
-                                li, sp.pages, disk_b_full, disk_tail_len
+                        salted_main = int(ckpt_extra_hash(snap.extra_hash))
+                        disk_blocks = []
+                        parent = _apc.SEED_PARENT_HASH
+                        for bi in range(disk_b_full // bs):
+                            chunk = tuple(
+                                int(t)
+                                for t in snap.ids[bi * bs : (bi + 1) * bs]
                             )
-                            kc = KVCache()
-                            kc.keys = tk
-                            kc.values = tv
-                            kc.offset = disk_tail_len
-                            disk_tails.append(kc)
-                        from gmlx.eval_guard import guard
-
-                        guard.eval(
-                            *(a for t in disk_tails for a in (t.keys, t.values)),
-                            site="ckpt-replay-standin-tails",
-                            owner="scratch",
+                            h2 = _apc._hash_tokens(parent, chunk, salted_main)
+                            if not manager.disk.has(h2):
+                                if hasattr(manager, "kq_record"):
+                                    manager.kq_record("disk", int(h2))
+                                disk_blocks.append(
+                                    _apc._DiskLayerMajorBlock(
+                                        block_hash=int(h2),
+                                        parent_hash=int(parent),
+                                        extra_hash=salted_main,
+                                        token_ids=chunk,
+                                        source_block_idx=bi,
+                                    )
+                                )
+                            parent = h2
+                        if disk_blocks:
+                            manager.disk.save_layer_major_blocks(
+                                disk_blocks,
+                                [],
+                                [],
+                                bs,
+                                paged=True,
+                                page_span=sp,
+                                layer_indices=list(layer_ids),
+                            )
+                    except Exception:
+                        _log.debug(
+                            "APC paged ckpt replay stand-in disk main save failed",
+                            exc_info=True,
                         )
-                _ckpt_disk_write(manager, list(snap.ids), prompt_cache,
-                                 snap.layout, snap.p, disk_b_full,
-                                 disk_tail_len, snap.states, disk_tails,
-                                 ckpt_extra_hash(snap.extra_hash),
-                                 qsa_streams=snap.qsa)
-        finally:
-            if pinned_kv_span is not None:
-                pinned_kv_span.unpin()
+                if disk_tail_len > 0:
+                    from .kv_cache import KVCache
+
+                    disk_tails = []
+                    for li in layer_ids:
+                        tk, tv = sp.pool.gather_pages_layer(
+                            li, sp.pages, disk_b_full, disk_tail_len
+                        )
+                        kc = KVCache()
+                        kc.keys = tk
+                        kc.values = tv
+                        kc.offset = disk_tail_len
+                        disk_tails.append(kc)
+                    from gmlx.eval_guard import guard
+
+                    guard.eval(
+                        *(a for t in disk_tails for a in (t.keys, t.values)),
+                        site="ckpt-replay-standin-tails",
+                        owner="scratch",
+                    )
+            if (
+                pinned_rot_span is not None
+                and getattr(manager, "disk", None) is not None
+                and snap.rot_meta is not None
+            ):
+                try:
+                    from gmlx._vendor.mlx_vlm import apc as _apc
+
+                    bs = int(manager.block_size)
+                    _sink, _rw, _roff, rot_L = snap.rot_meta
+                    if rot_L > 0 and rot_L % bs == 0:
+                        canon_ids = snap.ids[snap.p - rot_L : snap.p]
+                        bsalt_w = bounded_extra_hash(snap.extra_hash, snap.p)
+                        disk_win_blocks = []
+                        parent_w = _apc.SEED_PARENT_HASH
+                        for bi in range(rot_L // bs):
+                            chunk = tuple(
+                                int(t)
+                                for t in canon_ids[bi * bs : (bi + 1) * bs]
+                            )
+                            h2 = _apc._hash_tokens(parent_w, chunk, bsalt_w)
+                            if not manager.disk.has(h2):
+                                if hasattr(manager, "kq_record"):
+                                    manager.kq_record("disk", int(h2))
+                                disk_win_blocks.append(
+                                    _apc._DiskLayerMajorBlock(
+                                        block_hash=int(h2),
+                                        parent_hash=int(parent_w),
+                                        extra_hash=int(bsalt_w),
+                                        token_ids=chunk,
+                                        source_block_idx=bi,
+                                    )
+                                )
+                            parent_w = h2
+                        if disk_win_blocks:
+                            n_rot = sum(
+                                1 for t in snap.layout if _is_rot(t)
+                            )
+                            r_layer_ids = (
+                                pinned_rot_span.layer_indices
+                                if getattr(
+                                    pinned_rot_span, "layer_indices", None
+                                )
+                                else tuple(range(n_rot))
+                            )
+                            row_off = max(
+                                0,
+                                (snap.p - rot_L)
+                                - int(pinned_rot_span.window_start_pos),
+                            )
+                            manager.disk.save_layer_major_blocks(
+                                disk_win_blocks,
+                                [],
+                                [],
+                                bs,
+                                paged=True,
+                                page_span=pinned_rot_span,
+                                layer_indices=list(r_layer_ids),
+                                page_span_row_offset=row_off,
+                            )
+                except Exception:
+                    _log.debug(
+                        "APC paged window replay stand-in disk save failed",
+                        exc_info=True,
+                    )
+            _ckpt_disk_write(manager, list(snap.ids), prompt_cache,
+                             snap.layout, snap.p, disk_b_full,
+                             disk_tail_len, snap.states, disk_tails,
+                             ckpt_extra_hash(snap.extra_hash),
+                             qsa_streams=snap.qsa)
         return True
     except Exception:
         _log.warning("APC ckpt replay stand-in failed; storing p=N",
                      exc_info=True)
         return False
+    finally:
+        if pinned_kv_span is not None:
+            pinned_kv_span.unpin()
+        if pinned_rot_span is not None:
+            pinned_rot_span.unpin()
 
 
 def _window_to_disk(manager, rec, held) -> None:
@@ -1449,13 +1591,14 @@ def _release_record(manager, rec) -> None:
                 manager.release(blocks)
             except Exception:
                 _log.debug("APC ckpt record release failed", exc_info=True)
-    kv_span = getattr(rec, "kv_span", None)
-    if kv_span is not None:
-        rec.kv_span = None
-        try:
-            kv_span.release()
-        except Exception:
-            _log.debug("APC ckpt span release failed", exc_info=True)
+    for span_attr in ("kv_span", "rot_span"):
+        sp = getattr(rec, span_attr, None)
+        if sp is not None:
+            setattr(rec, span_attr, None)
+            try:
+                sp.release()
+            except Exception:
+                _log.debug("APC ckpt span release failed", exc_info=True)
     rec.main_blocks = rec.bounded_blocks = []
     rec.states = rec.tails = rec.rot_tails = None
 
@@ -1483,6 +1626,7 @@ def ckpt_governor_release(manager, fraction: float) -> int:
     if not idx:
         return 0
     fraction = min(1.0, max(0.0, float(fraction)))
+    has_pool = getattr(manager, "kv_pool", None) is not None
     freed = 0
     released = 0
     with manager.lock:
@@ -1492,7 +1636,13 @@ def ckpt_governor_release(manager, fraction: float) -> int:
             if not idx:
                 break
             _, rec = idx.popitem(last=False)
-            freed += int(getattr(rec, "nbytes", 0) or 0)
+            nb = int(getattr(rec, "nbytes", 0) or 0)
+            if has_pool:
+                for span_attr in ("kv_span", "rot_span"):
+                    sp = getattr(rec, span_attr, None)
+                    if sp is not None:
+                        nb = max(0, nb - int(getattr(sp, "nbytes", 0) or 0))
+            freed += nb
             _release_record(manager, rec)
             released += 1
     if released:
@@ -1501,13 +1651,20 @@ def ckpt_governor_release(manager, fraction: float) -> int:
 
 
 def ckpt_release_coldest_split(
-    manager, *, include_paged: bool = True
+    manager,
+    *,
+    include_paged: bool = True,
+    include_non_paged: bool = True,
+    evictable_pools: set[int] | None = None,
 ) -> tuple[int, int] | None:
     """Release the least recently used ckpt record and return
-    ``(non_paged_own_bytes, paged_span_bytes)``, or None when no record is left.
-    When ``kv_pool`` is not attached, all record bytes are returned in the
-    first element. When ``include_paged`` is False, records with zero non-paged
-    bytes are skipped so trapped paged spans are not unpinned for 0 OS bytes."""
+    ``(non_paged_own_bytes, eligible_paged_span_bytes)``, or None when no
+    record is eligible. When ``kv_pool`` is not attached, all record bytes are
+    returned in the first element. When ``include_paged`` is False, when
+    ``include_non_paged`` is False, or when ``evictable_pools`` excludes every
+    span on a paged-only record, ineligible records are skipped."""
+    if not include_paged and not include_non_paged:
+        return None
     idx = _ckpt_records(manager)
     has_pool = getattr(manager, "kv_pool", None) is not None
     with manager.lock:
@@ -1516,9 +1673,37 @@ def ckpt_release_coldest_split(
         victim_key = None
         for k, cand in idx.items():
             own_c = int(getattr(cand, "nbytes", 0) or 0)
-            if has_pool and getattr(cand, "kv_span", None) is not None:
-                own_c = max(0, own_c - int(getattr(cand.kv_span, "nbytes", 0) or 0))
-            if include_paged or own_c > 0:
+            elig_c = 0
+            if has_pool:
+                for span_attr in ("kv_span", "rot_span"):
+                    sp = getattr(cand, span_attr, None)
+                    if sp is not None:
+                        sb = int(getattr(sp, "nbytes", 0) or 0)
+                        own_c = max(0, own_c - sb)
+                        if (
+                            evictable_pools is None
+                            or id(sp.pool) in evictable_pools
+                        ):
+                            elig_c += sb
+            dense_pins = (
+                include_non_paged
+                and has_pool
+                and any(
+                    not getattr(b.kv_handle(), "is_paged", False)
+                    for b in (
+                        *(cand.main_blocks or ()),
+                        *(cand.bounded_blocks or ()),
+                    )
+                )
+            )
+            if (include_non_paged and (own_c > 0 or dense_pins)) or (
+                include_paged
+                and (
+                    elig_c > 0
+                    if (evictable_pools is not None or not include_non_paged)
+                    else True
+                )
+            ):
                 victim_key = k
                 break
         if victim_key is None:
@@ -1526,9 +1711,17 @@ def ckpt_release_coldest_split(
         rec = idx.pop(victim_key)
         own = int(getattr(rec, "nbytes", 0) or 0)
         paged_nb = 0
-        if has_pool and getattr(rec, "kv_span", None) is not None:
-            paged_nb = int(getattr(rec.kv_span, "nbytes", 0) or 0)
-            own = max(0, own - paged_nb)
+        if has_pool:
+            for span_attr in ("kv_span", "rot_span"):
+                sp = getattr(rec, span_attr, None)
+                if sp is not None:
+                    sb = int(getattr(sp, "nbytes", 0) or 0)
+                    own = max(0, own - sb)
+                    if (
+                        evictable_pools is None
+                        or id(sp.pool) in evictable_pools
+                    ):
+                        paged_nb += sb
         _release_record(manager, rec)
     _ckpt_bump(manager, "ckpt_governor_released", 1)
     return own, paged_nb
@@ -1716,11 +1909,39 @@ def _record_room(manager) -> tuple[int, bool]:
 
 
 def _committed_block_bytes(manager) -> int:
+    if getattr(manager, "kv_pool", None) is not None:
+        return sum(
+            int(b.resident_bytes())
+            for b in getattr(manager, "pool", None) or ()
+            if not getattr(b.kv_handle(), "is_paged", False)
+        )
     tally = getattr(manager, "_pool_bytes", None)
     if tally is not None:
         return int(tally.bytes)
     return sum(int(b.resident_bytes())
                for b in getattr(manager, "pool", None) or ())
+
+
+def _non_paged_record_own(rec, has_pool: bool) -> int:
+    nb = int(getattr(rec, "nbytes", 0) or 0)
+    if has_pool:
+        for span_attr in ("kv_span", "rot_span"):
+            sp = getattr(rec, span_attr, None)
+            if sp is not None:
+                nb = max(0, nb - int(getattr(sp, "nbytes", 0) or 0))
+    return nb
+
+
+def _evict_idle_for_budget(manager, want: int, *, has_pool: bool) -> int:
+    evict_idle = getattr(manager, "_evict_idle_blocks", None)
+    if evict_idle is None or want <= 0:
+        return 0
+    if has_pool:
+        from gmlx.memory.reclaim import _accepts_kwarg
+
+        if _accepts_kwarg(evict_idle, "include_paged"):
+            return int(evict_idle(want, include_paged=False))
+    return int(evict_idle(want))
 
 
 def _free_unheld(manager, blocks) -> int:
@@ -1771,24 +1992,27 @@ def _fit_record_room(manager, idx, keep) -> tuple[list, dict]:
     lock. Returns each dropped record with the bytes it freed, and the
     figures the log line reports."""
     room, shared = _record_room(manager)
-    total = sum(int(getattr(r, "nbytes", 0) or 0) for r in idx.values())
+    has_pool = getattr(manager, "kv_pool", None) is not None
+
+    total = sum(_non_paged_record_own(r, has_pool) for r in idx.values())
     blocks = _committed_block_bytes(manager) if shared else 0
     note = {"room": room, "shared": shared, "before": total + blocks,
             "idle": 0}
     victims: list = []
     if total + blocks <= room:
         return victims, note
-    evict_idle = getattr(manager, "_evict_idle_blocks", None)
-    if shared and evict_idle is not None:
-        note["idle"] = int(evict_idle(total + blocks - room))
+    if shared:
+        note["idle"] = _evict_idle_for_budget(
+            manager, total + blocks - room, has_pool=has_pool
+        )
         blocks -= note["idle"]
     while total + blocks > room and len(idx) > 1:
         victim = idx.pop(_lru_victim_key(idx, keep))
-        own = int(getattr(victim, "nbytes", 0) or 0)
+        own = _non_paged_record_own(victim, has_pool)
         freed = _drop_record(manager, victim)
         total -= own
         if shared:
-            blocks -= freed
+            blocks = _committed_block_bytes(manager)
         victims.append((victim, own + freed))
     note["after"] = total + blocks
     return victims, note
@@ -1843,23 +2067,23 @@ def _fit_chain_room(manager, span_ids, ks, vs, extra, n_blocks: int,
                 * bs // tokens)
     chain = list(block_chain(span_ids, extra, n_blocks, bs))
     idx = _ckpt_records(manager)
+    has_pool = getattr(manager, "kv_pool", None) is not None
 
     def size() -> int:
-        return (sum(int(getattr(r, "nbytes", 0) or 0) for r in idx.values())
+        return (sum(_non_paged_record_own(r, has_pool) for r in idx.values())
                 + _committed_block_bytes(manager)
                 + _chain_fresh_bytes(manager, chain, block))
 
     total = size()
     note = {"room": room, "shared": True, "before": total, "idle": 0}
     victims: list = []
-    evict_idle = getattr(manager, "_evict_idle_blocks", None)
     while total > room:
-        idle = int(evict_idle(total - room)) if evict_idle else 0
+        idle = _evict_idle_for_budget(manager, total - room, has_pool=has_pool)
         if idle:
             note["idle"] += idle
         elif any(k != keep for k in idx):
             victim = idx.pop(_lru_victim_key(idx, keep))
-            own = int(getattr(victim, "nbytes", 0) or 0)
+            own = _non_paged_record_own(victim, has_pool)
             victims.append((victim, own + _drop_record(manager, victim)))
         else:
             break
@@ -2089,7 +2313,9 @@ def ckpt_store(
     main_blocks: list[Any] = []
     bounded_blocks: list[Any] = []
     kv_span: Any = None
+    rot_span: Any = None
     retire_undo_lease: tuple[Any, Any] | None = None
+    retire_undo_rot_lease: tuple[Any, Any] | None = None
     gen = None
     try:
         ids = [int(t) for t in token_ids]
@@ -2147,10 +2373,29 @@ def ckpt_store(
                 _ckpt_decline(manager, "offset")
                 return 0
         has_rot = any(_is_rot(t) for t in layout)
+        rot_caches_pre: list[Any] = [c for c in prompt_cache
+                                     if isinstance(c, RotatingKVCache)]
+        all_paged_rot = (
+            bool(rot_caches_pre)
+            and all(
+                getattr(c, "is_paged_window", False)
+                and not getattr(c, "_dense_fallback", False)
+                for c in rot_caches_pre
+            )
+            and len({id(c.pool) for c in rot_caches_pre}) == 1
+            and len({id(c.lease) for c in rot_caches_pre}) == 1
+        )
         b_full = _ckpt_block_prefix(p, bs)
         trunc_from = None
         rot_tail = False
-        if has_rot and b_full != p:
+        if has_rot and b_full != p and all_paged_rot:
+            if any(min(p, int(c.max_size)) % bs != 0 for c in rot_caches_pre):
+                # Pre-wrap off-grid paged window checkpoint cannot write whole
+                # window blocks to disk, so keep it memory-only without a disk
+                # skeleton.
+                skeleton_disk = False
+                rot_disk = False
+        elif has_rot and b_full != p and not all_paged_rot:
             # Off-grid p is storable once the window has wrapped: the
             # canonical window is then exactly W tokens -- whole blocks
             # regardless of p (rotating_geometry enforces the single
@@ -2350,7 +2595,7 @@ def ckpt_store(
                     parent = _apc.SEED_PARENT_HASH
                     for bi in range(orig_b_full // bs):
                         chunk = tuple(int(t) for t in ids[bi * bs:(bi + 1) * bs])
-                        bsalt_blk = int(salt_at(orig_extra_hash, (bi + 1) * bs)) ^ _CKPT_SALT
+                        bsalt_blk = int(salted)
                         h2 = _apc._hash_tokens(parent, chunk, bsalt_blk)
                         if not manager.disk.has(h2):
                             if hasattr(manager, "kq_record"):
@@ -2425,7 +2670,79 @@ def ckpt_store(
         pending: list[Any] = []
         rot_tails: list[Any] = []
         rot_meta = None
-        if rot_caches:
+        if rot_caches and all_paged_rot:
+            # Zero-copy paged window span checkpoint: holds one PageSpan on the
+            # window pool covering [window_start_pos, p) without bounded_blocks
+            # or rot_tails copies.
+            rot_paged: list[Any] = list(rot_caches)
+            rot_pool = rot_paged[0].pool
+            rot_lease = rot_paged[0].lease
+            was_rot_retired = bool(rot_lease.retired)
+            rot_w = max(int(c.max_size) for c in rot_paged)
+            rot_L = min(p, rot_w)
+            rot_meta = (0, rot_w, p, rot_L)
+            rot_span = rot_pool.capture_span(
+                rot_lease,
+                p,
+                retire=(kind == "retire"),
+                layer_indices=tuple(int(c.layer_idx) for c in rot_paged),
+            )
+            if rot_span is None:
+                _ckpt_decline(manager, "span")
+                _release_blocks(manager, main_blocks)
+                return 0
+            if kind == "retire" and not was_rot_retired:
+                retire_undo_rot_lease = (rot_pool, rot_lease)
+            if (
+                rot_disk
+                and getattr(manager, "disk", None) is not None
+                and rot_L > 0
+                and rot_L % bs == 0
+            ):
+                try:
+                    from gmlx._vendor.mlx_vlm import apc as _apc
+
+                    canon_ids = ids[p - rot_L : p]
+                    bsalt_w = bounded_extra_hash(extra_hash, p)
+                    disk_win_blocks = []
+                    parent_w = _apc.SEED_PARENT_HASH
+                    for bi in range(rot_L // bs):
+                        chunk = tuple(
+                            int(t) for t in canon_ids[bi * bs : (bi + 1) * bs]
+                        )
+                        h2 = _apc._hash_tokens(parent_w, chunk, bsalt_w)
+                        if not manager.disk.has(h2):
+                            if hasattr(manager, "kq_record"):
+                                manager.kq_record("disk", int(h2))
+                            disk_win_blocks.append(
+                                _apc._DiskLayerMajorBlock(
+                                    block_hash=int(h2),
+                                    parent_hash=int(parent_w),
+                                    extra_hash=int(bsalt_w),
+                                    token_ids=chunk,
+                                    source_block_idx=bi,
+                                )
+                            )
+                        parent_w = h2
+                    if disk_win_blocks:
+                        row_off = max(
+                            0, (p - rot_L) - int(rot_span.window_start_pos)
+                        )
+                        manager.disk.save_layer_major_blocks(
+                            disk_win_blocks,
+                            [],
+                            [],
+                            bs,
+                            paged=True,
+                            page_span=rot_span,
+                            layer_indices=[int(c.layer_idx) for c in rot_paged],
+                            page_span_row_offset=row_off,
+                        )
+                except Exception:
+                    _log.debug(
+                        "APC paged window ckpt disk save failed", exc_info=True
+                    )
+        elif rot_caches:
             canon = [rotating_canonical_window(c) for c in rot_caches]
             if trunc_from is not None:
                 # Slice each canonical window to the terminal grid p and
@@ -2549,11 +2866,19 @@ def ckpt_store(
             layout=tuple(layout), main_blocks=main_blocks,
             bounded_blocks=bounded_blocks, rot_meta=rot_meta,
             states=states, tails=tails, rot_tails=rot_tails or None,
-            qsa=qsa_streams, kv_span=kv_span, kind=str(kind))
+            qsa=qsa_streams, kv_span=kv_span, rot_span=rot_span,
+            kind=str(kind))
+        budget_pool = (
+            kv_span.pool
+            if kv_span is not None
+            else (rot_span.pool if rot_span is not None else None)
+        )
+        stored_rec_key = (rec.ids, rec.extra_hash)
         inserted = _record_insert(manager, rec, keep, materialize, gen)
         # Ownership moved to the record; the except path must not release.
         main_blocks = bounded_blocks = []
         kv_span = None
+        rot_span = None
         if not inserted:
             # A clear() ran since the chains were taken: the reset dropped
             # what was cached and left the chains to this store, whose
@@ -2562,16 +2887,20 @@ def ckpt_store(
             if retire_undo_lease is not None:
                 retire_undo_lease[0].unretire_lease(retire_undo_lease[1])
                 retire_undo_lease = None
+            if retire_undo_rot_lease is not None:
+                retire_undo_rot_lease[0].unretire_lease(retire_undo_rot_lease[1])
+                retire_undo_rot_lease = None
             _ckpt_decline(manager, "reset")
             _log.info("APC ckpt store dropped: the cache was reset during "
                       "the store (p=%d)", p)
             return 0
         retire_undo_lease = None
+        retire_undo_rot_lease = None
 
-        if rec.kv_span is not None:
+        if budget_pool is not None:
             if hasattr(manager, "kq_record"):
-                manager.kq_record("ckpt", (rec.ids, rec.extra_hash), rec)
-            rec.kv_span.pool.enforce_idle_budget()
+                manager.kq_record("ckpt", stored_rec_key, rec)
+            budget_pool.enforce_idle_budget()
 
         if skeleton_disk:
             _ckpt_disk_write(
@@ -2605,16 +2934,18 @@ def ckpt_store(
         _log.warning("APC ckpt store failed; continuing", exc_info=True)
         return 0
     finally:
-        if kv_span is not None:
-            try:
-                kv_span.release()
-            except Exception:  # noqa: S110 - best-effort release on any decline/failure
-                pass
-        if retire_undo_lease is not None:
-            try:
-                retire_undo_lease[0].unretire_lease(retire_undo_lease[1])
-            except Exception:  # noqa: S110 - best-effort unretire on failure
-                pass
+        for sp_rel in (kv_span, rot_span):
+            if sp_rel is not None:
+                try:
+                    sp_rel.release()
+                except Exception:  # noqa: S110 - best-effort release on any decline/failure
+                    pass
+        for undo_pair in (retire_undo_lease, retire_undo_rot_lease):
+            if undo_pair is not None:
+                try:
+                    undo_pair[0].unretire_lease(undo_pair[1])
+                except Exception:  # noqa: S110 - best-effort unretire on failure
+                    pass
 
 
 def _ckpt_disk_write(manager, ids, prompt_cache, layout, p, b_full,
@@ -2706,19 +3037,25 @@ def _assemble_from_record(manager, rec, geometry_check=None):
     n_kv = sum(1 for t in rec.layout if _is_chain(t))
     n_rot = sum(1 for t in rec.layout if _is_rot(t))
     kv_span = getattr(rec, "kv_span", None)
+    rot_span = getattr(rec, "rot_span", None)
     if any(_is_qsa(t) for t in rec.layout) and not rec.qsa:
         return None
     if kv_span is None and rec.b_full > 0 and n_kv and not rec.main_blocks:
         return None
     if kv_span is not None and kv_span.is_released:
         return None
-    if n_rot and not rec.bounded_blocks and not (
+    if rot_span is not None and rot_span.is_released:
+        return None
+    if n_rot and rot_span is None and not rec.bounded_blocks and not (
             rec.rot_tails and rec.b_full == 0):
         return None
     if rec.rot_tails and len(rec.rot_tails) != n_rot:
         return None
     layer_kv = None
     paged_kv_layers: list[Any] | None = None
+    paged_rot_layers: list[Any] | None = None
+    kv_lease_alloc: Any = None
+    rot_lease_alloc: Any = None
     assembled_ok = False
     try:
         if n_kv:
@@ -2727,6 +3064,7 @@ def _assemble_from_record(manager, rec, geometry_check=None):
 
                 pool = kv_span.pool
                 lease = pool.create_lease()
+                kv_lease_alloc = lease
                 paged_kv_layers = []
                 layer_ids = (
                     kv_span.layer_indices
@@ -2755,27 +3093,55 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                         ]
         layer_rot = None
         if n_rot:
-            wins = None
-            if rec.bounded_blocks:
-                if block_layers(rec.bounded_blocks[0]) != n_rot:
+            if rot_span is not None:
+                from .paged_kv import PagedWindowKVCache
+
+                keep, w, _off, _L = rec.rot_meta
+                if keep != 0:
                     return None
-                wins = join_blocks(rec.bounded_blocks)
-            if rec.rot_tails:
-                # Below the wrap: the window chain's whole blocks, then the
-                # record's rows past them.
-                rt = [(t.keys[..., :t.offset, :], t.values[..., :t.offset, :])
-                      for t in rec.rot_tails]
-                wins = rt if wins is None else [
-                    (mx.concatenate([wk, tk], axis=2),
-                     mx.concatenate([wv, tv], axis=2))
-                    for (wk, wv), (tk, tv) in zip(wins, rt)]
-            keep, w, off, L = rec.rot_meta
-            layer_rot = []
-            for k, v in wins:
-                rc = rotating_restore(k, v, (keep, w, rec.p, k.shape[2]))
-                if rc is None or k.shape[2] != L:
-                    return None
-                layer_rot.append(rc)
+                rpool = rot_span.pool
+                rot_tags = [t for t in rec.layout if _is_rot(t)]
+                layer_ws = [
+                    int(t.split(":")[1]) if len(t.split(":")) >= 2 else int(w)
+                    for t in rot_tags
+                ]
+                lease_w = max(layer_ws) if layer_ws else int(w)
+                rlease = rpool.create_lease(window_size=lease_w)
+                rot_lease_alloc = rlease
+                paged_rot_layers = []
+                r_layer_ids = (
+                    rot_span.layer_indices
+                    if getattr(rot_span, "layer_indices", None)
+                    else tuple(range(n_rot))
+                )
+                for idx_r, li in enumerate(r_layer_ids):
+                    w_i = layer_ws[idx_r] if idx_r < len(layer_ws) else lease_w
+                    pw = PagedWindowKVCache.create(rpool, rlease, li, w_i)
+                    pw.set_pending_span(rot_span, rec.p)
+                    paged_rot_layers.append(pw)
+                layer_rot = paged_rot_layers
+            else:
+                wins = None
+                if rec.bounded_blocks:
+                    if block_layers(rec.bounded_blocks[0]) != n_rot:
+                        return None
+                    wins = join_blocks(rec.bounded_blocks)
+                if rec.rot_tails:
+                    # Below the wrap: the window chain's whole blocks, then the
+                    # record's rows past them.
+                    rt = [(t.keys[..., :t.offset, :], t.values[..., :t.offset, :])
+                          for t in rec.rot_tails]
+                    wins = rt if wins is None else [
+                        (mx.concatenate([wk, tk], axis=2),
+                         mx.concatenate([wv, tv], axis=2))
+                        for (wk, wv), (tk, tv) in zip(wins, rt)]
+                keep, w, off, L = rec.rot_meta
+                layer_rot = []
+                for k, v in wins:
+                    rc = rotating_restore(k, v, (keep, w, rec.p, k.shape[2]))
+                    if rc is None or k.shape[2] != L:
+                        return None
+                    layer_rot.append(rc)
         warm: list[Any] = []
         # The array clones join the one eval below.
         targets: list[Any] = []
@@ -2809,7 +3175,7 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                 warm.append(clone)
                 arr_i += 1
         for c in warm:
-            if getattr(c, "is_paged", False):
+            if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
                 continue
             if getattr(c, "keys", None) is not None:
                 targets.extend([c.keys, c.values])
@@ -2822,10 +3188,17 @@ def _assemble_from_record(manager, rec, geometry_check=None):
         assembled_ok = True
         return warm
     finally:
-        if not assembled_ok and paged_kv_layers:
+        if not assembled_ok:
             from .kv_cache import release_prompt_cache
 
-            release_prompt_cache(paged_kv_layers)
+            if paged_kv_layers:
+                release_prompt_cache(paged_kv_layers)
+            if paged_rot_layers:
+                release_prompt_cache(paged_rot_layers)
+            if kv_lease_alloc is not None:
+                kv_lease_alloc.release()
+            if rot_lease_alloc is not None:
+                rot_lease_alloc.release()
 
 
 def _ckpt_scan(manager, tid: tuple, extra_hash: int, min_prefix_tokens: int,
@@ -2977,11 +3350,19 @@ def ckpt_lookup(
                 if pinned_span is not None and not pinned_span.pin():
                     manager.release(held)
                     continue
+                pinned_rot_span = getattr(snap, "rot_span", None)
+                if pinned_rot_span is not None and not pinned_rot_span.pin():
+                    if pinned_span is not None:
+                        pinned_span.unpin()
+                    manager.release(held)
+                    continue
             try:
                 warm = _assemble_from_record(manager, snap)
             finally:
                 if pinned_span is not None:
                     pinned_span.unpin()
+                if pinned_rot_span is not None:
+                    pinned_rot_span.unpin()
                 with manager.lock:
                     stale = int(getattr(manager, "_kq_ckpt_gen", 0)) != gen
                     manager.release(held)
@@ -2990,6 +3371,10 @@ def ckpt_lookup(
                 # index died with it, and the warm result is pre-clear
                 # state, so it is discarded. The clear left the pinned
                 # blocks to this lookup, and the release above frees them.
+                if warm is not None:
+                    from .kv_cache import release_prompt_cache
+
+                    release_prompt_cache(warm)
                 continue
             if warm is not None:
                 with manager.lock:
@@ -3096,25 +3481,48 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
             else:
                 manager.release(blocks)
                 blocks = []
-                disk_caches, dmatched = manager.lookup_prefix_disk_cache(
-                    ids[:b_full], extra_hash=salted,
-                    max_prefix_tokens=b_full,
-                    min_prefix_tokens=b_full - 1,
-                    allow_memory_overlap=True)
+                try:
+                    disk_caches, dmatched = manager.lookup_prefix_disk_cache(
+                        ids[:b_full], extra_hash=salted,
+                        max_prefix_tokens=b_full,
+                        min_prefix_tokens=b_full - 1,
+                        allow_memory_overlap=True,
+                        dense_only=True)
+                except TypeError:
+                    disk_caches, dmatched = manager.lookup_prefix_disk_cache(
+                        ids[:b_full], extra_hash=salted,
+                        max_prefix_tokens=b_full,
+                        min_prefix_tokens=b_full - 1,
+                        allow_memory_overlap=True)
                 if (disk_caches is None or dmatched < b_full
                         or len(disk_caches) != n_kv):
+                    if disk_caches is not None:
+                        from .kv_cache import release_prompt_cache
+                        release_prompt_cache(disk_caches)
                     _log.info("APC ckpt disk miss: main chain %d/%d",
                               dmatched if disk_caches else 0, b_full)
                     return None, 0
-                layer_kv = [
-                    (c.keys[..., :b_full, :], c.values[..., :b_full, :])
-                    for c in disk_caches
-                ]
+                try:
+                    layer_kv = [
+                        (c.keys[..., :b_full, :], c.values[..., :b_full, :])
+                        for c in disk_caches
+                    ]
+                    if any(getattr(c, "is_paged", False) for c in disk_caches):
+                        from gmlx.eval_guard import guard
+                        guard.eval(
+                            *[a for pair in layer_kv for a in pair],
+                            site="ckpt-disk-main-detach",
+                            owner="scratch",
+                        )
+                finally:
+                    if any(getattr(c, "is_paged", False) for c in disk_caches):
+                        from .kv_cache import release_prompt_cache
+                        release_prompt_cache(disk_caches)
         rot_entries = [e for e in entries if isinstance(e, RotatingKVCache)]
         layer_rot = None
         if rot_entries:
             keep = int(rot_entries[0].keep)
-            w = int(rot_entries[0].max_size)
+            w = max(int(re.max_size) for re in rot_entries)
             L = min(p, w)
             canon_ids = ids[:keep] + ids[p - (L - keep):p]
             bsalt = bounded_extra_hash(extra_hash, p)
@@ -3127,113 +3535,215 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
             else:
                 manager.release(wblocks)
                 wblocks = []
-                wcaches, wdm = manager.lookup_prefix_disk_cache(
-                    canon_ids, extra_hash=bsalt,
-                    max_prefix_tokens=L, min_prefix_tokens=L - 1,
-                    allow_memory_overlap=True)
+                try:
+                    wcaches, wdm = manager.lookup_prefix_disk_cache(
+                        canon_ids, extra_hash=bsalt,
+                        max_prefix_tokens=L, min_prefix_tokens=L - 1,
+                        allow_memory_overlap=True,
+                        dense_only=True)
+                except TypeError:
+                    wcaches, wdm = manager.lookup_prefix_disk_cache(
+                        canon_ids, extra_hash=bsalt,
+                        max_prefix_tokens=L, min_prefix_tokens=L - 1,
+                        allow_memory_overlap=True)
                 if wcaches is None or wdm < L \
                         or len(wcaches) != len(rot_entries):
+                    if wcaches is not None:
+                        from .kv_cache import release_prompt_cache
+                        release_prompt_cache(wcaches)
                     _log.info("APC ckpt disk miss: window chain")
                     return None, 0
-                src = [(c.keys[..., :L, :], c.values[..., :L, :])
-                       for c in wcaches]
+                try:
+                    src = [(c.keys[..., :L, :], c.values[..., :L, :])
+                           for c in wcaches]
+                    if any(getattr(c, "is_paged", False) for c in wcaches):
+                        from gmlx.eval_guard import guard
+                        guard.eval(
+                            *[a for pair in src for a in pair],
+                            site="ckpt-disk-win-detach",
+                            owner="scratch",
+                        )
+                finally:
+                    if any(getattr(c, "is_paged", False) for c in wcaches):
+                        from .kv_cache import release_prompt_cache
+                        release_prompt_cache(wcaches)
             layer_rot = []
-            for j in range(len(rot_entries)):
-                rc = rotating_restore(
-                    src[j][0], src[j][1],
-                    (keep, w, p, src[j][0].shape[2]))
-                if rc is None:
-                    return None, 0
-                layer_rot.append(rc)
+            kv_pool_mgr = getattr(manager, "kv_pool", None)
+            win_pool = (
+                kv_pool_mgr
+                if getattr(kv_pool_mgr, "pool_kind", "dense") == "window"
+                else getattr(kv_pool_mgr, "window_pool", None)
+            )
+            paged_rot = None
+            if win_pool is not None and keep == 0 and src:
+                from .page_pool import PagePoolOutOfMemoryError
+                from .paged_kv import restore_disk_window_layers_to_paged
+
+                try:
+                    paged_rot = restore_disk_window_layers_to_paged(
+                        win_pool,
+                        [pair[0] for pair in src],
+                        [pair[1] for pair in src],
+                        p,
+                        [int(re.max_size) for re in rot_entries],
+                    )
+                except (PagePoolOutOfMemoryError, ValueError):
+                    paged_rot = None
+            if paged_rot is not None:
+                layer_rot = paged_rot
+            else:
+                for j in range(len(rot_entries)):
+                    w_j = int(rot_entries[j].max_size)
+                    L_j = min(p, w_j)
+                    k_j, v_j = src[j][0], src[j][1]
+                    if int(k_j.shape[2]) > L_j:
+                        k_j = k_j[..., -L_j:, :]
+                        v_j = v_j[..., -L_j:, :]
+                    rc = rotating_restore(
+                        k_j, v_j, (keep, w_j, p, int(k_j.shape[2]))
+                    )
+                    if rc is None:
+                        return None, 0
+                    layer_rot.append(rc)
         warm: list[Any] = []
+        plain_kv_slots: list[int] = []
+        plain_kv_states: list[tuple[mx.array, mx.array]] = []
         kv_i = rot_i = 0
-        for tag, e in zip(tags, entries):
-            if _is_chain(tag):
-                qsa_c = _is_qsa(tag)
-                if qsa_c:
-                    # QSA skeleton entries stamp offset=p and carry only
-                    # the unaligned tail, p - b_full rows, at the head of
-                    # keys. Neither the offset nor the width says so: the
-                    # restore grows the buffer for the next prefill.
-                    ek = getattr(e, "keys", None)
-                    t_len = p - b_full if ek is not None else 0
-                    if ek is not None and int(ek.shape[2]) < t_len:
-                        _log.info("APC ckpt disk miss: qsa tail %d < %d",
-                                  int(ek.shape[2]), t_len)
-                        return None, 0
-                else:
-                    has_tail = getattr(e, "keys", None) is not None
-                    t_len = int(e.offset) if has_tail else 0
-                base = layer_kv[kv_i] if layer_kv is not None else None
-                if t_len:
-                    tk = e.keys[..., :t_len, :]
-                    tv = e.values[..., :t_len, :]
-                    if base is not None:
-                        kv_state = (
-                            mx.concatenate([base[0], tk], axis=2),
-                            mx.concatenate([base[1], tv], axis=2))
+        ok_warm = False
+        try:
+            for tag, e in zip(tags, entries):
+                if _is_chain(tag):
+                    qsa_c = _is_qsa(tag)
+                    if qsa_c:
+                        # QSA skeleton entries stamp offset=p and carry only
+                        # the unaligned tail, p - b_full rows, at the head of
+                        # keys. Neither the offset nor the width says so: the
+                        # restore grows the buffer for the next prefill.
+                        ek = getattr(e, "keys", None)
+                        t_len = p - b_full if ek is not None else 0
+                        if ek is not None and int(ek.shape[2]) < t_len:
+                            _log.info("APC ckpt disk miss: qsa tail %d < %d",
+                                      int(ek.shape[2]), t_len)
+                            return None, 0
                     else:
-                        kv_state = (tk, tv)
-                elif base is not None:
-                    kv_state = base
-                else:
-                    return None, 0
-                if qsa_c:
-                    ik = getattr(e, "ik", None)
-                    if ik is None or ik.shape[1] < p:
-                        _log.info(
-                            "APC ckpt disk miss: qsa ik %d != %d",
-                            0 if ik is None else int(ik.shape[1]), p)
+                        has_tail = getattr(e, "keys", None) is not None
+                        t_len = int(e.offset) if has_tail else 0
+                    base = layer_kv[kv_i] if layer_kv is not None else None
+                    if t_len:
+                        tk = e.keys[..., :t_len, :]
+                        tv = e.values[..., :t_len, :]
+                        if base is not None:
+                            kv_state = (
+                                mx.concatenate([base[0], tk], axis=2),
+                                mx.concatenate([base[1], tv], axis=2))
+                        else:
+                            kv_state = (tk, tv)
+                    elif base is not None:
+                        kv_state = base
+                    else:
                         return None, 0
-                    st = kv_state + (ik[:, :p],)
-                    if getattr(e, "pos", None) is not None:
-                        st = st + (e.pos[:, :, :p],)
-                    kc = _qsa_cache_cls()(int(tag.split(":")[1]))
+                    if qsa_c:
+                        ik = getattr(e, "ik", None)
+                        if ik is None or ik.shape[1] < p:
+                            _log.info(
+                                "APC ckpt disk miss: qsa ik %d != %d",
+                                0 if ik is None else int(ik.shape[1]), p)
+                            return None, 0
+                        st = kv_state + (ik[:, :p],)
+                        if getattr(e, "pos", None) is not None:
+                            st = st + (e.pos[:, :, :p],)
+                        kc = _qsa_cache_cls()(int(tag.split(":")[1]))
+                        kc.state = st
+                        if kc.offset != p:
+                            _log.info("APC ckpt disk miss: kv assembled %d != %d",
+                                      kc.offset, p)
+                            return None, 0
+                        warm.append(kc)
+                    else:
+                        plain_kv_slots.append(len(warm))
+                        plain_kv_states.append(kv_state)
+                        warm.append(None)
+                    kv_i += 1
+                elif _is_rot(tag):
+                    warm.append(layer_rot[rot_i])
+                    rot_i += 1
+                elif _is_kvarn(tag):
+                    if int(getattr(e, "offset", -1)) != p:
+                        _log.info(
+                            "APC ckpt disk miss: kvarn offset %d != %d",
+                            int(getattr(e, "offset", -1)), p)
+                        return None, 0
+                    # Clone like the record path: the exact tier may serve
+                    # this entry list again, and adopted kvarn buffers
+                    # mutate in place.
+                    clone = _clone_single_row(e)
+                    if clone is None:
+                        return None, 0
+                    warm.append(clone)
                 else:
-                    kc = KVCache()
-                    st = kv_state
-                kc.state = st
-                if kc.offset != p:
-                    _log.info("APC ckpt disk miss: kv assembled %d != %d",
-                              kc.offset, p)
-                    return None, 0
-                warm.append(kc)
-                kv_i += 1
-            elif _is_rot(tag):
-                warm.append(layer_rot[rot_i])
-                rot_i += 1
-            elif _is_kvarn(tag):
-                if int(getattr(e, "offset", -1)) != p:
-                    _log.info(
-                        "APC ckpt disk miss: kvarn offset %d != %d",
-                        int(getattr(e, "offset", -1)), p)
-                    return None, 0
-                # Clone like the record path: the exact tier may serve
-                # this entry list again, and adopted kvarn buffers
-                # mutate in place.
-                clone = _clone_single_row(e)
-                if clone is None:
-                    return None, 0
-                warm.append(clone)
-            else:
-                warm.append(e)
-        targets = []
-        for c in warm:
-            if getattr(c, "keys", None) is not None:
-                targets.extend([c.keys, c.values])
-            elif hasattr(c, "cache"):
-                targets.extend(s for s in c.cache if s is not None)
-            else:
-                targets.extend(_iter_arrays(getattr(c, "state", None)))
-            if getattr(c, "ik", None) is not None:
-                targets.append(c.ik)
-        # Scratch survivors: the warm-cache arrays were built by this
-        # restore from pool blocks; the except path's release-and-decline
-        # is the right exit and now runs post-drain.
-        from gmlx.eval_guard import guard
-        guard.eval(*targets, site="ckpt-disk-lookup", owner="scratch")
-        manager.release(blocks)
-        manager.release(wblocks)
+                    warm.append(e)
+            if plain_kv_slots:
+                kv_pool_mgr = getattr(manager, "kv_pool", None)
+                dense_pool = (
+                    kv_pool_mgr
+                    if (
+                        kv_pool_mgr is not None
+                        and getattr(kv_pool_mgr, "pool_kind", "dense") == "dense"
+                    )
+                    else None
+                )
+                paged_kv = None
+                if dense_pool is not None:
+                    from .page_pool import PagePoolOutOfMemoryError
+                    from .paged_kv import restore_disk_layers_to_paged
+
+                    try:
+                        paged_kv = restore_disk_layers_to_paged(
+                            dense_pool,
+                            [st[0] for st in plain_kv_states],
+                            [st[1] for st in plain_kv_states],
+                            p,
+                        )
+                    except (PagePoolOutOfMemoryError, ValueError):
+                        paged_kv = None
+                if paged_kv is not None:
+                    for slot_i, pk in zip(plain_kv_slots, paged_kv):
+                        warm[slot_i] = pk
+                else:
+                    for slot_i, kv_state in zip(plain_kv_slots, plain_kv_states):
+                        kc = KVCache()
+                        kc.state = kv_state
+                        if kc.offset != p:
+                            _log.info("APC ckpt disk miss: kv assembled %d != %d",
+                                      kc.offset, p)
+                            return None, 0
+                        warm[slot_i] = kc
+            targets = []
+            for c in warm:
+                if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+                    continue
+                if getattr(c, "keys", None) is not None:
+                    targets.extend([c.keys, c.values])
+                elif hasattr(c, "cache"):
+                    targets.extend(s for s in c.cache if s is not None)
+                else:
+                    targets.extend(_iter_arrays(getattr(c, "state", None)))
+                if getattr(c, "ik", None) is not None:
+                    targets.append(c.ik)
+            # Scratch survivors: the warm-cache arrays were built by this
+            # restore from pool blocks; the except path's release-and-decline
+            # is the right exit and now runs post-drain.
+            if targets:
+                from gmlx.eval_guard import guard
+                guard.eval(*targets, site="ckpt-disk-lookup", owner="scratch")
+            ok_warm = True
+        finally:
+            if not ok_warm:
+                from .kv_cache import release_prompt_cache
+
+                release_prompt_cache(warm)
+                if layer_rot:
+                    release_prompt_cache(layer_rot)
         # ckpt_* only: lookup_exact_cache above already fed the upstream
         # hit/matched ledger for this entry.
         _ckpt_bump(manager, "ckpt_hits")
@@ -3241,25 +3751,30 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
         _log.info("APC ckpt hit: prefix=%d (disk skeleton)", p)
         return warm, p
     except Exception:
-        # One swallow per release: a failing first release must not leak
-        # the second block set out of the manager.
-        for blks in (blocks, wblocks):
-            try:
-                manager.release(blks)
-            except Exception:  # noqa: S110 - best-effort release on the failure path
-                pass
         _log.warning("APC ckpt disk lookup failed; continuing",
                      exc_info=True)
         return None, 0
+    finally:
+        # Always release pinned main/window blocks on EVERY exit path (hit,
+        # early miss return None, 0, or exception), swallowing per-list so a
+        # failing first release never leaks the second block set.
+        for blks in (blocks, wblocks):
+            try:
+                manager.release(blks)
+            except Exception:  # noqa: S110 - best-effort release
+                pass
 
 
 def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:
     """Trim a row snapshot to its first ``n`` tokens, or None if any layer
     cannot be truncated faithfully (rotation, recurrent state, pooling)."""
-    from .kv_cache import KVCache, is_plain_kv_cache
+    from .kv_cache import KVCache, is_plain_kv_cache, is_truncatable_kv_layer
 
     for c in snap:
-        if not isinstance(c, KVCache) or int(getattr(c, "offset", 0)) < n:
+        if (
+            not is_truncatable_kv_layer(c)
+            or int(getattr(c, "offset", 0)) < n
+        ):
             return None
     out = []
     for c in snap:
@@ -3278,7 +3793,7 @@ def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:
             drop = int(c.offset) - n
             if drop > 0:
                 c.trim(drop)
-            if c.keys is not None:
+            if type(c) is KVCache and c.keys is not None:
                 c.keys = c.keys[..., :n, :]
                 c.values = c.values[..., :n, :]
             out.append(c)
@@ -3346,6 +3861,29 @@ class _Snap(tuple):
 
     seq: int
     size: int
+    _released: bool
+
+    def release(self) -> None:
+        if getattr(self, "_released", False):
+            return
+        self._released = True
+        self.size = 0
+        payload = self[1] if len(self) > 1 else ()
+        for st in payload:
+            rel = getattr(st, "release", None)
+            if callable(rel):
+                try:
+                    rel()
+                except Exception:  # noqa: S110 - best-effort snap span release
+                    pass
+        if isinstance(payload, list):
+            payload.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:  # noqa: S110 - interpreter teardown safety
+            pass
 
 
 class _SnapRing(list):
@@ -3380,11 +3918,32 @@ def snapshot_ring_bytes() -> int:
                    for r in list(_RINGS.values()) for s in list(r))
 
 
-def evict_snapshot_rings_bytes(want: int) -> int:
+def release_decode_snaps(snaps: Any, *, clear: bool = False) -> None:
+    """Explicitly release all decode snapshots in a request's ring under
+    _RING_LOCK, freeing pinned PageSpans and payload arrays immediately."""
+    if not snaps:
+        return
+    with _RING_LOCK:
+        items = list(snaps)
+        if clear and isinstance(snaps, list):
+            snaps.clear()
+    for s in items:
+        rel = getattr(s, "release", None)
+        if callable(rel):
+            rel()
+
+
+def evict_snapshot_rings_bytes(
+    want: int,
+    *,
+    include_paged: bool = True,
+    include_non_paged: bool = True,
+    evictable_pools: set[int] | None = None,
+) -> int:
     """Free at least ``want`` bytes from live decode snapshot rings, oldest
     first. Thread-safe under ``_RING_LOCK``."""
     want = int(want)
-    if want <= 0:
+    if want <= 0 or (not include_paged and not include_non_paged):
         return 0
     with _RING_LOCK:
         held = sorted(((getattr(s, "seq", -1), id(s), r, s)
@@ -3392,13 +3951,75 @@ def evict_snapshot_rings_bytes(want: int) -> int:
                       key=lambda e: e[:2])
         drop: dict = {}
         freed = 0
+        # Pass 1: evict dense (size > 0) snapshots first so leading paged-only
+        # snaps never starve immediate OS-byte reclamation. When only paged
+        # eviction is requested, hybrid snaps (size > 0 plus LayerPageSpans)
+        # still enter Pass 2 so their pinned spans can be unpinned.
+        paged_cands: list[tuple[Any, Any]] = []
         for _, _, r, s in held:
             if freed >= want:
                 break
-            drop.setdefault(id(r), (r, set()))[1].add(id(s))
-            freed += getattr(s, "size", 0)
+            sz = int(getattr(s, "size", 0) or 0)
+            if sz > 0:
+                if include_non_paged:
+                    drop.setdefault(id(r), (r, set()))[1].add(id(s))
+                    freed += sz
+                elif include_paged and any(
+                    getattr(item, "span", None) is not None
+                    for item in (s[1] if len(s) > 1 else ())
+                ):
+                    paged_cands.append((r, s))
+            else:
+                paged_cands.append((r, s))
+        # Pass 2: if dense snapshots did not cover want, drop paged/hybrid snaps
+        # holding spans on evictable pools (when evictable_pools is None, gate
+        # each pool on os_evictable_bytes > 0 so trapped snaps are preserved).
+        if include_paged and freed < want and paged_cands:
+            rem = want - freed
+            unpinned = 0
+            pool_evictable_cache: dict[int, bool] = {}
+            for r, s in paged_cands:
+                if unpinned >= rem:
+                    break
+                seen_sp: set[int] = set()
+                elig_bytes = 0
+                for item in s[1] if len(s) > 1 else ():
+                    sp = getattr(item, "span", None)
+                    if sp is None or id(sp) in seen_sp:
+                        continue
+                    seen_sp.add(id(sp))
+                    pool = getattr(sp, "pool", None)
+                    if pool is None:
+                        continue
+                    pid = id(pool)
+                    if evictable_pools is not None:
+                        if pid not in evictable_pools:
+                            continue
+                        evictable = True
+                    else:
+                        evictable = pool_evictable_cache.get(pid)
+                        if evictable is None:
+                            fn = getattr(pool, "os_evictable_bytes", None)
+                            ev_val = fn() if callable(fn) else 0
+                            evictable = (
+                                isinstance(ev_val, (int, float))
+                                and int(ev_val) > 0
+                            )
+                            pool_evictable_cache[pid] = evictable
+                    if evictable:
+                        elig_bytes += int(getattr(sp, "nbytes", 0) or 0)
+                if elig_bytes <= 0:
+                    continue
+                drop.setdefault(id(r), (r, set()))[1].add(id(s))
+                unpinned += elig_bytes
+                freed += int(getattr(s, "size", 0) or 0)
+        dropped_snaps: list[Any] = []
         for r, ids in drop.values():
+            dropped_snaps.extend(s for s in r if id(s) in ids)
             r[:] = [s for s in r if id(s) not in ids]
+    for s in dropped_snaps:
+        if hasattr(s, "release"):
+            s.release()
     if drop:
         _log.info("APC decode ckpt: evicted %d snapshots, %.2f GB, for "
                   "memory", sum(len(v[1]) for v in drop.values()),
@@ -3420,15 +4041,30 @@ def evict_snapshot_rings(fraction: float) -> int:
                       key=lambda e: e[:2])
         total = sum(getattr(e[3], "size", 0) for e in held)
         want = total if fraction >= 1.0 else math.ceil(total * fraction)
+        want_count = (
+            len(held)
+            if fraction >= 1.0
+            else (math.ceil(len(held) * fraction) if total == 0 else 0)
+        )
         drop: dict = {}
         freed = 0
+        dropped_n = 0
         for _, _, r, s in held:
-            if fraction < 1.0 and freed >= want:
-                break
+            if fraction < 1.0:
+                if total > 0 and freed >= want:
+                    break
+                if total == 0 and dropped_n >= want_count:
+                    break
             drop.setdefault(id(r), (r, set()))[1].add(id(s))
             freed += getattr(s, "size", 0)
+            dropped_n += 1
+        dropped_snaps2: list[Any] = []
         for r, ids in drop.values():
+            dropped_snaps2.extend(s for s in r if id(s) in ids)
             r[:] = [s for s in r if id(s) not in ids]
+    for s in dropped_snaps2:
+        if hasattr(s, "release"):
+            s.release()
     if drop:
         _log.info("APC decode ckpt: evicted %d snapshots, %.2f GB, for "
                   "memory", sum(len(v[1]) for v in drop.values()),
@@ -3509,48 +4145,106 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
             # Structural divergence behind us: no future snapshot can sit
             # at or below the final LCP. Keep only slots that still can.
             ring = _snap_ring(stash)
+            dropped_div: list[Any] = []
             with _RING_LOCK:
+                dropped_div = [s for s in ring if s[0] > pred]
                 ring[:] = [s for s in ring if s[0] <= pred]
+            for s in dropped_div:
+                if hasattr(s, "release"):
+                    s.release()
             stash["snap_frozen"] = True
             _log.info("APC decode ckpt frozen: render diverges at %d "
                       "(live %d)", pred, p)
             return
         from .kv_cache import BatchKVCache, KVCache, RotatingKVCache
-        states = []
+        from .page_pool import LayerPageSpan
+        states: list[Any] = []
         pending: list[Any] = []
-        for c in prompt_cache:
-            # Plain KV is sliced from the row at retirement. A row that
-            # was joined holds it in the batch class, or in a cache of one
-            # cache per row (qwen4exp's QSA layers), which the retirement
-            # extracts.
-            if isinstance(c, BatchKVCache) or getattr(
-                    c, "holds_row_caches", False) or (
-                    isinstance(c, KVCache)
-                    and not isinstance(c, RotatingKVCache)):
-                continue
-            if row is not None:
-                # The row's view, copied once by the clone below.
-                c = (_row_view(c) or c.extract)(row)
-            clone = _clone_single_row(c, pending)
-            if clone is None:
-                stash["snap_ok"] = False
-                _log.info("APC decode ckpt disabled: uncloneable cache %s",
-                          type(c).__name__)
-                return
-            states.append(clone)
-        # The ring holds two. The oldest makes room before the new
-        # snapshot materializes, so it never holds three.
-        ring = _snap_ring(stash)
-        with _RING_LOCK:
-            del ring[:-1]
-        if pending:
-            from gmlx.eval_guard import guard
-            guard.eval(*pending, site="decode-ckpt-tick", owner="owned")
-        from .kv_cache import cache_nbytes
-        snap = _Snap((p, states))
-        snap.seq, snap.size = next(_RING_SEQ), cache_nbytes(states)
-        with _RING_LOCK:
-            ring.append(snap)
+        tick_spans: dict[int, Any] = {}
+        ok_snap = False
+        try:
+            for c in prompt_cache:
+                # Plain KV is sliced from the row at retirement. Paged window
+                # layers (single-row or batched) capture a zero-copy PageSpan
+                # instead of cloning window buffers.
+                if getattr(c, "is_paged_window", False) and not getattr(
+                    c, "_dense_fallback", False
+                ):
+                    c_src = (
+                        c.row_cache(0 if row is None else row)
+                        if getattr(c, "is_paged_batch", False)
+                        else c
+                    )
+                    if c_src is None or getattr(c_src, "_dense_fallback", False):
+                        c_dense = c_src if c_src is not None else c
+                        clone = _clone_single_row(c_dense, pending)
+                        if clone is None:
+                            stash["snap_ok"] = False
+                            return
+                        states.append(clone)
+                        continue
+                    lid = id(c_src.lease)
+                    sp = tick_spans.get(lid)
+                    if sp is None:
+                        sp = c_src.pool.capture_span(
+                            c_src.lease, p, retire=False, holder_refs=1
+                        )
+                        if sp is None:
+                            stash["snap_ok"] = False
+                            return
+                        tick_spans[lid] = sp
+                    else:
+                        sp.add_holder_ref()
+                    states.append(
+                        LayerPageSpan(
+                            sp,
+                            c_src.layer_idx,
+                            max_size=int(getattr(c_src, "max_size", 0) or 0),
+                        )
+                    )
+                    continue
+                if isinstance(c, BatchKVCache) or getattr(
+                        c, "holds_row_caches", False) or (
+                        isinstance(c, KVCache)
+                        and not isinstance(c, RotatingKVCache)):
+                    continue
+                if row is not None:
+                    # The row's view, copied once by the clone below.
+                    c = (_row_view(c) or c.extract)(row)
+                clone = _clone_single_row(c, pending)
+                if clone is None:
+                    stash["snap_ok"] = False
+                    _log.info("APC decode ckpt disabled: uncloneable cache %s",
+                              type(c).__name__)
+                    return
+                states.append(clone)
+            # The ring holds two. The oldest makes room before the new
+            # snapshot materializes, so it never holds three.
+            ring = _snap_ring(stash)
+            dropped_old: list[Any] = []
+            with _RING_LOCK:
+                dropped_old = list(ring[:-1])
+                del ring[:-1]
+            for s in dropped_old:
+                if hasattr(s, "release"):
+                    s.release()
+            if pending:
+                from gmlx.eval_guard import guard
+                guard.eval(*pending, site="decode-ckpt-tick", owner="owned")
+            from .kv_cache import cache_nbytes
+            dense_states = [s for s in states if not isinstance(s, LayerPageSpan)]
+            snap = _Snap((p, states))
+            snap.seq, snap.size = next(_RING_SEQ), cache_nbytes(dense_states)
+            snap._released = False
+            with _RING_LOCK:
+                ring.append(snap)
+            ok_snap = True
+        finally:
+            if not ok_snap:
+                for st in states:
+                    rel = getattr(st, "release", None)
+                    if callable(rel):
+                        rel()
         stash["snap_next"] = _grid_ceil(p + eff, grid)
         _log.info("APC decode ckpt snapshot: p=%d pred=%d", p, pred)
     except Exception:
@@ -3562,53 +4256,115 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
 def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                    p: int) -> list[Any] | None:
     """Rebuild a single-row cache list at snapshot position ``p``: plain
-    KV and QSA layers sliced from the live row, rotating windows and
-    recurrent states from the snapshot clones."""
-    from .kv_cache import KVCache, RotatingKVCache
+    KV and QSA layers sliced from the live row (zero-copy PageSpans for paged
+    full-attention layers), rotating windows and recurrent states from the
+    snapshot clones (or zero-copy PageSpans)."""
+    from .kv_cache import KVCache, RotatingKVCache, release_prompt_cache
+    from .page_pool import LayerPageSpan
+    from .paged_kv import PagedKVCache, PagedWindowKVCache
 
-    out = []
+    out: list[Any] = []
+    leases_by_span: dict[int, Any] = {}
+    kv_spans_by_lease: dict[int, Any] = {}
+    kv_leases_by_lease: dict[int, Any] = {}
     si = 0
-    for c in prompt_cache:
-        if getattr(c, "holds_row_caches", False):
-            # A batched QSA row: the tick took no snapshot of it.
+    ok = False
+    try:
+        for c in prompt_cache:
+            if getattr(c, "holds_row_caches", False) and not getattr(
+                c, "is_paged_window", False
+            ):
+                # A batched QSA row: the tick took no snapshot of it.
+                return None
+            if _qsa_tag(c) is not None:
+                if int(c.offset) < p:
+                    return None
+                st = c.state
+                if st[0] is None or st[2] is None:
+                    return None
+                q = type(c)(c.ratio)
+                q._kb, q._vb = st[0][..., :p, :], st[1][..., :p, :]
+                q._ib = st[2][:, :p]
+                q.pos = None if len(st) == 3 else st[3][:, :, :p]
+                q.offset = p
+                out.append(q)
+                continue
+            if (
+                isinstance(c, PagedKVCache)
+                and not getattr(c, "_dense_fallback", False)
+            ):
+                if int(c.offset) < p:
+                    return None
+                lid = id(c.lease)
+                sp = kv_spans_by_lease.get(lid)
+                if sp is None:
+                    sp = c.pool.capture_span(
+                        c.lease, p, retire=False, holder_refs=1
+                    )
+                    if sp is None:
+                        return None
+                    kv_spans_by_lease[lid] = sp
+                    kv_lease = sp.pool.create_lease()
+                    kv_leases_by_lease[lid] = kv_lease
+                else:
+                    kv_lease = kv_leases_by_lease[lid]
+                pk = PagedKVCache.create(sp.pool, kv_lease, int(c.layer_idx))
+                pk.set_pending_span(sp, p)
+                out.append(pk)
+                continue
+            if isinstance(c, KVCache) and not isinstance(c, RotatingKVCache):
+                if c.keys is None or int(getattr(c, "offset", 0) or 0) < p:
+                    return None
+                k = c._row_view(0)
+                drop = int(k.offset) - p
+                if drop > 0:
+                    k.trim(drop)
+                if type(k) is KVCache and k.keys is not None:
+                    k.keys = k.keys[..., :p, :]
+                    k.values = k.values[..., :p, :]
+                out.append(k)
+            else:
+                if si >= len(states):
+                    return None
+                item = states[si]
+                si += 1
+                if isinstance(item, LayerPageSpan):
+                    sp = item.span
+                    if sp.is_released:
+                        return None
+                    lease = leases_by_span.get(id(sp))
+                    if lease is None:
+                        w = int(
+                            sp.window_size
+                            or getattr(c, "max_size", 0)
+                            or 0
+                        )
+                        lease = sp.pool.create_lease(window_size=w)
+                        leases_by_span[id(sp)] = lease
+                    w_c = int(getattr(c, "max_size", 0) or sp.window_size)
+                    pw = PagedWindowKVCache.create(
+                        sp.pool, lease, item.layer_idx, w_c
+                    )
+                    pw.set_pending_span(sp, p)
+                    out.append(pw)
+                else:
+                    out.append(item)
+        if si != len(states):
             return None
-        if _qsa_tag(c) is not None:
-            # K, V, indexer keys and positions to p, as the prefix arm of
-            # the layer's merge takes them, so the record tags "qsa:R" as
-            # the lookups sign. Views of the live row, set past the state
-            # setter, which copies and evaluates each stream: the store
-            # copies what it keeps, so its copies are the only ones.
-            if int(c.offset) < p:
-                return None
-            st = c.state
-            if st[0] is None or st[2] is None:
-                return None
-            q = type(c)(c.ratio)
-            q._kb, q._vb = st[0][..., :p, :], st[1][..., :p, :]
-            q._ib = st[2][:, :p]
-            q.pos = None if len(st) == 3 else st[3][:, :, :p]
-            q.offset = p
-            out.append(q)
-            continue
-        if isinstance(c, KVCache) and not isinstance(c, RotatingKVCache):
-            if c.keys is None or int(getattr(c, "offset", 0) or 0) < p:
-                return None
-            k = c._row_view(0)
-            drop = int(k.offset) - p
-            if drop > 0:
-                k.trim(drop)
-            if type(k) is KVCache and k.keys is not None:
-                k.keys = k.keys[..., :p, :]
-                k.values = k.values[..., :p, :]
-            out.append(k)
-        else:
-            if si >= len(states):
-                return None
-            out.append(states[si])
-            si += 1
-    if si != len(states):
-        return None
-    return out
+        ok = True
+        return out
+    finally:
+        if not ok:
+            if out:
+                release_prompt_cache(out)
+            for lease in kv_leases_by_lease.values():
+                lease.release()
+            for lease in leases_by_span.values():
+                lease.release()
+        # Drop our temporary capture holder refs; each surviving span stays
+        # pinned by its kv_lease.pending_span until the caller releases out.
+        for sp in kv_spans_by_lease.values():
+            sp.release()
 
 
 def _retire_usable(manager, caches, layout, refused) -> bool:
@@ -3658,24 +4414,61 @@ def _ckpt_retirement(manager, ids, prompt_cache, *, extra_hash,
             if stored:
                 return stored
         snap_refused = False
-        for p, states in sorted(decode_snaps or [],
-                                key=lambda s: s[0], reverse=True):
-            if not 2 <= p <= cap:
-                continue
-            assembled = _snap_assemble(prompt_cache, states, p)
-            if assembled is None:
-                continue
-            if not _retire_usable(manager, assembled, layout, refused):
-                snap_refused = True
-                continue
-            # skeleton_disk stays on: this is the entry a post-restart
-            # turn restores from, unlike interval boundaries.
-            if ckpt_store(
-                    manager, ids[:p], assembled, extra_hash=extra_hash,
-                    skeleton_disk=True, kind="retire"):
-                _log.info("APC retirement: decode ckpt stored at %d "
-                          "(cap %d, full %d)", p, cap, len(ids))
-                return p
+        # Snapshot and pin candidate spans under _RING_LOCK so concurrent
+        # evict_snapshot_rings_bytes cannot release a span mid-assembly.
+        pinned_cands: list[tuple[int, list[Any], list[Any]]] = []
+        if decode_snaps:
+            with _RING_LOCK:
+                raw_snaps = sorted(
+                    list(decode_snaps), key=lambda s: s[0], reverse=True
+                )
+                for s in raw_snaps:
+                    if getattr(s, "_released", False):
+                        continue
+                    p_s, states_s = s[0], s[1]
+                    if not 2 <= p_s <= cap:
+                        continue
+                    pinned_here: list[Any] = []
+                    seen_sp: set[int] = set()
+                    ok_pin = True
+                    for st in states_s or ():
+                        sp = getattr(st, "span", None)
+                        if sp is not None and id(sp) not in seen_sp:
+                            seen_sp.add(id(sp))
+                            if not sp.pin():
+                                ok_pin = False
+                                break
+                            pinned_here.append(sp)
+                    if not ok_pin:
+                        for sp in pinned_here:
+                            sp.unpin()
+                        continue
+                    pinned_cands.append((p_s, list(states_s or ()), pinned_here))
+        try:
+            for p, states, _ in pinned_cands:
+                assembled = _snap_assemble(prompt_cache, states, p)
+                if assembled is None:
+                    continue
+                try:
+                    if not _retire_usable(manager, assembled, layout, refused):
+                        snap_refused = True
+                        continue
+                    # skeleton_disk stays on: this is the entry a post-restart
+                    # turn restores from, unlike interval boundaries.
+                    if ckpt_store(
+                            manager, ids[:p], assembled, extra_hash=extra_hash,
+                            skeleton_disk=True, kind="retire"):
+                        _log.info("APC retirement: decode ckpt stored at %d "
+                                  "(cap %d, full %d)", p, cap, len(ids))
+                        return p
+                finally:
+                    from .kv_cache import release_prompt_cache
+
+                    release_prompt_cache(assembled)
+        finally:
+            for _, _, pinned_here in pinned_cands:
+                for sp in pinned_here:
+                    sp.unpin()
         # No snapshot at or below the replayable prefix. cap < len only
         # when the next-turn render prediction SUCCEEDED: the client came
         # through the chat template and provably re-renders, so a
@@ -3855,15 +4648,28 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
             paged_target = cand
 
     if paged_target is not None:
+        if not all(_layer_has_content(c) for c in paged_target):
+            return 0
         covered = _cache_offset_max(paged_target)
-        if covered and covered != len(ids):
+        if covered != len(ids):
             _log.warning("APC retirement skipped: row covers %d tokens, key %d",
                          covered, len(ids))
             return 0
+        for c in paged_target:
+            off = getattr(c, "offset", None)
+            if isinstance(off, int) and off != len(ids):
+                _log.warning(
+                    "APC retirement skipped: layer covers %d tokens, key %d",
+                    off,
+                    len(ids),
+                )
+                return 0
         if max_len is not None and max_len < len(ids):
-            from .kv_cache import is_plain_kv_cache
+            from .kv_cache import is_truncatable_kv_layer
 
-            if max_len < 2 or not all(is_plain_kv_cache(c) for c in paged_target):
+            if max_len < 2 or not all(
+                is_truncatable_kv_layer(c) for c in paged_target
+            ):
                 return 0
             ids = ids[:max_len]
         if len(ids) < getattr(manager, "exact_cache_min_tokens", 1):

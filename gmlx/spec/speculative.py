@@ -60,6 +60,7 @@ from .helpers import (
     _restore_rng_state,
     _rng_state_is,
     _buffer_mtp_target_cache,
+    _can_reread_shared_kv,
     _resolve_block_total,
     _mtp_cache_offset_max,
     _mtp_draft_hidden,
@@ -68,7 +69,9 @@ from .helpers import (
     _mtp_shared_kv_from_prompt_cache,
     _mtp_verify_target,
     _record_speculative_round,
+    _align_shared_kv_states as _materialize_shared_kv,
     _slice_shared_kv_after_reject,
+    _slice_shared_kv_batch,
     generation_stream,
 )
 from . import topk
@@ -1905,11 +1908,15 @@ def _owned_decode_rounds(
 ) -> Iterator[int]:
     """Owned MTP decode loop, shared by the CLI prefill+decode path and the
     serve decode-only path."""
+    from gmlx.cache.paged_kv import mark_explicit_commit
+
+    mark_explicit_commit(prompt_cache, True)
     try:
         yield from _owned_decode_rounds_body(
             model, drafter, lm, prompt_cache, **kwargs
         )
     finally:
+        mark_explicit_commit(prompt_cache, False)
         _release_drafter_shared_kv(drafter)
 
 
@@ -2131,6 +2138,9 @@ def _owned_decode_rounds_body(
         hidden = hidden[:, -1:, :]
     hidden = _mtp_draft_hidden(lm, hidden)
     kv_offset = _mtp_cache_offset_max(prompt_cache)
+    if shared_kv and _shared_kv_has_paged_view(shared_kv):
+        reread0 = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
+        shared_kv = reread0 if reread0 else _materialize_shared_kv(shared_kv)
     drafter.set_shared_kv(shared_kv, kv_offset,
                           position=_mtp_draft_position(kv_offset), kv_valid_len=kv_offset)
 
@@ -2255,7 +2265,7 @@ def _owned_decode_rounds_body(
                             _keep = _k if _bonus_del else max(_k - 1, 0)
                             if callable(_t_rollback) and _keep < _width - 1:
                                 _t_rollback(prompt_cache, _sink, _keep, _width)
-                                commit_prompt_cache(prompt_cache, stream=generation_stream)
+                            commit_prompt_cache(prompt_cache, stream=generation_stream)
                             drafter.append_context(drafter._captures(_vh[:, :_nk]))
                             if hasattr(drafter, "note_bonus"):
                                 drafter.note_bonus(_t_toks[:_nk])
@@ -2385,11 +2395,18 @@ def _owned_decode_rounds_body(
                  else contextlib.nullcontext()):
             if verify_input is None:
                 verify_input = _verify_input(drafts, first)
+            need_skv = bool(
+                _needs_shared_kv
+                and not (
+                    _is_paged_target and _can_reread_shared_kv(lm, prompt_cache)
+                )
+            )
             return _mtp_verify_target(
                 lm, verify_input, prompt_cache, sampler,
                 sample_target_tokens=(greedy and row_procs is None
                                       and not want_lp),
-                rope_deltas=rope_deltas)
+                rope_deltas=rope_deltas,
+                need_shared_kv=need_skv)
 
     _head_start = (getattr(lm, "speculative_head_start", None)
                    if _HEAD_START is not None and _ONE_STREAM else None)
@@ -2441,11 +2458,11 @@ def _owned_decode_rounds_body(
         keep = k if bonus_delivered else max(k - 1, 0)
         width = bs if width is None else width
         if _has_rollback and keep < width - 1:
-            from gmlx.cache.paged_kv import commit_prompt_cache
-
             with mx.stream(generation_stream):
                 _rollback_fn(prompt_cache, verify.gdn_states, keep, width)
-            commit_prompt_cache(prompt_cache, stream=generation_stream)
+        from gmlx.cache.paged_kv import commit_prompt_cache
+
+        commit_prompt_cache(prompt_cache, stream=generation_stream)
         if _has_accept and delivered > 0:
             _accept_fn(verify.hidden, draft_tokens, k,
                        new_tokens[:delivered] if bonus_delivered else [],
@@ -2572,7 +2589,7 @@ def _owned_decode_rounds_body(
             return most
         return max(1, min(most, pred_cut[0] + _ahead_predict - 1))
 
-    def _drop_prebuilt() -> None:
+    def _drop_prebuilt(*, commit: bool = True) -> None:
         held = pre_verify[0]
         if held is not None:
             from gmlx.cache.paged_kv import commit_prompt_cache
@@ -2582,6 +2599,7 @@ def _owned_decode_rounds_body(
             if held[3] is not None:
                 with mx.stream(generation_stream):
                     _rollback_fn(prompt_cache, *held[3])
+            if commit:
                 commit_prompt_cache(prompt_cache, stream=generation_stream)
             _assume_stats["prebuilt_miss"] += 1
 
@@ -2612,6 +2630,7 @@ def _owned_decode_rounds_body(
         if round_keys is not None:
             round_keys.resume()
         from gmlx.cache.paged_kv import (
+            _walk_paged_leases as _walk_leases,
             commit_prompt_cache as _commit_paged,
             has_paged_layers as _has_paged_layers,
             paged_no_grow as _paged_no_grow,
@@ -2619,13 +2638,37 @@ def _owned_decode_rounds_body(
         )
         _is_paged_target = _has_paged_layers(prompt_cache)
         while emitted < max_tokens:
-            if _is_paged_target:
+            if _is_paged_target and pre_verify[0] is None:
+                _leases_before = (
+                    [
+                        (id(lease), lease.layout_version, lease.released)
+                        for lease in _walk_leases(prompt_cache)
+                    ]
+                    if _needs_shared_kv
+                    else None
+                )
                 _prep_mult = 2 if _VERIFY_PREBUILT else 1
                 _prepare_paged_capacity(
                     prompt_cache,
                     _prep_mult * max(block_total, 2),
                     stream=generation_stream,
                 )
+                if _needs_shared_kv and emitted > 0:
+                    _leases_after = [
+                        (id(lease), lease.layout_version, lease.released)
+                        for lease in _walk_leases(prompt_cache)
+                    ]
+                    if _leases_after != _leases_before:
+                        _reread_prep = _mtp_shared_kv_from_prompt_cache(
+                            lm, prompt_cache
+                        )
+                        if _reread_prep:
+                            drafter.set_shared_kv(
+                                _reread_prep,
+                                kv_offset,
+                                position=_mtp_draft_position(kv_offset),
+                                kv_valid_len=kv_offset,
+                            )
             _t0 = time.perf_counter()
             _spans.clear()
             _gap = (_t0 - _prev_end) * 1e3 if _prev_end else 0.0
@@ -2665,10 +2708,18 @@ def _owned_decode_rounds_body(
                     verify_input = mx.concatenate(
                         [mx.array([[b]], dtype=token_dtype), draft_tokens],
                         axis=1)
+                    need_skv = bool(
+                        _needs_shared_kv
+                        and not (
+                            _is_paged_target
+                            and _can_reread_shared_kv(lm, prompt_cache)
+                        )
+                    )
                     verify = _mtp_verify_target(lm, verify_input, prompt_cache,
                                                 sampler,
                                                 sample_target_tokens=greedy and not want_lp,
-                                                rope_deltas=rope_deltas)
+                                                rope_deltas=rope_deltas,
+                                                need_shared_kv=need_skv)
                     if want_lp:
                         verify.logits = _verify_logits(lm, verify)
                         round_rl = RoundLogprobs(verify.logits, lp_k,
@@ -2759,6 +2810,36 @@ def _owned_decode_rounds_body(
                                              and held[2] is draft_tokens):
                     _drop_prebuilt()
                     held = None
+                    if _is_paged_target:
+                        _leases_before_d = (
+                            [
+                                (id(ls), ls.layout_version, ls.released)
+                                for ls in _walk_leases(prompt_cache)
+                            ]
+                            if _needs_shared_kv
+                            else None
+                        )
+                        _prepare_paged_capacity(
+                            prompt_cache,
+                            max(bs, block_total, 2),
+                            stream=generation_stream,
+                        )
+                        if _needs_shared_kv:
+                            _leases_after_d = [
+                                (id(ls), ls.layout_version, ls.released)
+                                for ls in _walk_leases(prompt_cache)
+                            ]
+                            if _leases_after_d != _leases_before_d:
+                                _reread_d = _mtp_shared_kv_from_prompt_cache(
+                                    lm, prompt_cache
+                                )
+                                if _reread_d:
+                                    drafter.set_shared_kv(
+                                        _reread_d,
+                                        kv_offset,
+                                        position=_mtp_draft_position(kv_offset),
+                                        kv_valid_len=kv_offset,
+                                    )
                 if go_ahead:
                     keep_late = drafter.pending_row_cut_array()
                     draft_src = draft_tokens
@@ -3022,6 +3103,11 @@ def _owned_decode_rounds_body(
                         pre_cut = (pre if n_pre >= int(pre.shape[1])
                                    else _cut_drafts(pre, n_pre))
                         if _is_paged_target:
+                            _commit_paged(
+                                prompt_cache,
+                                stream=generation_stream,
+                                committed_offset=kv_offset,
+                            )
                             _prepare_paged_capacity(
                                 prompt_cache,
                                 max(int(pre_cut.shape[1]) + 1, 2),
@@ -3140,13 +3226,11 @@ def _owned_decode_rounds_body(
                                         _rollback_fn(prompt_cache,
                                                      verify.gdn_states,
                                                      accepted, bs)
-                                        _commit_paged(prompt_cache,
-                                                      stream=generation_stream)
                         if hit and not drafter.note_bonus(new_tokens):
                             # The commit stands; the block is drafted again
                             # from the known bonus.
                             _assume_stats["skip"] += 1
-                            _drop_prebuilt()
+                            _drop_prebuilt(commit=False)
                             stoch_stash.clear()
                             drafter.discard_block()
                             if rng_mark is not None:
@@ -3160,7 +3244,7 @@ def _owned_decode_rounds_body(
                             assumed = (mark, rng_mark, pre, nxt_hidden)
                         else:
                             _assume_stats["miss"] += 1
-                            _drop_prebuilt()
+                            _drop_prebuilt(commit=False)
                             stoch_stash.clear()
                             drafter.discard_block()
                             if rng_mark is not None:
@@ -3283,8 +3367,6 @@ def _owned_decode_rounds_body(
                         if accepted < bs - 1:
                             _rollback_fn(prompt_cache, verify.gdn_states,
                                          accepted, bs)
-                            _commit_paged(prompt_cache,
-                                          stream=generation_stream)
                     b = new_tokens[-1]
                     kv_offset += accepted + 1
                     due = (emitted + n_new - _last_clear >= _CLEAR_TOKENS
@@ -3315,7 +3397,7 @@ def _owned_decode_rounds_body(
                         thinking_hook.observe(tok)
                     yield tok
             except GeneratorExit:
-                _drop_prebuilt()
+                _drop_prebuilt(commit=False)
                 if early is not None:
                     # The draft made ahead is dropped. Its draws are not
                     # given back: another request may have drawn since, and
@@ -3348,7 +3430,7 @@ def _owned_decode_rounds_body(
                         with mx.stream(generation_stream):
                             _rollback_fn(prompt_cache, verify.gdn_states,
                                          accepted, bs)
-                        _commit_paged(prompt_cache, stream=generation_stream)
+                    _commit_paged(prompt_cache, stream=generation_stream)
                     slot = getattr(model, "_kq_preempt_handoff", None)
                     keeps_row = ((_mtp_width_cap(drafter, lm) == 1
                                   and _mixed_policy(drafter, lm, 1))
@@ -3392,6 +3474,8 @@ def _owned_decode_rounds_body(
                     # row, the close takes the delivered ones.
                     drafter.accept_undo(early[0])
                     _finish_round(delivered, accepted + 1)
+                else:
+                    _commit_paged(prompt_cache, stream=generation_stream)
                 if _round_log_state["path"]:
                     # The round a stop closed is a round of the log too.
                     _round_log_note(
@@ -3410,7 +3494,7 @@ def _owned_decode_rounds_body(
             if emitted >= max_tokens:
                 # Budget exhausted: the same finish-seam contract as the
                 # mid-round close above.
-                _drop_prebuilt()
+                _drop_prebuilt(commit=False)
                 _finish_round(delivered)
                 if _round_log_state["path"]:
                     _round_log_note(
@@ -3441,6 +3525,8 @@ def _owned_decode_rounds_body(
                 _mem_seen[0] = max(_mem_seen[0], mx.get_active_memory())
                 _mem_seen[1] = max(_mem_seen[1], mx.get_cache_memory())
             if early is not None:
+                if pre_verify[0] is None:
+                    _commit_paged(prompt_cache, stream=generation_stream)
                 _round_log((_t1 - _t0) * 1e3, (_t2 - _t1) * 1e3, 0.0,
                            accepted, bs, gap_ms=_gap, copied=0, rows=1)
                 _prev_end = time.perf_counter()
@@ -3469,7 +3555,22 @@ def _owned_decode_rounds_body(
             if _needs_shared_kv:
                 rejected = bs - (accepted + 1)
                 kv_offset += accepted + 1
-                if rejected > 0:
+                if _is_paged_target or not verify.shared_kv_states:
+                    if _is_paged_target:
+                        # Commit first so expired front pages pop (and audit-fill)
+                        # before re-reading the canonical trailing window K/V.
+                        _commit_paged(prompt_cache, stream=generation_stream)
+                    reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
+                    if reread:
+                        next_shared_kv = reread
+                    else:
+                        next_shared_kv = _slice_shared_kv_after_reject(
+                            verify.shared_kv_states,
+                            rejected,
+                            already_rolled_back=accepted < bs - 1 and _has_rollback,
+                        )
+                    verify.shared_kv_states = {}
+                elif rejected > 0:
                     reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
                     if reread:
                         next_shared_kv = reread
@@ -3477,7 +3578,6 @@ def _owned_decode_rounds_body(
                         next_shared_kv = _slice_shared_kv_after_reject(
                             verify.shared_kv_states, rejected)
                     verify.shared_kv_states = {}
-                    _commit_paged(prompt_cache, stream=generation_stream)
                 else:
                     next_shared_kv = verify.shared_kv_states
                 drafter.set_shared_kv(next_shared_kv, kv_offset,
@@ -3485,6 +3585,8 @@ def _owned_decode_rounds_body(
                                       kv_valid_len=kv_offset)
             else:
                 kv_offset += accepted + 1
+                if not (accepted < bs - 1 and _has_rollback):
+                    _commit_paged(prompt_cache, stream=generation_stream)
             due = emitted - _last_clear >= _CLEAR_TOKENS and not _KEEP_BUFFERS
             _clear_held = _book_clear(_clear_held, due)
             if due:
@@ -3699,8 +3801,29 @@ def stream_speculative(
                 if i == take:
                     _reserve_prompt_kv(prompt_cache, n - i)
                     _reserve_prompt_kv(seed_kv, n - i)
-                mx.eval([c.state for c in prompt_cache] + [ch]
-                        + ([c.state for c in seed_kv] if streamed else []))
+                _eval_targets = [
+                    c.lazy_arrays()
+                    if callable(getattr(c, "lazy_arrays", None))
+                    else (
+                        c.pool_eval_arrays()
+                        if getattr(c, "is_pooled", False)
+                        else c.state
+                    )
+                    for c in prompt_cache
+                ] + [ch]
+                if streamed:
+                    _eval_targets.extend(
+                        c.lazy_arrays()
+                        if callable(getattr(c, "lazy_arrays", None))
+                        else (
+                            c.pool_eval_arrays()
+                            if getattr(c, "is_pooled", False)
+                            else c.state
+                        )
+                        for c in seed_kv
+                    )
+                mx.eval(_eval_targets)
+                del _eval_targets
                 mx.clear_cache()
         if split_last:
             rows = ({} if prompt_rows is None
@@ -3886,7 +4009,10 @@ def owned_server_rounds(
             generated.append(tok)
             if retire_ctx is not None and retire_ctx.get("mode") == "ckpt":
                 from gmlx.cache.snapshot import decode_ckpt_tick
-                decode_ckpt_tick(retire_ctx, prompt_cache, generated)
+                # generated[-1] is the just-emitted token not yet forwarded into
+                # prompt_cache; passing generated[:-1] prevents capturing an
+                # unrolled-back rejected draft slot before rounds closes/rolls back.
+                decode_ckpt_tick(retire_ctx, prompt_cache, generated[:-1])
             # Finish eagerly on the token that ends the request: the server
             # abandons finished generators (close fires only at GC, often
             # after the next request has prefilled), so (a) a deferred
@@ -3953,6 +4079,11 @@ def owned_server_rounds(
             # Preempt close: the cache keeps the captured round tail past
             # `generated`, so a snapshot here would disagree with the
             # delivered stream. The rebuilt row drops retirement by design.
+            snaps = retire_ctx.get("snaps") if isinstance(retire_ctx, dict) else None
+            if snaps:
+                from gmlx.cache.snapshot import release_decode_snaps
+
+                release_decode_snaps(snaps)
             retire_ctx = None
         if retire_ctx is not None:
             _retire_b1(model, prompt_cache, generated, retire_ctx,
@@ -4340,6 +4471,12 @@ def _drop_held_stores(fraction: float) -> int:
             dropped.append(h)
     for h in dropped:
         _set_deferred_retire(h.prompt_cache, False)
+        job_args = getattr(h.job, "args", ())
+        retire_arg = job_args[3] if len(job_args) > 3 else None
+        if isinstance(retire_arg, dict) and retire_arg.get("snaps"):
+            from gmlx.cache.snapshot import release_decode_snaps
+
+            release_decode_snaps(retire_arg.get("snaps"))
         if has_paged_layers(h.prompt_cache):
             queue_release_prompt_cache(h.prompt_cache)
         else:
@@ -4361,6 +4498,11 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
     # next request reseeds.
     if drafter is not None and getattr(drafter, "_kq_head_covered", False):
         return False
+    from gmlx.cache.snapshot import _RING_LOCK
+
+    raw_snaps = retire.get("snaps") or ()
+    with _RING_LOCK:
+        live_snaps = [s for s in raw_snaps if not getattr(s, "_released", False)]
     try:
         from gmlx.cache.kv_cache import cache_nbytes
         from gmlx.memory.kernel import available_bytes
@@ -4371,7 +4513,7 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
             tail = tail.copy()
             sidecar_ctx = dict(sidecar_ctx, tail=tail)
         nbytes = (cache_nbytes(prompt_cache)
-                  + sum(getattr(s, "size", 0) for s in retire.get("snaps") or ())
+                  + sum(getattr(s, "size", 0) for s in live_snaps)
                   + (cache_nbytes([h for h, _ in tail.parts]) if tail else 0))
         avail = available_bytes()
         if avail is None or nbytes + _held_bytes() > _HOLD_SHARE * avail:
@@ -4390,7 +4532,7 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
     end = len(seq) - 1
     lcp = _retire_lcp(retire, seq, generated)
     first = min([end // bs * bs, end]
-                + [int(s[0]) for s in retire.get("snaps") or ()]
+                + [int(s[0]) for s in live_snaps]
                 + ([] if lcp is None else [lcp]))
     key = seq[:max(1, first)]
     job = functools.partial(_retire_b1, model, prompt_cache, generated,
@@ -4585,6 +4727,12 @@ def _retire_b1(model, prompt_cache: list, generated: list[int],
                 _log.info("APC sidecar store (retire): tokens=%d", len(seq))
     except Exception:
         _log.warning("APC retire failed; continuing", exc_info=True)
+    finally:
+        snaps = retire.get("snaps") if isinstance(retire, dict) else None
+        if snaps:
+            from gmlx.cache.snapshot import release_decode_snaps
+
+            release_decode_snaps(snaps)
 
 
 def _filter_batch_rows(prompt_cache: list, keep: mx.array) -> None:
@@ -4701,6 +4849,12 @@ def _retire_batch_row(model, prompt_cache: list, slot: int,
             _log.info("APC retire store (row): tokens=%d", ok)
     except Exception:
         _log.warning("APC retire failed; continuing", exc_info=True)
+    finally:
+        snaps = retire.get("snaps") if isinstance(retire, dict) else None
+        if snaps:
+            from gmlx.cache.snapshot import release_decode_snaps
+
+            release_decode_snaps(snaps)
 
 
 def _retire_batch_row_exact(manager, prompt_cache: list, slot: int,
@@ -4928,6 +5082,9 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
 
         ingested_inj = ingest_dense_stack_for_paged_batch(prompt_cache, inj_cache)
     src_inj = ingested_inj if ingested_inj is not None else inj_cache
+    from gmlx.cache.paged_kv import mark_explicit_commit
+
+    mark_explicit_commit(src_inj, True)
     try:
         for i, cache in enumerate(prompt_cache):
             done_idx = i
@@ -4982,6 +5139,32 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
             replaced.extend(inj_cache[done_idx:])
             if ingested_inj is not None:
                 replaced.extend(ingested_inj[done_idx:])
+        # Restore explicit_commit=False on any src_inj lease that was not
+        # transferred into live prompt_cache (for example standalone or
+        # un-extended layers).
+        live_lease_ids = {
+            id(ls)
+            for c in prompt_cache
+            for ls in (
+                (getattr(r, "lease", None) for r in getattr(c, "rows", ()))
+                if getattr(c, "holds_row_caches", False)
+                else (getattr(c, "lease", None),)
+            )
+            if ls is not None
+        }
+        untransferred = []
+        for c in src_inj:
+            if getattr(c, "holds_row_caches", False):
+                for r in getattr(c, "rows", ()):
+                    ls = getattr(r, "lease", None)
+                    if ls is not None and id(ls) not in live_lease_ids:
+                        untransferred.append(r)
+            else:
+                ls = getattr(c, "lease", None)
+                if ls is not None and id(ls) not in live_lease_ids:
+                    untransferred.append(c)
+        if untransferred:
+            mark_explicit_commit(untransferred, False)
         if replaced:
             release_prompt_cache(replaced, exclude=prompt_cache)
 
@@ -5438,6 +5621,28 @@ def _pad_shared_kv_seq(arr, seq_len: int):
     return mlx_guards.concatenate([arr, pad], axis=2)
 
 
+def _widen_shared_kv_rows(arr, seq_len: int, positions):
+    """Widen a front-aligned (B, H, S, D) shared-KV tensor to seq_len.
+    The drafter takes a row's valid length as min(position, seq_len). A
+    windowed row past its own width S holds only its newest S positions, so
+    its zeros go in front; every other row is tail-padded."""
+    width = int(arr.shape[2])
+    if width == seq_len:
+        return arr
+    fronts = [max(0, min(int(p), seq_len) - width) for p in positions or ()]
+    if not any(fronts):
+        return _pad_shared_kv_seq(arr, seq_len)
+    rows = []
+    for i, front in enumerate(fronts):
+        row = arr[i:i + 1]
+        if front:
+            zeros = mx.zeros(
+                (1, arr.shape[1], front, arr.shape[3]), dtype=arr.dtype)
+            row = mlx_guards.concatenate([zeros, row], axis=2)
+        rows.append(_pad_shared_kv_seq(row, seq_len))
+    return mlx_guards.concatenate(rows, axis=0)
+
+
 def _join_deltas(old, n_old: int, new, n_new: int):
     """Row deltas of a batch after ``n_new`` rows join ``n_old``. A side
     without deltas is text rows, delta 0."""
@@ -5449,7 +5654,18 @@ def _join_deltas(old, n_old: int, new, n_new: int):
     return mx.concatenate([old, new.astype(dtype)], axis=0)
 
 
-def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
+def _shared_kv_has_paged_view(shared_kv: dict | None) -> bool:
+    if not isinstance(shared_kv, dict):
+        return False
+    for pair in shared_kv.values():
+        if isinstance(pair, (tuple, list)) and len(pair) >= 2:
+            if hasattr(pair[0], "materialize") or hasattr(pair[1], "materialize"):
+                return True
+    return False
+
+
+def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new,
+                              positions=None):
     """Widen the shared-KV dict by n_new injected rows, in place.
 
     Shared-KV drafters (gemma4 assistant) replace their stored view on
@@ -5462,10 +5678,17 @@ def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
     snapshot, or the 0-row dict of the all-finished adoption path.
     Injected rows come from a solo prefill (left padding 0), already
     front-aligned. Seq lengths are ragged across sources (windowed shared
-    layers cap S per prefill), so rows are tail-padded to the max; a
+    layers cap S per prefill), so rows are widened to the max, by
+    ``positions`` (every row's, the injected ones last) where given; a
     missing capture is zero-filled to keep widths consistent, costing
     draft quality on those rows for one round, never correctness."""
+    if _shared_kv_has_paged_view(inj_states):
+        inj_states = _materialize_shared_kv(inj_states, left_align=True)
+    if _shared_kv_has_paged_view(shared_kv):
+        shared_kv.update(_materialize_shared_kv(shared_kv, left_align=True))
     live = getattr(drafter, "_shared_kv", None)
+    if _shared_kv_has_paged_view(live):
+        live = _materialize_shared_kv(live, left_align=True)
     base = None
     for cand in (live, shared_kv):
         if (isinstance(cand, dict) and cand
@@ -5474,6 +5697,9 @@ def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
             break
     keys = list(base.keys()) if base is not None else list(
         (inj_states or {}).keys())
+    pos_old = pos_new = None
+    if positions is not None:
+        pos_old, pos_new = positions[:n_old], positions[n_old:]
     for k in keys:
         pair_new = (inj_states or {}).get(k)
         if base is not None:
@@ -5494,11 +5720,11 @@ def _merge_injected_shared_kv(drafter, shared_kv, inj_states, n_old, n_new):
         seq_len = max(K_old.shape[2], K_new.shape[2])
         shared_kv[k] = (
             mx.concatenate(
-                [_pad_shared_kv_seq(K_old, seq_len),
-                 _pad_shared_kv_seq(K_new, seq_len)], axis=0),
+                [_widen_shared_kv_rows(K_old, seq_len, pos_old),
+                 _widen_shared_kv_rows(K_new, seq_len, pos_new)], axis=0),
             mx.concatenate(
-                [_pad_shared_kv_seq(V_old, seq_len),
-                 _pad_shared_kv_seq(V_new, seq_len)], axis=0))
+                [_widen_shared_kv_rows(V_old, seq_len, pos_old),
+                 _widen_shared_kv_rows(V_new, seq_len, pos_new)], axis=0))
 
 
 def _owned_decode_rounds_batch(
@@ -5509,11 +5735,19 @@ def _owned_decode_rounds_batch(
     **kwargs,
 ) -> Iterator[tuple[list[int | None], Any]]:
     """Owned batched MTP decode loop (B >= 1 under continuous batching)."""
+    from gmlx.cache.paged_kv import mark_explicit_commit
+
+    mark_explicit_commit(prompt_cache, True)
+    gen = None
     try:
-        yield from _owned_decode_rounds_batch_body(
+        gen = _owned_decode_rounds_batch_body(
             model, drafter, lm, prompt_cache, **kwargs
         )
+        kwargs.clear()
+        yield from gen
     finally:
+        gen = None
+        mark_explicit_commit(prompt_cache, False)
         _release_drafter_shared_kv(drafter)
 
 
@@ -5825,6 +6059,13 @@ def _owned_decode_rounds_batch_body(
                 mx.array(b, dtype=token_dtype),
                 draft_sampler, token_dtype, **draft_kwargs)
 
+    # Drop startup-only inputs so prefill tensors do not stay pinned for the
+    # batch lifetime.
+    seed_tokens = None
+    handoff = None
+    retire_ctx0 = None
+    rope_deltas = None
+
     if gated:
         # Only draft_block reads hidden and only the drafter reads shared_kv;
         # dropping both frees the full prefill [B, L, D] and (on shared-KV
@@ -5842,15 +6083,75 @@ def _owned_decode_rounds_batch_body(
 
     L_prefill = _mtp_cache_offset_max(prompt_cache)
     positions = [L_prefill] * len(b)
+    from gmlx.cache.paged_kv import has_paged_layers
+
+    _init_has_paged = has_paged_layers(prompt_cache)
+    offs_init = _batch_row_offsets(prompt_cache)
+    if (
+        offs_init is not None
+        and len(offs_init) == len(b)
+        and any(o > 0 for o in offs_init)
+    ):
+        positions = [max(0, int(o)) for o in offs_init]
     if not gated and not need_arm and not mixed:
+        entry_lp = _batch_left_padding(prompt_cache)
+        entry_valid = positions
+        if shared_kv and (
+            _init_has_paged or _shared_kv_has_paged_view(shared_kv)
+        ):
+            reread_init = _mtp_shared_kv_from_prompt_cache(
+                lm, prompt_cache, prefix_align_paged_batch=True
+            )
+            if reread_init:
+                shared_kv = reread_init
+                entry_lp = None
+            else:
+                shared_kv = _materialize_shared_kv(
+                    shared_kv,
+                    left_align=True,
+                    left_padding=entry_lp,
+                    kv_valid_len=mx.array(entry_valid),
+                )
+                entry_lp = None
+            reread_init = None
+        elif (
+            shared_kv
+            and entry_lp is not None
+            and any(
+                hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+                for c in _leaf_caches(prompt_cache)
+            )
+        ):
+            # Dense hybrid batch: re-read through per-layer normalization so
+            # rotating and full layers each use their own left_padding and
+            # offset even when positions match or after a drain.
+            reread_dense = _mtp_shared_kv_from_prompt_cache(
+                lm, prompt_cache, prefix_align_paged_batch=True
+            )
+            if reread_dense:
+                shared_kv = reread_dense
+                entry_lp = None
+            else:
+                shared_kv = _materialize_shared_kv(
+                    shared_kv,
+                    left_align=True,
+                    left_padding=entry_lp,
+                    kv_valid_len=mx.array(entry_valid),
+                )
+                entry_lp = None
+            reread_dense = None
         drafter.set_shared_kv(
             shared_kv, kv_offset=L_prefill,
             position=_mtp_draft_position(mx.array(positions)),
-            kv_valid_len=mx.array(positions),
-            left_padding=_batch_left_padding(prompt_cache))
+            kv_valid_len=mx.array(entry_valid),
+            left_padding=entry_lp)
 
     finished = [False] * B_orig
     active_idx = list(range(B_orig))
+    next_shared_kv: Any = None
+    verify: Any = None
+    K_next: Any = None
+    V_next: Any = None
 
     _accept_batch_fn = getattr(drafter, "accept_verified_tokens_batch", None)
     _has_accept_batch = callable(_accept_batch_fn)
@@ -6070,8 +6371,16 @@ def _owned_decode_rounds_batch_body(
     def _trip_width_gate(width: int, why: str = "") -> None:
         """Latch the batch into plain decode until it drains under the cap,
         or (``why``) for a park."""
-        nonlocal gated
+        nonlocal gated, shared_kv, next_shared_kv, verify, K_next, V_next
         gated = True
+        shared_kv = None
+        next_shared_kv = None
+        verify = None
+        K_next = None
+        V_next = None
+        rel_skv = getattr(drafter, "release_shared_kv", None)
+        if callable(rel_skv):
+            rel_skv()
         if why:
             if row_ends_on:
                 _row_ends.disarm(prompt_cache)
@@ -6142,6 +6451,15 @@ def _owned_decode_rounds_batch_body(
         return all(max_tok[i] - emitted[i] >= _RESUME_MIN_REMAINING
                    for i in active_idx)
 
+    def _batch_need_shared_kv() -> bool:
+        if not _needs_shared_kv or gated:
+            return False
+        will_reread = has_paged_layers(prompt_cache) or any(
+            hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+            for c in _leaf_caches(prompt_cache)
+        )
+        return not (will_reread and _can_reread_shared_kv(lm, prompt_cache))
+
     def _arm_capture(want, k):
         """Capture round: an S=1 verify of the pending bonus tokens with
         hidden/shared-KV capture on, then the drafter cold start from that
@@ -6156,7 +6474,8 @@ def _owned_decode_rounds_batch_body(
             verify = _mtp_verify_target(
                 lm, b_arr[:, None], prompt_cache, verify_sampler,
                 sample_target_tokens=greedy and not has_procs and not want,
-                rope_deltas=row_deltas)
+                rope_deltas=row_deltas,
+                need_shared_kv=_batch_need_shared_kv())
         if not greedy and row_sampler is not None:
             verify.target_tokens = None
         rl = _round_logprobs(verify, want, k, None)
@@ -6264,10 +6583,80 @@ def _owned_decode_rounds_batch_body(
                 inj_ctx = _pop_retire_ctx(inj_cache) if B_new == 1 else None
                 _pop_drafter_warm(inj_cache)
                 inj_hook = _pop_thinking_hook(inj_cache)
+                _buffer_mtp_target_cache(
+                    inj_cache, drafter, draft_block_size, paged_fallback_only=True
+                )
+                inj_skv = inj.get("shared_kv_states")
+                inj_has_paged = has_paged_layers(inj_cache)
+                inj_offs = (
+                    _batch_row_offsets(inj_cache) if B_new > 1 else None
+                )
+                if inj_offs is not None and not any(o > 0 for o in inj_offs):
+                    inj_offs = None
+                inj_has_dense_hybrid = any(
+                    hasattr(c, "rotated")
+                    or hasattr(c, "_temporal_order")
+                    or getattr(c, "is_paged_batch", False)
+                    for c in _leaf_caches(inj_cache)
+                )
+                if _needs_shared_kv and not gated and inj_skv is not None:
+                    if (
+                        inj_has_paged
+                        or inj_has_dense_hybrid
+                        or _shared_kv_has_paged_view(inj_skv)
+                    ):
+                        inj_reread = _mtp_shared_kv_from_prompt_cache(
+                            lm, inj_cache, prefix_align_paged_batch=True
+                        )
+                        if inj_reread:
+                            # Detach any zero-copy B=1 slab views before
+                            # _join_injected_caches may release inj_cache.
+                            inj_skv = (
+                                _materialize_shared_kv(inj_reread, detach=True)
+                                if inj_has_paged
+                                else inj_reread
+                            )
+                        else:
+                            inj_valid = (
+                                mx.array(
+                                    [max(0, int(o)) for o in inj_offs]
+                                )
+                                if inj_offs is not None and len(inj_offs) == B_new
+                                else inj_offset
+                            )
+                            inj_skv = _materialize_shared_kv(
+                                inj_skv,
+                                left_align=True,
+                                left_padding=inj_lp,
+                                kv_valid_len=inj_valid,
+                                detach=inj_has_paged,
+                            )
+                if _needs_shared_kv and not gated and has_paged_layers(prompt_cache):
+                    # Detach live shared_kv and drafter._shared_kv before
+                    # _join_injected_caches lifts/converts prompt_cache and
+                    # releases surviving rows' slab pages.
+                    cur_d_skv = getattr(drafter, "_shared_kv", None)
+                    if isinstance(cur_d_skv, dict) and cur_d_skv:
+                        detached_live = _materialize_shared_kv(
+                            cur_d_skv, detach=True
+                        )
+                        if isinstance(shared_kv, dict):
+                            shared_kv.clear()
+                            shared_kv.update(detached_live)
+                        drafter._shared_kv = detached_live
+                    elif isinstance(shared_kv, dict) and shared_kv:
+                        detached_live = _materialize_shared_kv(
+                            shared_kv, detach=True
+                        )
+                        shared_kv.clear()
+                        shared_kv.update(detached_live)
                 row_deltas = _join_deltas(
                     row_deltas, len(active_idx),
                     _row_deltas(inj.get("rope_deltas"), B_new), B_new)
                 _join_injected_caches(prompt_cache, inj_cache)
+                _buffer_mtp_target_cache(
+                    prompt_cache, drafter, draft_block_size, paged_fallback_only=True
+                )
                 if ring is not None and ring.cap is not None:
                     # A row joining a parked batch: its prompt's trailing
                     # positions start its ring.
@@ -6336,7 +6725,12 @@ def _owned_decode_rounds_batch_body(
                     row_procs.append(rp)
                     row_uids.append(inj_uids[row])
                     b.append(int(inj["first_tokens_list"][row]))
-                    positions.append(inj_offset)
+                    row_off = (
+                        max(0, int(inj_offs[row]))
+                        if (inj_offs is not None and len(inj_offs) == B_new)
+                        else inj_offset
+                    )
+                    positions.append(row_off)
                     emitted.append(1)
                     finished.append(False)
                     active_idx.append(B_orig)
@@ -6352,10 +6746,10 @@ def _owned_decode_rounds_batch_body(
                     # never reached the drafter anyway -- whose stored
                     # view, position, and kv_valid_len all stay at the
                     # old width until re-set.
-                    _merge_injected_shared_kv(
-                        drafter, shared_kv, inj.get("shared_kv_states"),
-                        len(active_idx) - B_new, B_new)
                     positions_active = [positions[i] for i in active_idx]
+                    _merge_injected_shared_kv(
+                        drafter, shared_kv, inj_skv,
+                        len(active_idx) - B_new, B_new, positions_active)
                     drafter.set_shared_kv(
                         shared_kv, kv_offset=max(positions_active),
                         position=_mtp_draft_position(
@@ -6544,7 +6938,8 @@ def _owned_decode_rounds_batch_body(
                 verify = _mtp_verify_target(
                     lm, verify_input, prompt_cache, verify_sampler,
                     sample_target_tokens=greedy and not want,
-                    rope_deltas=row_deltas)
+                    rope_deltas=row_deltas,
+                    need_shared_kv=_batch_need_shared_kv())
             round_rl = _round_logprobs(verify, want, round_k, draft_tokens)
             rl_rows = list(want)
             if _ROUND_PROFILE:
@@ -6613,7 +7008,8 @@ def _owned_decode_rounds_batch_body(
                 verify = _mtp_verify_target(
                     lm, verify_input, prompt_cache, verify_sampler,
                     sample_target_tokens=greedy and not has_procs and not want,
-                    rope_deltas=row_deltas)
+                    rope_deltas=row_deltas,
+                    need_shared_kv=_batch_need_shared_kv())
             if not greedy and row_sampler is not None:
                 verify.target_tokens = None
             round_rl = _round_logprobs(verify, want, round_k, draft_tokens)
@@ -6708,6 +7104,60 @@ def _owned_decode_rounds_batch_body(
                 b_draft_kwargs["stash"] = DraftStash(q=batch_q)
                 b_draft_sampler = eff
 
+            if has_paged_layers(prompt_cache):
+                from gmlx.cache.paged_kv import (
+                    _walk_paged_leases as _walk_leases_b,
+                    prepare_paged_capacity as _prepare_paged_capacity_b,
+                )
+
+                _leases_before_b = (
+                    [
+                        (id(ls), ls.layout_version, ls.released)
+                        for ls in _walk_leases_b(prompt_cache)
+                    ]
+                    if _needs_shared_kv
+                    else None
+                )
+                _prepare_paged_capacity_b(
+                    prompt_cache, max(bs, 2), stream=generation_stream
+                )
+                if _needs_shared_kv:
+                    _leases_after_b = [
+                        (id(ls), ls.layout_version, ls.released)
+                        for ls in _walk_leases_b(prompt_cache)
+                    ]
+                    if _leases_after_b != _leases_before_b:
+                        _reread_pb = _mtp_shared_kv_from_prompt_cache(
+                            lm,
+                            prompt_cache,
+                            prefix_align_paged_batch=True,
+                        )
+                        if _reread_pb:
+                            if isinstance(shared_kv, dict):
+                                shared_kv.clear()
+                                shared_kv.update(_reread_pb)
+                            positions_active_b = [
+                                positions[i] for i in active_idx
+                            ]
+                            if len(active_idx) > 1:
+                                pos_b: Any = _mtp_draft_position(
+                                    mx.array(positions_active_b)
+                                )
+                                vlen_b: Any = mx.array(positions_active_b)
+                            else:
+                                pos_b = _mtp_draft_position(
+                                    positions_active_b[0]
+                                )
+                                vlen_b = positions_active_b[0]
+                            drafter.set_shared_kv(
+                                _reread_pb,
+                                kv_offset=max(positions_active_b),
+                                position=pos_b,
+                                kv_valid_len=vlen_b,
+                                left_padding=None,
+                            )
+                        _reread_pb = None
+
             draft_tokens = sampler_rng.draft_tokens(
                 _draft_block, b_arr, hidden, None, bs, b_draft_sampler,
                 token_dtype, **b_draft_kwargs)
@@ -6716,6 +7166,14 @@ def _owned_decode_rounds_batch_body(
             bs = int(draft_tokens.shape[1]) + 1
             if _ROUND_PROFILE:
                 mx.eval(draft_tokens)
+            elif (
+                _needs_shared_kv
+                and len(active_idx) == 1
+                and has_paged_layers(prompt_cache)
+            ):
+                # Submit lazy draft graph before verify mutates B=1 slabs so
+                # any emergency fallback drain synchronizes past draft reads.
+                mx.async_eval(draft_tokens)
             _td = time.perf_counter()
 
             has_procs = _has_row_procs()
@@ -6726,7 +7184,8 @@ def _owned_decode_rounds_batch_body(
                 verify = _mtp_verify_target(
                     lm, verify_input, prompt_cache, verify_sampler,
                     sample_target_tokens=greedy and not has_procs and not want,
-                    rope_deltas=row_deltas)
+                    rope_deltas=row_deltas,
+                    need_shared_kv=_batch_need_shared_kv())
             if not greedy and row_sampler is not None:
                 verify.target_tokens = None
             round_rl = _round_logprobs(verify, want, round_k, draft_tokens)
@@ -6835,13 +7294,45 @@ def _owned_decode_rounds_batch_body(
                 _rollback_fn(prompt_cache, verify.gdn_states, acc, bs)
             did_rollback = True
 
+        from gmlx.cache.paged_kv import commit_prompt_cache, has_paged_layers
+
+        _has_paged_batch = has_paged_layers(prompt_cache)
+        _has_dense_hybrid_batch = any(
+            hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+            for c in _leaf_caches(prompt_cache)
+        )
+        _shared_kv_pre_aligned = False
         if _needs_shared_kv and not gated:
             rejected_global = bs - (max_a + 1)
-            from gmlx.cache.paged_kv import has_paged_layers
-
-            if (did_rollback and has_paged_layers(prompt_cache)) or (
-                rejected_global > 0 and n_active == 1
+            pre_filter_positions = [
+                positions[active_idx[j]] for j in range(n_active)
+            ]
+            if (
+                _has_paged_batch
+                or _has_dense_hybrid_batch
+                or not verify.shared_kv_states
             ):
+                if _has_paged_batch:
+                    # Commit first so expired front pages pop (and audit-fill)
+                    # before re-reading per-layer prefix-aligned K/V from cache.
+                    commit_prompt_cache(prompt_cache, stream=generation_stream)
+                reread = _mtp_shared_kv_from_prompt_cache(
+                    lm, prompt_cache, prefix_align_paged_batch=True
+                )
+                if reread:
+                    next_shared_kv = reread
+                    _shared_kv_pre_aligned = True
+                else:
+                    next_shared_kv = _slice_shared_kv_batch(
+                        verify.shared_kv_states, rejected_global,
+                        accepted_list, max_a,
+                        already_rolled_back=did_rollback,
+                        pre_filter_positions=pre_filter_positions,
+                        prefix_align=True)
+                    _shared_kv_pre_aligned = True
+                reread = None
+                verify.shared_kv_states = {}
+            elif rejected_global > 0 and n_active == 1:
                 reread = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
                 if reread:
                     next_shared_kv = reread
@@ -6849,13 +7340,31 @@ def _owned_decode_rounds_batch_body(
                     next_shared_kv = _slice_shared_kv_batch(
                         verify.shared_kv_states, rejected_global,
                         accepted_list, max_a,
-                        already_rolled_back=did_rollback)
+                        already_rolled_back=did_rollback,
+                        pre_filter_positions=pre_filter_positions,
+                        prefix_align=_shared_kv_has_paged_view(
+                            verify.shared_kv_states
+                        ))
+                    if _shared_kv_has_paged_view(verify.shared_kv_states):
+                        _shared_kv_pre_aligned = True
+                reread = None
                 verify.shared_kv_states = {}
             else:
+                need_align = _shared_kv_has_paged_view(
+                    verify.shared_kv_states
+                ) or (
+                    n_active > 1
+                    and any(finished[active_idx[j]] for j in range(n_active))
+                )
                 next_shared_kv = _slice_shared_kv_batch(
                     verify.shared_kv_states, rejected_global,
                     accepted_list, max_a,
-                    already_rolled_back=did_rollback)
+                    already_rolled_back=did_rollback,
+                    pre_filter_positions=pre_filter_positions,
+                    prefix_align=need_align)
+                if need_align:
+                    _shared_kv_pre_aligned = True
+                verify.shared_kv_states = {}
             # Track the freshest slice so an injection merge has a live
             # fallback dict (an armed-from-capture generator starts with
             # shared_kv=None; the prefill-armed one would go stale).
@@ -6863,9 +7372,7 @@ def _owned_decode_rounds_batch_body(
         else:
             next_shared_kv = shared_kv
 
-        if did_rollback:
-            from gmlx.cache.paged_kv import commit_prompt_cache
-
+        if not (_needs_shared_kv and not gated and _has_paged_batch):
             commit_prompt_cache(prompt_cache, stream=generation_stream)
 
         # Retire finished rows into the shared APC while their KV is still in
@@ -6891,6 +7398,39 @@ def _owned_decode_rounds_batch_body(
                     hasattr(c, "filter") for c in prompt_cache):
                 break
             empty = mx.array([], dtype=mx.int32)
+            empty_skv = None
+            if (
+                _needs_shared_kv
+                and not mixed
+                and not gated
+                and isinstance(next_shared_kv, dict)
+            ):
+                empty_skv = {
+                    k: (
+                        mx.zeros(
+                            (0, K_next.shape[1], 0, K_next.shape[3]),
+                            dtype=K_next.dtype,
+                        ),
+                        mx.zeros(
+                            (0, V_next.shape[1], 0, V_next.shape[3]),
+                            dtype=V_next.dtype,
+                        ),
+                    )
+                    for k, (K_next, V_next) in next_shared_kv.items()
+                }
+                K_next = None
+                V_next = None
+            empty_hidden = (
+                mx.zeros((0,) + tuple(hidden.shape[1:]), dtype=hidden.dtype)
+                if (not mixed and not gated and hidden is not None)
+                else None
+            )
+            _release_drafter_shared_kv(drafter)
+            shared_kv = None
+            next_shared_kv = None
+            verify = None
+            mixed_round = None
+            hidden = None
             _filter_batch_rows_empty(prompt_cache)
             if row_deltas is not None:
                 row_deltas = row_deltas[:0]
@@ -6904,16 +7444,17 @@ def _owned_decode_rounds_batch_body(
                 parked.clear()
                 stoch_stash.clear()
                 hidden = None
+                shared_kv = None
             elif not gated:
                 _filter_drafter = getattr(drafter, "filter_batch", None)
                 if callable(_filter_drafter):
                     _filter_drafter(empty)
-                hidden = hidden[empty]
-                if _needs_shared_kv:
-                    for k in next_shared_kv:
-                        K_next, V_next = next_shared_kv[k]
-                        next_shared_kv[k] = (K_next[empty], V_next[empty])
-                    shared_kv = next_shared_kv
+                hidden = empty_hidden
+                shared_kv = empty_skv
+            else:
+                shared_kv = None
+            empty_hidden = None
+            empty_skv = None
             # The hook's row is finished: its budget contract is over. Clear
             # silently (no drop note) so the hook cannot leak onto the
             # adopted request and a leftover forced queue cannot stall the
@@ -6950,16 +7491,19 @@ def _owned_decode_rounds_batch_body(
                     if callable(filter_drafter):
                         filter_drafter(keep_mx)
                     hidden = hidden[keep_mx]
-                    if _needs_shared_kv:
+                    if _needs_shared_kv and isinstance(next_shared_kv, dict):
                         for k in next_shared_kv:
                             K_next, V_next = next_shared_kv[k]
                             next_shared_kv[k] = (
                                 K_next[keep_mx], V_next[keep_mx])
+                        K_next = None
+                        V_next = None
                 active_idx = [active_idx[j] for j in keep_slots]
 
         if mixed and mixed_round is not None:
             _mixed_promote(mixed_round)
         mixed_round = None
+        verify = None
 
         if _needs_shared_kv and not gated and not mixed:
             positions_active = [positions[i] for i in active_idx]
@@ -6968,7 +7512,12 @@ def _owned_decode_rounds_batch_body(
                 next_shared_kv, kv_offset=new_kv_offset,
                 position=_mtp_draft_position(mx.array(positions_active)),
                 kv_valid_len=mx.array(positions_active),
-                left_padding=_batch_left_padding(prompt_cache))
+                left_padding=(
+                    None
+                    if _shared_kv_pre_aligned
+                    else _batch_left_padding(prompt_cache)
+                ))
+        next_shared_kv = None
 
         if sum(emitted) - _last_clear >= 256:
             deferred_clear.clear_now()
@@ -7015,53 +7564,6 @@ def _owned_decode_rounds_batch_body(
         _prev_end = _now
 
 
-def _slice_shared_kv_batch(
-    shared_kv_states: dict, rejected_global: int,
-    accepted_list: list[int], max_a: int,
-    *, already_rolled_back: bool = True,
-) -> dict:
-    """Slice and per-row tail-zero shared_kv after batched reject.
-
-    When an entry holds a live PagedKVView after rollback, materialize() already
-    reads the rolled-back left-padded layout; skip double-slicing and right-side
-    masking that would erase newest valid tokens on shorter rows.
-    """
-    next_shared_kv = {}
-    for k, kv in shared_kv_states.items():
-        K, V = kv
-        is_live_view = (
-            getattr(K, "cache", None) is not None and hasattr(K, "materialize")
-        ) or (
-            getattr(V, "cache", None) is not None and hasattr(V, "materialize")
-        )
-        if hasattr(K, "materialize"):
-            K = K.materialize()
-        if hasattr(V, "materialize"):
-            V = V.materialize()
-        if is_live_view and already_rolled_back:
-            next_shared_kv[k] = (K, V)
-            continue
-        valid = K.shape[-2] - rejected_global
-        if valid >= K.shape[-2]:
-            K_next, V_next = K, V
-        elif valid <= 0:
-            K_next = K[..., :1, :]
-            V_next = V[..., :1, :]
-        else:
-            K_next = K[..., :valid, :]
-            V_next = V[..., :valid, :]
-        if any(a < max_a for a in accepted_list):
-            mask_rows = mx.arange(K_next.shape[-2])
-            keep_lens = mx.array(
-                [valid - max_a + a for a in accepted_list], dtype=mx.int32)
-            keep_mask = mask_rows[None, :] < keep_lens[:, None]
-            keep_f = keep_mask.astype(K_next.dtype)[:, None, :, None]
-            K_next = K_next * keep_f
-            V_next = V_next * keep_f
-        next_shared_kv[k] = (K_next, V_next)
-    return next_shared_kv
-
-
 def _strip_row(tokens, hidden: mx.array, left_padding, r: int):
     """Row ``r`` of a left-padded prefill capture without its padding:
     (tokens [1, L - pad] or None, hidden [1, n, ...]). The hidden covers the
@@ -7089,12 +7591,34 @@ def _eval_parked(drafter, contexts) -> None:
 
 
 def _batch_left_padding(prompt_cache: list) -> mx.array | None:
-    """Extract left-padding from the first BatchKVCache in the prompt cache."""
-    for c in prompt_cache:
+    """Extract left-padding from the first non-windowed KV batch cache,
+    recursing into CacheList containers, skipping recurrent array and
+    list-typed pooling caches, and falling back to windowed KV or minimal
+    array-padded caches when none exists."""
+    fallback_win = None
+    fallback_other = None
+    for c in _leaf_caches(prompt_cache):
         lp = getattr(c, "left_padding", None)
-        if lp is not None:
+        if not isinstance(lp, mx.array):
+            continue
+        if hasattr(c, "advance") or (
+            hasattr(c, "cache") and not hasattr(c, "keys")
+        ):
+            continue
+        if not (hasattr(c, "keys") or getattr(c, "is_paged_batch", False)):
+            if fallback_other is None:
+                fallback_other = lp
+            continue
+        is_win = (
+            getattr(c, "max_size", None) is not None
+            or getattr(c, "is_paged_window", False)
+            or hasattr(c, "rotated")
+        )
+        if not is_win:
             return lp
-    return None
+        if fallback_win is None:
+            fallback_win = lp
+    return fallback_win if fallback_win is not None else fallback_other
 
 
 def _batch_row_offsets(prompt_cache: list) -> list | None:
@@ -7177,8 +7701,9 @@ def owned_server_rounds_batch(
             pass
         if handoff.get("drafter") is None or hidden is not None or B != 1:
             handoff = None
+    gen = None
     try:
-        yield from _owned_decode_rounds_batch(
+        gen = _owned_decode_rounds_batch(
             model, drafter, lm, prompt_cache,
             hidden=hidden, b=b, shared_kv=shared_kv_states,
             seed_tokens=prompt_tokens,
@@ -7189,7 +7714,21 @@ def owned_server_rounds_batch(
             thinking_hook=thinking_hook, row_procs=row_procs, handoff=handoff,
             rope_deltas=rope_deltas, row_settings=row_settings,
             default_row=default_row, lp_k=logprobs_cap, uids=row_uids)
+        del (
+            first_bonus,
+            hidden,
+            shared_kv_states,
+            prompt_tokens,
+            handoff,
+            retire_ctx0,
+            thinking_hook,
+            row_procs,
+            rope_deltas,
+        )
+        _extra.clear()
+        yield from gen
     finally:
+        gen = None
         from gmlx.cache.kv_cache import release_prompt_cache
 
         release_prompt_cache(prompt_cache)

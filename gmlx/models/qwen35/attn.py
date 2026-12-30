@@ -978,7 +978,7 @@ class OwnedQwen3_5Attention(_L.Qwen3_5Attention):
         _paged_mod = _sys.modules.get("gmlx.cache.paged_sdpa")
         if isinstance(keys, KVarNView):
             output = _kvarn_attention(queries, cache=cache, scale=self.scale, mask=mask)
-        elif _paged_mod is not None and isinstance(keys, _paged_mod.PagedKVView):
+        elif _paged_mod is not None and isinstance(keys, getattr(_paged_mod, "PagedKVView", ())):
             _std_mask = (
                 orig_mask is None
                 or isinstance(orig_mask, str)

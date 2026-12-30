@@ -221,7 +221,12 @@ def run_speculative_server_rounds(
         return
 
     if draft_kind == "mtp":
-        yield from _mtp_rounds_batch(
+        # gmlx: upgrade any dense-fallback PagedBatchWindowKVCache rows to
+        # rollback-capable BufferedRotatingKVCache without altering dense batches.
+        _buffer_mtp_target_cache(
+            prompt_cache, draft_model, draft_block_size, paged_fallback_only=True
+        )
+        rounds = _mtp_rounds_batch(
             model,
             draft_model,
             prompt_cache,
@@ -238,6 +243,11 @@ def run_speculative_server_rounds(
             greedy_sampling=greedy_sampling,
             row_ids=row_ids,
         )
+        # gmlx: drop outer prefill refs before yield from suspension.
+        hidden = None
+        shared_kv_states = None
+        prompt_tokens = None
+        yield from rounds
         return
 
     if draft_kind == "dflash":
@@ -321,6 +331,11 @@ def run_speculative_rounds(
                 greedy_sampling=sampler_is_greedy,
             )
         else:
+            # gmlx: upgrade any dense-fallback PagedBatchWindowKVCache rows to
+            # rollback-capable BufferedRotatingKVCache without altering dense batches.
+            _buffer_mtp_target_cache(
+                prompt_cache, draft_model, draft_block_size, paged_fallback_only=True
+            )
             mx.eval(first_token)
             first_bonus = (
                 first_token if first_token.ndim == 1 else first_token.reshape(-1)
@@ -333,7 +348,7 @@ def run_speculative_rounds(
                 eos_set = None
             else:
                 eos_set = set(int(x) for x in eos)
-            yield from _mtp_rounds_batch(
+            rounds = _mtp_rounds_batch(
                 model,
                 draft_model,
                 prompt_cache,
@@ -348,6 +363,12 @@ def run_speculative_rounds(
                 eos_token_ids=eos_set,
                 greedy_sampling=sampler_is_greedy,
             )
+            # gmlx: drop outer prefill refs before yield from suspension.
+            hidden = None
+            shared_kv_states = None
+            input_ids = None
+            last_outputs = None
+            yield from rounds
         return
 
     if draft_kind == "eagle3":

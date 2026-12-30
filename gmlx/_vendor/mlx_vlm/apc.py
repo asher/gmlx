@@ -2703,6 +2703,7 @@ class DiskBlockStore:
         paged: bool = False,
         page_span: Optional[Any] = None,  # gmlx: PageSpan-pinned chunked write
         layer_indices: Optional[Sequence[int]] = None,  # gmlx: paged layer indices
+        page_span_row_offset: int = 0,  # gmlx: local row offset inside page_span
     ) -> None:
         """Schedule a layer-major shard write directly from a KV cache.
 
@@ -2742,7 +2743,10 @@ class DiskBlockStore:
                     v_parts = []
                     for r0, r1 in ranges:
                         gk, gv = pool.gather_pages_layer(
-                            li, page_span.pages, r0 * bs, (r1 - r0) * bs
+                            li,
+                            page_span.pages,
+                            int(page_span_row_offset) + r0 * bs,
+                            (r1 - r0) * bs,
                         )
                         k_parts.append(gk)
                         v_parts.append(gv)
@@ -3645,9 +3649,12 @@ class APCManager:
         return b
 
     def _release_one(self, b: APCBlock) -> None:
-        b.ref_cnt -= 1
+        # gmlx: guard against double-release so an unpinned block is never
+        # pushed onto the doubly linked free list twice.
         if b.ref_cnt <= 0:
-            b.ref_cnt = 0
+            return
+        b.ref_cnt -= 1
+        if b.ref_cnt == 0:
             self._free_push(b)
 
     def release(self, blocks: Iterable[APCBlock]) -> None:
@@ -3785,6 +3792,12 @@ class APCManager:
             if self._exact_cache_max > 0:
                 for key, entry in self._exact_cache.items():
                     if entry.extra_hash != extra_hash:
+                        continue
+                    # gmlx: skip paged exact entries because GmlxAPCManager._lookup_exact_paged owns them.
+                    if any(
+                        hasattr(c, "span") and hasattr(c, "layer_idx")
+                        for c in (entry.prompt_cache or ())
+                    ):
                         continue
                     candidate_len = _checkpoint_match_len(
                         token_tuple,
@@ -4700,13 +4713,17 @@ def make_warm_kv_cache_from_layers(
     ``should_quantize_kv_layer`` (last layer float when n > 2).
     """
     if kv_pool is not None and kv_quant_config is None:
+        from gmlx.cache.page_pool import PagePoolOutOfMemoryError
         from gmlx.cache.paged_kv import restore_disk_layers_to_paged
 
-        out = restore_disk_layers_to_paged(
-            kv_pool, list(layer_keys), list(layer_values), int(prefix_len)
-        )
-        mx.clear_cache()
-        return out
+        try:
+            out = restore_disk_layers_to_paged(
+                kv_pool, list(layer_keys), list(layer_values), int(prefix_len)
+            )
+            mx.clear_cache()
+            return out
+        except (PagePoolOutOfMemoryError, ValueError):
+            pass  # gmlx: fall through to dense warm restore on pool OOM/mismatch
     from .models.cache import should_quantize_kv_layer
 
     num_layers = len(layer_keys)
@@ -4800,6 +4817,7 @@ def make_warm_batch_kv_cache_multi(
 
     # gmlx: the written join (gmlx.cache.apc_blocks), once a pick.
     from gmlx.cache.apc_blocks import join_blocks
+    from gmlx.cache.page_pool import owned_copy
 
     joined: dict = {}
 
@@ -4821,11 +4839,13 @@ def make_warm_batch_kv_cache_multi(
     dtype = sample_k.dtype
 
     out: List[Any] = []
+    eval_targets: List[mx.array] = []  # gmlx: submit merged copies only when detaching paged warm caches.
     for layer_idx in range(num_layers):
         # Build per-row warm K/V tensors of shape [1, H, max_prefix, D]; rows
         # without a hit get zeros, rows with a shorter prefix get zero left-pad.
         row_keys: List[mx.array] = []
         row_values: List[mx.array] = []
+        layer_has_paged_warm = False  # gmlx:
         for pick in picks:
             if pick is None:
                 # Cold row: full pre-warm zone is left padding (zeros).
@@ -4836,6 +4856,13 @@ def make_warm_batch_kv_cache_multi(
                     mx.zeros((1, n_kv_heads, max_prefix, head_dim), dtype=dtype)
                 )
                 continue
+            wc_p = pick.get("warm_cache")  # gmlx:
+            if wc_p is not None:
+                c_p = wc_p[layer_idx]
+                if getattr(c_p, "is_paged", False) and not getattr(
+                    c_p, "_dense_fallback", False
+                ):
+                    layer_has_paged_warm = True
             warm_k, warm_v = layer_tensors(pick, layer_idx)
             lp = max_prefix - pick["prefix_len"]
             if lp > 0:
@@ -4845,24 +4872,38 @@ def make_warm_batch_kv_cache_multi(
                 warm_v = mx.concatenate([pad_v, warm_v], axis=2)
             row_keys.append(warm_k)
             row_values.append(warm_v)
-        merged_k = mx.concatenate(row_keys, axis=0)  # [B, H, max_prefix, D]
-        merged_v = mx.concatenate(row_values, axis=0)
+        if len(row_keys) == 1:
+            # gmlx: 1-element mx.concatenate returns its input unchanged. Copy
+            # only active paged warm_cache views so dense block and exact hits
+            # keep a single allocation.
+            if layer_has_paged_warm:
+                merged_k = owned_copy(row_keys[0])
+                merged_v = owned_copy(row_values[0])
+            else:
+                merged_k = row_keys[0]
+                merged_v = row_values[0]
+        else:
+            merged_k = mx.concatenate(row_keys, axis=0)  # [B, H, max_prefix, D]
+            merged_v = mx.concatenate(row_values, axis=0)
 
         left_padding = [max_prefix - pl for pl in prefix_lens]
         offset = [pl for pl in prefix_lens]
         quantize = kv_quant_config is not None and should_quantize_kv_layer(
             layer_idx, num_layers
         )
-        out.append(
-            _fill_batch_layer_cache(
-                merged_k,
-                merged_v,
-                left_padding=left_padding,
-                offset=offset,
-                quantize=quantize,
-                kv_quant_config=kv_quant_config,
-            )
+        layer_cache = _fill_batch_layer_cache(
+            merged_k,
+            merged_v,
+            left_padding=left_padding,
+            offset=offset,
+            quantize=quantize,
+            kv_quant_config=kv_quant_config,
         )
+        out.append(layer_cache)
+        if layer_has_paged_warm:
+            _collect_mx_arrays(layer_cache.state, eval_targets)  # gmlx: submit before source release
+    if eval_targets:
+        mx.async_eval(eval_targets)  # gmlx: submit merged copies before caller releases slabs
     return out, max_prefix
 
 
@@ -4990,7 +5031,14 @@ def make_warm_batch_exact_cache_multi(
 
     eval_targets: List[mx.array] = []
     for c in out:
-        _collect_mx_arrays(c.state, eval_targets)
+        # gmlx: avoid triggering @property state on pooled caches.
+        if getattr(c, "is_pooled", False):
+            pea = getattr(c, "pool_eval_arrays", None)
+            la = getattr(c, "lazy_arrays", None)
+            arrs = pea() if callable(pea) else (la() if callable(la) else ())
+            _collect_mx_arrays(arrs, eval_targets)
+        else:
+            _collect_mx_arrays(c.state, eval_targets)
     if eval_targets:
         mx.eval(eval_targets)
     return out, max(prefix_lens) if prefix_lens else 0
@@ -5041,10 +5089,12 @@ def _prompt_cache_is_batch_shaped(caches: Sequence[Any]) -> bool:
     """True when every entry can row-extract (Batch* / ArraysCache layout)."""
 
     def can_extract_row(cache: Any) -> bool:
-        # gmlx: PagedKVCache is single-row plain KV (subclasses KVCache) even
-        # though it provides extract(0) for generic callers; never classify it
-        # as batch-shaped or lone exact/disk/ckpt restores and stores copy dense.
-        if getattr(cache, "is_plain_kv", False):
+        # gmlx: single-row paged caches (PagedKVCache, PagedWindowKVCache,
+        # including after dense fallback) provide extract(0) for generic callers
+        # but must never be classified as batch-shaped.
+        if getattr(cache, "is_plain_kv", False) or getattr(
+            cache, "_is_single_row_cache", False
+        ):
             return False
         if not callable(getattr(cache, "extract", None)):
             return False
@@ -5171,6 +5221,16 @@ def harvest_blocks_from_batch_cache(
     (continuous-batching prefill). With ``batch_idx`` unset, harvests a
     single-request cache. Either way, adds the new prefix to APC.
     """
+    # gmlx: sliding-window caches are not prefix-causal and must never be
+    # harvested into block-mode APC.
+    from .models.cache import BatchRotatingKVCache, RotatingKVCache
+
+    if any(
+        getattr(c, "is_paged_window", False)
+        or isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
+        for c in (batch_caches or ())
+    ):
+        return []
     # gmlx: zero-copy paged block harvest directly into PagedBlockHandles
     # (BatchGenerator passes batch_idx=0 even for lone paged stacks).
     if (
@@ -5178,6 +5238,7 @@ def harvest_blocks_from_batch_cache(
         and batch_caches
         and all(
             getattr(c, "is_paged", False)
+            and not getattr(c, "is_paged_window", False)
             and not getattr(c, "_dense_fallback", False)
             and hasattr(c, "pool")
             and hasattr(c, "lease")
@@ -5227,15 +5288,19 @@ def commit_prefix_blocks(
     blocks_in_use: Sequence[APCBlock] = (),
 ) -> List[APCBlock]:
     """Harvest one (row of a) prompt cache into hashed blocks, store them, then release the in-use prefix blocks together with the new ones. Shared block-mode commit for both generate paths."""
-    new_blocks = harvest_blocks_from_batch_cache(
-        apc_manager,
-        prompt_cache,
-        full_token_ids,
-        batch_idx=batch_idx,
-        extra_hash=extra_hash,
-        skip_first_n_tokens=skip_first_n_tokens,
-    )
-    apc_manager.release(list(blocks_in_use) + new_blocks)
+    new_blocks: List[APCBlock] = []
+    try:
+        new_blocks = harvest_blocks_from_batch_cache(
+            apc_manager,
+            prompt_cache,
+            full_token_ids,
+            batch_idx=batch_idx,
+            extra_hash=extra_hash,
+            skip_first_n_tokens=skip_first_n_tokens,
+        )
+    finally:
+        # gmlx: always release in-use blocks once even if harvest raises.
+        apc_manager.release(list(blocks_in_use) + new_blocks)
     return new_blocks
 
 
@@ -5285,81 +5350,129 @@ def apc_lookup_plan(
     if not ids_list or n < 2:
         return None
 
+    from gmlx.cache.kv_cache import release_prompt_cache as _release_cache  # gmlx:
+    full_ids = list(ids_list)  # gmlx:
+
     if apc_mode == "exact":
         exact_cache, exact_prefix_len = manager.lookup_exact_cache(
             ids_list, extra_hash=extra_hash, min_prefix_tokens=safe_lookup_min
         )
-        if exact_cache is not None and 0 < exact_prefix_len < n:
-            if not suffix_is_text_only(exact_prefix_len):
+        try:
+            if exact_cache is not None and 0 < exact_prefix_len < n:
+                if not suffix_is_text_only(exact_prefix_len):
+                    ec_rel, exact_cache = exact_cache, None
+                    _release_cache(ec_rel)  # gmlx: release discarded paged leases
+                    return None
+                ret_exact, exact_cache = exact_cache, None
+                return {
+                    "matched_blocks": [],
+                    "warm_cache": ret_exact,
+                    "prefix_len": exact_prefix_len,
+                    "extra_hash": extra_hash,
+                    "full_input_ids": full_ids,
+                }
+            if exact_cache is not None:
+                ec_rel, exact_cache = exact_cache, None
+                _release_cache(ec_rel)  # gmlx:
+            return None
+        except BaseException:
+            # gmlx: release exact cache if suffix predicate raises.
+            if exact_cache is not None:
+                _release_cache(exact_cache)
+            raise
+
+    matched = []
+    exact_cache = None
+    warm_cache = None
+    try:
+        matched, prefix_len = manager.lookup_prefix(ids_list, extra_hash=extra_hash)
+        if prefix_len > 0 and prefix_has_media(prefix_len):
+            to_rel, matched = matched, []
+            manager.release(to_rel)
+            prefix_len = 0
+        exact_prefix_len = 0
+        if prefix_len < n:
+            exact_cache, exact_prefix_len = manager.lookup_exact_cache(
+                ids_list,
+                extra_hash=extra_hash,
+                min_prefix_tokens=max(prefix_len, safe_lookup_min),
+            )
+        disk_prefix_len = 0
+        if max(prefix_len, exact_prefix_len) < n:
+            warm_cache, disk_prefix_len = manager.lookup_prefix_disk_cache(
+                ids_list,
+                extra_hash=extra_hash,
+                min_prefix_tokens=max(prefix_len, exact_prefix_len, safe_lookup_min),
+                allow_memory_overlap=max(prefix_len, exact_prefix_len) > 0,
+            )
+        if disk_prefix_len > max(prefix_len, exact_prefix_len) and disk_prefix_len < n:
+            if matched:
+                to_rel, matched = matched, []
+                manager.release(to_rel)
+            if exact_cache is not None:
+                ec_rel, exact_cache = exact_cache, None
+                _release_cache(ec_rel, exclude=warm_cache)  # gmlx:
+            if not suffix_is_text_only(disk_prefix_len):
+                if warm_cache is not None:
+                    wc_rel, warm_cache = warm_cache, None
+                    _release_cache(wc_rel)  # gmlx:
                 return None
+            ret_warm, warm_cache = warm_cache, None
             return {
                 "matched_blocks": [],
-                "warm_cache": exact_cache,
+                "warm_cache": ret_warm,
+                "prefix_len": disk_prefix_len,
+                "extra_hash": extra_hash,
+                "full_input_ids": full_ids,
+            }
+        if warm_cache is not None:
+            wc_rel, warm_cache = warm_cache, None
+            _release_cache(wc_rel, exclude=exact_cache)  # gmlx:
+        if exact_prefix_len > prefix_len and exact_prefix_len < n:
+            if matched:
+                to_rel, matched = matched, []
+                manager.release(to_rel)
+            if not suffix_is_text_only(exact_prefix_len):
+                if exact_cache is not None:
+                    ec_rel, exact_cache = exact_cache, None
+                    _release_cache(ec_rel)  # gmlx:
+                return None
+            ret_exact, exact_cache = exact_cache, None
+            return {
+                "matched_blocks": [],
+                "warm_cache": ret_exact,
                 "prefix_len": exact_prefix_len,
                 "extra_hash": extra_hash,
-                "full_input_ids": list(ids_list),
+                "full_input_ids": full_ids,
             }
+        if exact_cache is not None:
+            ec_rel, exact_cache = exact_cache, None
+            _release_cache(ec_rel)  # gmlx:
+        if 0 < prefix_len < n:
+            if not suffix_is_text_only(prefix_len):
+                to_rel, matched = matched, []
+                manager.release(to_rel)
+                return None
+            ret_matched, matched = matched, []
+            return {
+                "matched_blocks": ret_matched,
+                "prefix_len": prefix_len,
+                "extra_hash": extra_hash,
+                "full_input_ids": full_ids,
+            }
+        if matched:
+            to_rel, matched = matched, []
+            manager.release(to_rel)
         return None
-
-    matched, prefix_len = manager.lookup_prefix(ids_list, extra_hash=extra_hash)
-    if prefix_len > 0 and prefix_has_media(prefix_len):
-        manager.release(matched)
-        matched = []
-        prefix_len = 0
-    exact_cache = None
-    exact_prefix_len = 0
-    if prefix_len < n:
-        exact_cache, exact_prefix_len = manager.lookup_exact_cache(
-            ids_list,
-            extra_hash=extra_hash,
-            min_prefix_tokens=max(prefix_len, safe_lookup_min),
-        )
-    warm_cache = None
-    disk_prefix_len = 0
-    if max(prefix_len, exact_prefix_len) < n:
-        warm_cache, disk_prefix_len = manager.lookup_prefix_disk_cache(
-            ids_list,
-            extra_hash=extra_hash,
-            min_prefix_tokens=max(prefix_len, exact_prefix_len, safe_lookup_min),
-            allow_memory_overlap=max(prefix_len, exact_prefix_len) > 0,
-        )
-    if disk_prefix_len > max(prefix_len, exact_prefix_len) and disk_prefix_len < n:
+    except BaseException:
+        # gmlx: release partial blocks and paged caches on lookup error.
         if matched:
             manager.release(matched)
-        if not suffix_is_text_only(disk_prefix_len):
-            return None
-        return {
-            "matched_blocks": [],
-            "warm_cache": warm_cache,
-            "prefix_len": disk_prefix_len,
-            "extra_hash": extra_hash,
-            "full_input_ids": list(ids_list),
-        }
-    if exact_prefix_len > prefix_len and exact_prefix_len < n:
-        if matched:
-            manager.release(matched)
-        if not suffix_is_text_only(exact_prefix_len):
-            return None
-        return {
-            "matched_blocks": [],
-            "warm_cache": exact_cache,
-            "prefix_len": exact_prefix_len,
-            "extra_hash": extra_hash,
-            "full_input_ids": list(ids_list),
-        }
-    if 0 < prefix_len < n:
-        if not suffix_is_text_only(prefix_len):
-            manager.release(matched)
-            return None
-        return {
-            "matched_blocks": matched,
-            "prefix_len": prefix_len,
-            "extra_hash": extra_hash,
-            "full_input_ids": list(ids_list),
-        }
-    if matched:
-        manager.release(matched)
-    return None
+        if exact_cache is not None:
+            _release_cache(exact_cache, exclude=warm_cache)
+        if warm_cache is not None:
+            _release_cache(warm_cache)
+        raise
 
 
 def _adapter_schema_version() -> int:

@@ -206,13 +206,24 @@ class MSAKVCache(KVCache):
     @property
     def state(self):
         # An empty cache has no arrays yet, as KVCache's state allows.
-        if self.keys is None or self.offset == self.keys.shape[2]:
+        if self.keys is None:
             return self.keys, self.values, self.ik
-        return (
-            self.keys[..., : self.offset, :],
-            self.values[..., : self.offset, :],
-            self.ik[..., : self.offset, :],
+        k = (
+            self.keys
+            if self.offset == self.keys.shape[2]
+            else self.keys[..., : self.offset, :]
         )
+        v = (
+            self.values
+            if self.values is None or self.offset == self.values.shape[2]
+            else self.values[..., : self.offset, :]
+        )
+        ik = (
+            self.ik
+            if self.ik is None or self.offset == self.ik.shape[2]
+            else self.ik[..., : self.offset, :]
+        )
+        return k, v, ik
 
     @state.setter
     def state(self, v):

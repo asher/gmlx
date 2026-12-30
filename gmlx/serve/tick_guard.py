@@ -44,6 +44,7 @@ import gc
 import itertools
 import logging
 import os
+import sys
 import threading
 import time
 import weakref
@@ -65,7 +66,8 @@ _INSTALLED_FLAG = "_kq_gguf_tick_guard"
 _MEM_MARKS = ("metal::malloc", "Insufficient Memory",
               "Attempting to allocate",
               "kIOGPUCommandBufferCallbackErrorOutOfMemory",
-              "PagePool out of memory")
+              "PagePool out of memory",
+              "PagePool exhausted")
 
 _GPU_MARKS = ("Command buffer execution failed", "kIOGPUCommand")
 
@@ -112,13 +114,26 @@ def _peer_out_of_memory(e: BaseException) -> bool:
     return isinstance(e, ClusterMemoryError)
 
 
+def _paged_pool_out_of_memory(e: BaseException) -> bool:
+    """A paged KV pool exhausted its memory budget or table capacity."""
+    pp = sys.modules.get("gmlx.cache.page_pool")
+    if pp is None:
+        return False
+    err_cls = getattr(pp, "PagePoolOutOfMemoryError", None)
+    return err_cls is not None and isinstance(e, err_cls)
+
+
 def is_memory_error(e: BaseException) -> bool:
     """The allocator refused, Metal reported it ran out of memory, the
     prefill chunk guard stopped a prompt, or a split model's follower did."""
-    return isinstance(e, RuntimeError) and (
-        any(m in str(e) for m in _MEM_MARKS)
-        or _peer_out_of_memory(e)
-        or bool(getattr(e, "_kq_prefill_fail", False)))
+    return _paged_pool_out_of_memory(e) or (
+        isinstance(e, RuntimeError)
+        and (
+            any(m in str(e) for m in _MEM_MARKS)
+            or _peer_out_of_memory(e)
+            or bool(getattr(e, "_kq_prefill_fail", False))
+        )
+    )
 
 
 def _peer_command_buffer(e: BaseException) -> bool:
@@ -1541,12 +1556,16 @@ def _drop_engine(gen, st: _TickState, e: BaseException, leave=(),
             _log.warning("[tick-guard] APC window eviction failed",
                          exc_info=True)
     kv_pool = getattr(gen, "kv_pool", None)
-    drain = getattr(kv_pool, "drain", None)
-    if callable(drain):
-        try:
-            drain()
-        except Exception:
-            _log.warning("[tick-guard] kv_pool drain failed", exc_info=True)
+    if kv_pool is not None:
+        from gmlx.cache.page_pool import iter_pools
+
+        for p in iter_pools(kv_pool):
+            drain = getattr(p, "drain", None)
+            if callable(drain):
+                try:
+                    drain()
+                except Exception:
+                    _log.warning("[tick-guard] kv_pool drain failed", exc_info=True)
     uids = [u for u in dict.fromkeys(uids + list(also)) if u not in leave]
     st.prefill_step_caps.clear()
     st.prefill_peer_reclaim_stage.clear()

@@ -11,6 +11,7 @@ path); keep it in sync when mlx-vlm's round changes in a way we want to track.
 """
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 from dataclasses import dataclass
@@ -281,6 +282,8 @@ def _buffer_mtp_target_cache(
     prompt_cache: list[Any],
     draft_model: nn.Module,
     draft_block_size: int | None,
+    *,
+    paged_fallback_only: bool = False,
 ) -> None:
     configured = int(getattr(draft_model.config, "block_size", draft_block_size or 1))
     requested = int(draft_block_size or configured)
@@ -289,6 +292,36 @@ def _buffer_mtp_target_cache(
     def buffer_entry(entry):
         if isinstance(entry, CacheList):
             entry.caches = tuple(buffer_entry(child) for child in entry.caches)
+            return entry
+        if getattr(entry, "is_paged_window", False):
+            # Paged window caches trim in O(1) without BufferedRotatingKVCache
+            # copies, and decode loops arm explicit_commit=True after prefill so
+            # prefill chunks still slide front pages normally. If any row fell
+            # back to plain RotatingKVCache during prefill OOM, upgrade that
+            # dense fallback to BufferedRotatingKVCache for rollback support.
+            targets = (
+                getattr(entry, "rows", ())
+                if getattr(entry, "is_paged_batch", False)
+                else (entry,)
+            )
+            for row_c in targets:
+                if getattr(row_c, "_dense_fallback", False):
+                    d_r = getattr(row_c, "_dense", None)
+                    if isinstance(d_r, BufferedRotatingKVCache):
+                        d_r.buffer_size = max(d_r.buffer_size, buffer_size)
+                    elif (
+                        isinstance(d_r, RotatingKVCache)
+                        and getattr(d_r, "keep", 0) == 0
+                    ):
+                        object.__setattr__(
+                            row_c,
+                            "_dense",
+                            BufferedRotatingKVCache.from_cache(
+                                d_r, buffer_size=buffer_size
+                            ),
+                        )
+            return entry
+        if paged_fallback_only:
             return entry
         if (isinstance(entry, BatchRotatingKVCache) and entry.keys is not None
                 and int(entry.keys.shape[0]) == 1):
@@ -336,13 +369,251 @@ def _mtp_draft_position(kv_valid_len: Any) -> Any:
     return mx.maximum(mx.array(kv_valid_len, dtype=mx.int32) - 1, 0)
 
 
-def _slice_shared_kv_after_reject(shared_kv_states: dict, rejected: int) -> dict:
+def _has_state_attr(c: Any) -> bool:
+    """Check whether ``c`` exposes ``state`` without invoking a ``@property``."""
+    return c is not None and (
+        hasattr(type(c), "state") or "state" in getattr(c, "__dict__", ())
+    )
+
+
+def _unwrap_shared_kv_pair(kv: tuple) -> tuple[mx.array, mx.array]:
+    K, V = kv
+    k_cache = getattr(K, "cache", None) if hasattr(K, "materialize") else None
+    v_cache = getattr(V, "cache", None) if hasattr(V, "materialize") else None
+    if k_cache is not None and k_cache is v_cache:
+        if getattr(k_cache, "is_paged_batch", False):
+            km, vm = k_cache._materialize_padded_kv(left_align=False)
+            if km is not None and vm is not None:
+                return km, vm
+        elif _has_state_attr(k_cache):
+            st = k_cache.state
+            if (
+                st is not None
+                and len(st) >= 2
+                and st[0] is not None
+                and st[1] is not None
+            ):
+                return st[0], st[1]
+    if hasattr(K, "materialize"):
+        K = K.materialize()
+    if hasattr(V, "materialize"):
+        V = V.materialize()
+    return K, V
+
+
+def _align_shared_kv_states(
+    shared_kv: dict,
+    *,
+    left_align: bool = False,
+    left_padding: Any = None,
+    kv_valid_len: Any = None,
+    detach: bool = False,
+) -> dict:
+    """Materialize, optionally prefix-align per layer, and optionally detach
+    shared K/V states for speculative drafters."""
+    out: dict = {}
+    detach_arrays: list[mx.array] = []
+    norm_fn = None
+    if left_align and (left_padding is not None or kv_valid_len is not None):
+        norm_fn = _shared_kv_normalizer()
+    if detach:
+        from gmlx.cache.page_pool import owned_copy as _owned_copy
+    else:
+        _owned_copy = None
+
+    for k, pair in shared_kv.items():
+        K, V = pair
+        fresh = False
+        was_paged = False
+        if (
+            left_align
+            and hasattr(K, "materialize")
+            and getattr(getattr(K, "cache", None), "is_paged_batch", False)
+        ):
+            km, vm = K.cache._materialize_padded_kv(left_align=True)
+            if km is not None and vm is not None:
+                out[k] = (km, vm)
+                continue
+        if hasattr(K, "materialize") or hasattr(V, "materialize"):
+            is_batch_view = getattr(
+                getattr(K, "cache", None), "is_paged_batch", False
+            )
+            K, V = _unwrap_shared_kv_pair((K, V))
+            was_paged = True
+            fresh = is_batch_view
+        if norm_fn is not None and not was_paged:
+            if kv_valid_len is not None and K.ndim == 4 and int(K.shape[-2]) > 0:
+                inferred_lp = (
+                    mx.maximum(0, int(K.shape[-2]) - kv_valid_len)
+                    if isinstance(kv_valid_len, mx.array)
+                    else max(0, int(K.shape[-2]) - int(kv_valid_len))
+                )
+                if left_padding is not None:
+                    if isinstance(left_padding, mx.array) or isinstance(
+                        inferred_lp, mx.array
+                    ):
+                        lp_arr = (
+                            left_padding
+                            if isinstance(left_padding, mx.array)
+                            else mx.array(left_padding, dtype=mx.int32)
+                        )
+                        layer_lp = mx.minimum(lp_arr, inferred_lp)
+                    else:
+                        layer_lp = min(int(left_padding), int(inferred_lp))
+                elif int(K.shape[0]) == 1:
+                    layer_lp = 0
+                else:
+                    layer_lp = inferred_lp
+                orig_k, orig_v = K, V
+                K = norm_fn(K, kv_valid_len, layer_lp)
+                V = norm_fn(V, kv_valid_len, layer_lp)
+                fresh = K is not orig_k and V is not orig_v
+            elif left_padding is not None:
+                lp_arr = (
+                    left_padding
+                    if isinstance(left_padding, mx.array)
+                    else mx.array(left_padding, dtype=mx.int32)
+                )
+                vlen = mx.maximum(0, int(K.shape[-2]) - mx.maximum(0, lp_arr))
+                orig_k, orig_v = K, V
+                K = norm_fn(K, vlen, lp_arr)
+                V = norm_fn(V, vlen, lp_arr)
+                fresh = K is not orig_k and V is not orig_v
+        if _owned_copy is not None:
+            if not fresh:
+                K = _owned_copy(K)
+                V = _owned_copy(V)
+            detach_arrays.append(K)
+            detach_arrays.append(V)
+        out[k] = (K, V)
+    if detach_arrays:
+        mx.async_eval(*detach_arrays)
+    return out
+
+
+def _slice_shared_kv_batch(
+    shared_kv_states: dict,
+    rejected_global: int,
+    accepted_list: list[int],
+    max_a: int,
+    *,
+    already_rolled_back: bool = True,
+    pre_filter_positions: list[int] | None = None,
+    prefix_align: bool = False,
+    keep_mx: mx.array | None = None,
+) -> dict:
+    """Slice and per-row tail-zero shared_kv after batched reject.
+
+    When an entry holds a live PagedKVView after rollback, materialize() already
+    reads the rolled-back layout, so skip double-slicing and right-side masking
+    that would erase newest valid tokens on shorter rows. When ``prefix_align``
+    is True with ``pre_filter_positions``, each dense layer is normalized to
+    column 0 using its own width so wrapped sliding windows and full layers
+    align. If ``keep_mx`` is given, dense rows are filtered after alignment
+    while live post-filter PagedKVViews are left at their current batch width.
+    """
+    next_shared_kv = {}
+    norm_fn = (
+        _shared_kv_normalizer() if (prefix_align and pre_filter_positions) else None
+    )
+    pre_filter_valid_mx = (
+        mx.array(pre_filter_positions, dtype=mx.int32)
+        if norm_fn is not None and pre_filter_positions is not None
+        else None
+    )
+    view_is_current = already_rolled_back or (
+        rejected_global <= 0 and not any(a < max_a for a in accepted_list)
+    )
+    for k, kv in shared_kv_states.items():
+        K, V = kv
+        k_cache = getattr(K, "cache", None) if hasattr(K, "materialize") else None
+        v_cache = getattr(V, "cache", None) if hasattr(V, "materialize") else None
+        is_live_view = k_cache is not None or v_cache is not None
+        if is_live_view and prefix_align and view_is_current:
+            if getattr(k_cache, "is_paged_batch", False):
+                km, vm = k_cache._materialize_padded_kv(left_align=True)
+                if km is not None and vm is not None:
+                    next_shared_kv[k] = (km, vm)
+                    continue
+            next_shared_kv[k] = _unwrap_shared_kv_pair(kv)
+            continue
+        if is_live_view:
+            K, V = _unwrap_shared_kv_pair(kv)
+        else:
+            if hasattr(K, "materialize"):
+                K = K.materialize()
+            if hasattr(V, "materialize"):
+                V = V.materialize()
+        if is_live_view and view_is_current:
+            next_shared_kv[k] = (K, V)
+            continue
+        valid = K.shape[-2] - rejected_global
+        if valid >= K.shape[-2]:
+            K_next, V_next = K, V
+        elif valid <= 0:
+            K_next = K[..., :1, :]
+            V_next = V[..., :1, :]
+        else:
+            K_next = K[..., :valid, :]
+            V_next = V[..., :valid, :]
+        if any(a < max_a for a in accepted_list):
+            mask_rows = mx.arange(K_next.shape[-2])
+            keep_lens = mx.array(
+                [valid - max_a + a for a in accepted_list], dtype=mx.int32
+            )
+            keep_mask = mask_rows[None, :] < keep_lens[:, None]
+            keep_f = keep_mask.astype(K_next.dtype)[:, None, :, None]
+            K_next = K_next * keep_f
+            V_next = V_next * keep_f
+            keep_end = mx.minimum(keep_lens, int(K_next.shape[-2]))
+        else:
+            keep_end = (
+                mx.full(
+                    (len(pre_filter_positions),),
+                    int(K_next.shape[-2]),
+                    dtype=mx.int32,
+                )
+                if pre_filter_positions is not None
+                else None
+            )
+        if (
+            norm_fn is not None
+            and pre_filter_valid_mx is not None
+            and keep_end is not None
+            and K_next.ndim == 4
+            and int(K_next.shape[-2]) > 0
+        ):
+            layer_lp = mx.maximum(0, keep_end - pre_filter_valid_mx)
+            K_next = norm_fn(K_next, pre_filter_valid_mx, layer_lp)
+            V_next = norm_fn(V_next, pre_filter_valid_mx, layer_lp)
+        if keep_mx is not None:
+            K_next = K_next[keep_mx]
+            V_next = V_next[keep_mx]
+        next_shared_kv[k] = (K_next, V_next)
+    return next_shared_kv
+
+
+def _slice_shared_kv_after_reject(
+    shared_kv_states: dict,
+    rejected: int,
+    *,
+    already_rolled_back: bool = False,
+) -> dict:
     if rejected <= 0:
+        if any(hasattr(kv[0], "materialize") for kv in shared_kv_states.values()):
+            return {
+                k: _unwrap_shared_kv_pair(kv)
+                for k, kv in shared_kv_states.items()
+            }
         return shared_kv_states
 
     next_shared_kv = {}
     for k, kv in shared_kv_states.items():
-        K, V = kv
+        is_live_view = hasattr(kv[0], "materialize")
+        K, V = _unwrap_shared_kv_pair(kv)
+        if is_live_view and already_rolled_back:
+            next_shared_kv[k] = (K, V)
+            continue
         # rejected >= 1 here (early return above), so valid < K.shape[-2] always.
         valid = K.shape[-2] - rejected
         if valid <= 0:
@@ -394,7 +665,43 @@ def _mtp_draft_hidden(lm: nn.Module, hidden: mx.array) -> mx.array:
 _WARNED_KVARN_READBACK = [False]
 
 
-def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> dict:
+def _can_reread_shared_kv(lm: nn.Module, prompt_cache: list[Any]) -> bool:
+    """True when ``_mtp_shared_kv_from_prompt_cache`` can read shared K/V
+    directly from ``prompt_cache`` after rollback."""
+    model = getattr(lm, "model", None)
+    layers = getattr(model, "layers", [])
+    n_cache = len(prompt_cache)
+    if n_cache <= 0:
+        return False
+    first_shared = getattr(model, "first_kv_shared_layer_idx", None)
+    if n_cache != len(layers) and not (
+        isinstance(first_shared, int)
+        and 0 < first_shared <= len(layers)
+        and n_cache == first_shared
+    ):
+        return False
+    if any(getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache):
+        return False
+    return any(
+        _has_state_attr(c)
+        and getattr(layer, "layer_type", None) is not None
+        for layer, c in zip(layers[:n_cache], prompt_cache)
+    )
+
+
+def _shared_kv_normalizer() -> Callable:
+    """The Gemma 4 drafter's own front-alignment of one shared-KV tensor."""
+    return importlib.import_module(
+        "gmlx._vendor.mlx_vlm.speculative.drafters.gemma4_assistant.masks"
+    )._normalize_shared_kv_tensor
+
+
+def _mtp_shared_kv_from_prompt_cache(
+    lm: nn.Module,
+    prompt_cache: list[Any],
+    *,
+    prefix_align_paged_batch: bool = False,
+) -> dict:
     model = getattr(lm, "model", None)
     layers = getattr(model, "layers", [])
     n_cache = len(prompt_cache)
@@ -418,13 +725,31 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
         return {}
 
     shared_kv_states = {}
-    for layer, layer_cache in zip(layers[:n_cache], prompt_cache):
-        if layer_cache is None or not hasattr(layer_cache, "state"):
+    for layer, layer_cache in reversed(list(zip(layers[:n_cache], prompt_cache))):
+        lt = getattr(layer, "layer_type", None)
+        if lt is None or lt in shared_kv_states:
+            continue
+        if not _has_state_attr(layer_cache):
             continue
         # Handing layer_cache.state to the drafter creates a live alias;
         # release rotating-ring ownership so the next 1-token append copies
         # rather than overwriting the drafter's view in place.
         release_ring(layer_cache)
+        if getattr(layer_cache, "is_paged_batch", False):
+            rows = layer_cache.rows
+            if len(rows) == 1 and not getattr(rows[0], "_dense_fallback", False):
+                st0 = rows[0].state
+                keys, values = (
+                    st0[:2] if st0 is not None and len(st0) >= 2 else (None, None)
+                )
+            elif prefix_align_paged_batch:
+                keys, values = layer_cache._materialize_padded_kv(left_align=True)
+            else:
+                keys, values = layer_cache._materialize_padded_kv()
+            if keys is None or values is None:
+                continue
+            shared_kv_states[lt] = (keys, values)
+            continue
         state = layer_cache.state
         if state is None or len(state) < 2:
             continue
@@ -434,6 +759,10 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
         if (
             isinstance(layer_cache, RotatingKVCache)
             and not isinstance(layer_cache, BufferedRotatingKVCache)
+            and not (
+                getattr(layer_cache, "is_paged_window", False)
+                and not getattr(layer_cache, "_dense_fallback", False)
+            )
             and hasattr(layer_cache, "_temporal_order")
         ):
             keys = layer_cache._temporal_order(keys)
@@ -449,7 +778,23 @@ def _mtp_shared_kv_from_prompt_cache(lm: nn.Module, prompt_cache: list[Any]) -> 
             elif idx < int(keys.shape[2]):
                 keys = keys[..., :idx, :]
                 values = values[..., :idx, :]
-        shared_kv_states[layer.layer_type] = (keys, values)
+        if prefix_align_paged_batch and hasattr(layer_cache, "left_padding"):
+            # Mixed paged + dense batch: normalize dense batch layers using
+            # each layer's own left_padding and offset so every layer type
+            # enters set_shared_kv(..., left_padding=None) prefix-aligned.
+            front_align = _shared_kv_normalizer()
+            lp_c = layer_cache.left_padding
+            off_c = getattr(layer_cache, "offset", None)
+            if off_c is None:
+                lp_arr_c = (
+                    lp_c
+                    if isinstance(lp_c, mx.array)
+                    else mx.array(lp_c, dtype=mx.int32)
+                )
+                off_c = mx.maximum(0, int(keys.shape[2]) - mx.maximum(0, lp_arr_c))
+            keys = front_align(keys, off_c, lp_c)
+            values = front_align(values, off_c, lp_c)
+        shared_kv_states[lt] = (keys, values)
     return shared_kv_states
 
 
@@ -457,6 +802,8 @@ def _mtp_verify_without_logits(
     lm: nn.Module,
     verify_input: mx.array,
     prompt_cache: list[Any],
+    *,
+    need_shared_kv: bool = True,
     **fwd_kw: Any,
 ) -> _MTPVerifyResult | None:
     verify_hidden: Callable[..., Any] | None = getattr(
@@ -486,12 +833,37 @@ def _mtp_verify_without_logits(
             gdn_states=gdn_states,
         )
 
+    if not need_shared_kv and not fwd_kw:
+        _note_verify_branch("inner-model-forward", lm)
+        try:
+            hidden = lm.model(
+                verify_input, cache=prompt_cache, skip_final_norm=True
+            )
+        except TypeError:
+            return None
+        return _MTPVerifyResult(hidden=hidden, shared_kv_states={})
+
     layers = getattr(getattr(lm, "model", None), "layers", [])
     if len(prompt_cache) == len(layers):
         _note_verify_branch("inner-model-forward", lm)
         hidden = lm.model(verify_input, cache=prompt_cache, skip_final_norm=True)
         shared_kv_states = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
         if shared_kv_states:
+            if any(
+                getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
+                for c in prompt_cache
+            ):
+                from gmlx.cache.page_pool import owned_copy
+
+                detached_arrs: list[mx.array] = []
+                detached_map: dict[Any, tuple[mx.array, mx.array]] = {}
+                for k_lt, (sk, sv) in shared_kv_states.items():
+                    dk, dv = owned_copy(sk), owned_copy(sv)
+                    detached_map[k_lt] = (dk, dv)
+                    detached_arrs.extend((dk, dv))
+                if detached_arrs:
+                    mx.async_eval(*detached_arrs)
+                shared_kv_states = detached_map
             return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_states)
 
     shared_kv_sink: dict = {}
@@ -503,6 +875,10 @@ def _mtp_verify_without_logits(
     )
     if not shared_kv_sink:
         return None
+    if any(hasattr(kv[0], "materialize") for kv in shared_kv_sink.values()):
+        shared_kv_sink = {
+            k: _unwrap_shared_kv_pair(kv) for k, kv in shared_kv_sink.items()
+        }
     return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_sink)
 
 
@@ -542,6 +918,7 @@ def _mtp_verify_target(
     *,
     sample_target_tokens: bool = True,
     rope_deltas: mx.array | None = None,
+    need_shared_kv: bool = True,
 ) -> _MTPVerifyResult:
     # The rounds loop owns each row's mrope delta. Targets without deltas
     # never get the kwarg, so their hooks keep the two-argument form.
@@ -551,7 +928,12 @@ def _mtp_verify_target(
             lm, "speculative_argmax_from_hidden", None)
         if callable(argmax_from_hidden):
             result = _mtp_verify_without_logits(
-                lm, verify_input, prompt_cache, **fwd_kw)
+                lm,
+                verify_input,
+                prompt_cache,
+                need_shared_kv=need_shared_kv,
+                **fwd_kw,
+            )
             if result is not None:
                 target_tokens = argmax_from_hidden(result.hidden)
                 if target_tokens is not None:
@@ -565,7 +947,12 @@ def _mtp_verify_target(
 
     if hasattr(lm, "speculative_logits_from_hidden"):
         result = _mtp_verify_without_logits(
-            lm, verify_input, prompt_cache, **fwd_kw)
+            lm,
+            verify_input,
+            prompt_cache,
+            need_shared_kv=need_shared_kv,
+            **fwd_kw,
+        )
         if result is not None:
             return result
 
@@ -574,12 +961,12 @@ def _mtp_verify_target(
         verify_input,
         cache=prompt_cache,
         return_hidden=True,
-        return_shared_kv=True,
+        return_shared_kv=need_shared_kv,
         **fwd_kw,
     )
     return _MTPVerifyResult(
         hidden=verify_out.hidden_states[-1],
-        shared_kv_states=verify_out.shared_kv_states,
+        shared_kv_states=verify_out.shared_kv_states or {},
         # Greedy callers pass sampler=None; argmax instead of calling None
         # (mirrors the hooked path in speculative.py).
         target_tokens=(mx.argmax(verify_out.logits, axis=-1)

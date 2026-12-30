@@ -81,9 +81,31 @@ def _get_spec_prefix_cache(model):
         kv_pool = getattr(model, "_kq_kv_pool", None)
         if kv_pool is None and getattr(model, "language_model", None) is not None:
             kv_pool = getattr(model.language_model, "_kq_kv_pool", None)
-        reg_evict = getattr(kv_pool, "register_evict_callback", None)
-        if callable(reg_evict):
-            reg_evict(lambda want, sc=cache: int(sc.evict_bytes(want) or 0))
+        if kv_pool is not None:
+            from typing import Any
+
+            from gmlx.cache.page_pool import iter_pools
+            from gmlx.memory.reclaim import _accepts_kwarg
+
+            def _evict_pool_spec(sc: Any, want: int, pid: int) -> int:
+                fn: Any = getattr(sc, "evict_bytes", None)
+                if not callable(fn) or not _accepts_kwarg(fn, "evictable_pools"):
+                    return 0
+                raw: Any = fn(
+                    want,
+                    evictable_pools={pid},
+                    include_non_paged=False,
+                )
+                return int(raw or 0)
+
+            for p in iter_pools(kv_pool):
+                reg_evict = getattr(p, "register_evict_callback", None)
+                if callable(reg_evict):
+                    reg_evict(
+                        lambda want, sc=cache, pid=id(p): _evict_pool_spec(
+                            sc, want, pid
+                        )
+                    )
     return cache
 
 
@@ -635,20 +657,16 @@ def install_owned_b1_spec_cache() -> None:
     if wrapped_with(_orig, _OWNED_B1_CACHE_FLAG):
         return
 
-    _LONE_PAGED_DRAFT_KINDS = frozenset(
-        ("mtp", "dflash", "dflash2", "gemma4_assistant")
-    )
-
     def _owned_spec_cache(lm, *, draft_kind, batch_size, left_padding,
                           make_cache, kv_pool=None):
-        if batch_size == 1 and (
-            draft_kind == "mtp"
-            or (kv_pool is not None and draft_kind in _LONE_PAGED_DRAFT_KINDS)
-        ):
+        if draft_kind == "mtp" and batch_size == 1:
             return kv_cache.make_prompt_cache(lm, kv_pool=kv_pool)
+        # Non-MTP draft kinds run stock speculative loops that do not manage
+        # paged explicit-commit leases; pass kv_pool=None so they stay dense.
+        pool_for_orig = kv_pool if draft_kind == "mtp" else None
         return _orig(lm, draft_kind=draft_kind, batch_size=batch_size,
                      left_padding=left_padding, make_cache=make_cache,
-                     kv_pool=kv_pool)
+                     kv_pool=pool_for_orig)
 
     _owned_spec_cache.__dict__[_OWNED_B1_CACHE_FLAG] = True
     _owned_spec_cache.__dict__["_gmlx_orig"] = _orig

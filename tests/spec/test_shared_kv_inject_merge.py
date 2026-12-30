@@ -128,6 +128,43 @@ def test_two_entry_drain_composes_via_engine_dict():
     assert mx.all(K[3, :, 4:, :] == 0.0).item()
 
 
+def _ramp(first, seq):
+    """One row whose key at each slot is its position in the chat."""
+    pos = mx.arange(first, first + seq, dtype=mx.float32)
+    K = mx.broadcast_to(pos[None, None, :, None], (1, H, seq, D))
+    return K, K
+
+
+def test_a_row_past_its_window_keeps_its_newest_keys_in_reach():
+    """The drafter reads min(position, S) keys of a row. An old row at
+    position 40 stores its last 6 keys, and the joining chat stores 9: the
+    old row's keys end at slot 9, not at slot 6 with zeros the drafter
+    would read as its newest. The short row stays front-aligned."""
+    old = _ramp(34, 6)
+    short = _ramp(0, 6)
+    engine = {"sliding_attention": tuple(
+        mx.concatenate([a, b], axis=0) for a, b in zip(old, short))}
+    _merge_injected_shared_kv(
+        _FakeDrafter(None), engine, {"sliding_attention": _ramp(0, 9)},
+        n_old=2, n_new=1, positions=[40, 6, 9])
+    for T in engine["sliding_attention"]:
+        assert T[:, 0, :, 0].tolist() == [
+            [0, 0, 0, 34, 35, 36, 37, 38, 39],
+            [0, 1, 2, 3, 4, 5, 0, 0, 0],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]]
+
+
+def test_a_joining_row_past_its_window_keeps_its_newest_keys_in_reach():
+    engine = {"sliding_attention": _ramp(0, 8)}
+    _merge_injected_shared_kv(
+        _FakeDrafter(None), engine, {"sliding_attention": _ramp(20, 5)},
+        n_old=1, n_new=1, positions=[8, 25])
+    K, _ = engine["sliding_attention"]
+    assert K[:, 0, :, 0].tolist() == [
+        [0, 1, 2, 3, 4, 5, 6, 7],
+        [0, 0, 0, 20, 21, 22, 23, 24]]
+
+
 def test_dtype_preserved():
     K = mx.full((2, H, 6, D), 1.0, dtype=mx.bfloat16)
     engine = {"full_attention": (K, K)}
