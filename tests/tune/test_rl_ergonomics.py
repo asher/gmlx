@@ -2100,6 +2100,28 @@ def test_rft_out_filtering_and_real_template_roundtrips():
     toks_gpt, off_gpt = ds_gpt.process(gpt_row)
     assert 0 < off_gpt < len(toks_gpt)
 
+    # 2b. GPT-OSS with empty thinking_text and raw channel tags in text must use clean answer_text.
+    gpt_plain = _traj(
+        text="<|channel|>final<|message|>4",
+        thinking_text="",
+        answer_text="4",
+    )
+    gpt_plain_row = rl_mod._build_rft_messages(item, gpt_plain, chat_template=gpt_tmpl)
+    assert gpt_plain_row is not None
+    assert gpt_plain_row["messages"][-1] == {"role": "assistant", "content": "4"}
+    assert "<|channel|>" not in gpt_plain_row["messages"][-1]["content"]
+    ds_gpt_plain = sft_mod.TemplatedChatDataset([gpt_plain_row], gpt_tok, mask_prompt=True)
+    toks_gp, off_gp = ds_gpt_plain.process(gpt_plain_row)
+    assert 0 < off_gp < len(toks_gp)
+
+    # 2c. Answerless tag-only completions (text="</think>", answer_text="") are excluded.
+    assert (
+        rl_mod._build_rft_messages(
+            item, _traj(text="</think>", thinking_text="", answer_text="")
+        )
+        is None
+    )
+
     # 3. Gemma 4: renders cleanly through TemplatedChatDataset(..., mask_prompt=True).
     g4_tmpl = (fixtures / "gemma4_template.jinja").read_text(encoding="utf-8")
     g4_row = rl_mod._build_rft_messages(item, gpt_traj, chat_template=g4_tmpl)
@@ -2193,6 +2215,24 @@ def test_keys_all_vera_tinylora_indexer_planar_int8_and_loader_fused():
     with pytest.raises(ValueError, match="Planar INT8"):
         lora_mod.discover_adaptable_dense_keys(_Int8Model())
 
+    # 3b. Planar INT8 with non-mlp.gate float router (router.proj) or GDN float gate is also refused.
+    class _HybridInt8Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _Int8Attn()
+            self.router = nn.Sequential()
+            self.router.proj = nn.Linear(16, 4, bias=False)
+            self.linear_attn = nn.Sequential()
+            self.linear_attn.in_proj_a = nn.Linear(16, 4, bias=False)
+
+    class _HybridInt8Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [_HybridInt8Layer()]
+
+    with pytest.raises(ValueError, match="Planar INT8"):
+        lora_mod.discover_adaptable_dense_keys(_HybridInt8Model())
+
     # 4. Unexportable loader-fused dense paths are filtered out when base_arch + base_names are given.
     m_f, _ = _tiny_dense(seed=0, layers=1)
     m_f.model.layers[0].mlp.input_linear = nn.Linear(32, 128, bias=False)
@@ -2255,6 +2295,18 @@ def test_path_collisions_periodic_case_insensitive_and_base_arch_none(tmp_path):
         save_adapter_every=2,
         eff_steps=4,
     )
+    # 1b. Symlink --init-adapter latest.gguf -> run.step0025.gguf must collide when save_adapter_every=25.
+    snap25 = tmp_path / "run.step0025.gguf"
+    snap25.write_bytes(b"placeholder")
+    sym_init = tmp_path / "latest.gguf"
+    sym_init.symlink_to(snap25)
+    with pytest.raises(ValueError, match="step 25.*--init-adapter"):
+        rl_mod._check_adapter_out_paths(
+            out,
+            init_adapter=str(sym_init),
+            save_adapter_every=25,
+            eff_steps=50,
+        )
 
     # 2. Case-only collision on non-existent files on case-insensitive filesystems (APFS).
     if rl_mod._dir_is_case_insensitive(str(tmp_path)):
@@ -2551,3 +2603,52 @@ def test_metrics_out_resume_prunes_crash_tail_and_truncated_line(tmp_path, monke
         ("step", 1),
         ("eval", 2),
     ]
+
+
+def test_eval_rl_auto_promotes_defaulted_config_but_refuses_explicit_training_fields():
+    tok = _WordTok(eos_id=2)
+    m, args = _tiny_dense(seed=0, vocab=len(tok._tokens))
+    prompts = [{"id": "q1", "prompt": "hi"}]
+
+    # Auto-promotion of RLConfig(temperature=0.0) without eval_only=True must succeed
+    # (defaulted grad_clip=1.0, group_size=8, adapter_type='lora' reset cleanly).
+    res = rl_mod.eval_rl_model(
+        m,
+        tok,
+        _cfg_dict(args),
+        prompts=prompts,
+        reward_fn=lambda _meta, _t: 1.0,
+        config=rl_mod.RLConfig(temperature=0.0, max_completion_tokens=2),
+    )
+    assert res["summary"]["group_size"] == 1
+    assert res["summary"]["n_trajectories"] == 1
+
+    # Auto-promotion of RLConfig(algo='es', stream_experts=True) resets defaulted adapter_type='tinylora'.
+    promoted_es = rl_mod._promote_eval_only_config(
+        rl_mod.RLConfig(algo="es", stream_experts=True, temperature=0.0)
+    )
+    assert promoted_es.eval_only is True
+    assert promoted_es.adapter_type == "lora"
+    assert promoted_es.grad_clip is None
+    assert promoted_es.stream_experts is True
+    rl_mod.validate_rl_config(promoted_es)
+
+    # Explicitly passed training-only fields (grad_clip=0.5, adapter_type='cvec') must still be refused.
+    with pytest.raises(ValueError, match="--grad-clip"):
+        rl_mod.eval_rl_model(
+            m,
+            tok,
+            _cfg_dict(args),
+            prompts=prompts,
+            reward_fn=lambda _meta, _t: 1.0,
+            config=rl_mod.RLConfig(grad_clip=0.5, temperature=0.0),
+        )
+    with pytest.raises(ValueError, match="--adapter-type"):
+        rl_mod.eval_rl_model(
+            m,
+            tok,
+            _cfg_dict(args),
+            prompts=prompts,
+            reward_fn=lambda _meta, _t: 1.0,
+            config=rl_mod.RLConfig(adapter_type="cvec", temperature=0.0),
+        )

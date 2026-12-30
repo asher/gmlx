@@ -48,7 +48,6 @@ _NON_ADAPTABLE_KEY_SUFFIXES = (
     ".token_embd",
     ".token_embd.weight",
 )
-_ROUTER_ONLY_KEYS = frozenset({"mlp.gate", "mlp.shared_expert_gate"})
 
 
 def validate_keys_arg(
@@ -201,11 +200,11 @@ def discover_adaptable_dense_keys(
                 mods_by_key.setdefault(k, []).append(m)
                 skip_prefixes.append(k + ".")
 
-    if saw_planar_int8 and not (found - _ROUTER_ONLY_KEYS):
+    if saw_planar_int8:
         raise ValueError(
             "target layers contain Planar INT8 (KQuantInt8Linear) projections, "
             "which are not LoRA-adaptable; use a K-quant or float GGUF base "
-            "with --keys all"
+            "with --keys all, or list explicit float module paths with --keys"
         )
 
     if found and base_arch is not None and base_names is not None:

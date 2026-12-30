@@ -231,16 +231,44 @@ class RLConfig:
     chunk: int = 512
     strict_gap_guard: bool = False
     hf_source: str | None = None
+    _defaulted_adapter_type: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+    _defaulted_group_size: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+    _defaulted_grad_clip: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.adapter_type is None:
+            self._defaulted_adapter_type = True
             self.adapter_type = (
                 "tinylora" if (self.algo == "es" and not self.eval_only) else "lora"
             )
         if self.group_size is None:
+            self._defaulted_group_size = True
             self.group_size = 1 if (self.algo == "es" or self.eval_only) else 8
         if self.algo != "es" and not self.eval_only and self.grad_clip is None:
+            self._defaulted_grad_clip = True
             self.grad_clip = 1.0
+
+
+def _promote_eval_only_config(config: RLConfig | None) -> RLConfig:
+    """Promote ``config`` to ``eval_only=True``, resetting auto-defaulted training fields."""
+    if config is None:
+        return RLConfig(eval_only=True)
+    if config.eval_only:
+        return config
+    overrides: dict[str, Any] = {"eval_only": True}
+    if config._defaulted_adapter_type:
+        overrides["adapter_type"] = None
+    if config._defaulted_group_size:
+        overrides["group_size"] = None
+    if config._defaulted_grad_clip:
+        overrides["grad_clip"] = None
+    return dataclasses.replace(config, **overrides)
 
 
 _effective_dpo_beta = effective_dpo_beta
@@ -503,24 +531,14 @@ def _is_rft_eligible(traj: RolloutTrajectory) -> bool:
         for turn in traj.turns:
             if turn.get("finish_reason") in _RFT_DISALLOWED_FINISH_REASONS:
                 return False
-            think = str(turn.get("thinking_text") or "")
             ans = str(turn.get("answer_text") or "")
-            raw = str(turn.get("text") or "")
-            if think and not ans.strip():
-                return False
-            if not think and not raw.strip():
+            if not ans.strip():
                 return False
         if not bool(traj.turns[-1].get("done", False)):
             return False
         return True
-    think = traj.thinking_text or ""
     ans = traj.answer_text or ""
-    raw = traj.text or ""
-    if think and not ans.strip():
-        return False
-    if not think and not raw.strip():
-        return False
-    return True
+    return bool(ans.strip())
 
 
 def _build_rft_messages(
@@ -546,7 +564,7 @@ def _build_rft_messages(
     if traj.turns is not None:
         for t_idx, turn in enumerate(traj.turns):
             think = str(turn.get("thinking_text") or "")
-            content = str(turn["answer_text"]) if think else str(turn["text"])
+            content = str(turn["answer_text"])
             asst_msg: dict[str, Any] = {"role": "assistant", "content": content}
             if think or require_think:
                 asst_msg[think_key] = think
@@ -565,7 +583,7 @@ def _build_rft_messages(
         think = traj.thinking_text or ""
         asst_msg = {
             "role": "assistant",
-            "content": traj.answer_text if think else traj.text,
+            "content": traj.answer_text,
         }
         if think or require_think:
             asst_msg[think_key] = think
@@ -590,8 +608,29 @@ def _deepest_existing_ancestor(path: str) -> tuple[str, list[str]]:
 def _dir_is_case_insensitive(dirpath: str) -> bool:
     """Detect whether the filesystem mounted at existing ``dirpath`` is case-insensitive."""
     cur = os.path.realpath(dirpath)
+    try:
+        dev = os.stat(cur).st_dev
+    except OSError:
+        return sys.platform == "darwin"
+    try:
+        for entry in os.listdir(cur):
+            if entry.swapcase() != entry:
+                p1 = os.path.join(cur, entry)
+                p2 = os.path.join(cur, entry.swapcase())
+                if os.path.exists(p2) and os.path.samefile(p1, p2):
+                    return True
+                return False
+    except OSError:
+        pass
     while True:
         parent, base = os.path.split(cur)
+        if parent == cur:
+            break
+        try:
+            if os.stat(parent).st_dev != dev:
+                break
+        except OSError:
+            break
         if base and base.swapcase() != base:
             alt = os.path.join(parent, base.swapcase())
             try:
@@ -600,19 +639,7 @@ def _dir_is_case_insensitive(dirpath: str) -> bool:
                 return False
             except OSError:
                 return False
-        if parent == cur:
-            break
         cur = parent
-    try:
-        for entry in os.listdir(dirpath):
-            if entry.swapcase() != entry:
-                p1 = os.path.join(dirpath, entry)
-                p2 = os.path.join(dirpath, entry.swapcase())
-                if os.path.exists(p2) and os.path.samefile(p1, p2):
-                    return True
-                return False
-    except OSError:
-        pass
     return sys.platform == "darwin"
 
 
@@ -654,17 +681,22 @@ def _periodic_collision_step(
     p_out = Path(os.path.expanduser(out_path))
     p_cand = Path(os.path.expanduser(candidate))
     stem = p_out.stem if p_out.suffix.lower() == ".gguf" else p_out.name
-    m = re.fullmatch(
+    pat = re.compile(
         rf"{re.escape(stem)}\.step(\d+)\.gguf",
-        p_cand.name,
         flags=re.IGNORECASE,
     )
-    if m is None:
-        return None
-    step = int(m.group(1))
-    if 0 < step < eff_steps and step % save_adapter_every == 0:
-        if _same_path(_periodic_adapter_path(out_path, step), candidate):
-            return step
+    names = [p_cand.name]
+    real_name = Path(os.path.realpath(str(p_cand))).name
+    if real_name not in names:
+        names.append(real_name)
+    for name in names:
+        m = pat.fullmatch(name)
+        if m is None:
+            continue
+        step = int(m.group(1))
+        if 0 < step < eff_steps and step % save_adapter_every == 0:
+            if _same_path(_periodic_adapter_path(out_path, step), candidate):
+                return step
     return None
 
 
@@ -4017,12 +4049,7 @@ def eval_rl_model(
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run standalone ``--eval-only`` rollouts and scoring without modifying weights."""
-    if config is None:
-        cfg = RLConfig(eval_only=True)
-    elif not config.eval_only:
-        cfg = dataclasses.replace(config, eval_only=True)
-    else:
-        cfg = config
+    cfg = _promote_eval_only_config(config)
 
     has_cmd = reward_worker is not None or cfg.reward_cmd is not None
     if reward_fn is not None and has_cmd:
@@ -4442,12 +4469,7 @@ def eval_rl(
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Load a GGUF model (optionally with a read-only ``--init-adapter``) and run ``--eval-only`` rollouts."""
-    if config is None:
-        cfg = RLConfig(eval_only=True)
-    elif not config.eval_only:
-        cfg = dataclasses.replace(config, eval_only=True)
-    else:
-        cfg = config
+    cfg = _promote_eval_only_config(config)
 
     if reward_fn is not None and cfg.reward_cmd is not None:
         raise ValueError("provide at most one of reward_fn and config.reward_cmd")
