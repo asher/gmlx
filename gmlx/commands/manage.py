@@ -372,6 +372,16 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
     resident = None
     if size_bytes and stream and _tables_from_file(stream):
         resident = max(0, size_bytes - stream["box"]["deferred_bytes"])
+    template_controls = None
+    if not (mmproj or adapter or controlvector or drafter or speech or image):
+        from gmlx.load.gguf_meta import read_string
+        from gmlx.load.tokenizer import bundled_chat_template_for_arch
+        from gmlx.tui.reasoning import describe_template_controls
+
+        tmpl = bundled_chat_template_for_arch(report.arch)
+        if not tmpl and scans:
+            tmpl = read_string(scans[0].kv, "tokenizer.chat_template")
+        template_controls = describe_template_controls(tmpl)
     return {
         "ref": ref.raw,
         "kind": ref.kind,
@@ -412,6 +422,7 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
         # The streaming plan (every-token weights, experts, this Mac's
         # arena and verdict) for a MoE file; None for a dense one.
         "stream": stream,
+        "template_controls": template_controls,
         "loadable": runs,
         # loadable = runs standalone; usable also admits a healthy companion
         # (mmproj / LoRA adapter / control vector).

@@ -1213,3 +1213,267 @@ def test_qwen4_levels_caches_and_returns_fresh_list(monkeypatch):
     assert b == ["off", "low", "high"]
     assert len(calls) == n_after_first
     assert reasoning.qwen4_levels({}) == []  # type: ignore[arg-type]
+
+
+_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+@pytest.mark.parametrize(
+    "fixture,expected",
+    [
+        (
+            "qwen4_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": "enable_thinking",
+                "thinking_modes": ["on", "off"],
+                "off_by_budget": False,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": ["off", "low", "high", "xhigh"],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "qwen38_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": "enable_thinking",
+                "thinking_modes": ["on", "off"],
+                "off_by_budget": False,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": ["off", "low", "medium", "high", "xhigh"],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "inkling2_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": "reasoning_effort",
+                "thinking_modes": ["on", "off"],
+                "off_by_budget": False,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": [
+                    "none",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                ],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": True,
+            },
+        ),
+        (
+            "deepseek_v4_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": "enable_thinking",
+                "thinking_modes": ["on", "off"],
+                "off_by_budget": False,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": ["high", "max"],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "beam_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": None,
+                "thinking_modes": [],
+                "off_by_budget": True,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": [
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                ],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": True,
+            },
+        ),
+        (
+            "hy4_flash_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": "reasoning_effort",
+                "thinking_modes": ["on", "off"],
+                "off_by_budget": False,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": ["no_think", "low", "high", "max"],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "k2_horizon_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": None,
+                "thinking_modes": [],
+                "off_by_budget": True,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": ["low", "medium", "high"],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "muse_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": None,
+                "thinking_modes": [],
+                "off_by_budget": True,
+                "reasoning_effort_var": "reasoning_strength",
+                "reasoning_effort_levels": [],
+                "reasoning_effort_constrained": False,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "muse_spark_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": None,
+                "thinking_modes": [],
+                "off_by_budget": True,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": ["low", "medium", "high", "xhigh"],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "glm5_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": None,
+                "thinking_modes": [],
+                "off_by_budget": True,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": ["low", "high", "max"],
+                "reasoning_effort_constrained": True,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "gptoss_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": None,
+                "thinking_modes": [],
+                "off_by_budget": True,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": [],
+                "reasoning_effort_constrained": False,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "minimax_m31_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": None,
+                "thinking_modes": ["adaptive"],
+                "off_by_budget": True,
+                "reasoning_effort_var": "reasoning_effort",
+                "reasoning_effort_levels": [],
+                "reasoning_effort_constrained": False,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "qwen3_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": "enable_thinking",
+                "thinking_modes": ["on", "off"],
+                "off_by_budget": False,
+                "reasoning_effort_var": None,
+                "reasoning_effort_levels": [],
+                "reasoning_effort_constrained": False,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "kimi_k25_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": "thinking",
+                "thinking_modes": ["on", "off"],
+                "off_by_budget": False,
+                "reasoning_effort_var": None,
+                "reasoning_effort_levels": [],
+                "reasoning_effort_constrained": False,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
+            "smollm2_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": None,
+                "thinking_modes": [],
+                "off_by_budget": False,
+                "reasoning_effort_var": None,
+                "reasoning_effort_levels": [],
+                "reasoning_effort_constrained": False,
+                "supports_numeric_effort": False,
+            },
+        ),
+    ],
+)
+def test_describe_template_controls_fixture_dialects(fixture, expected):
+    from gmlx.tui.reasoning import describe_template_controls
+
+    got = describe_template_controls((_FIXTURES / fixture).read_text())
+    assert got == expected
+    # Mutating returned lists must not corrupt cached entries.
+    got["thinking_modes"].append("mutated")  # type: ignore[union-attr]
+    got["reasoning_effort_levels"].append("mutated")  # type: ignore[union-attr]
+    assert describe_template_controls((_FIXTURES / fixture).read_text()) == expected
+
+
+def test_describe_template_controls_deepseek41_and_missing():
+    from gmlx.load.tokenizer import bundled_chat_template_for_arch
+    from gmlx.tui.reasoning import describe_template_controls
+
+    ds41 = describe_template_controls(bundled_chat_template_for_arch("deepseek41"))
+    assert ds41 == {
+        "has_template": True,
+        "thinking_var": "enable_thinking",
+        "thinking_modes": ["on", "off"],
+        "off_by_budget": False,
+        "reasoning_effort_var": "reasoning_effort",
+        "reasoning_effort_levels": ["low", "high", "max"],
+        "reasoning_effort_constrained": True,
+        "supports_numeric_effort": True,
+    }
+
+    empty_expected = {
+        "has_template": False,
+        "thinking_var": None,
+        "thinking_modes": [],
+        "off_by_budget": False,
+        "reasoning_effort_var": None,
+        "reasoning_effort_levels": [],
+        "reasoning_effort_constrained": False,
+        "supports_numeric_effort": False,
+    }
+    assert describe_template_controls(None) == empty_expected
+    assert describe_template_controls("   ") == empty_expected
+
+    mm3 = "{%- if thinking_mode == 'enabled' %}<think>{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}"
+    got_mm3 = describe_template_controls(mm3)
+    assert got_mm3["thinking_var"] == "thinking_mode"
+    assert got_mm3["thinking_modes"] == ["on", "off", "adaptive"]
