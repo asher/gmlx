@@ -2512,3 +2512,53 @@ def test_validate_json_template_controls_embedded_and_bundled(tmp_path, capsys):
     manage.cmd_validate([str(p_ad), "--json"])
     v_ad = json.loads(capsys.readouterr().out)
     assert v_ad["template_controls"] is None
+
+
+def test_validate_json_remote_multishard_preserves_shard0_template_controls(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    import gmlx.load.headerscan as hs
+
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+    q4_tmpl = (fixtures / "qwen4_template.jinja").read_text()
+
+    s0 = tmp_path / "shard0.gguf"
+    w0 = GGUFWriter(str(s0), "llama")
+    w0.add_chat_template(q4_tmpl)
+    w0.add_tensor("blk.0.attn_q.weight", _weight(GT.Q4_0), raw_dtype=GT.Q4_0)
+    w0.write_header_to_file()
+    w0.write_kv_data_to_file()
+    w0.write_tensors_to_file()
+    w0.close()
+
+    s1 = _mint(tmp_path / "shard1.gguf", arch="llama", codec=GT.Q4_0)
+    _serve_shards(
+        monkeypatch,
+        {"00001-of-00002": s0.read_bytes(), "00002-of-00002": s1},
+        totals={"00001-of-00002": 1 << 30, "00002-of-00002": 1 << 30},
+    )
+
+    orig_scan = hs.scan_bytes
+    calls = [0]
+
+    def flaky_scan(buf, url, total):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise ValueError("simulated shard-1 header scan failure")
+        return orig_scan(buf, url, total)
+
+    monkeypatch.setattr(hs, "scan_bytes", flaky_scan)
+    _ram(monkeypatch, 64 * 1024**3)
+    rc = manage.cmd_validate(["hf:org/repo/model-00001-of-00002.gguf", "--json"])
+    assert rc == 0
+    v = json.loads(capsys.readouterr().out)
+    assert v["n_shards"] == 2
+    assert v["template_controls"]["has_template"] is True
+    assert v["template_controls"]["reasoning_effort_levels"] == [
+        "off",
+        "low",
+        "high",
+        "xhigh",
+    ]

@@ -1419,6 +1419,19 @@ _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
             },
         ),
         (
+            "gemma4_template.jinja",
+            {
+                "has_template": True,
+                "thinking_var": "enable_thinking",
+                "thinking_modes": ["on", "off"],
+                "off_by_budget": False,
+                "reasoning_effort_var": None,
+                "reasoning_effort_levels": [],
+                "reasoning_effort_constrained": False,
+                "supports_numeric_effort": False,
+            },
+        ),
+        (
             "smollm2_template.jinja",
             {
                 "has_template": True,
@@ -1477,3 +1490,16 @@ def test_describe_template_controls_deepseek41_and_missing():
     got_mm3 = describe_template_controls(mm3)
     assert got_mm3["thinking_var"] == "thinking_mode"
     assert got_mm3["thinking_modes"] == ["on", "off", "adaptive"]
+
+    # Fallback template with candidate names in Jinja comments or literal prose
+    # must NOT report phantom effort levels.
+    commented = (
+        "{# Note: 'xhigh' and \"minimal\" and {% if reasoning_effort == 'max' %} are unused #}"
+        "Use 'off' or \"medium\" in prose only.\n"
+        "{%- if reasoning_effort == 'low' %}LOW{%- else %}HIGH{%- endif -%}"
+        "{% for m in messages %}{{ m.content }}{% endfor %}"
+    )
+    got_c = describe_template_controls(commented)
+    assert got_c["reasoning_effort_var"] == "reasoning_effort"
+    assert got_c["reasoning_effort_constrained"] is True
+    assert got_c["reasoning_effort_levels"] == ["low"]

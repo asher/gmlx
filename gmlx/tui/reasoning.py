@@ -667,17 +667,27 @@ _THINKING_LEVELS = {"on": "on", "off": "off", "adaptive": "adaptive",
 # A bare `thinking` template variable (not preserve_thinking / enable_thinking).
 _BARE_THINKING_RE = re.compile(r"(?<![A-Za-z_])thinking(?![A-Za-z_])")
 
+_JINJA_COMMENT_RE = re.compile(r"\{#-?.*?-?#\}", re.S)
 _JINJA_TAG_RE = re.compile(r"\{\{.*?\}\}|\{%-?.*?-?%\}", re.S)
 _JINJA_STRING_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"", re.S)
 
 
+def _jinja_tags(template: str) -> str:
+    """Return only Jinja ``{{ ... }}`` and ``{% ... %}`` tags, dropping
+    ``{# ... #}`` comments and literal prose while keeping quoted literals
+    inside expressions."""
+    no_comments = _JINJA_COMMENT_RE.sub("", template)
+    return "\n".join(_JINJA_TAG_RE.findall(no_comments))
+
+
 def _jinja_code(template: str) -> str:
-    """``template`` with its literal prose and string literals dropped. A
-    name that only appears in prose, or in a string such as a
+    """``template`` with its literal prose, comments and string literals
+    dropped. A name that only appears in prose, or in a string such as a
     ``raise_exception`` message, is text, not a variable the template
     reads."""
+    no_comments = _JINJA_COMMENT_RE.sub("", template)
     return "\n".join(_JINJA_STRING_RE.sub("''", tag)
-                     for tag in _JINJA_TAG_RE.findall(template))
+                     for tag in _JINJA_TAG_RE.findall(no_comments))
 
 
 @functools.lru_cache(maxsize=32)
@@ -1020,7 +1030,7 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
         # think-open (`thinking is defined and thinking is false` renders
         # the closed pair). The lookarounds skip preserve_thinking etc.
         out["thinking"] = mode == "on"
-    elif "no_think" in template and _reads(template, "reasoning_effort"):
+    elif "no_think" in _jinja_tags(template) and _reads(template, "reasoning_effort"):
         out.setdefault("reasoning_effort",
                        "no_think" if mode == "off" else "high")
     elif inkling_template(template):
@@ -1134,7 +1144,7 @@ def _describe_template_controls_cached(template: str) -> tuple:
     elif _reads_bare_thinking(template):
         thinking_var = "thinking"
         thinking_modes = ("on", "off")
-    elif "no_think" in template and _reads(template, "reasoning_effort"):
+    elif "no_think" in _jinja_tags(template) and _reads(template, "reasoning_effort"):
         thinking_var = "reasoning_effort"
         thinking_modes = ("on", "off")
     elif inkling_template(template):
@@ -1211,11 +1221,12 @@ def _describe_template_controls_cached(template: str) -> tuple:
                             diff_levels.append(c)
                 if diff_levels:
                     constrained = True
+                    tags = _jinja_tags(template)
                     fallback_cands = [
                         c
                         for c, out in probed
                         if out == sent_out
-                        and (f"'{c}'" in template or f'"{c}"' in template)
+                        and (f"'{c}'" in tags or f'"{c}"' in tags)
                     ]
                     keep = set(diff_levels) | set(fallback_cands)
                     levels = tuple(

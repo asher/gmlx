@@ -191,6 +191,7 @@ class HeaderReport:
     gguf_type: str | None = None                      # general.type ("adapter", ...)
     total_bytes: int | None = None                    # full file size, when known
     hadamard: int | None = None                       # prism.hadamard.version
+    chat_template: str | None = None                  # tokenizer.chat_template from shard 0
 
     @property
     def loadable_codecs(self) -> bool:
@@ -235,6 +236,7 @@ def aggregate_reports(reports: list[HeaderReport]) -> HeaderReport:
     arch: str | None = None
     gguf_type: str | None = None
     hadamard: int | None = None
+    chat_template: str | None = None
     hist: dict[str, int] = {}
     unsup: dict[str, int] = {}
     n = 0
@@ -246,6 +248,8 @@ def aggregate_reports(reports: list[HeaderReport]) -> HeaderReport:
             gguf_type = r.gguf_type
         if hadamard is None and r.hadamard is not None:
             hadamard = r.hadamard
+        if chat_template is None and r.chat_template:
+            chat_template = r.chat_template
         for k, v in r.histogram.items():
             hist[k] = hist.get(k, 0) + v
         for k, v in r.unsupported.items():
@@ -253,7 +257,9 @@ def aggregate_reports(reports: list[HeaderReport]) -> HeaderReport:
         n += r.n_tensors
         if total is not None:
             total = None if r.total_bytes is None else total + r.total_bytes
-    return HeaderReport(arch, hist, unsup, n, gguf_type, total, hadamard)
+    return HeaderReport(
+        arch, hist, unsup, n, gguf_type, total, hadamard, chat_template=chat_template
+    )
 
 
 # Ref parsing + HTTP range read
