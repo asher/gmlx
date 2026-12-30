@@ -8,10 +8,12 @@ import signal
 import sys
 from pathlib import Path
 
-from gmlx.tune.lora import LORA_KEYS, probe_writable, resolve_model_arg
+from gmlx.tune.lora import LORA_KEYS, resolve_model_arg
 from gmlx.tune.rl import (
     RLConfig,
     _check_adapter_out_paths,
+    _probe_output_paths,
+    eval_rl,
     train_rl,
     validate_rl_inputs,
 )
@@ -28,9 +30,19 @@ from gmlx.tune.rl_reward import (
     has_active_workers,
     kill_active_workers_now,
     load_dpo_pairs_jsonl,
+    load_eval_prompts_jsonl,
     load_prompts_jsonl,
     load_reward_callable,
 )
+
+
+def _normalize_out_path(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    out = os.path.abspath(os.path.expanduser(raw))
+    if raw.endswith(os.sep):
+        out += os.sep
+    return out
 
 
 def _parse_keys(text: str) -> tuple[str, ...]:
@@ -211,12 +223,84 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--adapter-out",
-        required=True,
+        default=None,
         metavar="PATH",
         help=(
             "Output path for the exported .gguf LoRA adapter, or controlvector "
-            "GGUF when --adapter-type cvec is set (checked for writability "
-            "before loading the model)."
+            "GGUF when --adapter-type cvec is set. Required unless --eval-only "
+            "is set, and checked for writability before model load (default: None)."
+        ),
+    )
+    p.add_argument(
+        "--best-adapter-out",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Output path to atomically export the adapter whenever held-out "
+            "eval improves on the best score seen so far. Requires "
+            "--eval-prompts, --eval-dpo-data, or 'split': 'eval' rows "
+            "(default: None)."
+        ),
+    )
+    p.add_argument(
+        "--save-adapter-every",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Export a periodic snapshot adapter <stem>.step<step:04d>.gguf "
+            "beside --adapter-out every N steps before completion (positive "
+            "integer, refused with --eval-only, default: None)."
+        ),
+    )
+    p.add_argument(
+        "--eval-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Run rollouts and verifier or environment scoring without "
+            "modifying weights or writing a training adapter. Allows omitting "
+            "--adapter-out, defaults --group-size to 1, and enables "
+            "--temperature 0, --top-p, --rollouts-out, and --rft-out "
+            "(default: off)."
+        ),
+    )
+    p.add_argument(
+        "--rollouts-out",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Output JSONL path recording one row per evaluated trajectory "
+            "(requires --eval-only, default: None)."
+        ),
+    )
+    p.add_argument(
+        "--rft-out",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Output JSONL path writing valid trajectories with reward >= "
+            "--rft-min-reward as chat messages ready for gmlx train "
+            "--mask-prompt (requires --eval-only, default: None)."
+        ),
+    )
+    p.add_argument(
+        "--rft-min-reward",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help=(
+            "Minimum reward threshold for trajectories written to --rft-out "
+            "(requires --eval-only, default: 1.0)."
+        ),
+    )
+    p.add_argument(
+        "--metrics-out",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Output JSONL path streaming flushed step and eval metric records. "
+            "Truncates on fresh runs and appends on --resume (default: None)."
         ),
     )
     p.add_argument(
@@ -233,8 +317,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Stream MoE routed experts from SSD during --algo es rollouts "
-            "(refused on backprop algorithms and dense models, default: off)."
+            "Stream MoE routed experts from SSD during --algo es or "
+            "--eval-only rollouts (refused on backprop training and dense "
+            "models, default: off)."
         ),
     )
     p.add_argument(
@@ -263,8 +348,20 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help=(
-            "Number of RL training steps "
+            "Number of RL training steps, mutually exclusive with --epochs "
             "(default: 100 for rollouts, 1 epoch for offline --dpo-data)."
+        ),
+    )
+    p.add_argument(
+        "--epochs",
+        type=float,
+        default=None,
+        metavar="F",
+        help=(
+            "Positive finite training epochs over --prompts or --dpo-data, "
+            "mutually exclusive with --steps. Resolves to "
+            "max(1, ceil(epochs * n_items / prompts_per_step)) steps "
+            "(default: None)."
         ),
     )
     p.add_argument(
@@ -273,8 +370,29 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=4,
         metavar="N",
         help=(
-            "Prompt or pair slots per step, cycling sequentially through "
-            "--prompts or --dpo-data (default: 4)."
+            "Prompt or pair slots per step drawn from --prompts or --dpo-data "
+            "according to --prompt-order (default: 4)."
+        ),
+    )
+    p.add_argument(
+        "--prompt-order",
+        choices=("sequential", "shuffle", "stratified"),
+        default="sequential",
+        help=(
+            "Ordering over training prompts or preference pairs: sequential "
+            "(file order), shuffle (deterministic per-epoch shuffle), or "
+            "stratified (proportional interleaving by --stratify-key) "
+            "(default: sequential)."
+        ),
+    )
+    p.add_argument(
+        "--stratify-key",
+        default=None,
+        metavar="KEY",
+        help=(
+            "Dotted path into each training JSONL row for --prompt-order "
+            "stratified, such as meta.family or category. Required with "
+            "stratified, refused otherwise (default: None)."
         ),
     )
     p.add_argument(
@@ -284,7 +402,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Rollout completions generated per prompt "
-            "(default: 1 for es, 8 otherwise)."
+            "(default: 1 for es and --eval-only, 8 otherwise)."
         ),
     )
     p.add_argument(
@@ -394,10 +512,21 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=1.0,
         metavar="F",
         help=(
-            "Rollout sampling temperature > 0 (also scales RLVR policy "
-            "log-probabilities). DPO and SimPO score un-tempered (1.0) "
-            "log-probabilities, and offline preference mode requires 1.0 "
+            "Rollout sampling temperature (> 0 during training, >= 0 with 0 "
+            "for greedy decoding in --eval-only). Also scales RLVR policy "
+            "log-probabilities. Offline DPO and SimPO require 1.0 "
             "(default: 1.0)."
+        ),
+    )
+    p.add_argument(
+        "--top-p",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help=(
+            "Nucleus sampling probability mass in (0, 1]. Must be 1.0 during "
+            "RL training to preserve exact TIS logprobs, and allowed in "
+            "(0, 1] under --eval-only (default: 1.0)."
         ),
     )
     p.add_argument(
@@ -636,9 +765,11 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="LIST",
         help=(
             "Comma-separated layer-relative module paths to adapt for lora, "
-            "vera, and tinylora, such as self_attn.q_proj,mlp.down_proj. "
-            "Output head keys and --adapter-type cvec are refused "
-            "(default: self_attn.{q,k,v,o}_proj and mlp.{gate,up,down}_proj)."
+            "vera, and tinylora (such as self_attn.q_proj,mlp.down_proj), or "
+            "'all' to auto-discover every adaptable dense linear projection "
+            "in the target layers. Output head keys, mixed 'all', and "
+            "--adapter-type cvec are refused (default: self_attn.{q,k,v,o}_proj "
+            "and mlp.{gate,up,down}_proj)."
         ),
     )
     p.add_argument(
@@ -781,33 +912,65 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
     parser = _build_parser(prog)
     a = parser.parse_args(argv)
 
-    ckpt_dir = None if a.no_ckpt else a.ckpt_dir
+    ckpt_dir = None if (a.no_ckpt or a.eval_only) else a.ckpt_dir
     if a.resume and a.no_ckpt:
         print("error: --resume cannot be combined with --no-ckpt", file=sys.stderr)
         return 2
 
-    adapter_out = os.path.abspath(os.path.expanduser(a.adapter_out))
-    if a.adapter_out.endswith(os.sep):
-        adapter_out += os.sep
+    adapter_out = _normalize_out_path(a.adapter_out)
+    best_adapter_out = _normalize_out_path(a.best_adapter_out)
+    rollouts_out = _normalize_out_path(a.rollouts_out)
+    rft_out = _normalize_out_path(a.rft_out)
+    metrics_out = _normalize_out_path(a.metrics_out)
 
     try:
-        train_prompts = None
-        eval_prompts: list[dict] = []
-        train_dpo_pairs = None
-        eval_dpo_pairs: list[dict] = []
-        if a.prompts is not None:
-            train_prompts, eval_prompts = load_prompts_jsonl(a.prompts, a.eval_prompts)
-        elif a.eval_prompts is not None:
-            raise ValueError("--eval-prompts requires --prompts")
-        if a.dpo_data is not None:
-            train_dpo_pairs, eval_dpo_pairs = load_dpo_pairs_jsonl(
-                a.dpo_data, a.eval_dpo_data
-            )
-        elif a.eval_dpo_data is not None:
-            raise ValueError("--eval-dpo-data requires --dpo-data")
+        if a.eval_only:
+            if adapter_out is not None:
+                raise ValueError("--adapter-out cannot be combined with --eval-only")
+            if a.dpo_data is not None:
+                raise ValueError(
+                    "--dpo-data cannot be combined with --eval-only; "
+                    "pass --prompts with a verifier or environment"
+                )
+            if a.eval_prompts is not None:
+                raise ValueError(
+                    "--eval-prompts cannot be combined with --eval-only; "
+                    "pass your evaluation file to --prompts"
+                )
+            if a.eval_dpo_data is not None:
+                raise ValueError(
+                    "--eval-dpo-data cannot be combined with --eval-only"
+                )
+            if a.prompts is None:
+                raise ValueError("--eval-only requires --prompts")
+            train_prompts = load_eval_prompts_jsonl(a.prompts)
+            eval_prompts: list[dict] = []
+            train_dpo_pairs = None
+            eval_dpo_pairs: list[dict] = []
+        else:
+            if adapter_out is None:
+                raise ValueError(
+                    "--adapter-out is required unless --eval-only is set"
+                )
+            train_prompts = None
+            eval_prompts = []
+            train_dpo_pairs = None
+            eval_dpo_pairs = []
+            if a.prompts is not None:
+                train_prompts, eval_prompts = load_prompts_jsonl(
+                    a.prompts, a.eval_prompts
+                )
+            elif a.eval_prompts is not None:
+                raise ValueError("--eval-prompts requires --prompts")
+            if a.dpo_data is not None:
+                train_dpo_pairs, eval_dpo_pairs = load_dpo_pairs_jsonl(
+                    a.dpo_data, a.eval_dpo_data
+                )
+            elif a.eval_dpo_data is not None:
+                raise ValueError("--eval-dpo-data requires --dpo-data")
 
-        if a.adapter_type == "cvec" and a.keys is not None:
-            raise ValueError("--keys is not supported with --adapter-type cvec")
+            if a.adapter_type == "cvec" and a.keys is not None:
+                raise ValueError("--keys is not supported with --adapter-type cvec")
 
         cfg = RLConfig(
             algo=a.algo,
@@ -815,7 +978,10 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             es_sigma=a.es_sigma,
             es_pop=a.es_pop,
             steps=a.steps,
+            epochs=a.epochs,
             prompts_per_step=a.prompts_per_step,
+            prompt_order=a.prompt_order,
+            stratify_key=a.stratify_key,
             group_size=a.group_size,
             rollout_batch_size=a.rollout_batch_size,
             micro_batch=a.micro_batch,
@@ -829,6 +995,8 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             dpo_beta=a.dpo_beta,
             simpo_gamma=a.simpo_gamma,
             temperature=a.temperature,
+            top_p=a.top_p,
+            eval_only=bool(a.eval_only),
             tis_cap=None if a.tis_cap == 0.0 else a.tis_cap,
             clip_low=a.clip_low,
             clip_high=a.clip_high,
@@ -869,6 +1037,12 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             eval_prompts=eval_prompts or None,
             eval_dpo_pairs=eval_dpo_pairs or None,
             eval_every=a.eval_every,
+            best_adapter_out=best_adapter_out,
+            save_adapter_every=a.save_adapter_every,
+            rollouts_out=rollouts_out,
+            rft_out=rft_out,
+            rft_min_reward=a.rft_min_reward,
+            metrics_out=metrics_out,
             reward_cmd=a.reward_cmd,
             reward_timeout=a.reward_timeout,
             on_reward_error=a.on_reward_error,
@@ -895,10 +1069,21 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             has_reward=(a.reward is not None or a.reward_cmd is not None),
             has_env=(a.env is not None or a.env_cmd is not None),
         )
-        _check_adapter_out_paths(adapter_out, init_adapter=cfg.init_adapter)
-        err = probe_writable(adapter_out)
-        if err is not None:
-            raise OSError(f"cannot write --adapter-out {adapter_out}: {err}")
+        _check_adapter_out_paths(
+            adapter_out,
+            init_adapter=cfg.init_adapter,
+            best_adapter_out=best_adapter_out,
+            metrics_out=metrics_out,
+            rollouts_out=rollouts_out,
+            rft_out=rft_out,
+        )
+        _probe_output_paths(
+            ("--adapter-out", adapter_out),
+            ("--best-adapter-out", best_adapter_out),
+            ("--metrics-out", metrics_out),
+            ("--rollouts-out", rollouts_out),
+            ("--rft-out", rft_out),
+        )
         if ckpt_dir is not None:
             check_ckpt_dir_ready(Path(ckpt_dir).expanduser(), resume=cfg.resume)
         reward_fn = load_reward_callable(a.reward) if a.reward is not None else None
@@ -913,7 +1098,13 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         return 2
     try:
         _check_adapter_out_paths(
-            adapter_out, base_path=base, init_adapter=cfg.init_adapter
+            adapter_out,
+            base_path=base,
+            init_adapter=cfg.init_adapter,
+            best_adapter_out=best_adapter_out,
+            metrics_out=metrics_out,
+            rollouts_out=rollouts_out,
+            rft_out=rft_out,
         )
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr, flush=True)
@@ -931,11 +1122,16 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             stop_requested = True
             if not has_active_workers():
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
-            stop_msg = (
-                b"\nstopping after current arm (press Ctrl-C again to abort)\n"
-                if cfg.algo == "es"
-                else b"\nstopping after current step (press Ctrl-C again to abort)\n"
-            )
+            if cfg.eval_only:
+                stop_msg = b"\nstopping eval (press Ctrl-C again to abort)\n"
+            elif cfg.algo == "es":
+                stop_msg = (
+                    b"\nstopping after current arm (press Ctrl-C again to abort)\n"
+                )
+            else:
+                stop_msg = (
+                    b"\nstopping after current step (press Ctrl-C again to abort)\n"
+                )
             try:
                 os.write(2, stop_msg)
             except OSError:
@@ -945,6 +1141,12 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGINT)
 
+    model_arg = (
+        os.path.abspath(os.path.expanduser(base))
+        if os.path.exists(os.path.expanduser(base))
+        else base
+    )
+
     try:
         try:
             prev_handler = signal.getsignal(signal.SIGINT)
@@ -953,10 +1155,25 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         except ValueError:
             has_sig = False
 
+        if cfg.eval_only:
+            assert train_prompts is not None
+            eval_res = eval_rl(
+                model_arg,
+                prompts=train_prompts,
+                reward_fn=reward_fn,
+                env_step_fn=env_step_fn,
+                config=cfg,
+                should_stop=lambda: stop_requested,
+                log_fn=lambda msg: print(msg, flush=True),
+            )
+            if stop_requested or eval_res.get("stopped_early"):
+                print("[gmlx] eval stopped before completion", flush=True)
+                return 130
+            return 0
+
+        assert adapter_out is not None
         out_path, n_modules = train_rl(
-            os.path.abspath(os.path.expanduser(base))
-            if os.path.exists(os.path.expanduser(base))
-            else base,
+            model_arg,
             prompts=train_prompts,
             dpo_pairs=train_dpo_pairs,
             reward_fn=reward_fn,

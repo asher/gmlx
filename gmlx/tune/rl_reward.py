@@ -14,7 +14,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -118,6 +118,78 @@ def load_prompts_jsonl(
     if not train_rows:
         raise ValueError(f"{path}: no training prompts found")
     return train_rows, eval_rows
+
+
+def load_eval_prompts_jsonl(path: str) -> list[dict[str, Any]]:
+    """Load all prompt rows from JSONL for standalone ``--eval-only`` runs.
+
+    Accepts rows with missing ``split``, ``"split": "train"``, or
+    ``"split": "eval"`` and evaluates all of them in file order.
+    """
+    rows: list[dict[str, Any]] = []
+    for row in _read_jsonl(path):
+        split = row.get("split")
+        if split not in (None, "train", "eval"):
+            raise ValueError(
+                f"{path}: unsupported split {split!r}; expected 'train' or 'eval'"
+            )
+        rows.append(row)
+    if not rows:
+        raise ValueError(f"{path}: no prompts found")
+    return rows
+
+
+def resolve_stratify_value(
+    row: Mapping[str, Any],
+    key: str,
+    *,
+    row_idx: int,
+    label: str = "prompt row",
+) -> str:
+    """Resolve dotted ``key`` in ``row`` to a non-empty scalar string."""
+    cur: Any = row
+    for seg in key.split("."):
+        if not isinstance(cur, Mapping) or seg not in cur:
+            raise ValueError(
+                f"{label} {row_idx}: missing stratify key {key!r}; "
+                "ensure every training row has a non-empty scalar value at that path"
+            )
+        cur = cur[seg]
+    if isinstance(cur, str):
+        if not cur.strip():
+            raise ValueError(
+                f"{label} {row_idx}: stratify key {key!r} is empty; "
+                "expected a non-empty scalar value"
+            )
+        return cur
+    if isinstance(cur, bool):
+        return "true" if cur else "false"
+    if isinstance(cur, int):
+        return str(cur)
+    if isinstance(cur, float):
+        if not math.isfinite(cur):
+            raise ValueError(
+                f"{label} {row_idx}: stratify key {key!r} is non-finite ({cur!r}); "
+                "expected a finite scalar value"
+            )
+        return str(cur)
+    raise ValueError(
+        f"{label} {row_idx}: stratify key {key!r} must be a non-empty scalar, "
+        f"got {type(cur).__name__}"
+    )
+
+
+def validate_stratify_key(
+    items: Sequence[dict[str, Any]],
+    key: str,
+    *,
+    label: str = "prompt row",
+) -> list[str]:
+    """Validate that every row in ``items`` has a valid scalar at dotted ``key``."""
+    return [
+        resolve_stratify_value(row, key, row_idx=idx, label=label)
+        for idx, row in enumerate(items)
+    ]
 
 
 def validate_prompt_items(

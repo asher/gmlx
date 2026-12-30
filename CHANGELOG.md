@@ -20,6 +20,17 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prefix mapping (`GMLX_KV_PAGED_HIT_POLICY`).
 - `gmlx train` adds `--mask-prompt`, `--thinking`, `--reasoning-effort`,
   `--keys`, `--lr-schedule`, `--warmup-steps`, `--min-lr-ratio`, and `--grad-clip`.
+- `gmlx rl` adds `--prompt-order` (`sequential`, `shuffle`, `stratified` with
+  `--stratify-key`), `--epochs`, `--best-adapter-out`, `--save-adapter-every`,
+  and `--metrics-out` JSONL streaming.
+- `gmlx rl --eval-only` (`eval_rl` / `eval_rl_model`) runs read-only evaluation
+  and RFT trajectory collection with `--temperature 0`, `--top-p`,
+  `--rollouts-out`, `--rft-out`, and `--rft-min-reward`.
+- `gmlx train` and `gmlx rl` accept `--keys all` for architecture-aware dense
+  linear projection discovery.
+- `gmlx validate --json` includes `template_controls` (from
+  `gmlx.tui.reasoning.describe_template_controls`) listing supported thinking
+  modes and reasoning effort controls.
 
 ### Fixed
 

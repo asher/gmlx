@@ -903,7 +903,7 @@ gmlx validate https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/main/Qwen3.8-
 | `--arch NAME` | Detected | Override architecture detection. |
 | `--hf-source ID` | None | Treat the architecture as loadable with this config override. |
 | `--max-mb N` | `128` | Cap the header range read. |
-| `--json` | Off | Emit the verdict as JSON. |
+| `--json` | Off | Emit the verdict as JSON, including `template_controls` (supported thinking modes and reasoning effort controls) for text models. |
 
 ## gmlx rm
 
@@ -1112,7 +1112,7 @@ gmlx run base-Q8_0.gguf --adapter my-lora.gguf --prompt "..."
 | `--iters N` | `150` | Train for this many iterations. |
 | `--batch-size N` | `4` | Train on batches of this size. |
 | `--num-layers N` | `8` | Adapt this many top transformer layers. |
-| `--keys LIST` | All dense projections in target layers | Adapt only these comma-separated layer-relative module paths, refusing heads, embeddings, and unmatched keys. |
+| `--keys LIST` | All dense projections in target layers | Adapt comma-separated layer-relative module paths, or `all` for architecture-aware dense discovery (refuses heads, embeddings, mixed `all`, unmatched). |
 | `--rank N` | `8` | Set the LoRA rank. |
 | `--scale F` | `20.0` | Set the LoRA scale. Alpha is scale times rank. |
 | `--dropout F` | `0.0` | Set the LoRA dropout, below 1. |
@@ -1181,14 +1181,24 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--max-turns N` | `4` with env, `1` otherwise | Cap assistant turns per episode (must be at least `2` with `--env`/`--env-cmd`, `1` otherwise). |
 | `--max-obs-tokens N` | `512` | Cap tokens per appended environment observation turn including its chat-template wrapper. |
 | `--max-episode-tokens N` | Prompt + turn caps | Cap total tokens across prompt, assistant replies, and observations (requires `--env`/`--env-cmd` and must exceed the longest prompt). |
-| `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter (or control-vector GGUF with `--adapter-type cvec`) here. |
+| `--adapter-out PATH` | None (required unless `--eval-only`) | Write the exported GGUF LoRA adapter (or control-vector GGUF with `--adapter-type cvec`) here. Refused with `--eval-only`. |
+| `--best-adapter-out PATH` | None | Atomically export the adapter here whenever held-out eval improves on the best score seen so far (needs eval data, refused with `--eval-only`). |
+| `--save-adapter-every N` | None | Export a periodic snapshot adapter `<stem>.step<step:04d>.gguf` beside `--adapter-out` every N steps before completion (refused with `--eval-only`). |
+| `--eval-only` | Off | Run rollouts and scoring without modifying weights or exporting an adapter (omits `--adapter-out`, defaults `--group-size` to `1`). |
+| `--rollouts-out PATH` | None | Write one JSONL row per evaluated trajectory with prompt, completion, turns, reward, validity, truncation, and meta (requires `--eval-only`). |
+| `--rft-out PATH` | None | Write valid trajectories with reward at least `--rft-min-reward` as `messages` JSONL ready for `gmlx train --mask-prompt` (requires `--eval-only`). |
+| `--rft-min-reward F` | `1.0` | Minimum reward threshold for trajectories written to `--rft-out` (requires `--eval-only`). |
+| `--metrics-out PATH` | None | Stream flushed JSONL step and eval metrics to this file (truncates on fresh runs, appends on `--resume`). |
 | `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`, or `es`. |
-| `--stream-experts` | Off | Stream MoE routed experts and lookup tables from SSD during `--algo es` rollouts (refused on backprop algorithms, dense models, and with `--expert-lora`). |
+| `--stream-experts` | Off | Stream MoE routed experts and lookup tables from SSD during `--algo es` or `--eval-only` rollouts (refused on backprop training, dense models, `--expert-lora`). |
 | `--es-sigma F` | `1e-3` | Noise scale (perturbation standard deviation above `0`) for `--algo es` (non-default refused on other algos). |
 | `--es-pop N` | `8` | Even number of candidate arms of at least `2` evaluated in `+/-` pairs for `--algo es` (non-default refused on other algos). |
-| `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps. |
-| `--prompts-per-step N` | `4` | Take this many prompt or pair slots per step, cycling sequentially through `--prompts` or `--dpo-data`. |
-| `--group-size N` | `1` for `es`, `8` otherwise | Generate this many rollout completions per prompt. |
+| `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps (mutually exclusive with `--epochs`). |
+| `--epochs F` | None | Positive finite epochs over `--prompts` or `--dpo-data`, mutually exclusive with `--steps` (resolves to `max(1, ceil(epochs * n_items / prompts_per_step))`). |
+| `--prompts-per-step N` | `4` | Take this many prompt or pair slots per step drawn from `--prompts` or `--dpo-data` according to `--prompt-order`. |
+| `--prompt-order MODE` | `sequential` | Order training prompts or pairs with `sequential`, `shuffle` (deterministic per-epoch), or `stratified` (proportional by `--stratify-key`). |
+| `--stratify-key KEY` | None | Dotted path into each training JSONL row (such as `meta.family`) for `--prompt-order stratified`, refused for other orders. |
+| `--group-size N` | `1` for `es`/`--eval-only`, `8` otherwise | Generate this many rollout completions per prompt. |
 | `--rollout-batch-size N` | Device default | Cap concurrent decode rows during rollouts (prefill stays 1 row). |
 | `--micro-batch N` | `1` | Accumulate this many right-padded trajectories (or pairs in DPO/SimPO) per chunk (`> 1` refused on `es`). |
 | `--mu-steps N` | `1` | Perform this many optimizer updates per rollout batch (`> 1` refused on `es`). |
@@ -1200,7 +1210,8 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen reference (`0.0` skips the reference pass, refused on `dpo`, `simpo`, and `es`). |
 | `--dpo-beta F` | `0.1` for `dpo`, `2.0` for `simpo` | Set inverse temperature beta for DPO and SimPO. |
 | `--simpo-gamma F` | `0.5` | Set target reward margin gamma for SimPO. |
-| `--temperature F` | `1.0` | Rollout sampling (and RLVR policy logprob) temperature above `0` (offline DPO/SimPO requires `1.0`). |
+| `--temperature F` | `1.0` | Rollout sampling temperature (`> 0` during training, `>= 0` with `0` for greedy in `--eval-only`, offline DPO/SimPO requires `1.0`). |
+| `--top-p F` | `1.0` | Nucleus sampling probability mass in `(0, 1]` (must be `1.0` during RL training to preserve exact TIS logprobs, allowed in `(0, 1]` under `--eval-only`). |
 | `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables, non-default refused on `es`). |
 | `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)` (non-default refused on `es`). |
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0` (non-default refused on `es`). |
@@ -1226,7 +1237,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--weight-decay F` | `0.0` | Set AdamW weight decay (refused above `0` on `es`). |
 | `--grad-clip F` | `1.0` for backprop | Clip global L2 gradient norm at this value (`0` disables, explicitly refused on `es`). |
 | `--num-layers N` | All layers | Adapt only this many top decoder layers (refused for `cvec`, use `--cvec-layers`). |
-| `--keys LIST` | The 7 standard attention and MLP paths | Comma-separated layer-relative module paths to adapt, such as `self_attn.q_proj,mlp.down_proj` (head keys and `cvec` refused). |
+| `--keys LIST` | The 7 standard attention and MLP paths | Comma-separated layer-relative paths, or `all` to auto-discover every adaptable dense linear projection (head keys, mixed `all`, and `cvec` refused). |
 | `--grad-checkpoint` / `--no-grad-checkpoint` | On | Recompute layer activations during backward to reduce memory (`--no-grad-checkpoint` refused on `es`). |
 | `--kv-bits BITS` | None | Quantize rollout KV cache (`2`, `3`, `4`, `6`, or `8` bits, `head_dim % 64 == 0`, warns and falls back to fp16 on unsupported stacks, disallowed offline). |
 | `--system-prompt STR` | None | Prepend this system message before templated user prompts. |

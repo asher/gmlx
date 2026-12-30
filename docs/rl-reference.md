@@ -10,6 +10,8 @@ full CLI flag table, see [CLI reference](cli.md#gmlx-rl).
 - [Verifier protocols](#verifier-protocols)
 - [Multi-turn environments](#multi-turn-environments)
 - [Algorithms and training settings](#algorithms-and-training-settings)
+- [Prompt ordering, epochs and adapter exports](#prompt-ordering-epochs-and-adapter-exports)
+- [Standalone evaluation and RFT collection](#standalone-evaluation-and-rft-collection)
 - [Memory preflight and tuning knobs](#memory-preflight-and-tuning-knobs)
 - [Checkpoints, resume and Ctrl-C](#checkpoints-resume-and-ctrl-c)
 - [Python API](#python-api)
@@ -371,13 +373,15 @@ Key RLVR and LoRA options:
   requires `1.0`.
 - `--keys` (default: `self_attn.q_proj`, `self_attn.k_proj`,
   `self_attn.v_proj`, `self_attn.o_proj`, `mlp.gate_proj`, `mlp.up_proj`,
-  `mlp.down_proj`): layer-relative Python module paths to adapt. These 7
-  defaults skip [GDN](glossary.md#gdn) `linear_attn.*` projections on
-  Qwen3.5, 3.6, 3.8, and 4 and routed MoE expert stacks. On these Qwen
-  hybrid GDN and MoE models, add
-  `mlp.shared_expert.gate_proj,mlp.shared_expert.up_proj,mlp.shared_expert.down_proj,linear_attn.out_proj`
-  to `--keys` so the non-attention and shared-expert layers receive
-  adapters. Output head keys are refused.
+  `mlp.down_proj`): layer-relative Python module paths to adapt, or `all`
+  to auto-discover every adaptable dense linear projection in the target
+  layers in canonical order (including extra dense projections such as
+  `self_attn.gate_proj` on Muse Glimmer or `linear_attn.*` and shared
+  experts on hybrid GDN models, while excluding `lm_head`, norms,
+  embeddings, routed switch stacks, and MTP layers). Mixing `all` with
+  other keys, output head keys, and `--adapter-type cvec` are refused.
+  The resolved key list is logged once at startup and recorded in the
+  checkpoint fingerprint.
 - `--num-layers` (default: all layers): adapt only the top N decoder
   layers.
 - `--rslora` and `--lora-plus-ratio`: see
@@ -567,6 +571,74 @@ and serving per-request strengths. For runnable walkthroughs, see
 (steer tone and brevity without training weights via contrastive capture,
 `pca`, merging, and live strength changes).
 
+## Prompt ordering, epochs and adapter exports
+
+Training batch order over `--prompts` (RLVR, ES, and online DPO/SimPO)
+and `--dpo-data` (offline DPO/SimPO) is controlled by `--prompt-order`:
+
+- `sequential` (default): cycles through rows in file order.
+- `shuffle`: deterministically permutes each epoch using an isolated PRNG
+  keyed by `(seed, epoch)` so global RNG state is untouched and `--resume`
+  replays the exact same sequence.
+- `stratified`: groups rows by the dotted path named in `--stratify-key`
+  (such as `meta.family` or `category`), sorts groups by `(-count, key)`,
+  and places item `i` of a stratum of size `n` at `(i + 0.5) / n` so each
+  batch mirrors the dataset's group proportions. Epochs 1 and up
+  deterministically permute items inside each stratum per `(seed, epoch)`
+  while keeping the same proportional spacing. Every training row is
+  validated before model load to hold a non-empty scalar at
+  `--stratify-key`.
+
+Pass `--epochs F` (positive finite float, mutually exclusive with
+`--steps`) to set training length in epochs over `--prompts` or
+`--dpo-data`. Step count resolves to
+`max(1, ceil(epochs * n_items / prompts_per_step))`.
+
+Additional export and metric outputs during training:
+
+- `--best-adapter-out PATH`: requires held-out eval data
+  (`--eval-prompts`, `--eval-dpo-data`, or `"split": "eval"` rows) and
+  atomically exports the current adapter whenever eval strictly improves
+  on the best score seen so far (higher `eval_reward_mean` online, higher
+  `(eval_pref_acc, -eval_loss)` offline). `best_eval_score` and
+  `best_eval_step` persist in checkpoint `state.json` so `--resume` keeps
+  the high-water mark and never overwrites a stronger pre-resume export.
+- `--save-adapter-every N`: atomically writes periodic GGUF snapshots
+  named `<stem>.step<step:04d>.gguf` beside `--adapter-out` every `N`
+  steps before completion (never duplicating the final export).
+- `--metrics-out PATH`: writes flushed JSONL lines for every step
+  (`{"event": "step", ...}`) and every eval (`{"event": "eval", ...}`).
+  Truncates on fresh runs and appends on `--resume`.
+
+## Standalone evaluation and RFT collection
+
+Pass `--eval-only` to score `--prompts` with a verifier or multi-turn
+environment without modifying weights or writing a training adapter.
+`--adapter-out` may be omitted (and is refused if passed), `--group-size`
+defaults to `1`, `--init-adapter` loads read-only onto the base model
+(omit it for bare base-model evaluation), `--temperature 0` runs greedy
+decoding, and `--top-p` accepts nucleus sampling values in `(0, 1]`
+(while RL training continues to refuse `--top-p != 1.0` and
+`--temperature <= 0`). All rows in `--prompts` are evaluated regardless
+of `"split"`.
+
+```sh
+gmlx rl Qwen3-0.6B-Q8_0.gguf --eval-only --prompts eval.jsonl \
+    --reward verifier.py:exact_int --init-adapter math-rl.gguf \
+    --temperature 0 --rollouts-out rollouts.jsonl \
+    --rft-out rft.jsonl --rft-min-reward 1.0 --metrics-out eval-metrics.jsonl
+```
+
+- `--rollouts-out PATH`: writes one JSONL row per trajectory with
+  `prompt_id`, `sample_idx`, `prompt`, `completion`, `turns`, `reward`,
+  `valid`, `truncated`, `num_turns`, `completion_tokens`, and `meta`.
+- `--rft-out PATH`: writes valid trajectories with
+  `reward >= --rft-min-reward` (default `1.0`) as `{"messages": [...]}`
+  JSONL rows (preserving `--system-prompt` and full multi-turn
+  user/assistant/observation history) ready for
+  `gmlx train --mask-prompt`.
+- Python API: call `eval_rl(model_path, prompts=..., reward_fn=..., config=RLConfig(eval_only=True, ...))` or `eval_rl_model(model, tokenizer, model_config, ...)`.
+
 ## Memory preflight and tuning knobs
 
 Before training starts, `gmlx rl` estimates peak whole-machine memory
@@ -625,9 +697,11 @@ checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
 `--expert-lora`, `--expert-rank`, training prompts or pairs,
 `--reward-cmd`, `--on-reward-error`, `--env-cmd`, `--on-env-error`,
 `--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`, `--steps`,
-`--temperature`, `--dpo-beta`, `--simpo-gamma`, `--es-sigma`,
-`--es-pop`, `--reasoning-effort`, `--hf-source`, and core training and
-optimizer settings).
+`--epochs` (via resolved `steps`), `--prompt-order`, `--stratify-key`,
+`--keys` (resolved keys when `--keys all` is used), `--temperature`,
+`--dpo-beta`, `--simpo-gamma`, `--es-sigma`, `--es-pop`,
+`--reasoning-effort`, `--hf-source`, and core training and optimizer
+settings).
 Under `--algo es`, checkpoints persist exact float32 master weights in
 `trainable.safetensors`, step metrics, and deterministic RNG metadata in
 `state.json`, and skip `optimizer.safetensors`. `--stream-experts` is
@@ -639,7 +713,8 @@ and `cvec` do not support `--init-adapter`). Eval files, `--reward`,
 `--env`, `--eval-every`, `--save-every`, `--grad-checkpoint`,
 `--stream-experts`, `--chunk`, `--cache-limit-gb`, `--force`,
 `--strict-gap-guard`, `--reward-timeout`, `--env-timeout`,
-`--adapter-out`, and `--export-delta-only` are not fingerprinted.
+`--adapter-out`, `--best-adapter-out`, `--save-adapter-every`,
+`--metrics-out`, and `--export-delta-only` are not fingerprinted.
 
 `--adapter-out` is refused if it matches `--init-adapter` or any base
 model shard (including case-insensitive aliases and symlinks). On
@@ -747,8 +822,10 @@ for runnable Python API notebooks.
 - Text-only prompts only (no VLM `--mmproj` image or audio inputs).
   Multi-turn environments (`--env` / `--env-cmd`) support RLVR (`dr_grpo`,
   `grpo`, `dapo`) and `es`, not `dpo` or `simpo`.
-- Rollouts sample from the full vocabulary at `--temperature` only (no
-  `--top-p`, `--top-k`, `--min-p`, or `--thinking-budget`).
+- Training rollouts sample from the full vocabulary at `--temperature`
+  only (`--top-p` must be `1.0`, with no `--top-k`, `--min-p`, or
+  `--thinking-budget`). Standalone `--eval-only` additionally supports
+  `--temperature 0` (greedy) and `--top-p` in `(0, 1]`.
 - Group rollouts do not share prompt KV prefixes. Each completion prefills
   its prompt separately, and multi-turn rollouts re-prefill the growing
   episode history on each turn.
