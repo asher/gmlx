@@ -2562,3 +2562,20 @@ def test_validate_json_remote_multishard_preserves_shard0_template_controls(
         "high",
         "xhigh",
     ]
+
+    # Even if headerscan.scan_bytes fails on shard 0 itself, _parse_header_full
+    # still captures tokenizer.chat_template for remote validate --json.
+    def always_fail_scan(_buf, _url, _total):
+        raise ValueError("simulated shard-0 header scan failure")
+
+    monkeypatch.setattr(hs, "scan_bytes", always_fail_scan)
+    rc2 = manage.cmd_validate(["hf:org/repo/model-00001-of-00002.gguf", "--json"])
+    assert rc2 == 0
+    v2 = json.loads(capsys.readouterr().out)
+    assert v2["template_controls"]["has_template"] is True
+    assert v2["template_controls"]["reasoning_effort_levels"] == [
+        "off",
+        "low",
+        "high",
+        "xhigh",
+    ]

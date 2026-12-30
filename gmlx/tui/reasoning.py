@@ -758,7 +758,7 @@ def _has_thinking_switch(template: str) -> bool:
     return (_reads(template, "thinking_mode")
             or _reads(template, "enable_thinking")
             or _reads_bare_thinking(template)
-            or ("no_think" in template and _reads(template, "reasoning_effort")))
+            or ("no_think" in _jinja_tags(template) and _reads(template, "reasoning_effort")))
 
 
 # MiniMax-M3.1's think pair. Its template has no thinking switch: thinking
@@ -861,8 +861,8 @@ def _qwen4_renders(template: str, effort: str, thinking: bool) -> bool:
     try:
         render_jinja_template(
             [[{"role": "user", "content": "x"}]], chat_template=template,
-            add_generation_prompt=True, reasoning_effort=effort,
-            enable_thinking=thinking)
+            add_generation_prompt=True, bos_token="", eos_token="",
+            reasoning_effort=effort, enable_thinking=thinking)
     except Exception:  # noqa: BLE001
         return False
     return True
@@ -1111,6 +1111,8 @@ def _probe_template_render(template: str, **kwargs) -> tuple[bool, str | None]:
             [[{"role": "user", "content": "x"}]],
             chat_template=template,
             add_generation_prompt=True,
+            bos_token="",
+            eos_token="",
             **kwargs,
         )[0][0]
     except Exception:  # noqa: BLE001
@@ -1190,9 +1192,11 @@ def _describe_template_controls_cached(template: str) -> tuple:
                 template, **base_kw, **{effort_var: _EFFORT_PROBE_SENTINEL}
             )
             if not sent_ok:
-                # Strict template: raises on unknown effort strings.
-                constrained = True
-                levels = tuple(
+                # Strict template: raises on unknown effort strings, unless
+                # even a baseline render without the effort variable fails on
+                # an unrelated missing template input.
+                base_ok, _ = _probe_template_render(template, **base_kw)
+                cand_levels = tuple(
                     c
                     for c in _DESCRIBE_EFFORT_CANDIDATES
                     if _probe_template_render(
@@ -1202,6 +1206,12 @@ def _describe_template_controls_cached(template: str) -> tuple:
                 supports_numeric = _probe_numeric_effort(
                     template, effort_var, base_kw
                 )
+                if base_ok or cand_levels or supports_numeric:
+                    constrained = True
+                    levels = cand_levels
+                else:
+                    constrained = False
+                    levels = ()
             elif sent_out is not None and _EFFORT_PROBE_SENTINEL in sent_out:
                 # Pass-through template: interpolates the effort string verbatim.
                 constrained = False

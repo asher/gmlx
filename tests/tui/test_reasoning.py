@@ -1503,3 +1503,41 @@ def test_describe_template_controls_deepseek41_and_missing():
     assert got_c["reasoning_effort_var"] == "reasoning_effort"
     assert got_c["reasoning_effort_constrained"] is True
     assert got_c["reasoning_effort_levels"] == ["low"]
+
+    # 1. Template concatenating bos_token + ... + eos_token must not raise UndefinedError.
+    concat_tmpl = (
+        "{{ bos_token + 'SYS:' }}"
+        "{%- if reasoning_effort == 'low' %}LOW"
+        "{%- elif reasoning_effort == 'high' %}HIGH"
+        "{%- else %}{{ raise_exception('bad effort') }}{%- endif -%}"
+        "{% for m in messages %}{{ m.content + eos_token }}{% endfor %}"
+    )
+    got_concat = describe_template_controls(concat_tmpl)
+    assert got_concat["reasoning_effort_var"] == "reasoning_effort"
+    assert got_concat["reasoning_effort_constrained"] is True
+    assert got_concat["reasoning_effort_levels"] == ["low", "high"]
+
+    # 2. 'no_think' inside a Jinja comment must NOT suppress off_by_budget or fake a switch.
+    from gmlx.tui.reasoning import _has_thinking_switch, off_by_budget
+
+    commented_no_think = (
+        "{# do not treat no_think in a comment as a switch #}"
+        "{%- if reasoning_effort == 'low' %}L{%- else %}H{%- endif -%}"
+        "{% for m in messages %}<think></think>{{ m.content }}{% endfor %}"
+    )
+    assert _has_thinking_switch(commented_no_think) is False
+    assert off_by_budget("off", commented_no_think) is True
+    got_nt = describe_template_controls(commented_no_think)
+    assert got_nt["thinking_var"] is None
+    assert got_nt["off_by_budget"] is True
+
+    # 3. Template failing on an unrelated missing variable must NOT claim constrained=True.
+    broken_var = (
+        "{{ mandatory_custom_ctx + ':' }}"
+        "{%- if reasoning_effort == 'low' %}L{%- endif -%}"
+        "{% for m in messages %}{{ m.content }}{% endfor %}"
+    )
+    got_broken = describe_template_controls(broken_var)
+    assert got_broken["reasoning_effort_var"] == "reasoning_effort"
+    assert got_broken["reasoning_effort_constrained"] is False
+    assert got_broken["reasoning_effort_levels"] == []
