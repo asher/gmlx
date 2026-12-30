@@ -333,6 +333,15 @@ def generate(
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
     logit_bias: dict | None = None,
+    bias_rules: list | tuple | None = None,
+    text_bias: dict | None = None,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_penalty_last_n: int = -1,
+    dry_sequence_breakers: list | tuple | None = None,
+    thinking_loop_damping: float = 0.0,
+    thinking_soft_budget: int | None = None,
     stop: list | None = None,
     system_prompt: str | None = None,
     template_kwargs: dict | None = None,
@@ -428,36 +437,6 @@ def generate(
             add_generation_prompt=True,
             **(template_kwargs or {}),
         )
-    # Thinking-token cap: append last so its forced one-hot logits win over the
-    # penalty/bias processors. Honored whenever a budget is set, regardless of
-    # enable_thinking; seed the in-thinking state from whether the *rendered
-    # prompt* actually opens a <think> block (a pre-fill model opens it in the
-    # prompt; a generate model emits it, which the processor detects). The flag
-    # only shapes the prompt via the template - it never gates the cap.
-    tbp = None
-    if thinking_budget is None or thinking_budget >= 0:
-        from .thinking_budget import (
-            make_thinking_budget_processor,
-            prompt_opens_thinking,
-        )
-
-        # interruptible: with no budget set the processor never trips on its
-        # own, but stays armed for the ^T finish-thinking key.
-        tbp = make_thinking_budget_processor(
-            tokenizer,
-            thinking_budget,
-            start_in_thinking=prompt_opens_thinking(
-                prompt, thinking_start_token, thinking_end_token,
-                tokenizer=tokenizer),
-            verbose=verbose,
-            interruptible=True,
-            start_token=thinking_start_token,
-            end_token=thinking_end_token,
-            prompt=prompt,
-        )
-        if tbp is not None:
-            logits_processors = list(logits_processors) + [tbp]
-
     # DiffusionGemma is non-autoregressive - route it to the block-diffusion
     # denoiser (mlx-vlm), which ignores the AR sampler/stop controls below.
     from .diffusion import is_diffusion_model
@@ -470,9 +449,65 @@ def generate(
         )
 
     # mlx-lm encodes a string prompt by its own rule, which drops every
-    # special token of a prompt that opens with BOS.
-    prompt_ids = (encode_prompt(tokenizer, prompt) if isinstance(prompt, str)
-                  else prompt)
+    # special token of a prompt that opens with BOS. Encode up front so DRY
+    # and thinking-state trackers see the full prompt tokens on chunked prefill.
+    prompt_ids = (
+        encode_prompt(tokenizer, prompt) if isinstance(prompt, str) else prompt
+    )
+
+    # Symbolic bias rules, DRY penalty, and thinking-loop damping / soft budget:
+    # run ahead of the hard thinking-budget processor so a forced close wins.
+    from .thinking_budget import prompt_opens_thinking_any
+
+    _start_in_thinking = prompt_opens_thinking_any(
+        prompt, prompt_ids, thinking_start_token, thinking_end_token,
+        tokenizer=tokenizer,
+    )
+    steering_procs = build_steering_processors(
+        tokenizer,
+        bias_rules=bias_rules,
+        text_bias=text_bias,
+        dry_multiplier=dry_multiplier,
+        dry_base=dry_base,
+        dry_allowed_length=dry_allowed_length,
+        dry_penalty_last_n=dry_penalty_last_n,
+        dry_sequence_breakers=dry_sequence_breakers,
+        thinking_loop_damping=thinking_loop_damping,
+        thinking_soft_budget=thinking_soft_budget,
+        thinking_budget=thinking_budget,
+        start_in_thinking=_start_in_thinking,
+        thinking_start_token=thinking_start_token,
+        thinking_end_token=thinking_end_token,
+        prompt=prompt if isinstance(prompt, str) else None,
+        prompt_ids=prompt_ids,
+    )
+    if steering_procs:
+        logits_processors = list(logits_processors) + steering_procs
+
+    # Thinking-token cap: append last so its forced one-hot logits win over the
+    # penalty/bias processors. Honored whenever a budget is set, regardless of
+    # enable_thinking; seed the in-thinking state from whether the *rendered
+    # prompt* actually opens a <think> block (a pre-fill model opens it in the
+    # prompt; a generate model emits it, which the processor detects). The flag
+    # only shapes the prompt via the template - it never gates the cap.
+    tbp = None
+    if thinking_budget is None or thinking_budget >= 0:
+        from .thinking_budget import make_thinking_budget_processor
+
+        # interruptible: with no budget set the processor never trips on its
+        # own, but stays armed for the ^T finish-thinking key.
+        tbp = make_thinking_budget_processor(
+            tokenizer,
+            thinking_budget,
+            start_in_thinking=_start_in_thinking,
+            verbose=verbose,
+            interruptible=True,
+            start_token=thinking_start_token,
+            end_token=thinking_end_token,
+            prompt=prompt,
+        )
+        if tbp is not None:
+            logits_processors = list(logits_processors) + [tbp]
     prompt_cache = None
     if kv_quant_scheme in (None, "auto") and kv_bits is not None:
         from gmlx.cache.kv_policy import pick_scheme
@@ -754,13 +789,11 @@ def _generate_over(
         suppressed_eos,
     )
 
-    from .penalties import OutputPenalty
-
     if over_logits_processors is None:
         over_logits_processors = logits_processors
-    # Phase 2's context starts at its bridge, so its penalties count afresh.
+    # Phase 2's context starts at its bridge, so stateful processors count afresh.
     over_logits_processors = [
-        p.clone() if isinstance(p, OutputPenalty) else p
+        p.clone() if hasattr(p, "clone") else p
         for p in over_logits_processors or ()]
     real_eos = set(getattr(tokenizer, "eos_token_ids", None) or [])
     cache = make_prompt_cache(model, max_kv_size=max_kv_size)
@@ -979,13 +1012,106 @@ def _with_mtp_finish_key_notice(fn, *args, **kwargs):
         clear_finish_key_target()
 
 
+def build_steering_processors(
+    tokenizer,
+    *,
+    bias_rules=None,
+    text_bias=None,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_penalty_last_n: int = -1,
+    dry_sequence_breakers=None,
+    thinking_loop_damping: float = 0.0,
+    thinking_soft_budget: int | None = None,
+    thinking_budget: int | None = None,
+    start_in_thinking: bool = False,
+    thinking_start_token: str | None = None,
+    thinking_end_token: str | None = None,
+    prompt: str | None = None,
+    prompt_ids=None,
+    dry_prompt_ids=None,
+) -> list:
+    """Build the symbolic bias, DRY repetition, and thinking-steering logits
+    processors shared across ``generate``, ``chat``, MTP speculative rounds,
+    and ``serve``."""
+    out: list = []
+    if bias_rules or text_bias:
+        from .bias_rules import make_bias_rule_processors
+
+        out.extend(
+            make_bias_rule_processors(
+                tokenizer,
+                bias_rules=bias_rules,
+                text_bias=text_bias,
+                start_in_thinking=start_in_thinking,
+                thinking_start_token=thinking_start_token,
+                thinking_end_token=thinking_end_token,
+                prompt=prompt,
+                prompt_ids=prompt_ids,
+            )
+        )
+    if dry_multiplier and dry_multiplier > 0.0:
+        from .penalties import _coerce_prompt_ids, make_dry_penalty
+
+        dry_hist: tuple[int, ...] = ()
+        if dry_prompt_ids is not None:
+            dry_full = dry_prompt_ids
+            if prompt_ids is not None:
+                t_ids = _coerce_prompt_ids(prompt_ids)
+                d_ids = _coerce_prompt_ids(dry_prompt_ids)
+                if t_ids and len(d_ids) > len(t_ids) and d_ids[-len(t_ids) :] == t_ids:
+                    dry_hist = d_ids[: -len(t_ids)]
+        else:
+            dry_full = prompt_ids
+        dry = make_dry_penalty(
+            tokenizer,
+            dry_multiplier=dry_multiplier,
+            dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_penalty_last_n=dry_penalty_last_n,
+            dry_sequence_breakers=dry_sequence_breakers,
+            prompt_ids=dry_full,
+            history_prefix=dry_hist or None,
+        )
+        if dry is not None:
+            out.append(dry)
+    if (thinking_loop_damping and thinking_loop_damping > 0.0) or (
+        thinking_soft_budget is not None and thinking_soft_budget >= 0
+    ):
+        from .thinking_budget import make_thinking_steering_processor
+
+        tsp = make_thinking_steering_processor(
+            tokenizer,
+            thinking_loop_damping=thinking_loop_damping,
+            thinking_soft_budget=thinking_soft_budget,
+            thinking_budget=thinking_budget,
+            start_in_thinking=start_in_thinking,
+            start_token=thinking_start_token,
+            end_token=thinking_end_token,
+            prompt=prompt,
+            prompt_ids=prompt_ids,
+        )
+        if tsp is not None:
+            out.append(tsp)
+    return out
+
+
 def _wants_processors(xtc_probability, logit_bias, repetition_penalty,
-                      presence_penalty, frequency_penalty) -> bool:
+                      presence_penalty, frequency_penalty, *,
+                      bias_rules=None, text_bias=None,
+                      dry_multiplier: float = 0.0,
+                      thinking_loop_damping: float = 0.0,
+                      thinking_soft_budget: int | None = None) -> bool:
     """Whether a speculative request sets anything only the owned rounds
     apply."""
     return bool(xtc_probability > 0 or logit_bias or presence_penalty
                 or frequency_penalty
-                or repetition_penalty not in (0.0, 1.0))
+                or repetition_penalty not in (0.0, 1.0)
+                or bias_rules or text_bias
+                or (dry_multiplier and dry_multiplier > 0.0)
+                or (thinking_loop_damping and thinking_loop_damping > 0.0)
+                or (thinking_soft_budget is not None and thinking_soft_budget >= 0))
 
 
 def make_spec_sampler(*, temp, top_p, top_k, min_p, xtc_probability=0.0,
@@ -1023,7 +1149,14 @@ def make_spec_sampler(*, temp, top_p, top_k, min_p, xtc_probability=0.0,
 def spec_sampling(tokenizer, *, temp, top_p, top_k, min_p,
                   xtc_probability=0.0, xtc_threshold=0.0, logit_bias=None,
                   repetition_penalty=0.0, repetition_context_size=20,
-                  presence_penalty=0.0, frequency_penalty=0.0):
+                  presence_penalty=0.0, frequency_penalty=0.0,
+                  bias_rules=None, text_bias=None,
+                  dry_multiplier=0.0, dry_base=1.75, dry_allowed_length=2,
+                  dry_penalty_last_n=-1, dry_sequence_breakers=None,
+                  thinking_loop_damping=0.0, thinking_soft_budget=None,
+                  thinking_budget=None, start_in_thinking=False,
+                  thinking_start_token=None, thinking_end_token=None,
+                  prompt=None, prompt_ids=None, dry_prompt_ids=None):
     """The sampler and logits processors for the MTP rounds, from the
     settings plain decode takes (see generate)."""
     from gmlx._vendor.mlx_lm.sample_utils import make_logits_processors
@@ -1045,6 +1178,27 @@ def spec_sampling(tokenizer, *, temp, top_p, top_k, min_p,
         presence_penalty=presence_penalty or None,
         frequency_penalty=frequency_penalty or None,
     )
+    steering = build_steering_processors(
+        tokenizer,
+        bias_rules=bias_rules,
+        text_bias=text_bias,
+        dry_multiplier=dry_multiplier,
+        dry_base=dry_base,
+        dry_allowed_length=dry_allowed_length,
+        dry_penalty_last_n=dry_penalty_last_n,
+        dry_sequence_breakers=dry_sequence_breakers,
+        thinking_loop_damping=thinking_loop_damping,
+        thinking_soft_budget=thinking_soft_budget,
+        thinking_budget=thinking_budget,
+        start_in_thinking=start_in_thinking,
+        thinking_start_token=thinking_start_token,
+        thinking_end_token=thinking_end_token,
+        prompt=prompt if isinstance(prompt, str) else None,
+        prompt_ids=prompt_ids,
+        dry_prompt_ids=dry_prompt_ids,
+    )
+    if steering:
+        processors = list(processors) + steering
     return sampler, processors
 
 
@@ -1073,6 +1227,15 @@ def _generate_speculative(
     repetition_context_size: int = 20,
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
+    bias_rules: list | tuple | None = None,
+    text_bias: dict | None = None,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_penalty_last_n: int = -1,
+    dry_sequence_breakers: list | tuple | None = None,
+    thinking_loop_damping: float = 0.0,
+    thinking_soft_budget: int | None = None,
     draft_block_size: int | None = None,
     apply_chat_template: bool = True,
     system_prompt: str | None = None,
@@ -1111,7 +1274,11 @@ def _generate_speculative(
             or use_owned_engine(drafter, temp)
             or _wants_processors(xtc_probability, logit_bias,
                                  repetition_penalty, presence_penalty,
-                                 frequency_penalty)):
+                                 frequency_penalty,
+                                 bias_rules=bias_rules, text_bias=text_bias,
+                                 dry_multiplier=dry_multiplier,
+                                 thinking_loop_damping=thinking_loop_damping,
+                                 thinking_soft_budget=thinking_soft_budget)):
         return generate_speculative_owned(
             model, drafter, tokenizer, prompt,
             max_tokens=max_tokens, temp=temp, top_p=top_p, top_k=top_k,
@@ -1121,6 +1288,13 @@ def _generate_speculative(
             repetition_context_size=repetition_context_size,
             presence_penalty=presence_penalty,
             frequency_penalty=frequency_penalty,
+            bias_rules=bias_rules, text_bias=text_bias,
+            dry_multiplier=dry_multiplier, dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_penalty_last_n=dry_penalty_last_n,
+            dry_sequence_breakers=dry_sequence_breakers,
+            thinking_loop_damping=thinking_loop_damping,
+            thinking_soft_budget=thinking_soft_budget,
             apply_chat_template=apply_chat_template,
             system_prompt=system_prompt, template_kwargs=template_kwargs,
             verbose=verbose, reasoning=reasoning,
@@ -1383,6 +1557,15 @@ def generate_speculative_owned(
     repetition_context_size: int = 20,
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
+    bias_rules: list | tuple | None = None,
+    text_bias: dict | None = None,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_penalty_last_n: int = -1,
+    dry_sequence_breakers: list | tuple | None = None,
+    thinking_loop_damping: float = 0.0,
+    thinking_soft_budget: int | None = None,
     draft_block_size: int | None = None,
     apply_chat_template: bool = True,
     system_prompt: str | None = None,
@@ -1411,7 +1594,7 @@ def generate_speculative_owned(
     from .thinking_budget import (
         clear_finish_key_target,
         make_mtp_finish_hook,
-        prompt_opens_thinking,
+        prompt_opens_thinking_any,
         set_finish_key_target,
     )
 
@@ -1436,13 +1619,30 @@ def generate_speculative_owned(
         prompt_ids = prompt
     input_ids = mx.array(prompt_ids, dtype=mx.int32)
 
+    _spec_start_in = prompt_opens_thinking_any(
+        prompt, prompt_ids, thinking_start_token, thinking_end_token,
+        tokenizer=tokenizer,
+    )
     sampler, processors = spec_sampling(
         tokenizer, temp=temp, top_p=top_p, top_k=top_k, min_p=min_p,
         xtc_probability=xtc_probability, xtc_threshold=xtc_threshold,
         logit_bias=logit_bias, repetition_penalty=repetition_penalty,
         repetition_context_size=repetition_context_size,
         presence_penalty=presence_penalty,
-        frequency_penalty=frequency_penalty)
+        frequency_penalty=frequency_penalty,
+        bias_rules=bias_rules, text_bias=text_bias,
+        dry_multiplier=dry_multiplier, dry_base=dry_base,
+        dry_allowed_length=dry_allowed_length,
+        dry_penalty_last_n=dry_penalty_last_n,
+        dry_sequence_breakers=dry_sequence_breakers,
+        thinking_loop_damping=thinking_loop_damping,
+        thinking_soft_budget=thinking_soft_budget,
+        thinking_budget=thinking_budget,
+        start_in_thinking=_spec_start_in,
+        thinking_start_token=thinking_start_token,
+        thinking_end_token=thinking_end_token,
+        prompt=prompt if isinstance(prompt, str) else None,
+        prompt_ids=prompt_ids)
     block = _resolve_block_total(drafter, draft_block_size)
     eos_ids = set(getattr(tokenizer, "eos_token_ids", None) or [tokenizer.eos_token_id])
 
@@ -1490,9 +1690,7 @@ def generate_speculative_owned(
     hook = make_mtp_finish_hook(
         tokenizer,
         budget=thinking_budget,
-        start_in_thinking=prompt_opens_thinking(
-            prompt, thinking_start_token, thinking_end_token,
-            tokenizer=tokenizer),
+        start_in_thinking=_spec_start_in,
         verbose=verbose,
         start_token=thinking_start_token,
         end_token=thinking_end_token,
@@ -1641,6 +1839,15 @@ def _stream_generate_speculative_owned(
     repetition_context_size: int = 20,
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
+    bias_rules: list | tuple | None = None,
+    text_bias: dict | None = None,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_penalty_last_n: int = -1,
+    dry_sequence_breakers: list | tuple | None = None,
+    thinking_loop_damping: float = 0.0,
+    thinking_soft_budget: int | None = None,
     draft_block_size: int | None = None,
     thinking_budget: int | None = None,
     thinking_start_token: str | None = None,
@@ -1648,6 +1855,7 @@ def _stream_generate_speculative_owned(
     start_in_thinking: bool | None = None,
     prompt_rows=None,
     prefill_step_size: int | None = None,
+    dry_prompt_ids=None,
 ):
     """Owned-engine body of :func:`stream_generate_speculative` (the REPL
     default; see the routing note there). Same ``_MTPStreamResponse``
@@ -1664,18 +1872,19 @@ def _stream_generate_speculative_owned(
     from .thinking_budget import (
         clear_finish_key_target,
         make_mtp_finish_hook,
-        prompt_opens_thinking,
+        prompt_opens_thinking_any,
         set_finish_key_target,
     )
 
-    if start_in_thinking is None:
-        start_in_thinking = prompt_opens_thinking(
-            prompt, thinking_start_token, thinking_end_token,
-            tokenizer=tokenizer)
     if isinstance(prompt, str):
         prompt_ids = encode_prompt(tokenizer, prompt)
     else:
         prompt_ids = prompt
+    if start_in_thinking is None:
+        start_in_thinking = prompt_opens_thinking_any(
+            prompt, prompt_ids, thinking_start_token, thinking_end_token,
+            tokenizer=tokenizer,
+        )
     input_ids = mx.array(prompt_ids, dtype=mx.int32)[None]
 
     sampler, processors = spec_sampling(
@@ -1684,7 +1893,21 @@ def _stream_generate_speculative_owned(
         logit_bias=logit_bias, repetition_penalty=repetition_penalty,
         repetition_context_size=repetition_context_size,
         presence_penalty=presence_penalty,
-        frequency_penalty=frequency_penalty)
+        frequency_penalty=frequency_penalty,
+        bias_rules=bias_rules, text_bias=text_bias,
+        dry_multiplier=dry_multiplier, dry_base=dry_base,
+        dry_allowed_length=dry_allowed_length,
+        dry_penalty_last_n=dry_penalty_last_n,
+        dry_sequence_breakers=dry_sequence_breakers,
+        thinking_loop_damping=thinking_loop_damping,
+        thinking_soft_budget=thinking_soft_budget,
+        thinking_budget=thinking_budget,
+        start_in_thinking=start_in_thinking,
+        thinking_start_token=thinking_start_token,
+        thinking_end_token=thinking_end_token,
+        prompt=prompt if isinstance(prompt, str) else None,
+        prompt_ids=prompt_ids,
+        dry_prompt_ids=dry_prompt_ids)
     block = _resolve_block_total(drafter, draft_block_size)
     eos_ids = set(getattr(tokenizer, "eos_token_ids", None) or [tokenizer.eos_token_id])
 
@@ -1785,6 +2008,15 @@ def _stream_generate_speculative(
     repetition_context_size: int = 20,
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
+    bias_rules: list | tuple | None = None,
+    text_bias: dict | None = None,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_penalty_last_n: int = -1,
+    dry_sequence_breakers: list | tuple | None = None,
+    thinking_loop_damping: float = 0.0,
+    thinking_soft_budget: int | None = None,
     draft_block_size: int | None = None,
     thinking_budget: int | None = None,
     thinking_start_token: str | None = None,
@@ -1792,6 +2024,7 @@ def _stream_generate_speculative(
     start_in_thinking: bool | None = None,
     prompt_rows=None,
     prefill_step_size: int | None = None,
+    dry_prompt_ids=None,
 ):
     """Streaming MTP speculative generation over a persistent prompt cache - the
     interactive-REPL sibling of :func:`generate_speculative`. Yields
@@ -1821,7 +2054,11 @@ def _stream_generate_speculative(
             or use_owned_engine(drafter, temp)
             or _wants_processors(xtc_probability, logit_bias,
                                  repetition_penalty, presence_penalty,
-                                 frequency_penalty)):
+                                 frequency_penalty,
+                                 bias_rules=bias_rules, text_bias=text_bias,
+                                 dry_multiplier=dry_multiplier,
+                                 thinking_loop_damping=thinking_loop_damping,
+                                 thinking_soft_budget=thinking_soft_budget)):
         yield from _stream_generate_speculative_owned(
             model, drafter, tokenizer, prompt, prompt_cache=prompt_cache,
             max_tokens=max_tokens, temp=temp, top_p=top_p, top_k=top_k,
@@ -1831,12 +2068,20 @@ def _stream_generate_speculative(
             repetition_context_size=repetition_context_size,
             presence_penalty=presence_penalty,
             frequency_penalty=frequency_penalty,
+            bias_rules=bias_rules, text_bias=text_bias,
+            dry_multiplier=dry_multiplier, dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_penalty_last_n=dry_penalty_last_n,
+            dry_sequence_breakers=dry_sequence_breakers,
+            thinking_loop_damping=thinking_loop_damping,
+            thinking_soft_budget=thinking_soft_budget,
             thinking_budget=thinking_budget,
             thinking_start_token=thinking_start_token,
             thinking_end_token=thinking_end_token,
             start_in_thinking=start_in_thinking,
             prompt_rows=prompt_rows,
             prefill_step_size=prefill_step_size,
+            dry_prompt_ids=dry_prompt_ids,
         )
         return
 

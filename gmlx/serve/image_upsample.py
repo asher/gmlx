@@ -215,7 +215,7 @@ def _upsampler_identity(up: str) -> tuple:
     kwargs = getattr(spec, "chat_template_kwargs", None) or {}
     adapters = tuple((a.path, a.strength) for a in getattr(spec, "adapter_list", ()))
     cvecs = tuple(
-        (c.path, c.strength, c.layer_range)
+        (c.path, c.strength, c.layer_range, getattr(c, "apply_mode", "add"))
         for c in getattr(spec, "cvec_list", ())
     )
     return (spec.load_signature(), adapters, cvecs,

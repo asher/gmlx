@@ -54,10 +54,12 @@ pasted files and the reply so far. Depth is how many tokens it holds now.
 
 ## Control vector
 
-A small per-layer vector added to a model's hidden activations during
-inference to steer style or behavior without changing weights. Build one from
-contrasting prompts with `gmlx cvec make` or train one with
-`gmlx rl --adapter-type cvec`. See
+A small per-layer direction applied to a model's hidden activations during
+inference to steer style or behavior without changing weights. Apply one by
+addition (`add`), orthogonal projection (`project`) or half-space suppression
+(`clamp`). Build and KLD-calibrate one in a single load with `gmlx cvec preset`
+or `gmlx cvec auto`, extract one from saved captures with `gmlx cvec make`, or
+train one with `gmlx rl --adapter-type cvec`. See
 [Control vectors](capture.md#control-vectors).
 
 ## Coordinator and follower

@@ -172,7 +172,7 @@ def has_lora(module) -> bool:
             cvec_st is not None
             and cvec_st.enabled
             and cvec_st.mode == "static"
-            and bool(cvec_st.layers)
+            and bool(cvec_st.layers or cvec_st.proj_ops)
         ):
             return True
     return False

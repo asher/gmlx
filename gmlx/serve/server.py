@@ -2348,6 +2348,8 @@ def _bg_serve_args(a, cfg_path) -> list:
     if getattr(a, "control_vector_layer_range", None) is not None:
         lr = a.control_vector_layer_range
         out += ["--control-vector-layer-range", str(lr[0]), str(lr[1])]
+    if getattr(a, "control_vector_mode", None) is not None:
+        out += ["--control-vector-mode", str(a.control_vector_mode)]
     if getattr(a, "thinking", None) is not None:
         out += ["--thinking", a.thinking]
     if getattr(a, "thinking_budget", None) is not None:
@@ -2783,6 +2785,8 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
             resolve_layer_range(a.control_vector_layer_range)
         except ValueError as e:
             ap.error(str(e))
+    if getattr(a, "control_vector_mode", None) is not None and not cvecs:
+        ap.error("--control-vector-mode requires --control-vector")
 
     # Validate every positional/flag file cheaply before the engine import and
     # the port bind, so a path typo gets one clear line instead of a half-up
@@ -3102,9 +3106,17 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
             m["speculative"] = "auto"
         m["adapters"] = [{"path": p, "strength": st} for p, st in m["adapters"]]
         m["control_vectors"] = [
-            {"path": p, "strength": st,
-             **({"layer_range": list(lr)} if lr is not None else {})}
-            for p, st, lr in m.get("control_vectors") or ()
+            {
+                "path": item[0],
+                "strength": item[1],
+                **({"layer_range": list(item[2])} if item[2] is not None else {}),
+                **(
+                    {"mode": item[3]}
+                    if len(item) >= 4 and item[3] and item[3] != "add"
+                    else {}
+                ),
+            }
+            for item in m.get("control_vectors") or ()
         ]
         cl = {k: list(v) if isinstance(v, tuple) else v
               for k, v in (m["cluster"] or {}).items() if v not in (None, (), [])}
@@ -3212,8 +3224,14 @@ def _single_model_cfg(a) -> ServerCfg:
         adapters=tuple((os.path.abspath(os.path.expanduser(p)), float(st))
                        for p, st in a.adapter or ()),
         control_vectors=tuple(
-            (os.path.abspath(os.path.expanduser(p)), float(st),
-             resolve_layer_range(getattr(a, "control_vector_layer_range", None)))
+            (
+                (os.path.abspath(os.path.expanduser(p)), float(st),
+                 resolve_layer_range(getattr(a, "control_vector_layer_range", None)))
+                if (getattr(a, "control_vector_mode", None) or "add") == "add"
+                else (os.path.abspath(os.path.expanduser(p)), float(st),
+                      resolve_layer_range(getattr(a, "control_vector_layer_range", None)),
+                      str(a.control_vector_mode))
+            )
             for p, st in getattr(a, "control_vector", None) or ()
         ),
         speculative=speculative,

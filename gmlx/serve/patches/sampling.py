@@ -5,6 +5,7 @@ per-request logits processor, and the fast positioned sampler."""
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import importlib
 import logging
@@ -479,6 +480,171 @@ def install_xtc_sampling() -> None:
     """Honour ``xtc_probability`` / ``xtc_threshold`` from request extras or the
     active profile by injecting a logits processor at the gen-args seam."""
     _install_gen_args_transform(_XTC_FLAG, _attach_xtc)
+
+
+# Tokenizer-agnostic bias rules, DRY repetition penalty, and thinking-loop
+# damping / soft thinking budget. Stashed at the gen-args seam (validating to
+# HTTP 400 before prefill) and compiled at ResponseGenerator._make_logits_processors
+# so thinking/answer scopes read the real rendered prompt tokens and never get
+# wrapped in mlx-vlm's answer-only ThinkingAwareLogitsProcessor.
+_STEERING_GEN_FLAG = "_kq_gguf_decode_steering_gen"
+_STEERING_MAKE_FLAG = "_kq_gguf_decode_steering_make"
+
+
+def _stash_decode_steering(args, request, _processor):
+    """Validate and stash symbolic bias rules, DRY, and thinking-steering knobs
+    from request extras or the active profile onto ``args._kq_decode_steering``."""
+    from fastapi import HTTPException
+
+    from gmlx.gen.bias_rules import normalize_bias_rules
+    from gmlx.gen.penalties import (
+        DEFAULT_DRY_ALLOWED_LENGTH,
+        DEFAULT_DRY_BASE,
+        DEFAULT_DRY_PENALTY_LAST_N,
+        validate_dry_params,
+    )
+    from gmlx.gen.thinking_budget import validate_thinking_steering
+
+    spec = serving.get_active_spec()
+    bias_rules = _effective_request_param(request, spec, "bias_rules")
+    text_bias = _effective_request_param(request, spec, "text_bias")
+    dry_mult = _effective_request_param(request, spec, "dry_multiplier")
+    dry_base_raw = _effective_request_param(request, spec, "dry_base")
+    dry_alen_raw = _effective_request_param(request, spec, "dry_allowed_length")
+    dry_last_n_raw = _effective_request_param(request, spec, "dry_penalty_last_n")
+    dry_breakers = _effective_request_param(request, spec, "dry_sequence_breakers")
+    loop_damping = _effective_request_param(request, spec, "thinking_loop_damping")
+    soft_budget = _effective_request_param(request, spec, "thinking_soft_budget")
+
+    has_any = (
+        bias_rules is not None
+        or text_bias is not None
+        or (dry_mult is not None and (isinstance(dry_mult, bool) or dry_mult != 0))
+        or dry_base_raw is not None
+        or dry_alen_raw is not None
+        or dry_last_n_raw is not None
+        or dry_breakers is not None
+        or (
+            loop_damping is not None
+            and (isinstance(loop_damping, bool) or loop_damping != 0)
+        )
+        or soft_budget is not None
+    )
+    if not has_any:
+        return args
+
+    try:
+        specs = normalize_bias_rules(bias_rules, text_bias)
+        dm, db, da, dn, dbr = validate_dry_params(
+            dry_multiplier=0.0 if dry_mult is None else dry_mult,
+            dry_base=DEFAULT_DRY_BASE if dry_base_raw is None else dry_base_raw,
+            dry_allowed_length=(
+                DEFAULT_DRY_ALLOWED_LENGTH if dry_alen_raw is None else dry_alen_raw
+            ),
+            dry_penalty_last_n=(
+                DEFAULT_DRY_PENALTY_LAST_N
+                if dry_last_n_raw is None
+                else dry_last_n_raw
+            ),
+            dry_sequence_breakers=dry_breakers,
+        )
+        damping, soft = validate_thinking_steering(
+            thinking_loop_damping=0.0 if loop_damping is None else loop_damping,
+            thinking_soft_budget=soft_budget,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+
+    if specs or (dm > 0.0 and dn != 0) or damping > 0.0 or soft is not None:
+        args._kq_decode_steering = {
+            "bias_rules": specs,
+            "dry_multiplier": dm,
+            "dry_base": db,
+            "dry_allowed_length": da,
+            "dry_penalty_last_n": dn,
+            "dry_sequence_breakers": dbr,
+            "thinking_loop_damping": damping,
+            "thinking_soft_budget": soft,
+        }
+    return args
+
+
+def install_decode_steering() -> None:
+    """Honor symbolic bias rules, DRY repetition penalty, thinking-loop damping,
+    and soft thinking budget from request fields or profiles. Must install
+    before :func:`install_mtp_logits_processors` so MTP rounds pick up the
+    returned processors automatically. Idempotent."""
+    _install_gen_args_transform(_STEERING_GEN_FLAG, _stash_decode_steering)
+
+    gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    cls = getattr(gen, "ResponseGenerator", None)
+    if cls is None or not hasattr(cls, "_make_logits_processors"):
+        return
+    orig = cls._make_logits_processors
+    if wrapped_with(orig, _STEERING_MAKE_FLAG):
+        return
+
+    def _make_with_steering(self, args, input_ids=None):
+        processors = orig(self, args, input_ids)
+        cfg = getattr(args, "_kq_decode_steering", None)
+        if not cfg:
+            return processors
+        from gmlx.gen.generation import build_steering_processors
+
+        from .chat_behavior import _budget_markers, _prompt_opens_thinking_tokens
+
+        tlock = getattr(self, "_tokenizer_lock", None)
+        with tlock if tlock is not None else contextlib.nullcontext():
+            start_in = False
+            start_tok = getattr(args, "thinking_start_token", None)
+            end_tok = getattr(args, "thinking_end_token", None)
+            if input_ids is not None:
+                try:
+                    start_in = _prompt_opens_thinking_tokens(self, args, input_ids)
+                    pair = _budget_markers(self, args, input_ids).pair
+                    if pair:
+                        start_tok, end_tok = pair
+                except Exception as exc:  # noqa: BLE001 - fall back to raw markers
+                    _log.debug("thinking marker lookup fell back to raw args: %s", exc)
+            extra = build_steering_processors(
+                self.tokenizer,
+                bias_rules=cfg["bias_rules"],
+                dry_multiplier=cfg["dry_multiplier"],
+                dry_base=cfg["dry_base"],
+                dry_allowed_length=cfg["dry_allowed_length"],
+                dry_penalty_last_n=cfg["dry_penalty_last_n"],
+                dry_sequence_breakers=cfg["dry_sequence_breakers"],
+                thinking_loop_damping=cfg["thinking_loop_damping"],
+                thinking_soft_budget=cfg["thinking_soft_budget"],
+                thinking_budget=getattr(args, "thinking_budget", None),
+                start_in_thinking=start_in,
+                thinking_start_token=start_tok,
+                thinking_end_token=end_tok,
+                prompt_ids=input_ids,
+            )
+        if extra:
+            procs = list(processors)
+
+            def _is_xtc(proc) -> bool:
+                if getattr(proc, "_kq_is_xtc", False):
+                    return True
+                inner = getattr(proc, "processor", None)
+                return bool(inner is not None and getattr(inner, "_kq_is_xtc", False))
+
+            # Insert steering before XTC so bans, DRY, and thinking steering
+            # reshape logits ahead of XTC candidate probability checks (matching
+            # CLI decode order).
+            xtc_idx = next((i for i, p in enumerate(procs) if _is_xtc(p)), None)
+            if xtc_idx is not None:
+                procs[xtc_idx:xtc_idx] = extra
+            else:
+                procs.extend(extra)
+            processors = procs
+        return processors
+
+    cls._make_logits_processors = link(
+        _make_with_steering, orig, _STEERING_MAKE_FLAG
+    )
 
 
 # 7a2. top_k / min_p aware batch sampler

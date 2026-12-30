@@ -45,7 +45,8 @@ _VERB_DESC = {
     "train": "finetune a LoRA adapter on a GGUF base",
     "rl": "RLVR, DPO, and SimPO post-training on a resident GGUF base",
     "capture": "record the residual stream after each block",
-    "cvec": "build, merge, and inspect control-vector GGUFs",
+    "cvec": "build, merge, inspect, and run preset control-vector GGUFs",
+    "tokenize": "tokenize or decode text offline and preview bias rules",
     "distill": "offline distillation: gen, filter, cache, align, train, eval, census",
     "kld": "KL divergence over a text from a reference GGUF to a model",
     "image": "generate images from GGUF diffusion models",
@@ -56,11 +57,11 @@ _VERB_DESC = {
 }
 
 # Verbs whose first positional is a model (config id/alias or a path on disk).
-_MODEL_POSITIONAL_VERBS = frozenset({"run", "chat", "serve", "rm", "rl", "capture", "kld"})
+_MODEL_POSITIONAL_VERBS = frozenset({"run", "chat", "serve", "rm", "rl", "capture", "kld", "tokenize"})
 # Verbs whose first positional is a path / remote ref (no config lookup).
 _FILE_POSITIONAL_VERBS = frozenset({"validate", "pull", "systemone"})
 _SERVICE_ACTIONS = ("install", "uninstall", "status")
-_CVEC_ACTIONS = ("make", "merge", "inspect")
+_CVEC_ACTIONS = ("make", "merge", "inspect", "preset", "auto")
 _DISTILL_ACTIONS = ("gen", "filter", "cache", "align", "train", "eval", "census")
 _IMAGE_ACTIONS = ("generate", "bench", "pack-vae")
 _VIDEO_ACTIONS = ("generate", "bench", "pull")
@@ -548,6 +549,16 @@ def _positional_candidates(verb: str, after_verb: list[str]) -> list[str]:
         return [] if filled else ["::files"]
     if verb == "cvec merge":
         return ["::files"]
+    if verb == "cvec preset":
+        if filled == 0:
+            from gmlx.tune.cvec_presets import CVEC_PRESETS
+
+            return [f"{n}\t{p.description}" for n, p in CVEC_PRESETS.items()]
+        if filled == 1:
+            return ["::files", *_model_candidates(after_verb)]
+        return []
+    if verb == "cvec auto":
+        return [] if filled else ["::files", *_model_candidates(after_verb)]
     if verb == "distill":
         return [] if filled else [f"{a}\tdistill action" for a in _DISTILL_ACTIONS]
     if verb == "image":

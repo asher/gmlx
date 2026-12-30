@@ -444,9 +444,10 @@ class ChatState:
     # --adapter strengths, and the strengths /adapter put in effect.
     adapter_strengths: tuple | None = None
     adapter_live: tuple | None = None
-    # --control-vector strengths, live strengths, and bound model for /cvec.
+    # --control-vector strengths, live strengths, modes, and bound model for /cvec.
     cvec_strengths: tuple | None = None
     cvec_live: tuple | None = None
+    cvec_modes: tuple | None = None
     cvec_model: Any = None
 
     # staged input for the next turn
@@ -925,7 +926,7 @@ def _print_shim_help(state: ChatState) -> None:
     print("- '/thinking [on|off|adaptive|default]' the model's reasoning switch")
     print("- '/thinking-budget [N|off]' cap thinking tokens per reply")
     print("- '/adapter [on|off|STRENGTH]' set the --adapter strength live")
-    print("- '/cvec [on|off|STRENGTH]' set the --control-vector strength live")
+    print("- '/cvec [on|off|STRENGTH|mode add|project|clamp]' set --control-vector live")
     print(
         "- '/reasoning [show|hide|raw]' control how thinking is displayed "
         "(Ctrl-O collapses/expands it live during a reply)"
@@ -1106,6 +1107,8 @@ def _end_turn(state: ChatState, reply: str, canceled: bool, cache=None) -> None:
     }
     if "brain_before" in cp:      # assistant turns rewind by brain checkpoint
         entry["brain_before"] = cp["brain_before"]
+    if "dry_history_before" in cp:
+        entry["dry_history_before"] = cp["dry_history_before"]
     state.transcript.append(entry)
     ss = state.session_stats
     if ss is not None:
@@ -1476,9 +1479,10 @@ def _slash_adapter(cmd, arg, state):
 
 
 def _slash_cvec(cmd, arg, state):
-    """Set the --control-vector strength for the next turns without a reload.
-    ``on`` restores the command-line strength, ``off`` sets 0, and a number
-    applies to every loaded control vector."""
+    """Set the --control-vector strength or application mode for the next turns
+    without a reload. ``on`` restores the command-line strength, ``off`` sets 0,
+    a number sets every loaded vector's strength, and ``mode add|project|clamp``
+    changes how vectors apply to the residual stream."""
     import math
 
     if state.cvec_strengths is None:
@@ -1486,8 +1490,30 @@ def _slash_cvec(cmd, arg, state):
               "--control-vector PATH[:STRENGTH]")
         return None
     if not arg:
+        mode_note = ""
+        if getattr(state, "cvec_modes", None):
+            uniq = list(dict.fromkeys(state.cvec_modes))
+            if uniq != ["add"]:
+                mode_note = f" (mode: {', '.join(uniq)})"
         print(f"[chat] cvec strength: "
-              f"{_adapter_strength_text(state.cvec_live)}")
+              f"{_adapter_strength_text(state.cvec_live)}{mode_note}")
+        return None
+    parts = arg.split()
+    if parts[0] == "mode":
+        from gmlx.load.cvec import CVEC_APPLY_MODES
+
+        if len(parts) != 2 or parts[1] not in CVEC_APPLY_MODES:
+            print(f"[chat] usage: /cvec mode {'|'.join(CVEC_APPLY_MODES)}")
+            return None
+        new_modes = (parts[1],) * len(state.cvec_strengths)
+        from gmlx.load.cvec_runtime import cvec_state
+
+        model = getattr(state, "cvec_model", None)
+        st = cvec_state(model) if model is not None else None
+        if st is not None:
+            st.set_static_modes(new_modes)
+        state.cvec_modes = new_modes
+        print(f"[chat] cvec mode: {parts[1]}")
         return None
     if arg == "on":
         live = state.cvec_strengths
@@ -1499,7 +1525,7 @@ def _slash_cvec(cmd, arg, state):
         except ValueError:
             value = math.nan
         if not math.isfinite(value) or "_" in arg:
-            print("[chat] usage: /cvec [on|off|STRENGTH]")
+            print("[chat] usage: /cvec [on|off|STRENGTH|mode add|project|clamp]")
             return None
         live = (value,) * len(state.cvec_strengths)
     from gmlx.load.cvec_runtime import cvec_state
@@ -2648,13 +2674,14 @@ def _render_turn(tok, state, messages, starts_cache: bool, template_kwargs,
         text, state.thinking_prefill if thinking_prefill is None else thinking_prefill)
 
 
-def _prompt_opens_thinking_cfg(state, prompt_text) -> bool:
+def _prompt_opens_thinking_cfg(state, prompt_text, tokenizer=None) -> bool:
     """:func:`_opens_thinking` with the session's configured markers applied
     (the seed for the MTP path's ^T finish-thinking hook)."""
     from gmlx.gen.thinking_budget import prompt_opens_thinking
 
     return prompt_opens_thinking(
-        prompt_text, state.thinking_start_token, state.thinking_end_token)
+        prompt_text, state.thinking_start_token, state.thinking_end_token,
+        tokenizer=tokenizer)
 
 
 def _opens_header(prompt) -> bool:
@@ -2716,6 +2743,7 @@ _ASSISTANT_REJECT = (
     ("adapter", "--adapter"),
     ("control_vector", "--control-vector"),
     ("control_vector_layer_range", "--control-vector-layer-range"),
+    ("control_vector_mode", "--control-vector-mode"),
     ("mmproj", "--mmproj"),
     ("no_mmproj", "--no-mmproj"),
     ("asr", "--asr"),
@@ -3763,6 +3791,42 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             assistant_extra["stop"] = list(args.stop)
         if logit_bias:
             assistant_extra["logit_bias"] = logit_bias
+        from gmlx.commands.cli import _explicit_dests
+        from gmlx.gen.bias_rules import normalize_bias_rules
+        from gmlx.gen.penalties import validate_dry_params
+        from gmlx.gen.thinking_budget import validate_thinking_steering
+
+        explicit_cli = _explicit_dests(parser, argv)
+        bias_rules = normalize_bias_rules(args.bias_rules, args.text_bias)
+        dry_mult, dry_base, dry_alen, dry_last_n, dry_breakers = validate_dry_params(
+            dry_multiplier=args.dry_multiplier,
+            dry_base=args.dry_base,
+            dry_allowed_length=args.dry_allowed_length,
+            dry_penalty_last_n=args.dry_penalty_last_n,
+            dry_sequence_breakers=args.dry_sequence_breakers,
+        )
+        loop_damping, soft_budget = validate_thinking_steering(
+            thinking_loop_damping=args.thinking_loop_damping,
+            thinking_soft_budget=args.thinking_soft_budget,
+        )
+        if bias_rules:
+            assistant_extra["bias_rules"] = [r.to_dict() for r in bias_rules]
+        if dry_mult > 0.0 or "dry_multiplier" in explicit_cli:
+            assistant_extra["dry_multiplier"] = dry_mult
+        if dry_mult > 0.0 or "dry_base" in explicit_cli:
+            assistant_extra["dry_base"] = dry_base
+        if dry_mult > 0.0 or "dry_allowed_length" in explicit_cli:
+            assistant_extra["dry_allowed_length"] = dry_alen
+        if dry_mult > 0.0 or "dry_penalty_last_n" in explicit_cli:
+            assistant_extra["dry_penalty_last_n"] = dry_last_n
+        if args.dry_sequence_breakers is not None or "dry_sequence_breakers" in explicit_cli:
+            assistant_extra["dry_sequence_breakers"] = list(dry_breakers)
+        if loop_damping > 0.0 or "thinking_loop_damping" in explicit_cli:
+            assistant_extra["thinking_loop_damping"] = loop_damping
+        if "thinking_soft_budget" in explicit_cli:
+            assistant_extra["thinking_soft_budget"] = args.thinking_soft_budget
+        elif soft_budget is not None:
+            assistant_extra["thinking_soft_budget"] = soft_budget
         template_kwargs = {}
         # A 1- or 2-int list, which mlx-vlm's normalize_resize_shape takes.
         resize_shape: Any = None
@@ -3971,6 +4035,26 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             args, parse_template_config(args.chat_template_config),
             prefill=True)
         logit_bias = parse_logit_bias(args.logit_bias)
+        from gmlx.gen.bias_rules import normalize_bias_rules
+        from gmlx.gen.penalties import validate_dry_params
+        from gmlx.gen.thinking_budget import validate_thinking_steering
+
+        bias_rules = normalize_bias_rules(args.bias_rules, args.text_bias)
+        dry_mult, dry_base, dry_alen, dry_last_n, dry_breakers = validate_dry_params(
+            dry_multiplier=args.dry_multiplier,
+            dry_base=args.dry_base,
+            dry_allowed_length=args.dry_allowed_length,
+            dry_penalty_last_n=args.dry_penalty_last_n,
+            dry_sequence_breakers=args.dry_sequence_breakers,
+        )
+        loop_damping, soft_budget = validate_thinking_steering(
+            thinking_loop_damping=args.thinking_loop_damping,
+            thinking_soft_budget=args.thinking_soft_budget,
+        )
+        if getattr(args, "control_vector_mode", None) is not None and not args.control_vector:
+            print("error: --control-vector-mode requires --control-vector",
+                  file=sys.stderr)
+            return 2
         resize_shape = parse_resize_shape(args.resize_shape)
 
     state = _wire_input(no_history=args.no_history)
@@ -3986,6 +4070,12 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
     if args.control_vector:
         state.cvec_strengths = tuple(float(st) for _p, st in args.control_vector)
         state.cvec_live = state.cvec_strengths
+        per_modes = getattr(args, "_cvec_modes", None)
+        if per_modes:
+            state.cvec_modes = tuple(per_modes)
+        else:
+            m = getattr(args, "control_vector_mode", None) or "add"
+            state.cvec_modes = (m,) * len(args.control_vector)
     from gmlx.commands.cli import is_speech_encoder
     if is_speech_encoder(args.mmproj):
         from gmlx.models.nemotron_h.transcription import transcription_instruction
@@ -4150,12 +4240,15 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         state.session_meta["arch"] = (
             state.model_info.get("arch") or args.arch)
         state.cvec_model = model
-        if state.cvec_live is not None and model is not None:
+        if (state.cvec_live is not None or state.cvec_modes is not None) and model is not None:
             from gmlx.load.cvec_runtime import cvec_state
 
             st = cvec_state(model)
             if st is not None:
-                st.set_static_strengths(state.cvec_live)
+                if state.cvec_live is not None:
+                    st.set_static_strengths(state.cvec_live)
+                if state.cvec_modes is not None:
+                    st.set_static_modes(state.cvec_modes)
 
     state.session_meta = {
         "path": model_key,
@@ -4242,10 +4335,40 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
     # The clips the drafted path prefilled into ``cache``: while it holds
     # every clip of the conversation, a turn with audio drafts too.
     cached_clips = 0
+    # Full conversation token history for DRY across cached multi-turn paths.
+    dry_history_ids: list[int] = []
+    spoken_steering_warned = False
+
+    def _turn_dry_prompt(
+        turn_ids: Any, starts_cache: bool
+    ) -> tuple[list[int] | None, list[int]]:
+        if dry_mult <= 0.0:
+            return None, []
+        if starts_cache:
+            dry_history_ids.clear()
+        if turn_ids is None:
+            return None, []
+        ids_list = [int(t) for t in turn_ids]
+        return list(dry_history_ids) + ids_list, ids_list
+
+    def _record_dry_turn(turn_ids_list: list[int], reply_text: str) -> None:
+        if dry_mult <= 0.0 or not turn_ids_list:
+            return
+        dry_history_ids.extend(turn_ids_list)
+        if reply_text:
+            try:
+                dry_history_ids.extend(
+                    tok.encode(reply_text, add_special_tokens=False)
+                )
+            except Exception as e:  # noqa: BLE001 - best-effort DRY history
+                import logging
+
+                logging.getLogger(__name__).debug("DRY history encode failed: %s", e)
 
     def _reset_conversation():
         nonlocal cache, first_turn, cached_clips
         cached_clips = 0
+        dry_history_ids.clear()
         if state.vlm:
             vlm_msgs.clear()
             vlm_images.clear()
@@ -4304,6 +4427,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         first_turn = entry.get("first_turn_before", first_turn)
         transcript.pop()
         state.ctx_used = (cp or None) if not rebuilt else None
+        if rebuilt or not transcript:
+            dry_history_ids.clear()
+        elif held and not _cache_tokens(cache):
+            dry_history_ids.clear()
+        else:
+            dhb = entry.get("dry_history_before")
+            if dhb is not None:
+                del dry_history_ids[dhb:]
         if rebuilt:
             # The fresh cache invalidates every recorded checkpoint; later
             # rewinds rebuild again rather than mis-trimming.
@@ -4493,6 +4624,8 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             first_turn=first_turn,
             vlm_lens=(len(vlm_msgs), len(vlm_images), len(vlm_audios)),
         )
+        if state.turn_checkpoint is not None:
+            state.turn_checkpoint["dry_history_before"] = len(dry_history_ids)
         s = state.sampling
         rep = s["repetition_penalty"]
         # 0 = uncapped ("until the model stops"): the local generation loops
@@ -4601,6 +4734,9 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 vlm_audios.extend(auds)
                 cached_clips += len(auds)
                 first_turn = False
+                vlm_mtp_dry_ids, vlm_mtp_turn_ids = _turn_dry_prompt(
+                    prompt, starts_cache
+                )
                 reply, _canceled = _stream_reply(
                     stream_generate_speculative(
                         model,
@@ -4618,14 +4754,23 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                         presence_penalty=s["presence_penalty"],
                         frequency_penalty=s["frequency_penalty"],
                         logit_bias=logit_bias,
+                        bias_rules=bias_rules or None,
+                        dry_multiplier=dry_mult,
+                        dry_base=dry_base,
+                        dry_allowed_length=dry_alen,
+                        dry_penalty_last_n=dry_last_n,
+                        dry_sequence_breakers=dry_breakers,
+                        thinking_loop_damping=loop_damping,
+                        thinking_soft_budget=soft_budget,
                         draft_block_size=args.draft_block_size,
                         thinking_budget=state.thinking_budget,
                         thinking_start_token=state.thinking_start_token,
                         thinking_end_token=state.thinking_end_token,
                         start_in_thinking=_prompt_opens_thinking_cfg(
-                            state, prompt_text),
+                            state, prompt_text, tokenizer=tok),
                         prompt_rows=rows,
                         prefill_step_size=args.prefill_step_size,
+                        dry_prompt_ids=vlm_mtp_dry_ids,
                     ),
                     state,
                     stops=args.stop,
@@ -4633,6 +4778,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     start_in_header=_opens_header(prompt_text),
                     drafter=drafter,
                 )
+                _record_dry_turn(vlm_mtp_turn_ids, reply)
                 if reply:
                     vlm_msgs.append(_vlm_message(model_type, reply, "assistant"))
                 _end_turn(state, reply, _canceled, cache=cache)
@@ -4716,6 +4862,19 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             vlm_audios.extend(auds)
             first_turn = False
             if speaking:
+                if not spoken_steering_warned and (
+                    any(r.bias != 0.0 for r in bias_rules)
+                    or dry_mult > 0.0
+                    or loop_damping > 0.0
+                    or soft_budget is not None
+                ):
+                    spoken_steering_warned = True
+                    print(
+                        "[chat] warning: spoken replies ignore --bias-rule, "
+                        "--text-bias, --dry-*, --thinking-loop-damping, and "
+                        "--thinking-soft-budget",
+                        file=sys.stderr,
+                    )
                 reply, _canceled = _spoken_reply(
                     state, model, processor, prompt, vlm_images, vlm_audios,
                     turn_sampling, logit_bias, resize_shape, kv_kwargs,
@@ -4730,6 +4889,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             # budget-less interruptible processor rides along only so ^T can
             # close a thinking block (mlx-vlm's generate_step applies extra
             # logits_processors with the same (tokens, logits) contract).
+            from gmlx.gen.generation import build_steering_processors
             from gmlx.gen.thinking_budget import (
                 clear_finish_key_target,
                 make_thinking_budget_processor,
@@ -4740,18 +4900,45 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             )
 
             vtok = think_tokenizer_for(processor)
+            vlm_prompt_ids = None
+            if isinstance(prompt, str) and vtok is not None:
+                from gmlx.gen.generation import encode_prompt
+
+                try:
+                    vlm_prompt_ids = encode_prompt(vtok, prompt)
+                except Exception:  # noqa: BLE001 - best-effort prompt encoding
+                    vlm_prompt_ids = None
+            vlm_start_in = isinstance(prompt, str) and prompt_opens_thinking(
+                prompt, state.thinking_start_token,
+                state.thinking_end_token, tokenizer=vtok)
+            vlm_procs = build_steering_processors(
+                vtok,
+                bias_rules=bias_rules or None,
+                dry_multiplier=dry_mult,
+                dry_base=dry_base,
+                dry_allowed_length=dry_alen,
+                dry_penalty_last_n=dry_last_n,
+                dry_sequence_breakers=dry_breakers,
+                thinking_loop_damping=loop_damping,
+                thinking_soft_budget=soft_budget,
+                thinking_budget=state.thinking_budget,
+                start_in_thinking=vlm_start_in,
+                thinking_start_token=state.thinking_start_token,
+                thinking_end_token=state.thinking_end_token,
+                prompt=prompt if isinstance(prompt, str) else None,
+                prompt_ids=vlm_prompt_ids,
+            )
             tbp = make_thinking_budget_processor(
                 vtok,
                 None,
-                start_in_thinking=isinstance(prompt, str)
-                and prompt_opens_thinking(
-                    prompt, state.thinking_start_token,
-                    state.thinking_end_token, tokenizer=vtok),
+                start_in_thinking=vlm_start_in,
                 interruptible=True,
                 start_token=state.thinking_start_token,
                 end_token=state.thinking_end_token,
                 prompt=prompt if isinstance(prompt, str) else None,
             )
+            if tbp is not None:
+                vlm_procs.append(tbp)
             set_finish_key_target(tbp)
             try:
                 reply, _canceled = _stream_reply(
@@ -4781,7 +4968,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                             state.thinking_start_token,
                             state.thinking_end_token, processor,
                             prompt if isinstance(prompt, str) else None),
-                        logits_processors=[tbp] if tbp is not None else None,
+                        logits_processors=vlm_procs or None,
                         **kv_kwargs,
                     ),
                     state,
@@ -4815,6 +5002,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 tok, state, messages, starts_cache, template_kwargs)
             prompt = _encode_turn(tok, prompt_text, starts_cache)
             first_turn = False
+            mtp_dry_ids, mtp_turn_ids = _turn_dry_prompt(prompt, starts_cache)
             reply, canceled = _stream_reply(
                 stream_generate_speculative(
                     model,
@@ -4834,13 +5022,22 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     presence_penalty=s["presence_penalty"],
                     frequency_penalty=s["frequency_penalty"],
                     logit_bias=logit_bias,
+                    bias_rules=bias_rules or None,
+                    dry_multiplier=dry_mult,
+                    dry_base=dry_base,
+                    dry_allowed_length=dry_alen,
+                    dry_penalty_last_n=dry_last_n,
+                    dry_sequence_breakers=dry_breakers,
+                    thinking_loop_damping=loop_damping,
+                    thinking_soft_budget=soft_budget,
                     draft_block_size=args.draft_block_size,
                     thinking_budget=state.thinking_budget,
                     thinking_start_token=state.thinking_start_token,
                     thinking_end_token=state.thinking_end_token,
                     start_in_thinking=_prompt_opens_thinking_cfg(
-                        state, prompt_text),
+                        state, prompt_text, tokenizer=tok),
                     prefill_step_size=args.prefill_step_size,
+                    dry_prompt_ids=mtp_dry_ids,
                 ),
                 state,
                 stops=args.stop,
@@ -4848,6 +5045,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 start_in_header=_opens_header(prompt_text),
                 drafter=drafter,
             )
+            _record_dry_turn(mtp_turn_ids, reply)
             _end_turn(state, reply, canceled, cache=cache)
             continue
 
@@ -4934,11 +5132,9 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             presence_penalty=s["presence_penalty"] or None,
             frequency_penalty=s["frequency_penalty"] or None,
         )
-        # Thinking-token cap (fresh per turn - the processor is stateful). Honored
-        # regardless of enable_thinking; seed the in-thinking state from whether
-        # the rendered prompt actually opens a <think> block (see generation.generate).
-        # Built even with no budget set (interruptible): it never trips on its
-        # own, but ^T can close the thinking block through it mid-reply.
+        # Symbolic bias rules, DRY repetition penalty, and thinking-loop
+        # damping / soft budget run ahead of the hard thinking-budget cap.
+        from gmlx.gen.generation import build_steering_processors
         from gmlx.gen.thinking_budget import (
             clear_finish_key_target,
             make_thinking_budget_processor,
@@ -4946,12 +5142,46 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             set_finish_key_target,
         )
 
+        _chat_start_in = prompt_opens_thinking(
+            prompt_text, state.thinking_start_token, state.thinking_end_token,
+            tokenizer=tok,
+        )
+        _chat_prompt_ids = prompt
+        if isinstance(prompt, str):
+            from gmlx.gen.generation import encode_prompt
+
+            try:
+                _chat_prompt_ids = encode_prompt(tok, prompt)
+            except Exception:  # noqa: BLE001 - best-effort prompt encoding
+                _chat_prompt_ids = None
+        _chat_dry_ids, _chat_turn_ids = _turn_dry_prompt(
+            _chat_prompt_ids, starts_cache
+        )
+        steering_procs = build_steering_processors(
+            tok,
+            bias_rules=bias_rules or None,
+            dry_multiplier=dry_mult,
+            dry_base=dry_base,
+            dry_allowed_length=dry_alen,
+            dry_penalty_last_n=dry_last_n,
+            dry_sequence_breakers=dry_breakers,
+            thinking_loop_damping=loop_damping,
+            thinking_soft_budget=soft_budget,
+            thinking_budget=state.thinking_budget,
+            start_in_thinking=_chat_start_in,
+            thinking_start_token=state.thinking_start_token,
+            thinking_end_token=state.thinking_end_token,
+            prompt=prompt_text,
+            prompt_ids=_chat_prompt_ids,
+            dry_prompt_ids=_chat_dry_ids,
+        )
+        if steering_procs:
+            logits_processors = list(logits_processors) + steering_procs
+
         tbp = make_thinking_budget_processor(
             tok,
             state.thinking_budget,
-            start_in_thinking=prompt_opens_thinking(
-                prompt_text, state.thinking_start_token,
-                state.thinking_end_token),
+            start_in_thinking=_chat_start_in,
             interruptible=True,
             start_token=state.thinking_start_token,
             end_token=state.thinking_end_token,
@@ -4980,4 +5210,5 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             )
         finally:
             clear_finish_key_target()
+        _record_dry_turn(_chat_turn_ids, reply)
         _end_turn(state, reply, canceled, cache=cache)

@@ -440,6 +440,7 @@ class Plan:
     points: list = field(default_factory=list)
     cvec_slots: list = field(default_factory=list)
     cvec_layer_range: tuple[int, int] | None = None
+    cvec_apply_mode: str = "add"
 
     @property
     def tokens(self) -> np.ndarray:
@@ -552,7 +553,8 @@ def _model_args(src: Source, args) -> argparse.Namespace:
 
 
 def _load(src: Source, args, slots=(), *, cvec_slots=(),
-          cvec_layer_range=None) -> tuple[object, argparse.Namespace]:
+          cvec_layer_range=None,
+          cvec_apply_mode: str = "add") -> tuple[object, argparse.Namespace]:
     """Load one model, with each adapter of ``slots`` and control vector of
     ``cvec_slots`` in its slot. Returns it and the flags it loaded under."""
     import gmlx.load.loadlog as loadlog
@@ -617,6 +619,7 @@ def _load(src: Source, args, slots=(), *, cvec_slots=(),
                 config=config,
                 mode="rows",
                 slot_offset=len(slots),
+                apply_modes=(cvec_apply_mode,) * len(loaded_cvecs),
             )
         lora_rows.ensure_rows(len(slots) + len(cvec_slots))
     _apply_placement(ns, model)
@@ -695,6 +698,10 @@ def prepare(args) -> tuple[Source, Source, Plan]:
     raw_lr = getattr(args, "control_vector_layer_range", None)
     if raw_lr is not None and not cvecs:
         raise Refusal("--control-vector-layer-range requires --control-vector")
+    raw_mode = getattr(args, "control_vector_mode", None)
+    if raw_mode is not None and not cvecs:
+        raise Refusal("--control-vector-mode requires --control-vector")
+    cvec_mode = raw_mode or "add"
     try:
         cvec_lr = resolve_layer_range(raw_lr)
     except ValueError as e:
@@ -775,7 +782,7 @@ def prepare(args) -> tuple[Source, Source, Plan]:
         cvec_slots = []
     plan = Plan(texts=text_plans, n_ctx=args.ctx, width=width, slots=slots,
                 points=points, cvec_slots=cvec_slots,
-                cvec_layer_range=cvec_lr)
+                cvec_layer_range=cvec_lr, cvec_apply_mode=cvec_mode)
     need_list = [K.reference_bytes(args.ctx, width, tp.n_chunk)
                  for tp in text_plans]
     need = sum(need_list) if args.reference else max(need_list)
@@ -877,7 +884,8 @@ def _passes(args, plan: Plan, model_src: Source, ref_src: Source,
         if plan.cvec_slots:
             model, ns = _load(model_src, args, plan.slots,
                               cvec_slots=plan.cvec_slots,
-                              cvec_layer_range=plan.cvec_layer_range)
+                              cvec_layer_range=plan.cvec_layer_range,
+                              cvec_apply_mode=plan.cvec_apply_mode)
         else:
             model, ns = _load(model_src, args, plan.slots)
         scorer = Scorer(model, args.ctx)

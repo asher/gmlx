@@ -643,7 +643,9 @@ def test_comfyui_completes_actions_then_their_flags():
 
 
 def test_cvec_completes_actions_flags_and_merge_positionals():
-    assert _vals(completion._complete(["cvec", ""])) == ["make", "merge", "inspect"]
+    assert _vals(completion._complete(["cvec", ""])) == [
+        "make", "merge", "inspect", "preset", "auto"
+    ]
     assert "merge" in completion._VERB_DESC["cvec"]
     assert "LoRA" not in completion._VERB_DESC["rl"]
     assert completion._complete(["cvec", "make", "--method", ""]) == ["mean", "pca"]
@@ -651,6 +653,10 @@ def test_cvec_completes_actions_flags_and_merge_positionals():
     assert completion._complete(["cvec", "make", "cap.safetensors", ""]) == []
     assert completion._complete(["cvec", "inspect", ""]) == ["::files"]
     assert completion._complete(["cvec", "inspect", "a.gguf", ""]) == []
+    preset_names = _vals(completion._complete(["cvec", "preset", ""]))
+    assert {"concise", "direct", "terse-thinking", "formal"} <= set(preset_names)
+    assert "::files" in completion._complete(["cvec", "auto", ""])
+    assert "::files" in completion._complete(["tokenize", ""])
     merge_flags = _vals(completion._complete(["cvec", "merge", "--"]))
     assert {"--out", "--layers", "--arch", "--normalize", "--layer-policy"} <= set(merge_flags)
     assert completion._complete(["cvec", "merge", "--layer-policy", ""]) == [

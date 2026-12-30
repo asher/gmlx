@@ -34,6 +34,23 @@ _log = logging.getLogger(__name__)
 _LOAD_TRIES = 3
 _DIR_RE = re.compile(r"^direction\.([0-9]+)$")
 
+CVEC_APPLY_MODES: tuple[str, ...] = ("add", "project", "clamp")
+CVEC_MODE_TO_CODE: dict[str, int] = {"add": 0, "project": 1, "clamp": 2}
+CVEC_CODE_TO_MODE: dict[int, str] = {0: "add", 1: "project", 2: "clamp"}
+
+
+def validate_cvec_apply_mode(mode: str | None) -> str:
+    """Validate a control-vector application mode: ``add``, ``project``, or
+    ``clamp`` (``None`` defaults to ``add``)."""
+    if mode is None:
+        return "add"
+    if not isinstance(mode, str) or mode not in CVEC_APPLY_MODES:
+        raise ValueError(
+            f"control-vector mode must be one of {', '.join(CVEC_APPLY_MODES)}, "
+            f"got {mode!r}"
+        )
+    return mode
+
 # Canonical GGUF ``general.architecture`` names verified to run their trunk
 # blocks through ``layer.__call__`` with standard ``[B, T, D]`` (or Gemma 4
 # tuple) residual outputs. Checked directly against ``base_arch`` at both

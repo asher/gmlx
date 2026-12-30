@@ -100,6 +100,9 @@ def _entry(verb):
     if verb == "kld":
         from gmlx.commands.kld import cmd_kld
         return cmd_kld, [], set()
+    if verb == "tokenize":
+        from gmlx.commands.tokenize import cmd_tokenize
+        return cmd_tokenize, [], set()
     from gmlx.commands import manage
     return getattr(manage, f"cmd_{verb}"), [], set()
 

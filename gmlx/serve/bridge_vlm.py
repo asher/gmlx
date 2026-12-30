@@ -239,6 +239,7 @@ def _load_serveable_mtp(
     chat_template: str | None = None,
     adapter_gguf: str | tuple[str, ...] | None = None,
     cvec_specs: tuple | None = None,
+    cvec_modes: tuple[str, ...] | None = None,
 ) -> tuple[object, object, object]:
     """Load an MTP (speculative) text target + drafter for the batched engine.
 
@@ -274,7 +275,8 @@ def _load_serveable_mtp(
         if cvec_specs:
             c_ids = _apply_gguf_cvec(trunk, config, cvec_specs,
                                      base_gguf_path=gguf_path,
-                                     slot_offset=len(a_ids))
+                                     slot_offset=len(a_ids),
+                                     apply_modes=cvec_modes)
         identities = a_ids + c_ids
 
     model, drafter, _config, tokenizer = load_mtp_model(
@@ -371,7 +373,8 @@ def _apply_gguf_adapter(raw_model, config, adapter_gguf,
 
 def _apply_gguf_cvec(raw_model, config, cvec_specs, *,
                      base_gguf_path: str | None = None,
-                     slot_offset: int = 0) -> tuple:
+                     slot_offset: int = 0,
+                     apply_modes: tuple[str, ...] | list[str] | None = None) -> tuple:
     """Attach control vectors in ``rows`` mode starting at ``slot_offset``.
     ``cvec_specs`` is a sequence of ``(path, layer_range)`` pairs (or bare
     paths). Returns ``tuple[CvecIdentity, ...]``."""
@@ -400,6 +403,11 @@ def _apply_gguf_cvec(raw_model, config, cvec_specs, *,
             layer_range=lr,
         )
         loaded.append((cv, 1.0))
+    modes = (
+        tuple(apply_modes)
+        if apply_modes is not None and len(apply_modes) == len(loaded)
+        else None
+    )
     state = install_control_vectors(
         raw_model,
         loaded,
@@ -407,6 +415,7 @@ def _apply_gguf_cvec(raw_model, config, cvec_specs, *,
         config=config,
         mode="rows",
         slot_offset=slot_offset,
+        apply_modes=modes,
     )
     for slot, ident in zip(state.slots, state.identities):
         _log.info("[cvec] loaded %s into slot %d (%d layers)",
@@ -488,6 +497,9 @@ def cvec_listing(rm, pool=None) -> list:
         }
         if getattr(ref, "layer_range", None) is not None:
             entry_dict["layer_range"] = list(ref.layer_range)
+        amode = getattr(ref, "apply_mode", "add")
+        if amode and amode != "add":
+            entry_dict["mode"] = amode
         out.append(entry_dict)
     return out
 
@@ -595,6 +607,7 @@ def load_serveable_model(
     chat_template: str | None = None,
     adapter_gguf: str | tuple[str, ...] | None = None,
     cvec_specs: tuple | None = None,
+    cvec_modes: tuple[str, ...] | None = None,
     stream=None,
     moe_experts: int | None = None,
     moe_expert_mass: float | None = None,
@@ -734,7 +747,8 @@ def load_serveable_model(
         return _load_serveable_mtp(
             gguf_path, draft_gguf_path=draft_gguf_path,
             chat_template=chat_template, adapter_gguf=adapter_gguf,
-            **({"cvec_specs": cvec_specs} if cvec_specs else {}))
+            **({"cvec_specs": cvec_specs} if cvec_specs else {}),
+            **({"cvec_modes": cvec_modes} if cvec_modes else {}))
 
     raw_model, config, tokenizer = load_model(
         gguf_path, chat_template=chat_template, verbose=False,
@@ -761,7 +775,8 @@ def load_serveable_model(
     if cvec_specs:
         c_ids = _apply_gguf_cvec(raw_model, config, cvec_specs,
                                  base_gguf_path=gguf_path,
-                                 slot_offset=len(identities))
+                                 slot_offset=len(identities),
+                                 apply_modes=cvec_modes)
         identities = identities + c_ids
     _install_stream_placement(
         raw_model, gguf_path=gguf_path, stream=stream,
@@ -1067,6 +1082,11 @@ def install_gguf_server_bridge() -> None:
                 feeders["rope_override"] = spec.rope_scaling
             if cvec_specs:
                 feeders["cvec_specs"] = cvec_specs
+                effective_modes = getattr(spec, "effective_control_vector_modes", None)
+                if callable(effective_modes):
+                    cvec_modes = tuple(effective_modes())
+                    if cvec_modes:
+                        feeders["cvec_modes"] = cvec_modes
             # Path registry + the per-build MLX_VLM_GGUF_SPECULATIVE env window
             # (set by residency) decide MTP vs plain - both process-global, so they
             # reach this bridge in the engine's generation worker thread, unlike the
@@ -1451,17 +1471,27 @@ def _fill_adapters(rm, models: dict) -> None:
     """Set ``rm.adapters`` and ``rm.control_vectors`` to the sorted unions
     across sibling ids in ``models`` on the same path whose remaining load
     signature matches, plus per-id slot indices ``rm.adapter_slots`` and
-    ``rm.cvec_slots``."""
+    ``rm.cvec_slots`` and per-slot default modes ``rm.cvec_modes``."""
     base = rm.base_signature()
     union = {a.path for a in rm.adapter_list}
     cvec_union = {(c.path, c.layer_range) for c in getattr(rm, "cvec_list", ())}
+    slot_modes: dict[tuple, set[str]] = {}
+    for c in getattr(rm, "cvec_list", ()):
+        slot_modes.setdefault((c.path, c.layer_range), set()).add(
+            getattr(c, "apply_mode", "add") or "add"
+        )
     for sib in models.values():
         if sib.path == rm.path and sib.base_signature() == base:
             if sib.adapter_list:
                 union.update(a.path for a in sib.adapter_list)
             sib_cv = getattr(sib, "cvec_list", ())
             if sib_cv:
-                cvec_union.update((c.path, c.layer_range) for c in sib_cv)
+                for c in sib_cv:
+                    key = (c.path, c.layer_range)
+                    cvec_union.add(key)
+                    slot_modes.setdefault(key, set()).add(
+                        getattr(c, "apply_mode", "add") or "add"
+                    )
     rm.adapters = tuple(sorted(union))
     rm.adapter_slots = tuple(rm.adapters.index(a.path) for a in rm.adapter_list)
     rm.control_vectors = tuple(sorted(
@@ -1470,6 +1500,10 @@ def _fill_adapters(rm, models: dict) -> None:
     rm.cvec_slots = tuple(
         rm.control_vectors.index((c.path, c.layer_range))
         for c in getattr(rm, "cvec_list", ())
+    )
+    rm.cvec_modes = tuple(
+        next(iter(slot_modes[k])) if len(slot_modes.get(k, ())) == 1 else "add"
+        for k in rm.control_vectors
     )
 
 

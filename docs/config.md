@@ -154,7 +154,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelstypical_accept"></a>`typical_accept` | `null` | [Typical acceptance](speculative-decoding.md#typical-acceptance) threshold in 0 to 1, such as `0.15`. `null` inherits `server.typical_accept`, `0` disables it. |
 | <a id="modelsadapters"></a>`adapters` | none | [LoRA](lora.md) GGUFs, each a path or `{path, strength}`, strength 1 by default. A path listed twice is an error. |
 | <a id="modelsadapter"></a>`adapter` | none | Shorthand for one `adapters` entry at strength 1. Set `adapter` or `adapters`, not both. |
-| <a id="modelscontrol_vectors"></a>`control_vectors` | none | Control-vector GGUFs, each a path or `{path, strength, layer_range}`, strength 1 by default and optional `[start, end]` blocks in `1..n_layer-1`. |
+| <a id="modelscontrol_vectors"></a>`control_vectors` | none | Control-vector GGUFs: a path or `{path, strength, layer_range, mode}` (`mode`: `add`, `project`, or `clamp`). |
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
@@ -515,6 +515,15 @@ profiles:
 | <a id="samplingfrequency_penalty"></a>`frequency_penalty` | off | Lowers the chance of each token in proportion to how often it was generated |
 | <a id="samplingxtc_probability"></a>`xtc_probability` | off | Chance that XTC removes the most likely candidates, to vary the text |
 | <a id="samplingxtc_threshold"></a>`xtc_threshold` | `0.0` | XTC removes candidates whose probability is above this value |
+| <a id="samplingbias_rules"></a>`bias_rules` | none | List of presets (`no_emoji`, `ascii_only`, `no_cjk`, or `PRESET:SCOPE`) or rule objects compiled per tokenizer |
+| <a id="samplingtext_bias"></a>`text_bias` | none | Map of words or multi-token phrases to biases (or `{bias, scope, match}` objects), compiled per tokenizer |
+| <a id="samplingdry_multiplier"></a>`dry_multiplier` | off | DRY n-gram repetition penalty multiplier (`0` disables it) |
+| <a id="samplingdry_base"></a>`dry_base` | `1.75` | Exponential growth base for DRY repetition penalties (at least `1.0`) |
+| <a id="samplingdry_allowed_length"></a>`dry_allowed_length` | `2` | Minimum repeated token span length before DRY penalizes continuations |
+| <a id="samplingdry_penalty_last_n"></a>`dry_penalty_last_n` | `-1` | Recent tokens scanned by DRY (`-1` scans the full context, `0` disables it) |
+| <a id="samplingdry_sequence_breakers"></a>`dry_sequence_breakers` | newline, `:`, `"`, `*` | List of strings whose matching tokens reset DRY n-gram matching |
+| <a id="samplingthinking_loop_damping"></a>`thinking_loop_damping` | off | Adaptive penalty scale inside thinking blocks for repeated backtrack pivots (`Wait`, `Hmm`, `Actually`, ...) after two free occurrences |
+| <a id="samplingthinking_soft_budget"></a>`thinking_soft_budget` | off | Start nudging the thinking close marker at sentence boundaries after this many reasoning tokens (`-1` disables it) |
 | <a id="samplingenable_thinking"></a>`enable_thinking` | the template's | Whether the chat template opens a thinking block. A profile's [`thinking`](#profilesthinking) sets it on any family. |
 | <a id="samplingthinking_budget"></a>`thinking_budget` | no limit | Close the thinking block after this many reasoning tokens. `-1` sets no budget. |
 | <a id="samplingthinking_budget_message"></a>`thinking_budget_message` | none | Serve only. Text written in the thinking block ahead of the end marker when the budget runs out. |
@@ -525,11 +534,44 @@ When gmlx detects no markers, a `response_format` schema applies from the
 first token, and the thinking budget looks for `<think>`. Set both markers
 for a model whose reasoning text gmlx does not detect.
 
+In `bias_rules`, a rule object takes `{preset, bias, scope}` or
+`{text, bias, scope, match}`. In `text_bias`, each key is the text string and
+its value is a bias number or `{bias, scope, match}`. `scope` is `all`
+(default), `thinking`, or `answer`. For text rules, `match` is `auto` (default,
+expanding leading space and newline prefixes plus lowercase, uppercase,
+first-letter-lowercase such as `"As an AI"` -> `"as an AI"`, and sentence-case
+variants) or `exact` (matching only the literal text string). The `no_emoji`
+preset blocks Unicode emoji, pictograph, and dingbat blocks, including symbols
+such as check marks, stars, and checkboxes.
+
+```yaml
+profiles:
+  clean:
+    sampling:
+      bias_rules:
+        - {preset: no_emoji, scope: answer}
+        - {text: "As an AI", bias: -100, scope: answer, match: auto}
+      text_bias:
+        Wait: {bias: -1.5, scope: thinking}
+```
+
 On a model with a built-in drafter, `thinking_budget` can run up to one
 draft round over, and a request that runs in a batch with other requests
 drops it. `gmlx run` and `gmlx chat` ignore `thinking_budget_message`.
 [Thinking budget](api.md#thinking-budget) describes the request fields and
 the drafters.
+
+To curb repeated phrasing and long reasoning loops without cutting a thought
+off mid-sentence, start around `dry_multiplier: 0.8`,
+`thinking_loop_damping: 1.0`, and `thinking_soft_budget` at 70 to 80 percent
+of `thinking_budget` (or set `thinking_soft_budget` alone when you want no
+hard cutoff). Unlike `thinking_budget`, `thinking_soft_budget` and
+`thinking_loop_damping` run as logits processors, so they stay active in
+batched `gmlx serve` requests and under the default owned MTP engine. Spoken
+output (`gmlx run --speech-out` and `/speak` in `gmlx chat`, which warn) and
+diffusion models such as DiffusionGemma (silently) do not run autoregressive
+text logits processors and ignore `bias_rules`, `text_bias`, `dry_*`,
+`thinking_loop_damping` and `thinking_soft_budget`.
 
 ## Model loading
 

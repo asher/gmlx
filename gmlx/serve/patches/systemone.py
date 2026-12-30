@@ -437,7 +437,7 @@ def make_systemone_endpoint(installed):
                 return ar_reader.decide_letters(
                     reader, tokens, schema, state,
                     prefixes=_prefixes(engine_rg, reader, lora.salt, tenant),
-                    should_stop=should_stop, rows_scope=lora_rows.rows_scope(lora.scales),
+                    should_stop=should_stop, rows_scope=lora_rows.rows_scope(lora.scales, modes=lora.modes),
                     style=style)
 
             return schema, job, admitted
@@ -635,7 +635,7 @@ def make_prewarm_endpoint(installed):
                     return ar_reader.prewarm(
                         reader, tokens, state,
                         prefixes=_prefixes(engine_rg, reader, lora.salt, tenant),
-                        rows_scope=lora_rows.rows_scope(lora.scales), style=style)
+                        rows_scope=lora_rows.rows_scope(lora.scales, modes=lora.modes), style=style)
 
                 prefix = run_on_engine(
                     rg, job, request_id=f"pw-{uuid.uuid4().hex[:12]}",

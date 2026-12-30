@@ -119,6 +119,15 @@ def test_gmlx_extras_allowlist_matches_patch_reads():
         "thinking_budget_message",   # sampling: the thinking-budget fields
         "reasoning_budget_tokens",
         "reasoning_budget_message",
+        "bias_rules",                # sampling: symbolic bias presets & scoped rules
+        "text_bias",
+        "dry_multiplier",            # sampling: DRY n-gram repetition penalty
+        "dry_base",
+        "dry_allowed_length",
+        "dry_penalty_last_n",
+        "dry_sequence_breakers",
+        "thinking_loop_damping",     # sampling: thinking-loop damping & soft budget
+        "thinking_soft_budget",
     }
 
 

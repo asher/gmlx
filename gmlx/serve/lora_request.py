@@ -25,6 +25,8 @@ class RowLora(NamedTuple):
     row: np.ndarray          # the same scales as float32, built once
     salt: int | None         # 0 when every slot is 0; None until salted
     model: str = ""          # the model id, for messages
+    modes: tuple | None = None       # optional per-slot int8 cvec apply modes (-1=default)
+    modes_row: np.ndarray | None = None
 
 
 class AdapterRequestError(ValueError):
@@ -164,9 +166,11 @@ def _from_lora(value, items, model_id: str) -> dict:
 
 
 def _from_cvecs(value, items, model_id: str, model_dirs) -> dict:
+    from gmlx.load.cvec import CVEC_APPLY_MODES
+
     if not isinstance(value, list):
         raise AdapterRequestError(
-            "control_vectors must be a list of {id, strength}")
+            "control_vectors must be a list of {id, strength, mode}")
     out: dict = {}
     index = _Index(items)
     for n, item in enumerate(value):
@@ -175,21 +179,27 @@ def _from_cvecs(value, items, model_id: str, model_dirs) -> dict:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) \
                 or not item["id"].strip():
             raise AdapterRequestError(
-                "each control_vector is {id, strength}, with id a string")
-        unknown = set(item) - {"id", "strength"}
+                "each control_vector is {id, strength, mode}, with id a string")
+        unknown = set(item) - {"id", "strength", "mode"}
         if unknown:
             raise AdapterRequestError(
                 f"control_vector fields {sorted(unknown)} are unknown; a "
-                "control_vector is {id, strength}")
+                "control_vector is {id, strength, mode}")
         st = item.get("strength")
         st = 1.0 if st is None else _strength(
             st, f"control_vectors[{n}].strength")
+        mode_raw = item.get("mode")
+        if mode_raw is not None:
+            if not isinstance(mode_raw, str) or mode_raw not in CVEC_APPLY_MODES:
+                raise AdapterRequestError(
+                    f"control_vectors[{n}].mode must be one of "
+                    f"{', '.join(CVEC_APPLY_MODES)}, got {mode_raw!r}")
         cid = item["id"].strip()
         i = _match(cid, index, model_id, model_dirs, kind="control vector")
         if i in out:
             raise AdapterRequestError(
                 f"control vector {cid!r} is listed twice")
-        out[i] = st
+        out[i] = (st, mode_raw)
     return out
 
 
@@ -226,7 +236,7 @@ def request_lora(spec, request, *, model_dirs=None) -> RowLora:
     if not cvec_items and cvecs is not None and cvecs != []:
         if not isinstance(cvecs, list):
             raise AdapterRequestError(
-                "control_vectors must be a list of {id, strength}")
+                "control_vectors must be a list of {id, strength, mode}")
         raise AdapterRequestError(
             f"model {model_id!r} loads no control vectors; control_vectors "
             "applies only to a model entry with control_vectors")
@@ -263,6 +273,8 @@ def request_lora(spec, request, *, model_dirs=None) -> RowLora:
         )
 
     vals = [0.0] * (len(union) + len(cvec_union))
+    mode_vals = [-1] * (len(union) + len(cvec_union))
+    any_mode_override = False
     if items:
         by_index = {i: ref.strength for i, ref in enumerate(items)}
         if adapters is not None:
@@ -275,17 +287,52 @@ def request_lora(spec, request, *, model_dirs=None) -> RowLora:
         for i, st in by_index.items():
             vals[slots[i]] = float(st)
     if cvec_items:
-        cv_by_index = {i: ref.strength for i, ref in enumerate(cvec_items)}
+        from gmlx.load.cvec import CVEC_MODE_TO_CODE
+
+        cv_by_index = {
+            i: (ref.strength, getattr(ref, "apply_mode", "add") or "add")
+            for i, ref in enumerate(cvec_items)
+        }
         if cvecs is not None:
             dirs = _model_dirs() if model_dirs is None else model_dirs
-            cv_by_index.update(_from_cvecs(cvecs, cvec_items, model_id, dirs))
+            overrides = _from_cvecs(cvecs, cvec_items, model_id, dirs)
+            for i, (st, mode_ov) in overrides.items():
+                default_mode = cv_by_index[i][1]
+                if mode_ov is not None:
+                    any_mode_override = True
+                cv_by_index[i] = (st, mode_ov if mode_ov is not None else default_mode)
+        effective_modes = getattr(spec, "effective_control_vector_modes", None)
+        slot_default_modes = (
+            tuple(effective_modes())
+            if callable(effective_modes)
+            else ("add",) * len(cvec_union)
+        )
         offset = len(union)
-        for i, st in cv_by_index.items():
-            vals[offset + cvec_slots[i]] = float(st)
+        for i, (st, amode) in cv_by_index.items():
+            c_slot = cvec_slots[i]
+            slot_idx = offset + c_slot
+            vals[slot_idx] = float(st)
+            code = CVEC_MODE_TO_CODE.get(amode, 0)
+            mode_vals[slot_idx] = code
+            slot_def = (
+                slot_default_modes[c_slot]
+                if c_slot < len(slot_default_modes)
+                else "add"
+            )
+            if code != 0 or amode != slot_def:
+                any_mode_override = True
 
     scales = tuple(vals)
     row = np.asarray(scales, np.float32).reshape(-1)
-    return RowLora(scales, row, 0 if not row.any() else None, model_id)
+    if any_mode_override:
+        modes_tup: tuple | None = tuple(mode_vals)
+        modes_arr: np.ndarray | None = np.asarray(mode_vals, np.int8).reshape(-1)
+    else:
+        modes_tup = None
+        modes_arr = None
+    return RowLora(
+        scales, row, 0 if not row.any() else None, model_id, modes_tup, modes_arr
+    )
 
 
 def salted(lora: RowLora, identities) -> RowLora:
@@ -301,7 +348,9 @@ def salted(lora: RowLora, identities) -> RowLora:
         raise AdapterIdentityMissing(
             f"model {lora.model!r} has no loaded adapter identities; this is a "
             "gmlx defect")
-    return lora._replace(salt=lora_rows.row_salt(identities, lora.scales))
+    return lora._replace(
+        salt=lora_rows.row_salt(identities, lora.scales, modes=lora.modes)
+    )
 
 
 _GEN_ARGS_FLAG = "_kq_gguf_lora_gen_args"

@@ -1,18 +1,26 @@
-"""``gmlx cvec``: build, merge, and inspect llama.cpp-compatible control-vector GGUFs.
+"""``gmlx cvec``: build, merge, inspect and calibrate control-vector GGUFs.
+
+``make``, ``merge`` and ``inspect`` run without loading a base model. ``preset``
+and ``auto`` load the base model to capture activations, select a layer band
+and run KLD strength calibration.
 
 Subcommands:
 
-- ``gmlx cvec make``: compute per-layer steering directions (mean difference or
-  paired PCA) from a ``gmlx capture`` safetensors file and write a
-  ``controlvector`` GGUF.
+- ``gmlx cvec make``: compute per-layer steering directions from a
+  ``gmlx capture`` safetensors file without loading a base model.
 - ``gmlx cvec merge``: combine two or more ``controlvector`` GGUFs linearly
-  with per-input weights and write a ``controlvector`` GGUF.
+  with per-input weights without loading a base model.
 - ``gmlx cvec inspect``: print metadata and per-layer L2 norms of a
   ``controlvector`` GGUF without loading a base model.
+- ``gmlx cvec preset``: load a base model, capture a built-in contrast pack
+  and calibrate a ``controlvector`` GGUF with KLD.
+- ``gmlx cvec auto``: load a base model, capture custom positive and negative
+  JSONL prompt files and calibrate a ``controlvector`` GGUF with KLD.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -206,6 +214,197 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         action="store_true",
         help="Print the inspection report as JSON (default: text table).",
     )
+
+    from gmlx.commands.cli import _DtypeAction
+    from gmlx.load.cvec import CVEC_APPLY_MODES
+
+    def _add_recipe_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "-o",
+            "--out",
+            default=None,
+            metavar="FILE",
+            help="Output path for the generated control-vector GGUF.",
+        )
+        p.add_argument(
+            "--method",
+            choices=("mean", "pca"),
+            default="mean",
+            help="Direction extraction method: mean or pca (default: mean).",
+        )
+        p.add_argument(
+            "--layers",
+            default=None,
+            metavar="SPEC",
+            help=(
+                "Override automatic layer-band selection with explicit 0-based "
+                "block indices or ranges such as 10-20 (default: automatic)."
+            ),
+        )
+        p.add_argument(
+            "--mode",
+            choices=CVEC_APPLY_MODES,
+            default="add",
+            help=(
+                "Control-vector application mode used during KLD calibration: "
+                "add, project, or clamp (default: add)."
+            ),
+        )
+        p.add_argument(
+            "--target-kld",
+            type=float,
+            default=0.01,
+            metavar="X",
+            help=(
+                "Maximum held-out 10%% trimmed mean KLD used to pick the "
+                "recommended strength during calibration (default: 0.01)."
+            ),
+        )
+        p.add_argument(
+            "--no-calibrate",
+            action="store_true",
+            help="Skip the KLD strength-calibration sweep after writing the vector.",
+        )
+        p.add_argument(
+            "--text",
+            default=None,
+            metavar="FILE",
+            help=(
+                "Optional UTF-8 reference text for KLD calibration (default: "
+                "built-in prose and code passage)."
+            ),
+        )
+        p.add_argument(
+            "--limit",
+            type=int,
+            default=None,
+            metavar="N",
+            help="Use only the first N contrast prompts (default: all).",
+        )
+        p.add_argument(
+            "--think",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Render prompts with thinking on (--think) or off (--no-think) "
+                "(default: preset setting or template default)."
+            ),
+        )
+        p.add_argument(
+            "--chat-template",
+            default=None,
+            metavar="STR|PATH",
+            help="Inline Jinja chat template or path to a .jinja/.txt file.",
+        )
+        p.add_argument(
+            "--config",
+            default=None,
+            metavar="FILE",
+            help=(
+                "Server config to resolve a model id against when MODEL is not "
+                "a file path (default: first existing default config)."
+            ),
+        )
+        placement = p.add_mutually_exclusive_group()
+        placement.add_argument(
+            "--stream-experts",
+            action="store_true",
+            help="Stream routed-expert stacks of a MoE model from disk.",
+        )
+        placement.add_argument(
+            "--stream-cpu",
+            action="store_true",
+            help="Run the model on the CPU device streamed from the page cache.",
+        )
+        p.add_argument(
+            "--dtype",
+            choices=("auto", "bfloat16", "float16"),
+            default=None,
+            action=_DtypeAction,
+            metavar="DTYPE",
+            help="Activation dtype (default: auto).",
+        )
+        p.add_argument(
+            "-v",
+            "--verbose",
+            action="store_true",
+            help="Full load diagnostics instead of the progress spinner.",
+        )
+        p.add_argument(
+            "--json",
+            action="store_true",
+            help="Print the build and calibration report as JSON.",
+        )
+
+    pre = sub.add_parser(
+        "preset",
+        help="Build and calibrate a control vector from a built-in contrast pack.",
+        description=(
+            "Capture a curated contrast prompt pack on MODEL, automatically "
+            "pick the highest-separation layer band, write a control-vector "
+            "GGUF, and calibrate recommended strengths with KLD in one load."
+        ),
+    )
+    pre.add_argument(
+        "preset",
+        nargs="?",
+        default=None,
+        metavar="PRESET",
+        help="Built-in preset name (run `gmlx cvec preset --list` to view all).",
+    )
+    pre.add_argument(
+        "model",
+        nargs="?",
+        default=None,
+        metavar="MODEL",
+        help="GGUF path, or a model id or alias from the server config.",
+    )
+    pre.add_argument(
+        "--list",
+        action="store_true",
+        help="List built-in control-vector presets and exit.",
+    )
+    _add_recipe_flags(pre)
+
+    auto = sub.add_parser(
+        "auto",
+        help="Build and calibrate a control vector from custom prompt JSONL files.",
+        description=(
+            "Capture custom positive and negative JSONL prompt files on MODEL, "
+            "automatically choose the highest-separation layer band, write a "
+            "control-vector GGUF, and calibrate strengths with KLD in one load."
+        ),
+    )
+    auto.add_argument(
+        "model",
+        metavar="MODEL",
+        help="GGUF path, or a model id or alias from the server config.",
+    )
+    auto.add_argument(
+        "--pos",
+        required=True,
+        metavar="FILE",
+        help="Positive prompt JSONL file (one JSON string per line).",
+    )
+    auto.add_argument(
+        "--neg",
+        required=True,
+        metavar="FILE",
+        help="Negative prompt JSONL file (one JSON string per line).",
+    )
+    auto.add_argument(
+        "--pos-system",
+        default=None,
+        metavar="TEXT",
+        help="Optional system message applied when rendering --pos prompts.",
+    )
+    auto.add_argument(
+        "--neg-system",
+        default=None,
+        metavar="TEXT",
+        help="Optional system message applied when rendering --neg prompts.",
+    )
+    _add_recipe_flags(auto)
     return ap
 
 
@@ -528,8 +727,7 @@ def _cmd_make_pca(
 
 
 def _paths_same_file(in_abs: str, out_abs: str) -> bool:
-    out_exists = os.path.exists(out_abs)
-    if out_exists and os.path.samefile(in_abs, out_abs):
+    if os.path.exists(in_abs) and os.path.exists(out_abs) and os.path.samefile(in_abs, out_abs):
         return True
     return os.path.realpath(in_abs) == os.path.realpath(out_abs)
 
@@ -759,6 +957,516 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_recipe_model(raw: str, config_path: str | None) -> tuple[str, object]:
+    expanded = os.path.abspath(os.path.expanduser(raw))
+    if os.path.isfile(expanded):
+        return expanded, None
+    if "/" in raw or os.sep in raw or raw.lower().endswith(".gguf"):
+        raise FileNotFoundError(f"GGUF file not found: {raw}")
+
+    import gmlx.config as cfgmod
+    from gmlx.load.discovery import fill_families, merge_discovered
+
+    cfg, _ = cfgmod.load_cli_config(config_path)
+    if cfg is None:
+        raise FileNotFoundError(f"no such file or configured model: {raw}")
+    if raw.split("@", 1)[0] not in cfg.models and raw not in cfg.aliases:
+        merge_discovered(cfg)
+    fill_families(cfg)
+    rm = cfgmod.resolve_cli_model(raw, cfg)
+    if rm is None:
+        raise FileNotFoundError(f"no such file or configured model: {raw}")
+    return rm.path, rm
+
+
+def _run_recipe(
+    args: argparse.Namespace,
+    *,
+    label: str,
+    pos_prompts: list[str],
+    neg_prompts: list[str],
+    pos_system: str | None,
+    neg_system: str | None,
+    default_think: bool | None,
+) -> int:
+    from gmlx.commands import capture as cap_cmd
+    from gmlx.commands.cli import (
+        ROPE_FLAGS,
+        _TEMPLATE_TOKENS,
+        _apply_resolved_to_args,
+        _decide_table_cap,
+        _ensure_stream_cb_caps,
+        preload_wire_check,
+        stream_placement,
+    )
+    from gmlx.commands.tool_preflight import check_or_exit
+    from gmlx.load.cvec import cvec_arch_refusal
+    from gmlx.memory.ceiling import apply_local_cache_limit
+    from gmlx.tune.cvec_presets import (
+        DEFAULT_CALIBRATION_TEXT,
+        calibrate_cvec_kld,
+        capture_contrast_rows,
+        extract_directions,
+        layer_probe_stats,
+        pick_recommended_strength,
+        select_layer_band,
+    )
+
+    if not args.out:
+        print("error: --out FILE is required", file=sys.stderr)
+        return 2
+    if args.target_kld is None or not math.isfinite(args.target_kld) or args.target_kld <= 0.0:
+        print(
+            f"error: --target-kld must be a finite number > 0, got {args.target_kld!r}",
+            file=sys.stderr,
+        )
+        return 2
+    if args.limit is not None and args.limit < 2:
+        print(f"error: --limit must be >= 2, got {args.limit}", file=sys.stderr)
+        return 2
+
+    try:
+        gguf_path, rm = _resolve_recipe_model(args.model, args.config)
+    except Exception as e:  # noqa: BLE001
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    out_abs = os.path.abspath(os.path.expanduser(args.out))
+    input_paths: list[tuple[str, str]] = [("model", gguf_path)]
+    if args.text is not None:
+        input_paths.append(("--text", os.path.abspath(os.path.expanduser(args.text))))
+    for flag_name, attr_name in (("--pos", "pos"), ("--neg", "neg")):
+        val = getattr(args, attr_name, None)
+        if val is not None:
+            input_paths.append((flag_name, os.path.abspath(os.path.expanduser(val))))
+    for src_label, src_abs in input_paths:
+        if _paths_same_file(src_abs, out_abs):
+            print(
+                f"error: --out ({args.out}) cannot overwrite input {src_label} ({src_abs})",
+                file=sys.stderr,
+            )
+            return 2
+
+    facts = cap_cmd.gguf_facts(gguf_path)
+    arch = facts.get("arch")
+    n_layer_hdr = facts.get("n_layer")
+    refusal = cvec_arch_refusal(arch)
+    if refusal is not None:
+        print(f"error: {refusal}", file=sys.stderr)
+        return 2
+    if args.layers is not None and n_layer_hdr is not None:
+        try:
+            parse_layer_spec(args.layers, int(n_layer_hdr))
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+
+    cal_text = DEFAULT_CALIBRATION_TEXT
+    if args.text is not None:
+        try:
+            with open(os.path.expanduser(args.text), encoding="utf-8") as fh:
+                cal_text = fh.read()
+        except OSError as e:
+            print(f"error: cannot read --text {args.text}: {e}", file=sys.stderr)
+            return 2
+
+    if args.limit is not None:
+        pos_prompts = pos_prompts[: args.limit]
+        neg_prompts = neg_prompts[: args.limit]
+
+    load_kwargs: dict[str, object] = {
+        "gguf": gguf_path,
+        "chat_template": args.chat_template,
+        "stream_cpu": bool(args.stream_cpu),
+        "stream_experts": bool(args.stream_experts),
+        "no_speculative": True,
+        "prefill_feeder": None,
+        "decode_feeder": None,
+        "tables": None,
+        "stream_fast_disk": None,
+        "moe_experts": None,
+        "moe_expert_mass": None,
+        "moe_expert_probe": False,
+        "moe_miss_shed": None,
+        "moe_layer_shed": None,
+        "moe_prestage": "ranked",
+        "adapter": None,
+        "control_vector": None,
+        "control_vector_layer_range": None,
+        "control_vector_mode": None,
+        "verbose": bool(args.verbose),
+    }
+    for dest in ROPE_FLAGS:
+        load_kwargs[dest] = None
+    load_ns = argparse.Namespace(**load_kwargs)
+    if rm is not None:
+        explicit: set[str] = set()
+        if args.stream_cpu:
+            explicit.add("stream_cpu")
+        if args.stream_experts:
+            explicit.add("stream_experts")
+        if args.chat_template is not None:
+            explicit.add("chat_template")
+        _apply_resolved_to_args(load_ns, rm, explicit)
+        if getattr(rm, "prefill_feeder", None) is not None:
+            load_ns.prefill_feeder = rm.prefill_feeder
+        # Always capture and calibrate against the bare base model (no drafter).
+        load_ns.no_speculative = True
+        load_ns.adapter = None
+        load_ns.control_vector = None
+        load_ns.control_vector_layer_range = None
+        load_ns.control_vector_mode = None
+        load_ns._cvec_ranges = None
+        load_ns._cvec_modes = None
+
+    # Keep stdout clean for machine-readable --json output while preflight,
+    # load UI, activation capture, and KLD calibration run.
+    stdout_ctx = (
+        contextlib.redirect_stdout(sys.stderr)
+        if args.json
+        else contextlib.nullcontext()
+    )
+    model = None
+    with stdout_ctx:
+        try:
+            # Whole-machine memory preflight before loading weights (mirrors capture/run).
+            sys_bytes = max(
+                len((pos_system or "").encode("utf-8")),
+                len((neg_system or "").encode("utf-8")),
+            )
+            longest = max(
+                (len(p.encode("utf-8")) for p in (*pos_prompts, *neg_prompts)),
+                default=256,
+            )
+            preflight_depth = max(longest + sys_bytes + _TEMPLATE_TOKENS, 256)
+            _decide_table_cap(load_ns)
+            preload_wire_check(load_ns, depth=preflight_depth)
+            check_or_exit(
+                gguf_path,
+                ctx_tokens=preflight_depth,
+                streaming=bool(load_ns.stream_experts or load_ns.stream_cpu),
+            )
+            _ensure_stream_cb_caps(load_ns)
+            apply_local_cache_limit(
+                (gguf_path,),
+                verbose=bool(args.verbose),
+                stream=stream_placement(load_ns),
+            )
+            cap_cmd.install_render_fixes()
+            try:
+                model, processor, config = cap_cmd.load(load_ns)
+            except Exception as e:  # noqa: BLE001
+                print(f"error: failed to load {gguf_path}: {e}", file=sys.stderr)
+                return 1
+
+            think_choice = args.think if args.think is not None else default_think
+            template_kwargs: dict = {}
+            if think_choice is not None:
+                from gmlx.gen.thinking_budget import processor_template
+                from gmlx.tui.reasoning import map_thinking_controls
+
+                tmpl = processor_template(processor)
+                template_kwargs = map_thinking_controls(
+                    {}, "on" if think_choice else "off", None, tmpl
+                )
+
+            try:
+                pos_rows, neg_rows = capture_contrast_rows(
+                    model,
+                    processor,
+                    config,
+                    pos_prompts=pos_prompts,
+                    neg_prompts=neg_prompts,
+                    pos_system=pos_system,
+                    neg_system=neg_system,
+                    template_kwargs=template_kwargs,
+                    n_layer=n_layer_hdr,
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"error: activation capture failed: {e}", file=sys.stderr)
+                return 1
+
+            n_layer = int(pos_rows.shape[0])
+            n_embd = int(pos_rows.shape[2])
+            raw_stats = layer_probe_stats(pos_rows, neg_rows)
+
+            try:
+                if args.layers is not None:
+                    selected = parse_layer_spec(args.layers, n_layer)
+                    chosen_set = set(selected)
+                    from gmlx.tune.cvec_presets import LayerStat, score_layer_stats
+
+                    layer_stats = [
+                        LayerStat(
+                            layer=k,
+                            raw_l2=l2,
+                            auroc=auroc,
+                            score=sc,
+                            selected=(k in chosen_set),
+                            fisher=fisher,
+                        )
+                        for k, l2, auroc, fisher, sc in score_layer_stats(raw_stats)
+                    ]
+                else:
+                    selected, layer_stats = select_layer_band(raw_stats, n_layer)
+            except ValueError as e:
+                print(f"error: layer selection failed: {e}", file=sys.stderr)
+                return 2
+
+            try:
+                directions = extract_directions(
+                    pos_rows, neg_rows, selected, method=args.method, normalize=True
+                )
+                n_written = save_control_vector(
+                    directions, args.out, base_arch=arch, n_layer=n_layer
+                )
+            except (OSError, ValueError) as e:
+                print(f"error: failed to build control vector: {e}", file=sys.stderr)
+                return 1
+
+            cal_points = []
+            rec_strength = None
+            if not args.no_calibrate:
+                tokenizer = getattr(processor, "tokenizer", processor)
+                try:
+                    cal_points = calibrate_cvec_kld(
+                        model,
+                        tokenizer,
+                        config,
+                        args.out,
+                        base_arch=str(arch or ""),
+                        apply_mode=args.mode,
+                        text=cal_text,
+                        target_kld=float(args.target_kld),
+                    )
+                    rec_strength = pick_recommended_strength(
+                        cal_points, target_kld=float(args.target_kld)
+                    )
+                except Exception as e:  # noqa: BLE001
+                    print(f"warning: KLD calibration skipped ({e})", file=sys.stderr)
+        finally:
+            from gmlx.stream import budget as bmod
+
+            bmod.set_wire_room_depth(None)
+            if model is not None:
+                from gmlx.stream.installs import release
+                from gmlx.stream.pagecache import release_streaming_for
+
+                release(model)
+                release_streaming_for(gguf_path)
+
+    if args.json:
+        payload = {
+            "recipe": label,
+            "model": os.path.basename(gguf_path),
+            "arch": arch,
+            "n_layer": n_layer,
+            "n_embd": n_embd,
+            "method": args.method,
+            "mode": args.mode,
+            "out": os.path.abspath(args.out),
+            "n_written": n_written,
+            "selected_layers": list(selected),
+            "layers": [
+                {
+                    "layer": s.layer,
+                    "raw_l2": round(s.raw_l2, 6),
+                    "auroc": round(s.auroc, 4),
+                    "fisher": round(s.fisher, 4) if math.isfinite(s.fisher) else None,
+                    "selected": s.selected,
+                }
+                for s in layer_stats
+            ],
+            "target_kld": float(args.target_kld),
+            "recommended_strength": rec_strength,
+            "calibration": [
+                {
+                    "strength": p.strength,
+                    "mean_kld": (
+                        round(p.mean_kld, 6) if math.isfinite(p.mean_kld) else None
+                    ),
+                    "trimmed_kld": (
+                        round(
+                            p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld,
+                            6,
+                        )
+                        if math.isfinite(
+                            p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld
+                        )
+                        else None
+                    ),
+                    "stderr": round(p.stderr, 6) if math.isfinite(p.stderr) else None,
+                    "same_top_p": round(p.same_top_p, 4),
+                    "within_target": p.within_target,
+                }
+                for p in cal_points
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    def _format_layers(layers: tuple[int, ...]) -> str:
+        if not layers:
+            return "none"
+        runs: list[str] = []
+        lo = hi = layers[0]
+        for k in layers[1:]:
+            if k == hi + 1:
+                hi = k
+            else:
+                runs.append(f"{lo}-{hi}" if hi > lo else str(lo))
+                lo = hi = k
+        runs.append(f"{lo}-{hi}" if hi > lo else str(lo))
+        return ",".join(runs)
+
+    band = _format_layers(selected)
+    print(
+        f"built {label} control vector -> {args.out} "
+        f"({n_written} layers [{band}], method={args.method}, "
+        f"arch={arch or '?'}, n_embd={n_embd})"
+    )
+    print("  layer   raw_l2   auroc  fisher  selected")
+    for s in layer_stats:
+        mark = "*" if s.selected else ""
+        fisher_s = f"{s.fisher:>6.2f}" if math.isfinite(s.fisher) else f"{'inf':>6s}"
+        print(f"  {s.layer:>5d}  {s.raw_l2:>8.4f}  {s.auroc:>6.3f}  {fisher_s}  {mark}")
+    if cal_points:
+        print(
+            f"\nKLD calibration (mode={args.mode}, "
+            f"trimmed target<={args.target_kld:g}):"
+        )
+        print("  strength  mean_kld  trim_kld   stderr  same_top_p  status")
+        for p in cal_points:
+            trim_v = p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld
+            status = "ok" if p.within_target else "high-drift"
+            print(
+                f"  {p.strength:>8.4g}  {p.mean_kld:>8.5f}  {trim_v:>8.5f}  "
+                f"{p.stderr:>7.5f}  {p.same_top_p * 100:>9.1f}%  {status}"
+            )
+    if rec_strength is not None:
+        mode_flag = (
+            f" --control-vector-mode {args.mode}" if args.mode != "add" else ""
+        )
+        print(
+            f"\nrecommended: gmlx run {args.model} "
+            f"--control-vector {args.out}:{rec_strength:g}{mode_flag}"
+        )
+    elif cal_points:
+        finite_points = [
+            p
+            for p in cal_points
+            if math.isfinite(p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld)
+        ]
+        if finite_points:
+            lowest = min(
+                finite_points,
+                key=lambda p: p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld,
+            )
+            lowest_trim = (
+                lowest.trimmed_kld if lowest.trimmed_kld is not None else lowest.mean_kld
+            )
+            print(
+                f"\nno tested strength stayed within target trimmed KLD <= {args.target_kld:g} "
+                f"(lowest drift: {lowest.strength:g} at trim_kld={lowest_trim:.5f}, "
+                f"mean_kld={lowest.mean_kld:.5f}). Raise --target-kld or pick a "
+                "narrower --layers band"
+            )
+        else:
+            print(
+                f"\nno tested strength produced finite KLD drift against target "
+                f"<= {args.target_kld:g}. Pick a narrower --layers band or smaller strength"
+            )
+    return 0
+
+
+def _cmd_preset(args: argparse.Namespace) -> int:
+    from gmlx.tune.cvec_presets import CVEC_PRESETS
+
+    if args.list:
+        if args.json:
+            payload = [
+                {
+                    "name": p.name,
+                    "description": p.description,
+                    "prompts": len(p.prompts),
+                    "think": p.think,
+                }
+                for p in CVEC_PRESETS.values()
+            ]
+            print(json.dumps(payload, indent=2))
+            return 0
+        print("built-in control-vector presets:")
+        for p in CVEC_PRESETS.values():
+            think_note = "think" if p.think else "no-think"
+            print(
+                f"  {p.name:<16s}  ({len(p.prompts)} pairs, {think_note})  "
+                f"{p.description}"
+            )
+        return 0
+
+    if not args.preset or not args.model:
+        print(
+            "error: preset and MODEL are required (or pass --list)",
+            file=sys.stderr,
+        )
+        return 2
+    preset = CVEC_PRESETS.get(args.preset)
+    if preset is None:
+        avail = ", ".join(sorted(CVEC_PRESETS))
+        print(
+            f"error: unknown preset {args.preset!r} (available: {avail})",
+            file=sys.stderr,
+        )
+        return 2
+
+    return _run_recipe(
+        args,
+        label=f"preset:{preset.name}",
+        pos_prompts=list(preset.prompts),
+        neg_prompts=list(preset.prompts),
+        pos_system=preset.pos_system,
+        neg_system=preset.neg_system,
+        default_think=preset.think,
+    )
+
+
+def _cmd_auto(args: argparse.Namespace) -> int:
+    from gmlx.tune.cvec_presets import load_prompt_jsonl
+
+    try:
+        pos_prompts = load_prompt_jsonl(args.pos, limit=args.limit)
+        neg_prompts = load_prompt_jsonl(args.neg, limit=args.limit)
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    if args.method == "pca":
+        if len(pos_prompts) != len(neg_prompts):
+            print(
+                f"error: --method pca requires equal prompt counts, got "
+                f"--pos={len(pos_prompts)} and --neg={len(neg_prompts)}",
+                file=sys.stderr,
+            )
+            return 2
+        if len(pos_prompts) < 2:
+            print(
+                f"error: --method pca requires at least 2 prompt pairs, got "
+                f"{len(pos_prompts)}",
+                file=sys.stderr,
+            )
+            return 2
+
+    return _run_recipe(
+        args,
+        label="auto",
+        pos_prompts=pos_prompts,
+        neg_prompts=neg_prompts,
+        pos_system=args.pos_system,
+        neg_system=args.neg_system,
+        default_think=None,
+    )
+
+
 def main(argv: list[str] | None = None, *, prog: str = "gmlx cvec") -> int:
     ap = _build_parser(prog)
     args = ap.parse_args(argv)
@@ -771,5 +1479,9 @@ def main(argv: list[str] | None = None, *, prog: str = "gmlx cvec") -> int:
         return _cmd_merge(args)
     if args.action == "inspect":
         return _cmd_inspect(args)
+    if args.action == "preset":
+        return _cmd_preset(args)
+    if args.action == "auto":
+        return _cmd_auto(args)
     ap.print_help()
     return 2

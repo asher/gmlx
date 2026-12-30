@@ -62,6 +62,8 @@ class _Local(threading.local):
         self.current: mx.array | None = None   # (B, S) float32 for the forward in flight
         self.off: tuple | None = None          # per slot: every published row has scale 0
         self.rows_np: np.ndarray | None = None  # CPU (B, S) float32 when published via uid/tuple
+        self.modes: mx.array | None = None     # optional (B, S) int8 per-row cvec apply mode
+        self.modes_np: np.ndarray | None = None
         self.derived: dict = {}                # per-publish cache of cast/expanded factors
 
 
@@ -85,6 +87,7 @@ def configure(mode: str, n_slots: int = 1) -> None:
         raise ValueError(f"lora_rows n_slots {n_slots} (expected >= 1)")
     _mode, _n_slots = mode, int(n_slots)
     _local.current, _local.off, _local.rows_np = None, None, None
+    _local.modes, _local.modes_np = None, None
     _local.derived = {}
 
 
@@ -108,7 +111,7 @@ def n_slots() -> int:
     return _n_slots
 
 
-def set_rows(scales, n: int | None = None) -> None:
+def set_rows(scales, n: int | None = None, *, modes=None) -> None:
     """Publish the row vector for the forward about to run on this thread:
     ``(B,)`` (one slot) or ``(B, S)`` float32, or ``None`` to clear. ``n``
     is the slot count the vector was built for (default: the current
@@ -118,6 +121,8 @@ def set_rows(scales, n: int | None = None) -> None:
     _local.derived.clear()
     _local.off = None
     _local.rows_np = None
+    _local.modes = None
+    _local.modes_np = None
     if scales is None:
         _local.current = None
         return
@@ -130,6 +135,16 @@ def set_rows(scales, n: int | None = None) -> None:
         raise LoraRowsError(
             f"row vector shape {tuple(arr.shape)} does not match n_slots={n}")
     _local.current = arr
+    if modes is not None:
+        marr = mx.array(modes, dtype=mx.int8) if not isinstance(modes, mx.array) \
+            else modes.astype(mx.int8)
+        if marr.ndim == 1:
+            marr = marr[:, None]
+        if marr.shape != arr.shape:
+            raise LoraRowsError(
+                f"row mode shape {tuple(marr.shape)} does not match "
+                f"row vector shape {tuple(arr.shape)}")
+        _local.modes = marr
 
 
 def clear_rows() -> None:
@@ -309,20 +324,24 @@ def adapters_off():
     wrappers take the base path and read no row vector. Binds fresh
     state and binds the saved objects again at exit, so a publish inside
     the scope never touches the outer state. Nests."""
-    saved = (_local.current, _local.off, _local.derived, _local.rows_np)
+    saved = (_local.current, _local.off, _local.derived, _local.rows_np,
+             _local.modes, _local.modes_np)
     _local.current = None
     _local.off = (True,) * _n_slots
     _local.rows_np = None
+    _local.modes = None
+    _local.modes_np = None
     _local.derived = {}
     try:
         yield
     finally:
-        _local.current, _local.off, _local.derived, _local.rows_np = saved
+        (_local.current, _local.off, _local.derived, _local.rows_np,
+         _local.modes, _local.modes_np) = saved
 
 
-def publish_tuple(scales, rows: int) -> None:
-    """Publish one scale tuple for ``rows`` rows, and mark the slots it
-    sets to 0 as off."""
+def publish_tuple(scales, rows: int, modes=None) -> None:
+    """Publish one scale tuple (and optional per-slot control-vector mode
+    overrides) for ``rows`` rows, and mark the slots it sets to 0 as off."""
     n = _n_slots
     vec = np.zeros((n,), np.float32)
     vals = np.asarray(tuple(scales), np.float32).reshape(-1)
@@ -331,13 +350,25 @@ def publish_tuple(scales, rows: int) -> None:
             f"scale tuple has {vals.size} entries, the channel has {n} slots")
     vec[:vals.size] = vals
     rows_np = np.tile(vec, (int(rows), 1))
-    set_rows(mx.array(rows_np), n=n)
+    modes_mx = None
+    modes_np = None
+    if modes is not None:
+        m_vec = np.full((n,), -1, np.int8)
+        m_vals = np.asarray(tuple(modes), np.int8).reshape(-1)
+        if m_vals.size > n:
+            raise LoraRowsError(
+                f"mode tuple has {m_vals.size} entries, the channel has {n} slots")
+        m_vec[:m_vals.size] = m_vals
+        modes_np = np.tile(m_vec, (int(rows), 1))
+        modes_mx = mx.array(modes_np)
+    set_rows(mx.array(rows_np), n=n, modes=modes_mx)
     _local.rows_np = rows_np
+    _local.modes_np = modes_np
     _local.off = tuple((vec == 0).tolist())
 
 
 @contextlib.contextmanager
-def tuple_scope(scales, rows: int):
+def tuple_scope(scales, rows: int, modes=None):
     """Publish one scale tuple for ``rows`` rows for the scope, and clear
     it at exit. Does nothing in ``static`` mode. Refuses to nest: in
     ``rows`` mode a vector already published raises."""
@@ -348,23 +379,23 @@ def tuple_scope(scales, rows: int):
         raise LoraRowsError(
             "a LoRA row vector is already published on this thread; "
             "tuple_scope does not nest")
-    publish_tuple(scales, rows)
+    publish_tuple(scales, rows, modes=modes)
     try:
         yield
     finally:
         clear_rows()
 
 
-def rows_scope(scales):
+def rows_scope(scales, modes=None):
     """A scope factory for a job that runs its own forwards: ``scope(rows)``
-    publishes ``scales`` for ``rows`` rows around one forward while the
-    server runs adapters per row. Slots at 0 do no work."""
+    publishes ``scales`` (and optional ``modes``) for ``rows`` rows around one
+    forward while the server runs adapters per row. Slots at 0 do no work."""
     @contextlib.contextmanager
     def scope(rows: int):
         if _mode != "rows":
             yield
             return
-        publish_tuple(scales, rows)
+        publish_tuple(scales, rows, modes=modes)
         try:
             yield
         finally:
@@ -412,6 +443,25 @@ def cvec_row_scales(slots: tuple[int, ...], batch_rows: int, stream=None) -> mx.
     return arr
 
 
+def cvec_row_modes(slots: tuple[int, ...], batch_rows: int,
+                   stream=None) -> mx.array | None:
+    """The ``(B, len(slots))`` int8 per-row control-vector mode overrides for
+    the forward in flight, or ``None`` when every row uses the slot defaults."""
+    modes = _local.modes
+    if modes is None:
+        return None
+    check_rows(batch_rows)
+    s_key = stream if stream is not None else mx.default_stream(mx.default_device())
+    key = ("cvec_modes", tuple(int(s) for s in slots), s_key)
+    derived = _local.derived
+    arr = derived.get(key)
+    if arr is None:
+        idx = mx.array(slots, dtype=mx.int32)
+        arr = mx.take(modes, idx, axis=1, stream=stream)
+        derived[key] = arr
+    return arr
+
+
 @contextlib.contextmanager
 def row_slice(row_index: int):
     """Temporarily narrow the thread's published ``(B, S)`` row vector to a
@@ -422,7 +472,8 @@ def row_slice(row_index: int):
     if current is None or int(current.shape[0]) <= 1:
         yield
         return
-    saved = (_local.current, _local.off, _local.derived, _local.rows_np)
+    saved = (_local.current, _local.off, _local.derived, _local.rows_np,
+             _local.modes, _local.modes_np)
     row_vec = current[row_index : row_index + 1, :]
     _local.current = row_vec
     rows_np = saved[3]
@@ -433,20 +484,30 @@ def row_slice(row_index: int):
     else:
         _local.rows_np = None
         _local.off = saved[1]
+    if saved[4] is not None:
+        _local.modes = saved[4][row_index : row_index + 1, :]
+    if saved[5] is not None and 0 <= row_index < saved[5].shape[0]:
+        _local.modes_np = saved[5][row_index : row_index + 1, :]
+    else:
+        _local.modes_np = None
     _local.derived = {}
     try:
         yield
     finally:
-        _local.current, _local.off, _local.derived, _local.rows_np = saved
+        (_local.current, _local.off, _local.derived, _local.rows_np,
+         _local.modes, _local.modes_np) = saved
 
 
-def row_salt(identities, scales) -> int:
+def row_salt(identities, scales, modes=None) -> int:
     """A stable salt for a row's adapter and control-vector scales, folded
     into the row's APC hash. It names each active adapter by the sha256 of
     its loaded bytes and its strength at float32 (and each active control
-    vector by ``(sha256, f32_strength, active_layers)``), never by slot, so
-    a new union, a rewritten file, a different layer range, or a restart
-    cannot reuse another entry's KV. 0 when every slot is 0."""
+    vector by ``(sha256, f32_strength, active_layers)`` plus any non-default
+    apply mode), never by slot, so a new union, a rewritten file, a different
+    layer range or mode, or a restart cannot reuse another entry's KV. 0 when
+    every slot is 0."""
+    from gmlx.load.cvec import CVEC_CODE_TO_MODE
+
     on_lora = []
     on_cvec = []
     for i, s in enumerate(scales):
@@ -455,8 +516,21 @@ def row_salt(identities, scales) -> int:
         ident = identities[i]
         active_layers = getattr(ident, "active_layers", None)
         if active_layers is not None:
-            on_cvec.append((ident.sha256, float(np.float32(s)),
-                            tuple(int(k) for k in active_layers)))
+            mode_val = None
+            if modes is not None and i < len(modes):
+                raw_m = modes[i]
+                if isinstance(raw_m, str):
+                    mode_val = raw_m
+                elif raw_m is not None and int(raw_m) >= 0:
+                    mode_val = CVEC_CODE_TO_MODE.get(int(raw_m), "add")
+            if mode_val is None:
+                mode_val = getattr(ident, "apply_mode", "add")
+            if mode_val == "add":
+                on_cvec.append((ident.sha256, float(np.float32(s)),
+                                tuple(int(k) for k in active_layers)))
+            else:
+                on_cvec.append((ident.sha256, float(np.float32(s)),
+                                tuple(int(k) for k in active_layers), mode_val))
         else:
             on_lora.append((ident.sha256, float(np.float32(s))))
     if not on_lora and not on_cvec:
@@ -465,7 +539,10 @@ def row_salt(identities, scales) -> int:
     if not on_cvec:
         key = repr(("gmlx-lora", 1, tuple(on_lora)))
     else:
-        on_cvec.sort()
+        # Addition commutes across slots; project/clamp do not, so preserve slot
+        # order whenever any active control vector uses a non-additive mode.
+        if all(len(entry) == 3 for entry in on_cvec):
+            on_cvec.sort()
         key = repr(("gmlx-lora-cvec", 1, tuple(on_lora), tuple(on_cvec)))
     return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), "little")
 
@@ -476,6 +553,7 @@ def row_salt(identities, scales) -> int:
 class UidRow(NamedTuple):
     row: np.ndarray        # (S,) float32
     salt: int
+    modes: np.ndarray | None = None
 
 
 class UidRegistry:
@@ -485,9 +563,14 @@ class UidRegistry:
     def __init__(self):
         self._rows: dict = {}
 
-    def register(self, uid, scales, salt: int = 0) -> None:
+    def register(self, uid, scales, salt: int = 0, modes=None) -> None:
+        m_arr = (
+            np.asarray(tuple(modes), np.int8).reshape(-1)
+            if modes is not None
+            else None
+        )
         self._rows[uid] = UidRow(np.asarray(tuple(scales), np.float32).reshape(-1),
-                                 int(salt))
+                                 int(salt), m_arr)
 
     def row(self, uid):
         return self._rows.get(uid)
@@ -556,21 +639,20 @@ def salt_for(uid):
     return None if got is None else int(got.salt or 0)
 
 
-def _rows_array(uids, n: int) -> np.ndarray:
-    """The ``(B, n)`` float32 rows of ``uids``. In rows mode a uid the
-    bound lookup does not hold raises, unless the lookup reports it
-    retired (a finished row still in a round reads as zeros), and so does
-    a publish with no lookup bound."""
+def _rows_and_modes_arrays(uids, n: int) -> tuple[np.ndarray, np.ndarray | None]:
+    """The ``(B, n)`` float32 scale rows and optional ``(B, n)`` int8 mode
+    override rows of ``uids`` (``-1`` means use slot default)."""
     out = np.zeros((len(uids), n), np.float32)
+    modes_out: np.ndarray | None = None
     if not uids:
-        return out
+        return out, None
     lookup = _bound.get()
     if lookup is None:
         if _mode == "rows":
             raise LoraRowsError(
                 "uid publish with no row lookup bound (rows mode); the call "
                 "runs outside its generator's step")
-        return out
+        return out, None
     for i, uid in enumerate(uids):
         got = _row_of(lookup, uid)
         if got is None:
@@ -584,7 +666,19 @@ def _rows_array(uids, n: int) -> np.ndarray:
             raise LoraRowsError(
                 f"row uid {uid!r} has {row.size} adapter slots, the channel has {n}")
         out[i, :row.size] = row
-    return out
+        m = getattr(got, "modes_row", None)
+        if m is None:
+            m = getattr(got, "modes", None)
+        if m is not None:
+            m_arr = np.asarray(m, np.int8).reshape(-1)
+            if modes_out is None:
+                modes_out = np.full((len(uids), n), -1, np.int8)
+            modes_out[i, :min(m_arr.size, n)] = m_arr[:n]
+    return out, modes_out
+
+
+def _rows_array(uids, n: int) -> np.ndarray:
+    return _rows_and_modes_arrays(uids, n)[0]
 
 
 def vector_for_uids(uids) -> mx.array:
@@ -597,9 +691,11 @@ def publish_uids(uids) -> None:
     """Publish the row vector for a forward over ``uids`` (physical order)."""
     uids = list(uids)
     n = _n_slots
-    rows = _rows_array(uids, n)
-    set_rows(mx.array(rows), n=n)
+    rows, modes = _rows_and_modes_arrays(uids, n)
+    set_rows(mx.array(rows), n=n,
+             modes=mx.array(modes) if modes is not None else None)
     _local.rows_np = rows
+    _local.modes_np = modes
     if uids:
         _local.off = tuple((rows == 0).all(axis=0).tolist())
 

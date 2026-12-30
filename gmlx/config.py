@@ -69,6 +69,10 @@ SAMPLING_KEYS = frozenset({
     "repetition_context_size", "enable_thinking", "thinking_budget",
     "thinking_budget_message", "thinking_start_token", "thinking_end_token",
     "stop", "xtc_probability", "xtc_threshold",
+    "bias_rules", "text_bias",
+    "dry_multiplier", "dry_base", "dry_allowed_length",
+    "dry_penalty_last_n", "dry_sequence_breakers",
+    "thinking_loop_damping", "thinking_soft_budget",
 })
 
 # Load-param key -> the env var mlx-vlm's server reads at model-build time
@@ -161,7 +165,7 @@ _IMAGE_MODEL_KEYS = frozenset({"path", "family", "variant", "encoder",
 _IMAGE_DEFAULTS_KEYS = frozenset({"size", "steps", "guidance", "sampler",
                                   "negative_prompt", "int8"})
 _IMAGE_ADAPTER_KEYS = frozenset({"path", "strength"})
-_CVEC_KEYS = frozenset({"path", "strength", "layer_range"})
+_CVEC_KEYS = frozenset({"path", "strength", "layer_range", "mode"})
 # An image_models adapter entry also declares the adapter's schedule
 # (gmlx.image.lora.schedule).
 _IMAGE_SCHEDULE_KEYS = frozenset({"sigmas", "heads", "size"})
@@ -693,7 +697,7 @@ class ModelCfg:
     # strength) pairs in config order. `adapter: X` is ((X, 1.0),).
     adapters: tuple = ()
     # GGUF control vectors applied to the residual stream at load, as
-    # (written path, default strength, layer_range | None) triples.
+    # (written path, default strength, layer_range | None[, mode]) tuples.
     control_vectors: tuple = ()
     # Execution placement (normalized by _normalize_stream): "experts" streams
     # only the routed-expert stacks from disk (every-token layers + KV cache
@@ -752,7 +756,7 @@ class ModelCfg:
 
     def cvec_paths(self) -> tuple:
         """The control-vector paths as written, in config order."""
-        return tuple(p for p, _st, _lr in self.control_vectors)
+        return tuple(item[0] for item in self.control_vectors)
 
 
 @dataclass
@@ -1398,11 +1402,13 @@ class AdapterRef:
 @dataclass(frozen=True)
 class ControlVectorRef:
     """One control vector of a text entry: written path, resolved path,
-    default strength, and optional 0-based inclusive layer_range."""
+    default strength, optional 0-based inclusive layer_range, and application
+    mode (``add``, ``project``, or ``clamp``)."""
     written: str
     path: str
     strength: float
     layer_range: tuple[int, int] | None = None
+    apply_mode: str = "add"
 
 
 @dataclass
@@ -1447,6 +1453,7 @@ class ResolvedModel:
     cvec_list: tuple = ()
     control_vectors: tuple = ()
     cvec_slots: tuple = ()
+    cvec_modes: tuple = ()
     # Speech companion: a resolved abspath, or None to let discovery pair one;
     # no_asr turns pairing off. Loaded on first audio, not load-affecting.
     asr: str | None = None
@@ -1512,6 +1519,25 @@ class ResolvedModel:
             key=lambda item: (item[0], item[1] or (-1, -1)),
         ))
 
+    def effective_control_vector_modes(self) -> tuple[str, ...]:
+        """Default apply mode per resident control-vector slot (``"add"``,
+        ``"project"``, or ``"clamp"``). When sibling ids share a slot with
+        differing modes, the slot default falls back to ``"add"`` and each
+        request supplies its per-row mode."""
+        slots = self.effective_control_vectors()
+        if not slots:
+            return ()
+        if self.cvec_modes and len(self.cvec_modes) == len(slots):
+            return tuple(self.cvec_modes)
+        by_key: dict[tuple, set[str]] = {}
+        for c in self.cvec_list:
+            key = (c.path, c.layer_range)
+            by_key.setdefault(key, set()).add(getattr(c, "apply_mode", "add") or "add")
+        return tuple(
+            next(iter(by_key[k])) if len(by_key.get(k, ())) == 1 else "add"
+            for k in slots
+        )
+
     def base_signature(self) -> tuple:
         """:meth:`load_signature` with the adapter and control-vector
         components blanked: ids that agree on it can share one resident entry
@@ -1541,10 +1567,15 @@ class ResolvedModel:
         started), and only when it is not the arch's auto. The env reads happen in the serving
         process, which is also where the load happens, so signature and load
         always see the same values."""
-        return self._signature(self.effective_adapters(),
-                               self.effective_control_vectors())
+        cvecs = self.effective_control_vectors()
+        cvec_modes = self.effective_control_vector_modes() if cvecs else ()
+        return self._signature(
+            self.effective_adapters(),
+            cvecs,
+            cvec_modes if any(m != "add" for m in cvec_modes) else None,
+        )
 
-    def _signature(self, adapters, cvecs=None) -> tuple:
+    def _signature(self, adapters, cvecs=None, cvec_modes=None) -> tuple:
         stream = self.stream or None
         prestage = self.moe_prestage if self.moe_prestage == "keepers" else None
         if self.moe_miss_shed is None:
@@ -1581,6 +1612,7 @@ class ResolvedModel:
             *(("typical_accept", self.typical_accept)
               if self.typical_accept is not None else ()),
             *(("control_vectors", cvecs) if cvecs else ()),
+            *(("control_vector_modes", cvec_modes) if cvec_modes else ()),
         )
 
 
@@ -2279,11 +2311,23 @@ def _resolve_adapter_list(model: ModelCfg, model_dirs) -> tuple:
     return refs
 
 
+def _unpack_cvec_cfg(item) -> tuple[str, float, tuple[int, int] | None, str]:
+    """Unpack a 3-tuple ``(path, strength, lr)`` or 4-tuple ``(..., mode)``."""
+    if len(item) == 4:
+        written, st, lr, amode = item
+        return str(written), float(st), lr, str(amode or "add")
+    written, st, lr = item
+    return str(written), float(st), lr, "add"
+
+
 def _resolve_cvec_list(model: ModelCfg, model_dirs) -> tuple:
     """The entry's control vectors as :class:`ControlVectorRef` in config order."""
     refs = tuple(
-        ControlVectorRef(written, resolve_path(written, model_dirs), float(st), lr)
-        for written, st, lr in getattr(model, "control_vectors", ()) or ()
+        ControlVectorRef(written, resolve_path(written, model_dirs), st, lr, amode)
+        for written, st, lr, amode in (
+            _unpack_cvec_cfg(item)
+            for item in (getattr(model, "control_vectors", ()) or ())
+        )
     )
     seen: dict = {}
     for i, ref in enumerate(refs):
@@ -2745,8 +2789,8 @@ def _validate_stop(where: str, sampling: dict) -> None:
 
 
 def _validate_thinking_budget(where: str, sampling: dict) -> None:
-    """``sampling.thinking_budget`` must be an integer of -1 or more, and
-    ``sampling.thinking_budget_message`` a string, at load time."""
+    """Validate thinking-budget, DRY, loop-damping, and symbolic bias keys
+    in a ``sampling`` block at config load time (pure Python, no MLX import)."""
     budget = sampling.get("thinking_budget")
     if budget is not None and (isinstance(budget, bool)
                                or not isinstance(budget, int) or budget < -1):
@@ -2758,6 +2802,75 @@ def _validate_thinking_budget(where: str, sampling: dict) -> None:
         raise ConfigError(
             f"{where} sampling.thinking_budget_message must be a string "
             f"(got {message!r})")
+    soft = sampling.get("thinking_soft_budget")
+    if soft is not None and (isinstance(soft, bool)
+                             or not isinstance(soft, int) or soft < -1):
+        raise ConfigError(
+            f"{where} sampling.thinking_soft_budget must be an integer of -1 "
+            f"or more (got {soft!r}); -1 means off")
+    damp = sampling.get("thinking_loop_damping")
+    if damp is not None and (
+        isinstance(damp, bool)
+        or not isinstance(damp, (int, float))
+        or not math.isfinite(float(damp))
+        or float(damp) < 0.0
+    ):
+        raise ConfigError(
+            f"{where} sampling.thinking_loop_damping must be a finite number "
+            f">= 0 (got {damp!r})")
+
+    # DRY repetition penalty keys
+    dm = sampling.get("dry_multiplier")
+    if dm is not None and (
+        isinstance(dm, bool)
+        or not isinstance(dm, (int, float))
+        or not math.isfinite(float(dm))
+        or float(dm) < 0.0
+    ):
+        raise ConfigError(
+            f"{where} sampling.dry_multiplier must be a finite number >= 0 "
+            f"(got {dm!r})")
+    db = sampling.get("dry_base")
+    if db is not None and (
+        isinstance(db, bool)
+        or not isinstance(db, (int, float))
+        or not math.isfinite(float(db))
+        or float(db) < 1.0
+    ):
+        raise ConfigError(
+            f"{where} sampling.dry_base must be a finite number >= 1.0 "
+            f"(got {db!r})")
+    da = sampling.get("dry_allowed_length")
+    if da is not None and (isinstance(da, bool) or not isinstance(da, int) or da < 1):
+        raise ConfigError(
+            f"{where} sampling.dry_allowed_length must be an integer >= 1 "
+            f"(got {da!r})")
+    dn = sampling.get("dry_penalty_last_n")
+    if dn is not None and (isinstance(dn, bool) or not isinstance(dn, int) or dn < -1):
+        raise ConfigError(
+            f"{where} sampling.dry_penalty_last_n must be an integer >= -1 "
+            f"(got {dn!r})")
+    dbr = sampling.get("dry_sequence_breakers")
+    if dbr is not None:
+        if not isinstance(dbr, list) or any(not isinstance(b, str) or not b for b in dbr):
+            raise ConfigError(
+                f"{where} sampling.dry_sequence_breakers must be a list of "
+                f"non-empty strings (got {dbr!r})")
+
+    # Symbolic bias rules and text_bias
+    br = sampling.get("bias_rules")
+    tb = sampling.get("text_bias")
+    if br is not None or tb is not None:
+        from gmlx.gen.bias_rules import normalize_bias_rules
+
+        try:
+            normalize_bias_rules(
+                br, tb,
+                where_rules=f"{where} sampling.bias_rules",
+                where_text=f"{where} sampling.text_bias",
+            )
+        except ValueError as e:
+            raise ConfigError(str(e)) from None
 
 
 def _embeddings_mmproj(value):
@@ -3435,8 +3548,10 @@ def _parse_profile(name: str, raw: dict) -> Profile:
 
 
 def _parse_cvec_list(where: str, raw) -> tuple:
-    """Parse ``control_vectors:`` as ``(path, strength, layer_range)`` triples."""
-    from gmlx.load.cvec import parse_layer_range
+    """Parse ``control_vectors:`` as ``(path, strength, layer_range)`` triples
+    (or 4-tuples ``(path, strength, layer_range, mode)`` when ``mode`` is not
+    ``add``)."""
+    from gmlx.load.cvec import CVEC_APPLY_MODES, parse_layer_range
 
     out = []
     seen: set = set()
@@ -3468,13 +3583,24 @@ def _parse_cvec_list(where: str, raw) -> tuple:
                 lr = parse_layer_range(lr_raw[0], lr_raw[1])
             except ValueError as e:
                 raise ConfigError(f"{here}.layer_range: {e}") from None
+        mode_raw = entry.get("mode", "add")
+        if mode_raw is None:
+            mode_raw = "add"
+        if not isinstance(mode_raw, str) or mode_raw not in CVEC_APPLY_MODES:
+            raise ConfigError(
+                f"{here}.mode: expected one of {', '.join(CVEC_APPLY_MODES)}, "
+                f"got {mode_raw!r}"
+            )
         norm = os.path.normpath(entry["path"])
         if norm in seen:
             raise ConfigError(
                 f"{here}: path {entry['path']!r} is listed twice"
             )
         seen.add(norm)
-        out.append((entry["path"], strength, lr))
+        if mode_raw == "add":
+            out.append((entry["path"], strength, lr))
+        else:
+            out.append((entry["path"], strength, lr, mode_raw))
     return tuple(out)
 
 
