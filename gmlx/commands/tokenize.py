@@ -95,7 +95,10 @@ def _build_parser(prog: str = "gmlx tokenize") -> argparse.ArgumentParser:
         metavar="RULE",
         help=(
             "Preview a symbolic bias preset (no_emoji, ascii_only, no_cjk, or "
-            "PRESET:SCOPE) against this model's vocabulary. Repeatable."
+            "PRESET:SCOPE) or an inline JSON rule object such as "
+            "'{\"preset\":\"no_emoji\",\"bias\":0}' or "
+            "'{\"text\":\"As an AI\",\"bias\":-100,\"scope\":\"answer\","
+            "\"match\":\"exact\"}'. Repeatable."
         ),
     )
     ap.add_argument(
@@ -104,7 +107,10 @@ def _build_parser(prog: str = "gmlx tokenize") -> argparse.ArgumentParser:
         metavar="JSON",
         help=(
             "Preview compiled single-token and multi-token phrase matches for "
-            "a text-bias JSON object, e.g. '{\"Wait\": -1.5, \"As an AI\": -100}'."
+            "a text-bias JSON object mapping text to numbers or "
+            "{bias, scope, match} objects, e.g. "
+            "'{\"Wait\": {\"bias\": -1.5, \"scope\": \"thinking\"}, "
+            "\"As an AI\": -100}'."
         ),
     )
     ap.add_argument(

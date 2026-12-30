@@ -568,10 +568,10 @@ of `thinking_budget` (or set `thinking_soft_budget` alone when you want no
 hard cutoff). Unlike `thinking_budget`, `thinking_soft_budget` and
 `thinking_loop_damping` run as logits processors, so they stay active in
 batched `gmlx serve` requests and under the default owned MTP engine. Spoken
-output (`gmlx run --speech-out` and `/speak` in `gmlx chat`, which warn) and
-diffusion models such as DiffusionGemma (silently) do not run autoregressive
-text logits processors and ignore `bias_rules`, `text_bias`, `dry_*`,
-`thinking_loop_damping` and `thinking_soft_budget`.
+output (`gmlx run --speech-out` and `/speak` in `gmlx chat`) applies these
+processors only to text slots (leaving audio frames untouched), whereas
+diffusion models such as DiffusionGemma silently ignore `bias_rules`,
+`text_bias`, `dry_*`, `thinking_loop_damping` and `thinking_soft_budget`.
 
 ## Model loading
 

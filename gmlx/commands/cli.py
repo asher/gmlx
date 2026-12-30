@@ -541,7 +541,9 @@ def add_sampling_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="JSON",
         help="JSON text->bias map compiled against this model's tokenizer, "
-        "e.g. '{\"Wait\": -1.5, \"As an AI\": -100}'.",
+        "mapping text to a number or {bias, scope, match} object, e.g. "
+        "'{\"Wait\": {\"bias\": -1.5, \"scope\": \"thinking\"}, "
+        "\"As an AI\": -100}'.",
     )
     ap.add_argument(
         "--dry-multiplier",
@@ -2612,7 +2614,29 @@ def _apply_sampling_to_args(args, sampling, explicit: set,
     applied: list[str] = []
 
     def _set(attr, value, label):
-        if value is None or attr in explicit or not hasattr(args, attr):
+        if value is None or not hasattr(args, attr):
+            return
+        if attr in explicit:
+            if attr == "bias_rules" and value and getattr(args, "bias_rules", None):
+                from gmlx.gen.bias_rules import (
+                    merge_bias_rule_overrides,
+                    parse_bias_rule,
+                )
+
+                try:
+                    has_clear = any(
+                        parse_bias_rule(item).bias == 0.0
+                        for item in args.bias_rules
+                    )
+                except ValueError:
+                    has_clear = False
+                if has_clear:
+                    from gmlx.gen.bias_rules import normalize_bias_rules
+
+                    merged = merge_bias_rule_overrides(value, args.bias_rules)
+                    if merged != [r.to_dict() for r in normalize_bias_rules(value)]:
+                        applied.append(label)
+                    args.bias_rules = merged
             return
         setattr(args, attr, value)
         applied.append(label)

@@ -1733,9 +1733,10 @@ def test_dry_prompt_ids_separates_dry_history_from_thinking_prompt():
     assert pv.utf8_guard_prefixes == 0
 
 
-def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch, capsys):
+def test_chat_dry_history_spans_turns_and_steers_spoken(tmp_path, monkeypatch, capsys):
     """Multi-turn cached chat keeps prior turns in dry_prompt_ids across turns
-    and warns once when steering flags are set on spoken replies."""
+    (including in-place /undo, /reset, and enabling /dry mid-session) and
+    passes steering processors to speak.stream_speech on spoken replies."""
     from types import SimpleNamespace
 
     from gmlx.commands import cli as cli_mod
@@ -1818,20 +1819,21 @@ def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch,
     monkeypatch.setattr(chat_mod, "_load_chat_backend", lambda *_a, **_kw: _FakeBackend())
     monkeypatch.setattr(chat_mod, "_trim_to", _fake_trim)
     monkeypatch.setattr(chat_mod, "_cache_tokens", lambda c: len(c) if isinstance(c, list) else 0)
-    inputs = iter(["u1", "u2", "/undo", "u2", "/reset", "u1", "/quit"])
+    inputs = iter(["u1", "/dry 1.0", "u2", "/undo", "u2", "/reset", "u1", "/quit"])
     monkeypatch.setattr(chat_mod, "_read_input", lambda *_a, **_kw: next(inputs))
-    rc = chat_mod.cmd_chat([str(gguf), "--no-chat-template", "--dry-multiplier", "1.0"])
+    rc = chat_mod.cmd_chat([str(gguf), "--no-chat-template"])
     assert rc == 0
     assert trimmed == [2]
     assert seen_dry == [
-        [t["u1"]],
+        None,
         [t["u1"], t["a1"], t["u2"]],
         [t["u1"], t["a1"], t["u2"]],
         [t["u1"]],
     ]
     _ = capsys.readouterr()
 
-    # Verify spoken VLM replies emit a warning when steering flags are active.
+    # Verify spoken VLM replies pass steering processors to speak.stream_speech
+    # (text slots only) with no ignore warning.
     import gmlx._vendor.mlx_vlm.prompt_utils as vlm_pu
     import gmlx.models.lfm3.speak as speak_mod
 
@@ -1839,10 +1841,22 @@ def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch,
         vlm_pu, "get_chat_template", lambda _proc, history, **_kw: str(history)
     )
     monkeypatch.setattr(speak_mod, "INTERLEAVED_SYSTEM", "speak", raising=False)
-    monkeypatch.setattr(chat_mod, "_spoken_reply", lambda *_a, **_kw: ("hi", False))
     monkeypatch.setattr(chat_mod, "_speech_context", lambda *_a, **_kw: 0)
+    seen_spoken_procs: list = []
+
+    def _fake_stream_speech(*_a, **kwargs):
+        seen_spoken_procs.append(kwargs.get("logits_processors") or [])
+        return iter([])
+
+    monkeypatch.setattr(speak_mod, "stream_speech", _fake_stream_speech)
+    monkeypatch.setattr(chat_mod, "_stream_reply", lambda *_a, **_kw: ("hi", False))
 
     class _FakeVlmBackend(_FakeBackend):
+        class _CapModel:
+            def speech_capabilities(self):
+                return {"sample_rate": 16000}
+
+        model = _CapModel()
         processor = SimpleNamespace(tokenizer=tok)
         model_type = "lfm3"
 
@@ -1864,7 +1878,10 @@ def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch,
         str(gguf), "--mmproj", str(gguf), "--dry-multiplier", "1.0",
     ])
     assert rc2 == 0
-    assert "spoken replies ignore" in capsys.readouterr().err
+    assert seen_spoken_procs and any(
+        hasattr(p, "multiplier") for p in seen_spoken_procs[0]
+    )
+    assert "spoken replies ignore" not in capsys.readouterr().err
 
 
 def test_dry_history_passthrough_on_drafter_paths(tmp_path, monkeypatch):
@@ -2036,9 +2053,10 @@ def test_dry_history_passthrough_on_drafter_paths(tmp_path, monkeypatch):
     ]
 
 
-def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsys):
-    """gmlx run --speech-out warns on stderr when active steering flags are set
-    and stays silent for zero-bias rules."""
+def test_speech_run_wires_text_slot_steering_processors(tmp_path, monkeypatch, capsys):
+    """gmlx run --speech-out passes steering processors into speak.stream_speech
+    (which runs logits_processors only on text slots) and stays silent for
+    zero-bias rules."""
     from types import SimpleNamespace
 
     from gmlx.commands import cli as cli_mod
@@ -2053,11 +2071,14 @@ def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsy
 
     import contextlib
 
+    tok = _FakeTokenizer({0: "<eos>", 1: "a", 2: "\u2600", 3: ";", 4: "\n"})
+    seen_procs: list = []
+
     monkeypatch.setattr(loadlog, "load_ui", lambda *_a, **_kw: contextlib.nullcontext())
     monkeypatch.setattr(
         vlm,
         "load_vlm_model",
-        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=object())),
+        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=tok)),
     )
     monkeypatch.setattr(cli_mod, "print_family_note", lambda *_a, **_kw: None)
     monkeypatch.setattr(cli_mod, "_apply_placement", lambda *_a, **_kw: None)
@@ -2067,10 +2088,10 @@ def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(cli_mod, "_media_inputs", lambda *_a, **_kw: ([], []))
     monkeypatch.setattr(expert_streaming, "_resolve_prefill_step", lambda *_a, **_kw: (16, True))
     monkeypatch.setattr(speech_run, "_prompt", lambda *_a, **_kw: ("hi", "interleaved"))
-    monkeypatch.setattr(
-        speak,
-        "stream_speech",
-        lambda *_a, **_kw: iter([
+
+    def _fake_stream(*_a, **kwargs):
+        seen_procs.append(kwargs.get("logits_processors") or [])
+        return iter([
             SimpleNamespace(
                 text="",
                 audio=None,
@@ -2083,13 +2104,15 @@ def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsy
                 peak_memory_gb=0.0,
                 finish_reason="stop",
             )
-        ]),
-    )
+        ])
+
+    monkeypatch.setattr(speak, "stream_speech", _fake_stream)
     import gmlx._vendor.mlx_lm.sample_utils as su
 
     monkeypatch.setattr(su, "make_sampler", lambda **_kw: None)
     monkeypatch.setattr(su, "make_logits_processors", lambda **_kw: [])
 
+    dry_sequence_breakers = [";"]
     base_ns = dict(
         gguf=str(tmp_path / "m.gguf"),
         mmproj=str(tmp_path / "p.gguf"),
@@ -2114,14 +2137,284 @@ def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsy
         speech_out=str(tmp_path / "out.wav"),
         bias_rules=["no_emoji"],
         text_bias=None,
-        dry_multiplier=0.0,
+        dry_multiplier=1.0,
+        dry_sequence_breakers=dry_sequence_breakers,
         thinking_loop_damping=0.0,
         thinking_soft_budget=None,
     )
     assert speech_run.run(SimpleNamespace(**base_ns)) == 0
-    assert "--speech-out ignores" in capsys.readouterr().err
-
-    quiet_ns = dict(base_ns, bias_rules=['{"preset":"no_emoji","bias":0}'])
-    assert speech_run.run(SimpleNamespace(**quiet_ns)) == 0
     assert "--speech-out ignores" not in capsys.readouterr().err
+    assert any(isinstance(p, StaticBiasProcessor) for p in seen_procs[0])
+    dry_p = next(p for p in seen_procs[0] if hasattr(p, "multiplier"))
+    assert 3 in dry_p.breaker_ids and 4 not in dry_p.breaker_ids
+
+    # Invalid steering flags fail before load_vlm_model runs.
+    def _boom_load(*_a, **_kw):
+        raise AssertionError("load_vlm_model must not run on invalid flags")
+
+    monkeypatch.setattr(vlm, "load_vlm_model", _boom_load)
+    bad_ns = dict(base_ns, dry_multiplier=-1.0)
+    assert speech_run.run(SimpleNamespace(**bad_ns)) == 2
+    monkeypatch.setattr(
+        vlm,
+        "load_vlm_model",
+        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=tok)),
+    )
+
+    quiet_ns = dict(
+        base_ns,
+        bias_rules=['{"preset":"no_emoji","bias":0}'],
+        dry_multiplier=0.0,
+    )
+    assert speech_run.run(SimpleNamespace(**quiet_ns)) == 0
+    assert seen_procs[1] == []
+
+
+def test_non_ascii_punctuation_strict_and_loose_boundaries():
+    """CJK/fullwidth sentence punctuation obeys strict close vs loose damping
+    rules (including fullwidth digits before fullwidth colon)."""
+    from gmlx.gen.thinking_budget import make_thinking_steering_processor
+
+    pieces = [
+        "<think>", "</think>",
+        "foo", "Wait", " ", "\n",
+        "\u3002", "\uff01", "\uff1f", "\uff1a",
+        "\uff16", "\uff16\uff1a", "foo\u3002", "foo\uff01\u300d",
+    ]
+    id_of = {p: i for i, p in enumerate(pieces)}
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)})
+    proc = make_thinking_steering_processor(
+        tok,
+        thinking_loop_damping=1.0,
+        thinking_soft_budget=1,
+        thinking_budget=20,
+        start_in_thinking=True,
+        start_token="<think>",
+        end_token="</think>",
+    )
+    assert proc is not None
+    base = mx.zeros((1, len(pieces)), dtype=mx.float32)
+
+    # CJK full stop and fullwidth question mark are strict close boundaries.
+    for seq in ([id_of["foo"], id_of["\u3002"]], [id_of["foo\u3002"]], [id_of["foo"], id_of["\uff1f"]]):
+        p = proc.clone()
+        p(mx.array([[id_of["<think>"]]], dtype=mx.int32), base)
+        out = p(mx.array([[id_of["<think>"]] + seq], dtype=mx.int32), base)
+        assert float(out[0, id_of["</think>"]].item()) > 0.0
+
+    # Fullwidth exclamation (with or without closing bracket) and fullwidth
+    # colon after a fullwidth digit do NOT trigger soft close, while keeping
+    # loose damping active.
+    for seq in (
+        [id_of["foo"], id_of["\uff01"]],
+        [id_of["foo\uff01\u300d"]],
+        [id_of["foo"], id_of["\uff16\uff1a"]],
+        [id_of["\uff16"], id_of["\uff1a"]],
+    ):
+        p = proc.clone()
+        p(mx.array([[id_of["<think>"]]], dtype=mx.int32), base)
+        out = p(mx.array([[id_of["<think>"]] + seq], dtype=mx.int32), base)
+        assert float(out[0, id_of["</think>"]].item()) == 0.0
+        assert p._hits_prev_boundary is True
+
+
+def test_harmony_soft_close_steers_to_final_channel_when_no_tools():
+    """On Harmony models, closing thinking at or past soft_budget steers the
+    next tokens into <|start|>assistant<|channel|>final<|message|> when
+    steer_answer=True, skips steering on short natural closes, and disables
+    steering when steer_answer=False (tool-calling requests)."""
+    from gmlx.gen.thinking_budget import make_thinking_steering_processor
+
+    pieces = [
+        "<|channel|>", "analysis", "<|message|>", "<|end|>",
+        "<|start|>", "assistant", "final", "body", "other",
+    ]
+    id_of = {p: i for i, p in enumerate(pieces)}
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)})
+    hdr = [id_of["<|channel|>"], id_of["analysis"], id_of["<|message|>"]]
+    steer_seq = [
+        id_of["<|start|>"], id_of["assistant"], id_of["<|channel|>"],
+        id_of["final"], id_of["<|message|>"],
+    ]
+    base = mx.zeros((1, len(pieces)), dtype=mx.float32)
+    base = base.at[0, id_of["other"]].add(10.0)
+
+    proc = make_thinking_steering_processor(
+        tok,
+        thinking_soft_budget=2,
+        thinking_budget=10,
+        start_in_thinking=True,
+        start_token="<|channel|>analysis<|message|>",
+        end_token="<|end|>",
+        steer_answer=True,
+    )
+    assert proc is not None
+    assert proc.answer_steer_seq == tuple(steer_seq)
+
+    # Short natural close (< soft_budget) must NOT force <|start|>.
+    p_short = proc.clone()
+    p_short(mx.array([hdr], dtype=mx.int32), base)
+    out_short = p_short(
+        mx.array([hdr + [id_of["body"], id_of["<|end|>"]]], dtype=mx.int32), base
+    )
+    assert float(out_short[0, id_of["<|start|>"]].item()) == 0.0
+
+    # Close at >= soft_budget walks through all 5 final-channel header tokens.
+    p_long = proc.clone()
+    p_long(mx.array([hdr], dtype=mx.int32), base)
+    seq = list(hdr) + [id_of["body"], id_of["body"], id_of["<|end|>"]]
+    for expected in steer_seq:
+        out = p_long(mx.array([seq], dtype=mx.int32), base)
+        assert int(mx.argmax(out[0]).item()) == expected
+        seq.append(expected)
+    # Once the full answer header is emitted, steering stops.
+    out_done = p_long(mx.array([seq], dtype=mx.int32), base)
+    assert int(mx.argmax(out_done[0]).item()) == id_of["other"]
+
+    # Rollback across the close boundary restores pre-close state cleanly.
+    out_rb = p_long(
+        mx.array([hdr + [id_of["body"]]], dtype=mx.int32), base
+    )
+    assert int(mx.argmax(out_rb[0]).item()) == id_of["other"]
+    out_short_after = p_long(
+        mx.array([hdr + [id_of["body"], id_of["<|end|>"]]], dtype=mx.int32), base
+    )
+    assert float(out_short_after[0, id_of["<|start|>"]].item()) == 0.0
+
+    # Tool-calling requests (steer_answer=False) skip answer-header steering.
+    p_tools = make_thinking_steering_processor(
+        tok,
+        thinking_soft_budget=2,
+        thinking_budget=10,
+        start_in_thinking=True,
+        start_token="<|channel|>analysis<|message|>",
+        end_token="<|end|>",
+        steer_answer=False,
+    )
+    assert p_tools is not None
+    assert p_tools.answer_steer_seq == ()
+
+
+def test_surgical_bias_rule_clear_and_chat_slash_commands():
+    """Zero-bias --bias-rule surgically clears only matching profile rules,
+    non-zero CLI rules still replace, and chat slash commands update state and
+    server assistant_extra cleanly."""
+    from types import SimpleNamespace
+    import math
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.gen.bias_rules import merge_bias_rule_overrides
+    from gmlx.tui import chat as chat_mod
+
+    merged = merge_bias_rule_overrides(
+        ["no_emoji", "no_cjk"],
+        ['{"preset":"no_emoji","bias":0}'],
+    )
+    assert merged == [{"preset": "no_cjk"}]
+
+    # Scoped clear removes only that scope.
+    scoped = merge_bias_rule_overrides(
+        ["no_emoji:answer", "no_emoji:thinking"],
+        ['{"preset":"no_emoji","scope":"answer","bias":0}'],
+    )
+    assert scoped == [{"preset": "no_emoji", "scope": "thinking"}]
+
+    # _apply_sampling_to_args keeps no_cjk when clearing no_emoji.
+    ns = SimpleNamespace(bias_rules=['{"preset":"no_emoji","bias":0}'])
+    cli_mod._apply_sampling_to_args(
+        ns,
+        {"bias_rules": ["no_emoji", "no_cjk"]},
+        explicit={"bias_rules"},
+    )
+    assert ns.bias_rules == [{"preset": "no_cjk"}]
+
+    # Non-zero CLI --bias-rule replaces the profile list as before.
+    ns_rep = SimpleNamespace(bias_rules=["ascii_only"])
+    cli_mod._apply_sampling_to_args(
+        ns_rep,
+        {"bias_rules": ["no_emoji", "no_cjk"]},
+        explicit={"bias_rules"},
+    )
+    assert ns_rep.bias_rules == ["ascii_only"]
+
+    # Live chat slash commands mutate both local state and assistant_extra.
+    st = chat_mod.ChatState()
+    st.assistant_brain = object()
+    st.assistant_extra = {}
+    chat_mod._handle_slash("/bias-rule no_emoji", st)
+    chat_mod._handle_slash("/bias-rule no_cjk", st)
+    assert [r.preset for r in st.bias_rules] == ["no_emoji", "no_cjk"]
+    chat_mod._handle_slash('/bias-rule {"preset":"no_emoji","bias":0}', st)
+    assert [r.preset for r in st.bias_rules] == ["no_cjk"]
+    assert st.assistant_extra["bias_rules"] == [{"preset": "no_cjk"}]
+    chat_mod._handle_slash("/bias-rule clear", st)
+    assert st.bias_rules == ()
+    assert st.assistant_extra["bias_rules"] == []
+    # Refuses clearing a single server-profile rule without local rules.
+    st.assistant_extra.pop("bias_rules", None)
+    chat_mod._handle_slash('/bias-rule {"preset":"no_emoji","bias":0}', st)
+    assert "bias_rules" not in st.assistant_extra
+
+    chat_mod._handle_slash("/dry 0.8", st)
+    assert st.dry_mult == 0.8
+    assert st.assistant_extra["dry_multiplier"] == 0.8
+    chat_mod._handle_slash("/dry 1_0", st)
+    assert st.dry_mult == 0.8
+    chat_mod._handle_slash("/dry -0.0", st)
+    assert st.dry_mult == 0.0 and math.copysign(1.0, st.dry_mult) > 0.0
+    chat_mod._handle_slash("/dry off", st)
+    assert st.dry_mult == 0.0
+    assert st.assistant_extra["dry_multiplier"] == 0.0
+
+    chat_mod._handle_slash("/thinking-loop-damping 1.5", st)
+    assert st.loop_damping == 1.5
+    assert st.assistant_extra["thinking_loop_damping"] == 1.5
+    chat_mod._handle_slash("/thinking-loop-damping 0_5", st)
+    assert st.loop_damping == 1.5
+    chat_mod._handle_slash("/thinking-loop-damping -0.0", st)
+    assert st.loop_damping == 0.0 and math.copysign(1.0, st.loop_damping) > 0.0
+    chat_mod._handle_slash("/thinking-loop-damping off", st)
+    assert st.loop_damping == 0.0
+    assert st.assistant_extra["thinking_loop_damping"] == 0.0
+
+    chat_mod._handle_slash("/thinking-soft-budget 200", st)
+    assert st.soft_budget == 200
+    assert st.assistant_extra["thinking_soft_budget"] == 200
+    chat_mod._handle_slash("/thinking-soft-budget 1_00", st)
+    assert st.soft_budget == 200
+    chat_mod._handle_slash("/thinking-soft-budget off", st)
+    assert st.soft_budget is None
+    assert st.assistant_extra["thinking_soft_budget"] == -1
+
+
+def test_spec_row_processors_incremental_context_compaction():
+    """SpecRowProcessors preserves exact context + drafts slices across pending
+    commits and threshold compaction without rebuilding the full array."""
+    from gmlx.spec.row_procs import SpecRowProcessors, _CONTEXT_COMPACT_THRESHOLD
+
+    def _noop(_tokens, logits):
+        return logits
+
+    rp = SpecRowProcessors.from_processors([_noop], [10, 11, 12])
+    assert rp is not None
+    # First plan materializes base context.
+    p0 = rp.plan([20, 21])
+    assert p0 is not None and p0.seq is not None
+    assert p0.seq.tolist() == [10, 11, 12, 20, 21]
+    base_arr = rp._context_arr
+
+    # Small commit stays in _pending without discarding base _context_arr.
+    rp.commit([20, 21])
+    assert rp._context_arr is base_arr
+    p1 = rp.plan([22])
+    assert p1 is not None and p1.seq is not None
+    assert p1.seq.tolist() == [10, 11, 12, 20, 21, 22]
+
+    # Crossing compaction threshold folds _pending into _context_arr cleanly.
+    extra = list(range(100, 100 + _CONTEXT_COMPACT_THRESHOLD))
+    rp.commit(extra)
+    p2 = rp.plan([999])
+    assert p2 is not None and p2.seq is not None
+    assert rp._pending == []
+    assert p2.seq.tolist() == [10, 11, 12, 20, 21] + extra + [999]
 

@@ -260,6 +260,41 @@ def normalize_bias_rules(
     return tuple(specs)
 
 
+def merge_bias_rule_overrides(
+    base_rules: Any,
+    override_rules: Any,
+    *,
+    where_base: str = "bias_rules",
+    where_override: str = "bias_rules",
+) -> list[dict[str, Any]]:
+    """Apply surgical CLI/live ``override_rules`` on top of ``base_rules``.
+
+    A zero-bias override removes matching entries from ``base_rules`` (if its
+    ``scope`` is ``"all"``, every scope of that preset or text rule is
+    removed). Non-zero overrides replace any exact match and append at the end.
+    """
+    base_specs = list(normalize_bias_rules(base_rules, where_rules=where_base))
+    over_specs = list(normalize_bias_rules(override_rules, where_rules=where_override))
+
+    def _matches(existing: BiasRuleSpec, ov: BiasRuleSpec) -> bool:
+        if ov.preset is not None:
+            if existing.preset != ov.preset:
+                return False
+            return ov.scope == "all" and ov.bias == 0.0 or existing.scope == ov.scope
+        if existing.text != ov.text:
+            return False
+        if ov.scope == "all" and ov.bias == 0.0:
+            return True
+        return existing.scope == ov.scope and existing.match == ov.match
+
+    result = base_specs
+    for ov in over_specs:
+        result = [r for r in result if not _matches(r, ov)]
+        if ov.bias != 0.0:
+            result.append(ov)
+    return [r.to_dict() for r in result]
+
+
 # ---------------------------------------------------------------------------
 # Unicode classifiers (pure ASCII source via hex ranges)
 # ---------------------------------------------------------------------------
@@ -1147,16 +1182,17 @@ class ThinkingStateTracker:
         self._seed_tail_ids: list[int] = []
         self._prompt_tail_ids: list[int] = []
         # Incremental cache and rollback checkpoints:
-        # (pos, in_thinking, count, tail_tuple, block_id)
+        # (pos, in_thinking, count, tail_tuple, block_id, last_closed_count)
         self._cached_gen: list[int] = []
         self._cached_in_thinking: bool = self.start_in_thinking
         self._cached_count: int = self.count_seed
         self._cached_tail: list[int] = []
         self._block_id: int = 0
+        self._last_closed_count: int = -1
         self._block_epoch: int = 0
         self._last_common_gen: int = 0
-        self._snaps: list[tuple[int, bool, int, tuple[int, ...], int]] = []
-        self._recent_snaps: list[tuple[int, bool, int, tuple[int, ...], int]] = []
+        self._snaps: list[tuple[int, bool, int, tuple[int, ...], int, int]] = []
+        self._recent_snaps: list[tuple[int, bool, int, tuple[int, ...], int, int]] = []
         self._last_tokens_obj: Any = None
 
     def clone(self) -> ThinkingStateTracker:
@@ -1203,6 +1239,7 @@ class ThinkingStateTracker:
         self._cached_count = self.count_seed
         self._cached_tail = list(self._seed_tail_ids)
         self._block_id = 0
+        self._last_closed_count = -1
         self._block_epoch += 1
         self._last_common_gen = 0
         self._snaps = []
@@ -1219,7 +1256,8 @@ class ThinkingStateTracker:
         count: int,
         tail: list[int],
         block_id: int,
-    ) -> tuple[bool, int, int]:
+        last_closed_count: int,
+    ) -> tuple[bool, int, int, int]:
         tail.append(tid)
         if len(tail) > self._tail_max:
             del tail[: -self._tail_max]
@@ -1231,12 +1269,12 @@ class ThinkingStateTracker:
             )
             if closed:
                 self._block_epoch += 1
-                return False, count, block_id + 1
-            return True, count + 1, block_id
+                return False, count, block_id + 1, count
+            return True, count + 1, block_id, last_closed_count
         if self.start_seq and self._tail_matches(tail, self.start_seq):
             self._block_epoch += 1
-            return True, 0, block_id + 1
-        return False, count, block_id
+            return True, 0, block_id + 1, last_closed_count
+        return False, count, block_id, last_closed_count
 
     def _restore_to(self, common: int) -> None:
         """Roll cached state back to ``common`` using snapshots (O(1) on MTP
@@ -1252,7 +1290,7 @@ class ThinkingStateTracker:
         if self._snaps and (snap is None or self._snaps[-1][0] > snap[0]):
             snap = self._snaps[-1]
         if snap is not None:
-            pos, in_t, cnt, tail_t, bid = snap
+            pos, in_t, cnt, tail_t, bid, closed_cnt = snap
             tail = list(tail_t)
         else:
             pos = 0
@@ -1260,12 +1298,16 @@ class ThinkingStateTracker:
             cnt = self.count_seed
             tail = list(self._seed_tail_ids)
             bid = 0
+            closed_cnt = -1
         for tid in self._cached_gen[pos:common]:
-            in_t, cnt, bid = self._step_one(tid, in_t, cnt, tail, bid)
+            in_t, cnt, bid, closed_cnt = self._step_one(
+                tid, in_t, cnt, tail, bid, closed_cnt
+            )
         self._cached_in_thinking = in_t
         self._cached_count = cnt
         self._cached_tail = tail
         self._block_id = bid
+        self._last_closed_count = closed_cnt
 
     def _find_common_and_added(
         self, tokens: Any, baseline: int, gen_len: int
@@ -1338,12 +1380,15 @@ class ThinkingStateTracker:
             cnt = self._cached_count
             tail = self._cached_tail
             bid = self._block_id
+            closed_cnt = self._last_closed_count
             pos = len(self._cached_gen)
             for tid in added:
-                in_t, cnt, bid = self._step_one(tid, in_t, cnt, tail, bid)
+                in_t, cnt, bid, closed_cnt = self._step_one(
+                    tid, in_t, cnt, tail, bid, closed_cnt
+                )
                 pos += 1
                 self._cached_gen.append(tid)
-                snap = (pos, in_t, cnt, tuple(tail), bid)
+                snap = (pos, in_t, cnt, tuple(tail), bid, closed_cnt)
                 self._recent_snaps.append(snap)
                 if len(self._recent_snaps) > _TRACKER_RECENT_SNAPS:
                     del self._recent_snaps[: -_TRACKER_RECENT_SNAPS]
@@ -1352,6 +1397,7 @@ class ThinkingStateTracker:
             self._cached_in_thinking = in_t
             self._cached_count = cnt
             self._block_id = bid
+            self._last_closed_count = closed_cnt
         self._last_tokens_obj = tokens if is_mx else None
 
     def state(self, tokens: Any) -> tuple[bool, int, int]:
