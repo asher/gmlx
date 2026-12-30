@@ -749,7 +749,9 @@ def calibrate_cvec_kld(
                     )
                     n_pos = int(all_kld.size)
                     mean_kld = float(all_kld.mean()) if n_pos else 0.0
-                    if n_pos > 10:
+                    if n_pos > 0 and not np.all(np.isfinite(all_kld)):
+                        stderr = math.nan
+                    elif n_pos > 10:
                         var = float(all_kld.var())
                         stderr = math.sqrt(var / (n_pos - 1)) if var > 0.0 else 0.0
                     else:

@@ -1345,19 +1345,30 @@ def _run_recipe(
             f"--control-vector {args.out}:{rec_strength:g}{mode_flag}"
         )
     elif cal_points:
-        lowest = min(
-            cal_points,
-            key=lambda p: p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld,
-        )
-        lowest_trim = (
-            lowest.trimmed_kld if lowest.trimmed_kld is not None else lowest.mean_kld
-        )
-        print(
-            f"\nno tested strength stayed within target trimmed KLD <= {args.target_kld:g} "
-            f"(lowest drift: {lowest.strength:g} at trim_kld={lowest_trim:.5f}, "
-            f"mean_kld={lowest.mean_kld:.5f}). Raise --target-kld or pick a "
-            "narrower --layers band"
-        )
+        finite_points = [
+            p
+            for p in cal_points
+            if math.isfinite(p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld)
+        ]
+        if finite_points:
+            lowest = min(
+                finite_points,
+                key=lambda p: p.trimmed_kld if p.trimmed_kld is not None else p.mean_kld,
+            )
+            lowest_trim = (
+                lowest.trimmed_kld if lowest.trimmed_kld is not None else lowest.mean_kld
+            )
+            print(
+                f"\nno tested strength stayed within target trimmed KLD <= {args.target_kld:g} "
+                f"(lowest drift: {lowest.strength:g} at trim_kld={lowest_trim:.5f}, "
+                f"mean_kld={lowest.mean_kld:.5f}). Raise --target-kld or pick a "
+                "narrower --layers band"
+            )
+        else:
+            print(
+                f"\nno tested strength produced finite KLD drift against target "
+                f"<= {args.target_kld:g}. Pick a narrower --layers band or smaller strength"
+            )
     return 0
 
 

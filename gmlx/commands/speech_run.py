@@ -161,6 +161,32 @@ def run(args) -> int:
                             step)
     if why:
         print(f"warning: {why}.", file=sys.stderr)
+    raw_rules = getattr(args, "bias_rules", None)
+    raw_text = getattr(args, "text_bias", None)
+    has_active_bias = False
+    if raw_rules or raw_text:
+        from gmlx.gen.bias_rules import normalize_bias_rules
+
+        try:
+            has_active_bias = any(
+                r.bias != 0.0 for r in normalize_bias_rules(raw_rules, raw_text)
+            )
+        except ValueError:
+            has_active_bias = True
+    if (
+        has_active_bias
+        or (getattr(args, "dry_multiplier", 0.0) or 0.0) > 0.0
+        or (getattr(args, "thinking_loop_damping", 0.0) or 0.0) > 0.0
+        or (
+            getattr(args, "thinking_soft_budget", None) is not None
+            and args.thinking_soft_budget >= 0
+        )
+    ):
+        print(
+            "warning: --speech-out ignores --bias-rule, --text-bias, "
+            "--dry-*, --thinking-loop-damping, and --thinking-soft-budget",
+            file=sys.stderr,
+        )
     rep = args.repetition_penalty
     sampler = make_sampler(temp=args.temp, top_p=args.top_p,
                            top_k=args.top_k, min_p=args.min_p)

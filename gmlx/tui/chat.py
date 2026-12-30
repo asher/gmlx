@@ -4352,7 +4352,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         return list(dry_history_ids) + ids_list, ids_list
 
     def _record_dry_turn(turn_ids_list: list[int], reply_text: str) -> None:
-        if dry_mult <= 0.0:
+        if dry_mult <= 0.0 or not turn_ids_list:
             return
         dry_history_ids.extend(turn_ids_list)
         if reply_text:

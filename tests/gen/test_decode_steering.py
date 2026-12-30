@@ -1520,7 +1520,8 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
     pieces = [
         "<think>", "</", "think", ">",
         "37.", "3", "7", ".", ". ", ".)", ".\n",
-        " ", "foo", "done", "div", "Wait", "\n",
+        "6:", "6: ", "6", ":", ": ", ":)", ":\n",
+        " ", "foo", "done", "Note", "div", "Wait", "\n",
     ]
     id_of = {p: i for i, p in enumerate(pieces)}
 
@@ -1559,14 +1560,20 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
     base = mx.zeros((1, vocab), dtype=mx.float32)
     base = base.at[0, id_of["div"]].add(12.0)
 
-    # Decimal point as one token ("37.") or split tokens ("3", "7", ".") or
-    # followed by space ("3", "7", ".", " ") must not boost "</".
+    # Decimal point or colon after a digit (single token or split tokens, or
+    # followed by space/closing paren) must not boost "</".
     for seq in (
         [id_of["foo"], id_of["37."]],
         [id_of["3"], id_of["7"], id_of["."]],
         [id_of["3"], id_of["7"], id_of[".)"]],
         [id_of["3"], id_of["7"], id_of[". "]],
         [id_of["3"], id_of["7"], id_of["."], id_of[" "]],
+        [id_of["foo"], id_of["6:"]],
+        [id_of["foo"], id_of["6: "]],
+        [id_of["6"], id_of[":"]],
+        [id_of["6"], id_of[":)"]],
+        [id_of["6"], id_of[": "]],
+        [id_of["6"], id_of[":"], id_of[" "]],
     ):
         p = proc.clone()
         # Seed baseline with empty prompt ([<think>]) then feed seq as generated tokens.
@@ -1574,11 +1581,13 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
         out = p(mx.array([[id_of["<think>"]] + seq], dtype=mx.int32), base)
         assert float(out[0, id_of["</"]].item()) == 0.0
 
-    # Non-digit sentence end ("done", ".") and newline after digit ("3", "7", ".\n")
+    # Non-digit sentence ends ("done.", "Note:") and newlines after digits
     # remain valid soft-budget boundaries.
     for seq in (
         [id_of["done"], id_of["."]],
         [id_of["3"], id_of["7"], id_of[".\n"]],
+        [id_of["Note"], id_of[":"]],
+        [id_of["6"], id_of[":\n"]],
     ):
         p = proc.clone()
         p(mx.array([[id_of["<think>"]]], dtype=mx.int32), base)
@@ -1624,26 +1633,27 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
     )
     assert float(out_blk[0, id_of["think"]].item()) > 12.0
 
-    # prompt_tail ending in a digit suppresses split "." in both _at_boundary
-    # and _block_pivot_hits when thinking_loop_damping > 0.
-    p_seed = make_thinking_steering_processor(
-        tok,
-        thinking_loop_damping=1.0,
-        thinking_soft_budget=1,
-        thinking_budget=12,
-        start_in_thinking=True,
-        start_token="<think>",
-        end_token="</think>",
-        prompt_ids=[id_of["<think>"], id_of["3"], id_of["7"]],
-    )
-    assert p_seed is not None
-    p_seed(mx.array([[id_of["<think>"], id_of["3"], id_of["7"]]], dtype=mx.int32), base)
-    out_seed = p_seed(
-        mx.array([[id_of["<think>"], id_of["3"], id_of["7"], id_of["."]]], dtype=mx.int32),
-        base,
-    )
-    assert float(out_seed[0, id_of["</"]].item()) == 0.0
-    assert p_seed._hits_prev_boundary is False
+    # prompt_tail ending in a digit suppresses split "." and ":" in both
+    # _at_boundary and _block_pivot_hits when thinking_loop_damping > 0.
+    for tail_toks, sep in (
+        ([id_of["<think>"], id_of["3"], id_of["7"]], id_of["."]),
+        ([id_of["<think>"], id_of["6"]], id_of[":"]),
+    ):
+        p_seed = make_thinking_steering_processor(
+            tok,
+            thinking_loop_damping=1.0,
+            thinking_soft_budget=1,
+            thinking_budget=12,
+            start_in_thinking=True,
+            start_token="<think>",
+            end_token="</think>",
+            prompt_ids=tail_toks,
+        )
+        assert p_seed is not None
+        p_seed(mx.array([tail_toks], dtype=mx.int32), base)
+        out_seed = p_seed(mx.array([tail_toks + [sep]], dtype=mx.int32), base)
+        assert float(out_seed[0, id_of["</"]].item()) == 0.0
+        assert p_seed._hits_prev_boundary is False
 
 
 def test_dry_prompt_ids_separates_dry_history_from_thinking_prompt():
@@ -1817,4 +1827,263 @@ def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch,
     ])
     assert rc2 == 0
     assert "spoken replies ignore" in capsys.readouterr().err
+
+
+def test_dry_history_passthrough_on_drafter_paths(tmp_path, monkeypatch):
+    """All three drafter DRY pass-through seams (text MTP chat, VLM+MTP chat,
+    and stream_generate_speculative -> spec_sampling) preserve prior turns."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.gen import generation as gen_mod
+    from gmlx.gen import thinking_budget as tb_mod
+    from gmlx.spec import helpers as spec_helpers
+    from gmlx.spec import speculative as spec_mod
+    from gmlx.tui import chat as chat_mod
+
+    pieces = ["<eos>", "u1", "a1", "u2", "a2", " ", "\n", "."]
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)}, eos_token_ids={0})
+    t = {p: i for i, p in enumerate(pieces)}
+
+    def _encode_words(text, add_special_tokens=False):
+        return [t[p] for p in text.replace("\n", " \n ").split() if p in t]
+
+    tok.encode = _encode_words
+    tok.apply_chat_template = (
+        lambda msgs, tokenize=False, add_generation_prompt=True, **_kw: " ".join(
+            str(m.get("content", "")) for m in msgs
+        )
+    )
+    tok.detokenizer = SimpleNamespace(
+        reset=lambda: None,
+        add_token=lambda _id: None,
+        finalize=lambda: None,
+        last_segment="a1",
+    )
+
+    # 1. generation.py: stream_generate_speculative -> spec_sampling -> DRYPenalty.
+    captured_procs: list = []
+    monkeypatch.setattr(spec_helpers, "_resolve_block_total", lambda *_a, **_kw: 2)
+    monkeypatch.setattr(gen_mod, "_rows_chunk", lambda *_a, **_kw: {})
+    monkeypatch.setattr(tb_mod, "make_mtp_finish_hook", lambda *_a, **_kw: None)
+
+    def _fake_stream_spec(*_a, **kwargs):
+        captured_procs.append(kwargs.get("logits_processors") or [])
+        return iter([])
+
+    monkeypatch.setattr(spec_mod, "stream_speculative", _fake_stream_spec)
+    monkeypatch.setattr(spec_mod, "use_owned_engine", lambda *_a, **_kw: True)
+    list(
+        gen_mod.stream_generate_speculative(
+            object(),
+            object(),
+            tok,
+            [t["u2"]],
+            prompt_cache=[],
+            max_tokens=4,
+            dry_multiplier=1.0,
+            dry_prompt_ids=[t["u1"], t["a1"], t["u2"]],
+        )
+    )
+    dry_proc = next(p for p in captured_procs[0] if hasattr(p, "multiplier"))
+    assert dry_proc._init_prompt_ids == (t["u1"], t["a1"], t["u2"])
+    assert dry_proc._init_history_prefix == (t["u1"], t["a1"])
+
+    # 2. chat.py text MTP drafter path forwards dry_prompt_ids across turns.
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    seen_mtp_dry: list[list[int] | None] = []
+
+    def _spy_spec(*_a, **kwargs):
+        seen_mtp_dry.append(kwargs.get("dry_prompt_ids"))
+        pc = kwargs.get("prompt_cache")
+        if isinstance(pc, list):
+            pc.extend([1, 2])
+        txt = "a1" if len(seen_mtp_dry) == 1 else "a2"
+        yield SimpleNamespace(
+            text=txt,
+            prompt_tokens=1,
+            prompt_tps=10.0,
+            generation_tokens=1,
+            generation_tps=10.0,
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(gen_mod, "stream_generate_speculative", _spy_spec)
+    monkeypatch.setattr(cli_mod, "pair_speech_encoder", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_decide_table_cap", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "preload_wire_check", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_ensure_stream_cb_caps", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "apply_family_defaults", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "print_family_note", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tb_mod, "install_finish_thinking_key", lambda: None)
+    monkeypatch.setattr(chat_mod, "_build_model_info", lambda *_a, **_kw: {})
+    monkeypatch.setattr(chat_mod, "_cache_tokens", lambda c: len(c) if isinstance(c, list) else 0)
+    monkeypatch.setattr(
+        chat_mod,
+        "_trim_to",
+        lambda cache, n, **_kw: (cache.__delitem__(slice(n, None)) or True),
+    )
+
+    class _FakeMtpBackend:
+        model = object()
+        config = {}
+        processor = None
+        drafter = object()
+        model_type = ""
+        load_pending = False
+
+        def __init__(self):
+            self.tok = tok
+
+        def new_text_cache(self):
+            return []
+
+        def join(self):
+            return False
+
+    monkeypatch.setattr(chat_mod, "_load_chat_backend", lambda *_a, **_kw: _FakeMtpBackend())
+    inputs = iter(["u1", "u2", "/undo", "u2", "/reset", "u1", "/quit"])
+    monkeypatch.setattr(chat_mod, "_read_input", lambda *_a, **_kw: next(inputs))
+    rc = chat_mod.cmd_chat([
+        str(gguf), "--draft-gguf", str(gguf), "--dry-multiplier", "1.0",
+    ])
+    assert rc == 0
+    assert seen_mtp_dry == [
+        [t["u1"]],
+        [t["u1"], t["a1"], t["u2"]],
+        [t["u1"], t["a1"], t["u2"]],
+        [t["u1"]],
+    ]
+
+    # 3. chat.py VLM+MTP path forwards dry_prompt_ids across turns.
+    seen_vlm_mtp_dry: list[list[int] | None] = []
+
+    def _spy_vlm_spec(*_a, **kwargs):
+        seen_vlm_mtp_dry.append(kwargs.get("dry_prompt_ids"))
+        txt = "a1" if len(seen_vlm_mtp_dry) == 1 else "a2"
+        yield SimpleNamespace(
+            text=txt,
+            prompt_tokens=1,
+            prompt_tps=10.0,
+            generation_tokens=1,
+            generation_tps=10.0,
+            finish_reason="stop",
+        )
+
+    class _FakeVlmMtpBackend(_FakeMtpBackend):
+        processor = SimpleNamespace(tokenizer=tok)
+        model_type = "qwen3_vl"
+
+    monkeypatch.setattr(gen_mod, "stream_generate_speculative", _spy_vlm_spec)
+    monkeypatch.setattr(chat_mod, "_speech_context", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
+        chat_mod, "_load_chat_backend", lambda *_a, **_kw: _FakeVlmMtpBackend()
+    )
+    monkeypatch.setattr(
+        chat_mod,
+        "_vlm_message",
+        lambda _mt, content, role, *_a: {"role": role, "content": content},
+    )
+    vlm_inputs = iter(["u1", "u2", "/quit"])
+    monkeypatch.setattr(chat_mod, "_read_input", lambda *_a, **_kw: next(vlm_inputs))
+    rc2 = chat_mod.cmd_chat([
+        str(gguf), "--mmproj", str(gguf), "--draft-gguf", str(gguf),
+        "--dry-multiplier", "1.0",
+    ])
+    assert rc2 == 0
+    assert seen_vlm_mtp_dry == [
+        [t["u1"]],
+        [t["u1"], t["a1"], t["u2"]],
+    ]
+
+
+def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsys):
+    """gmlx run --speech-out warns on stderr when active steering flags are set
+    and stays silent for zero-bias rules."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.commands import speech_run
+    from gmlx.load import loadlog, vlm
+    from gmlx.models.lfm3 import speak
+    from gmlx.stream import expert_streaming
+
+    class _FakeSpeechModel:
+        def speech_capabilities(self):
+            return {"sample_rate": 16000}
+
+    import contextlib
+
+    monkeypatch.setattr(loadlog, "load_ui", lambda *_a, **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(
+        vlm,
+        "load_vlm_model",
+        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=object())),
+    )
+    monkeypatch.setattr(cli_mod, "print_family_note", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_apply_placement", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "unfit_request", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "max_tokens_label", lambda *_a, **_kw: "4")
+    monkeypatch.setattr(cli_mod, "rope_override_from_args", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_media_inputs", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(expert_streaming, "_resolve_prefill_step", lambda *_a, **_kw: (16, True))
+    monkeypatch.setattr(speech_run, "_prompt", lambda *_a, **_kw: ("hi", "interleaved"))
+    monkeypatch.setattr(
+        speak,
+        "stream_speech",
+        lambda *_a, **_kw: iter([
+            SimpleNamespace(
+                text="",
+                audio=None,
+                prompt_tokens=1,
+                prompt_seconds=0.1,
+                text_tokens=0,
+                frames=0,
+                generation_seconds=0.1,
+                first_audio_seconds=0.0,
+                peak_memory_gb=0.0,
+                finish_reason="stop",
+            )
+        ]),
+    )
+    import gmlx._vendor.mlx_lm.sample_utils as su
+
+    monkeypatch.setattr(su, "make_sampler", lambda **_kw: None)
+    monkeypatch.setattr(su, "make_logits_processors", lambda **_kw: [])
+
+    base_ns = dict(
+        gguf=str(tmp_path / "m.gguf"),
+        mmproj=str(tmp_path / "p.gguf"),
+        hf_source=None,
+        arch=None,
+        no_zero_copy=False,
+        verbose=False,
+        logit_bias=None,
+        prefill_step_size=None,
+        max_tokens=4,
+        repetition_penalty=0.0,
+        repetition_context_size=20,
+        presence_penalty=0.0,
+        frequency_penalty=0.0,
+        temp=0.0,
+        top_p=1.0,
+        top_k=0,
+        min_p=0.0,
+        seed=None,
+        tts=False,
+        max_kv_size=None,
+        speech_out=str(tmp_path / "out.wav"),
+        bias_rules=["no_emoji"],
+        text_bias=None,
+        dry_multiplier=0.0,
+        thinking_loop_damping=0.0,
+        thinking_soft_budget=None,
+    )
+    assert speech_run.run(SimpleNamespace(**base_ns)) == 0
+    assert "--speech-out ignores" in capsys.readouterr().err
+
+    quiet_ns = dict(base_ns, bias_rules=['{"preset":"no_emoji","bias":0}'])
+    assert speech_run.run(SimpleNamespace(**quiet_ns)) == 0
+    assert "--speech-out ignores" not in capsys.readouterr().err
 

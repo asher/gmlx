@@ -1571,8 +1571,8 @@ def validate_thinking_steering(
 
 def _is_boundary_piece(text: str) -> bool:
     """True when a decoded token ends a sentence or paragraph boundary
-    (excluding a period that directly follows an ASCII digit, such as a
-    decimal point or list number)."""
+    (excluding a period or colon that directly follows an ASCII digit, such as
+    a decimal point, list number, time, or ratio)."""
     if not text:
         return False
     if "\n" in text:
@@ -1580,9 +1580,9 @@ def _is_boundary_piece(text: str) -> bool:
     stripped = text.rstrip(" \t\"')]}*")
     if not stripped:
         return False
-    if stripped[-1] in ("!", "?", ":"):
+    if stripped[-1] in ("!", "?"):
         return True
-    if stripped[-1] == ".":
+    if stripped[-1] in (".", ":"):
         return not (
             len(stripped) >= 2
             and stripped[-2].isascii()
@@ -1591,12 +1591,14 @@ def _is_boundary_piece(text: str) -> bool:
     return False
 
 
-def _is_dot_boundary_piece(text: str) -> bool:
-    """True when a decoded token begins with a period that needs the preceding
-    token checked so split decimals like ``37`` + ``.`` + ``6`` are skipped."""
-    if not text or "\n" in text or not text.startswith("."):
+def _is_digit_sep_boundary_piece(text: str) -> bool:
+    """True when a decoded token begins with a period or colon that needs the
+    preceding token checked so split decimals, times, and ratios (such as
+    ``37`` + ``.`` + ``6`` or ``6`` + ``:`` + ``45``) are skipped."""
+    if not text or "\n" in text or text[0] not in (".", ":"):
         return False
-    return text.rstrip(" \t\"')]}*") == "."
+    stripped = text.rstrip(" \t\"')]}*")
+    return len(stripped) == 1 and stripped in (".", ":")
 
 
 def _ends_with_ascii_digit(text: str) -> bool:
@@ -1614,7 +1616,7 @@ def _compile_thinking_steering_tables(
     tuple[int, ...],
     dict[tuple[int, ...], tuple[int, ...]],
 ]:
-    """Compile ``(boundary_ids, dot_boundary_ids, digit_end_ids,
+    """Compile ``(boundary_ids, sep_boundary_ids, digit_end_ids,
     whitespace_ids, pivot_ids, pivot_phrases)`` for ``tokenizer``, cached per
     tokenizer and opening-marker tail id."""
     from .bias_rules import _VOCAB_LOCK, compile_text_rule, vocab_table
@@ -1631,7 +1633,7 @@ def _compile_thinking_steering_tables(
         exclude.add(cache_key)
 
     boundaries: set[int] = set()
-    dot_boundaries: set[int] = set()
+    sep_boundaries: set[int] = set()
     digit_ends: set[int] = set()
     whitespace: set[int] = set()
     for tid, piece in tbl.texts.items():
@@ -1640,8 +1642,8 @@ def _compile_thinking_steering_tables(
         if _ends_with_ascii_digit(piece):
             digit_ends.add(tid)
         if _is_boundary_piece(piece):
-            if _is_dot_boundary_piece(piece):
-                dot_boundaries.add(tid)
+            if _is_digit_sep_boundary_piece(piece):
+                sep_boundaries.add(tid)
             else:
                 boundaries.add(tid)
         elif not piece.strip(" \t"):
@@ -1672,7 +1674,7 @@ def _compile_thinking_steering_tables(
     }
     res = (
         frozenset(boundaries),
-        frozenset(dot_boundaries),
+        frozenset(sep_boundaries),
         frozenset(digit_ends),
         frozenset(whitespace),
         tuple(sorted(pivot_static)),
@@ -1704,7 +1706,7 @@ class ThinkingSteeringProcessor:
         pivot_ids: tuple[int, ...],
         pivot_phrases: dict[tuple[int, ...], tuple[int, ...]],
         whitespace_ids: frozenset[int] = frozenset(),
-        dot_boundary_ids: frozenset[int] = frozenset(),
+        sep_boundary_ids: frozenset[int] = frozenset(),
         digit_end_ids: frozenset[int] = frozenset(),
         damping: float = 0.0,
         grace: int = _DEFAULT_LOOP_GRACE,
@@ -1714,7 +1716,7 @@ class ThinkingSteeringProcessor:
         self.tracker = tracker
         self.end_seq = tuple(int(t) for t in end_seq)
         self.boundary_ids = boundary_ids
-        self.dot_boundary_ids = dot_boundary_ids
+        self.sep_boundary_ids = sep_boundary_ids
         self.digit_end_ids = digit_end_ids
         self.whitespace_ids = whitespace_ids
         self.pivot_ids = (
@@ -1757,7 +1759,7 @@ class ThinkingSteeringProcessor:
             end_seq=self.end_seq,
             boundary_ids=self.boundary_ids,
             whitespace_ids=self.whitespace_ids,
-            dot_boundary_ids=self.dot_boundary_ids,
+            sep_boundary_ids=self.sep_boundary_ids,
             digit_end_ids=self.digit_end_ids,
             pivot_ids=self.pivot_ids,
             pivot_phrases=self.pivot_phrases,
@@ -1773,7 +1775,7 @@ class ThinkingSteeringProcessor:
         tid = seq[pos]
         if tid in self.boundary_ids:
             return True
-        if tid in self.dot_boundary_ids:
+        if tid in self.sep_boundary_ids:
             if pos > 0:
                 return seq[pos - 1] not in self.digit_end_ids
             return prev_tid is None or prev_tid not in self.digit_end_ids
@@ -2136,7 +2138,7 @@ def make_thinking_steering_processor(
         count_seed=seed,
         prompt_ids=prompt_ids,
     )
-    boundary_ids, dot_boundary_ids, digit_end_ids, whitespace_ids, pivot_ids, pivot_phrases = (
+    boundary_ids, sep_boundary_ids, digit_end_ids, whitespace_ids, pivot_ids, pivot_phrases = (
         _compile_thinking_steering_tables(tokenizer, start_seq)
     )
     hard = None if (thinking_budget is None or thinking_budget < 0) else int(thinking_budget)
@@ -2145,7 +2147,7 @@ def make_thinking_steering_processor(
         end_seq=tuple(end_seq),
         boundary_ids=boundary_ids,
         whitespace_ids=whitespace_ids,
-        dot_boundary_ids=dot_boundary_ids,
+        sep_boundary_ids=sep_boundary_ids,
         digit_end_ids=digit_end_ids,
         pivot_ids=pivot_ids,
         pivot_phrases=pivot_phrases,

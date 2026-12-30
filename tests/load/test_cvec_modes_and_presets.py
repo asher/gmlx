@@ -1086,3 +1086,136 @@ def test_fisher_uncapped_monotonic_and_trimmed_kld_resists_outliers():
     assert pick_recommended_strength(legacy, target_kld=0.01) is None
 
 
+def test_cvec_nonfinite_summary_and_stderr(tmp_path: Path, monkeypatch, capsys):
+    """Non-JSON lowest-drift summary ignores leading NaN points (and prints a
+    distinct message when all points are non-finite), and calibrate_cvec_kld
+    reports stderr=math.nan on non-finite KLD rows."""
+    import math
+
+    from gmlx.commands import capture as cap_cmd
+    from gmlx.commands import cli as cli_mod
+    from gmlx.commands import tool_preflight
+    from gmlx.gen import kld as kld_mod
+    from gmlx.memory import ceiling as ceiling_mod
+    from gmlx.stream import budget as budget_mod
+    from gmlx.stream import installs as installs_mod
+    from gmlx.stream import pagecache as pagecache_mod
+    from gmlx.tune import cvec_presets as cp_mod
+
+    # 1. calibrate_cvec_kld reports stderr=math.nan when KLD rows contain NaN.
+    vocab, d = 16, 4
+    embed = mx.zeros((vocab, d), dtype=mx.float32)
+
+    class _SimpleLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _PassTrunk(3, embed)
+            self.lm_head = nn.Linear(d, vocab, bias=False)
+            self.args = self.model.args
+
+        @property
+        def layers(self):
+            return self.model.layers
+
+        def __call__(self, inputs, cache=None):
+            return self.lm_head(self.model(inputs, cache=cache))
+
+    class _Backend:
+        encode_special_tokens = False
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return SimpleNamespace(ids=[(ord(ch) % (vocab - 2)) + 1 for ch in text])
+
+    class _Tok:
+        bos_token_id = None
+        add_bos_token = False
+        _tokenizer = _Backend()
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [(ord(ch) % (vocab - 2)) + 1 for ch in text]
+
+    cv_path = tmp_path / "nan.gguf"
+    vec = np.zeros(d, dtype=np.float32)
+    vec[0] = 1.0
+    save_control_vector({1: vec}, str(cv_path), base_arch="llama", n_layer=3)
+
+    monkeypatch.setattr(
+        kld_mod,
+        "kld_rows",
+        lambda z, _ref: (
+            np.array([math.nan] + [0.01] * (len(z) - 1), dtype=np.float64),
+            np.ones(len(z), dtype=bool),
+        ),
+    )
+    pts_nan = cp_mod.calibrate_cvec_kld(
+        _SimpleLM(),
+        _Tok(),
+        {},
+        str(cv_path),
+        base_arch="llama",
+        strengths=(0.5,),
+        text=" ".join(["hello world foo bar"] * 20),
+        n_ctx=16,
+        max_chunks=2,
+        target_kld=0.01,
+    )
+    assert len(pts_nan) == 1
+    assert math.isnan(pts_nan[0].trimmed_kld)
+    assert math.isnan(pts_nan[0].stderr)
+    assert pts_nan[0].within_target is False
+
+    # 2. cvec CLI non-JSON summary skips leading NaN and picks lowest finite point.
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"GGUF")
+    out_path = tmp_path / "out.gguf"
+    monkeypatch.setattr(cvec_cmd, "_resolve_recipe_model", lambda _raw, _cfg: (str(gguf), None))
+    monkeypatch.setattr(cli_mod, "_decide_table_cap", lambda _ns: None)
+    monkeypatch.setattr(cli_mod, "preload_wire_check", lambda _ns, depth: None)
+    monkeypatch.setattr(tool_preflight, "check_or_exit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_ensure_stream_cb_caps", lambda _ns: None)
+    monkeypatch.setattr(ceiling_mod, "apply_local_cache_limit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cap_cmd, "install_render_fixes", lambda: None)
+    monkeypatch.setattr(
+        cap_cmd,
+        "gguf_facts",
+        lambda _p: {"arch": "llama", "n_layer": 4, "n_embd": 4},
+    )
+    monkeypatch.setattr(cap_cmd, "load", lambda _ns: (object(), SimpleNamespace(tokenizer=_Tok()), {}))
+    monkeypatch.setattr(installs_mod, "release", lambda _m: None)
+    monkeypatch.setattr(pagecache_mod, "release_streaming_for", lambda _p: None)
+    monkeypatch.setattr(budget_mod, "set_wire_room_depth", lambda _d: None)
+    monkeypatch.setattr(cvec_cmd, "save_control_vector", lambda *_a, **_kw: 1)
+    monkeypatch.setattr(
+        cp_mod,
+        "capture_contrast_rows",
+        lambda *_a, **_kw: (
+            np.ones((4, 2, 4), dtype=np.float32),
+            np.zeros((4, 2, 4), dtype=np.float32),
+        ),
+    )
+
+    monkeypatch.setattr(
+        cp_mod,
+        "calibrate_cvec_kld",
+        lambda *_a, **_kw: [
+            CalibrationPoint(0.25, math.nan, math.nan, 0.0, False, trimmed_kld=math.nan),
+            CalibrationPoint(0.5, 0.08, 0.01, 0.9, False, trimmed_kld=0.04),
+        ],
+    )
+    rc1 = cvec_cmd.main(["preset", "concise", str(gguf), "--out", str(out_path)])
+    assert rc1 == 0
+    out1 = capsys.readouterr().out
+    assert "lowest drift: 0.5 at trim_kld=0.04000, mean_kld=0.08000" in out1
+
+    monkeypatch.setattr(
+        cp_mod,
+        "calibrate_cvec_kld",
+        lambda *_a, **_kw: [
+            CalibrationPoint(0.25, math.nan, math.nan, 0.0, False, trimmed_kld=math.nan),
+        ],
+    )
+    rc2 = cvec_cmd.main(["preset", "concise", str(gguf), "--out", str(out_path)])
+    assert rc2 == 0
+    assert "no tested strength produced finite KLD drift" in capsys.readouterr().out
+
+
