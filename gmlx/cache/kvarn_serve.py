@@ -354,12 +354,14 @@ def _install_make_cache(_ar, _gen):
                     policy.reason,
                 )
             if kv_pool is not None:
-                from gmlx.cache.page_pool import pool_for_kind
-
-                if pool_for_kind(kv_pool, "kvarn") is None:
-                    return _orig(
-                        model, left_padding, kv_bits=None, kv_pool=kv_pool, **kwargs
-                    )
+                wrap_batch = getattr(kv_pool, "wrap_batch_prompt_cache", None)
+                if callable(wrap_batch):
+                    try:
+                        wrapped = wrap_batch(caches, left_padding, model=model)
+                    except TypeError:
+                        wrapped = wrap_batch(caches, left_padding)
+                    if isinstance(wrapped, list):
+                        return wrapped
             return caches
         n = kvarn_convert_batch_stack(
             caches,

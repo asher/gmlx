@@ -1117,6 +1117,7 @@ class RowLease:
         self.pool._release_lease_now(self)
 
     def _clear_pending_hit(self) -> None:
+        self._l0_capture_group = None
         if self.pending_span is not None:
             span, self.pending_span = self.pending_span, None
             span.unpin()
@@ -4498,6 +4499,7 @@ class PagePool:
             lease.table_row = new_row
             lease.pages = new_pages
             lease.shared_prefix_pages = 0
+            lease._l0_capture_group = None
             lease.single_run = is_single
             if is_single and new_pages:
                 eid, s0 = decode_page_id(new_pages[0])
@@ -4689,6 +4691,7 @@ class PagePool:
         lease.pages = new_pages
         lease.dropped_pages += drop
         lease.shared_prefix_pages = max(0, old_shared - drop)
+        lease._l0_capture_group = None
         if lease.single_run:
             lease.start_slot += drop
             lease.run_pages -= drop
@@ -6195,11 +6198,23 @@ class PagePool:
                 out = self.window_pool.wrap_prompt_cache(out, model=model)
             return out
 
-        # If a peer kvarn_pool is attached and KVarN layers have not yet been
-        # converted, run kvarn_pool first so dense_pool wraps only the remaining
-        # held-fp16 plain KVCache layer(s).
-        if self.kvarn_pool is not None:
-            out = self.kvarn_pool.wrap_prompt_cache(out, model=model)
+        # If a peer kvarn_pool is attached or this dense_pool is sized only for
+        # KVarN held-fp16 layers, run kvarn_pool first and only wrap remaining
+        # held-fp16 layers when the stack actually has KVarN layers.
+        if self.kvarn_pool is not None or getattr(
+            self, "_kvarn_held_fp16_only", False
+        ):
+            if self.kvarn_pool is not None:
+                out = self.kvarn_pool.wrap_prompt_cache(out, model=model)
+            has_kvarn_layer = any(
+                getattr(c, "is_paged_kvarn", False)
+                or getattr(c, "kv_quant_scheme", None) == "kvarn"
+                for c in out
+            )
+            if not has_kvarn_layer:
+                if self.window_pool is not None:
+                    out = self.window_pool.wrap_prompt_cache(out, model=model)
+                return out
 
         qcfg = self.kv_quant_config
         is_uniform_q = isinstance(qcfg, dict) and qcfg.get("scheme") == "uniform"
@@ -6235,6 +6250,7 @@ class PagePool:
                         if type(orig) is QuantizedKVCache and (
                             orig_bits != q_bits or orig_group != q_group
                         ):
+                            lease.release()
                             raise ValueError(
                                 f"layer {list_idx} QuantizedKVCache geometry "
                                 f"(bits={orig_bits}, group_size={orig_group}) "
@@ -6419,8 +6435,13 @@ class PagePool:
                 )
             return out
 
-        if self.kvarn_pool is not None:
-            out = self.kvarn_pool.wrap_batch_prompt_cache(out, pads, model=model)
+        if self.kvarn_pool is not None or getattr(
+            self, "_kvarn_held_fp16_only", False
+        ):
+            if self.kvarn_pool is not None:
+                out = self.kvarn_pool.wrap_batch_prompt_cache(
+                    out, pads, model=model
+                )
             # If the stack was not converted to KVarN (e.g. a KVarN-declined
             # path), do not bind all N plain BatchKVCache layers onto a
             # held-fp16-only dense_pool.
@@ -6470,13 +6491,23 @@ class PagePool:
                         ):
                             continue
                         if type(orig) is BatchQuantizedKVCache:
+                            orig_bits = int(getattr(orig, "bits", q_bits))
+                            orig_group = int(getattr(orig, "group_size", q_group))
+                            if orig_bits != q_bits or orig_group != q_group:
+                                for lease in leases:
+                                    lease.release()
+                                raise ValueError(
+                                    f"layer {list_idx} BatchQuantizedKVCache geometry "
+                                    f"(bits={orig_bits}, group_size={orig_group}) "
+                                    f"does not match pool config (bits={q_bits}, group_size={q_group})"
+                                )
                             rows_q = [
                                 PagedQuantizedKVCache.create(
                                     self,
                                     lease,
                                     paged_li,
-                                    group_size=int(orig.group_size),
-                                    bits=int(orig.bits),
+                                    group_size=orig_group,
+                                    bits=orig_bits,
                                     template=orig,
                                 )
                                 for lease in leases
@@ -6485,8 +6516,8 @@ class PagePool:
                                 self,
                                 paged_li,
                                 rows_q,
-                                group_size=int(orig.group_size),
-                                bits=int(orig.bits),
+                                group_size=orig_group,
+                                bits=orig_bits,
                                 left_padding=pads,
                                 template=orig,
                             )

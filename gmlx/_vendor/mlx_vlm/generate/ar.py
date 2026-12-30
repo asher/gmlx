@@ -1153,15 +1153,40 @@ def _extend_cache(cache_a, cache_b):
         for ca, cb, cb_orig in zip(cache_a, src_b, cache_b):
             ca_orig = ca
             cb_in = cb
-            if not _is_batch_cache_entry(ca) and hasattr(ca.__class__, "merge"):
-                ca = ca.__class__.merge([ca])
-            if not _is_batch_cache_entry(cb) and hasattr(cb.__class__, "merge"):
-                cb = cb.__class__.merge([cb])
+            if not _is_batch_cache_entry(ca):
+                if hasattr(ca.__class__, "merge"):
+                    ca = ca.__class__.merge([ca])
+                elif type(ca) is cache.QuantizedKVCache:
+                    # gmlx: lift single-row dense QuantizedKVCache to a 1-row batch cache.
+                    b_ca = cache.BatchQuantizedKVCache(
+                        [0], group_size=int(ca.group_size), bits=int(ca.bits)
+                    )
+                    if ca.keys is not None and int(ca.offset) > 0:
+                        b_ca.keys = ca.keys
+                        b_ca.values = ca.values
+                        b_ca._idx = int(ca.offset)
+                        b_ca.offset = mx.array([int(ca.offset)])
+                    ca = b_ca
+            if not _is_batch_cache_entry(cb):
+                if hasattr(cb.__class__, "merge"):
+                    cb = cb.__class__.merge([cb])
+                elif type(cb) is cache.QuantizedKVCache:
+                    # gmlx: lift single-row dense QuantizedKVCache to a 1-row batch cache.
+                    b_cb = cache.BatchQuantizedKVCache(
+                        [0], group_size=int(cb.group_size), bits=int(cb.bits)
+                    )
+                    if cb.keys is not None and int(cb.offset) > 0:
+                        b_cb.keys = cb.keys
+                        b_cb.values = cb.values
+                        b_cb._idx = int(cb.offset)
+                        b_cb.offset = mx.array([int(cb.offset)])
+                    cb = b_cb
             for entry in (ca, cb):
                 if not callable(getattr(entry, "extend", None)):
                     raise ValueError(f"{type(entry)} does not yet support batching")
             # gmlx: mixed paged-batch + dense-batch join demotes the paged side to a
             # submitted dense BatchKVCache before extend() so source leases release cleanly.
+            # Also unwrap any _dense_fallback paged batch when its partner is dense or demoted.
             ca_paged = getattr(ca, "is_paged_batch", False) and not getattr(
                 ca, "_dense_fallback", False
             )
@@ -1172,6 +1197,15 @@ def _extend_cache(cache_a, cache_b):
                 if ca_paged:
                     ca = ca.to_dense_batch()
                 if cb_paged:
+                    cb = cb.to_dense_batch()
+            if not (ca_paged and cb_paged):
+                if getattr(ca, "is_paged_batch", False) and getattr(
+                    ca, "_dense_fallback", False
+                ):
+                    ca = ca.to_dense_batch()
+                if getattr(cb, "is_paged_batch", False) and getattr(
+                    cb, "_dense_fallback", False
+                ):
                     cb = cb.to_dense_batch()
             ca.extend(cb)
             if not _collect_no_copy_eval(ca, pooled_eval):
@@ -1188,8 +1222,10 @@ def _extend_cache(cache_a, cache_b):
                 replaced.append(cb)
             extended.append(ca)
     except BaseException:
+        if extended:
+            cache.release_prompt_cache(extended, exclude=cache_a)
         if ingested_b is not None:
-            cache.release_prompt_cache(ingested_b, exclude=extended)
+            cache.release_prompt_cache(ingested_b, exclude=cache_a)
         raise
     if pooled_eval:
         mx.eval(pooled_eval)
@@ -3148,9 +3184,26 @@ class PromptProcessingBatch:
             # also build single-row PagedQuantizedKVCache layers (matching lone
             # warm hits and zero-copy exact/ckpt/block harvest); fall back to
             # _make_cache if the model stack contains nested CacheList entries.
+            # Never wrap plain fp16 rows onto a uniform-quant, kvarn, or
+            # held-fp16-only pool (forward window_pool only if present).
+            lone_kv_pool = active_kv_pool
+            if kv_quant_scheme == "kvarn":
+                lone_kv_pool = None
+            elif kv_bits is None and active_kv_pool is not None:
+                _pq_lone = getattr(active_kv_pool, "kv_quant_config", None)
+                if (
+                    (
+                        isinstance(_pq_lone, dict)
+                        and _pq_lone.get("scheme") == "uniform"
+                    )
+                    or getattr(active_kv_pool, "pool_kind", "dense") == "kvarn"
+                    or getattr(active_kv_pool, "kvarn_pool", None) is not None
+                    or getattr(active_kv_pool, "_kvarn_held_fp16_only", False)
+                ):
+                    lone_kv_pool = getattr(active_kv_pool, "window_pool", None)
             built_lone = cache.make_prompt_cache(
                 model,
-                kv_pool=(None if kv_quant_scheme == "kvarn" else active_kv_pool),
+                kv_pool=lone_kv_pool,
             )
             if kv_bits is not None and any(
                 isinstance(c, (cache.CacheList, tuple))
@@ -4227,6 +4280,14 @@ class BatchGenerator:
                 or (not hasattr(self.model, "make_cache") and kv_pool is None)
                 or _apc._prompt_cache_is_batch_shaped(warm)):
             return None
+        if self.kv_bits is not None and not any(
+            getattr(c, "is_paged_quant", False)
+            and not getattr(c, "_dense_fallback", False)
+            for c in warm
+        ):
+            # gmlx: dense QuantizedKVCache warm hits (e.g. disk fallback) stay on
+            # the batch-cache path rather than entering the lone-row fast path.
+            return None
         if will_batch:
             for c in warm:
                 lease = getattr(c, "lease", None)
@@ -4256,15 +4317,21 @@ class BatchGenerator:
         ):
             return None
         qcfg_batch = None
+        pq = getattr(kv_pool, "kv_quant_config", None)
+        is_uniform_pool = isinstance(pq, dict) and pq.get("scheme") == "uniform"
+        if (
+            getattr(kv_pool, "pool_kind", "dense") == "kvarn"
+            or getattr(kv_pool, "kvarn_pool", None) is not None
+            or getattr(kv_pool, "_kvarn_held_fp16_only", False)
+        ):
+            return None
         if self.kv_bits is not None:
             # gmlx: multi-row uniform-quant warm batch only when drafter is off
             # (B > 1 MTP stays fp16) and dense_pool matches (bits, group_size).
-            pq = getattr(kv_pool, "kv_quant_config", None)
             if (
                 getattr(self, "draft_model", None) is not None
                 or turboquant_enabled(self.kv_bits, scheme)
-                or not isinstance(pq, dict)
-                or pq.get("scheme") != "uniform"
+                or not is_uniform_pool
                 or int(pq.get("bits", 0)) != int(self.kv_bits)
                 or int(pq.get("group_size", 64))
                 != int(getattr(self, "kv_group_size", 64))
@@ -4274,6 +4341,9 @@ class BatchGenerator:
                 "bits": int(self.kv_bits),
                 "group_size": int(getattr(self, "kv_group_size", 64)),
             }
+        elif is_uniform_pool:
+            # gmlx: never wrap fp16 rows onto a uniform-quantized kv_pool.
+            return None
         from gmlx.cache.paged_kv import kq_has_paged_batch_ops
 
         if not kq_has_paged_batch_ops(getattr(kv_pool, "_kq", None)):

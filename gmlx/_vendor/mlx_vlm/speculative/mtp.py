@@ -142,15 +142,34 @@ def _mtp_verify_without_logits(
         shared_kv_sink=shared_kv_sink,
         skip_final_norm=True,
     )
-    # gmlx: never re-run lm.model after mutating prompt_cache; unwrap KV views.
+    # gmlx: never re-run lm.model after mutating prompt_cache; unwrap and detach KV views.
     from gmlx.spec.helpers import _is_kv_view, _unwrap_shared_kv_pair
 
-    if shared_kv_sink and any(
-        _is_kv_view(v[0]) or _is_kv_view(v[1]) for v in shared_kv_sink.values()
-    ):
-        shared_kv_sink = {
-            k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_sink.items()
-        }
+    if shared_kv_sink:
+        has_views = any(
+            _is_kv_view(v[0]) or _is_kv_view(v[1])
+            for v in shared_kv_sink.values()
+        )
+        has_paged = any(
+            getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
+            for c in prompt_cache
+        )
+        if has_views:
+            shared_kv_sink = {
+                k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_sink.items()
+            }
+        if has_views or has_paged:
+            from gmlx.cache.page_pool import owned_copy
+
+            detached_arrs_s: List[mx.array] = []
+            detached_sink: dict = {}
+            for k_lt, (sk, sv) in shared_kv_sink.items():
+                dk, dv = owned_copy(sk), owned_copy(sv)
+                detached_sink[k_lt] = (dk, dv)
+                detached_arrs_s.extend((dk, dv))
+            if detached_arrs_s:
+                mx.async_eval(*detached_arrs_s)
+            shared_kv_sink = detached_sink
     return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_sink)
 
 
@@ -1081,18 +1100,29 @@ def _mtp_rounds_batch(
     from gmlx.eval_guard import guard as _eval_guard
     from gmlx.spec.helpers import (
         _align_shared_kv_states as _gmlx_align_shared_kv,
+        _is_kv_view as _gmlx_is_kv_view,
         _mtp_shared_kv_from_prompt_cache as _gmlx_shared_kv_from_cache,
         _slice_shared_kv_batch as _gmlx_slice_shared_kv_batch,
     )
 
     _paged_mtp_b = _has_paged_layers(prompt_cache)
     _has_paged_view_b = _paged_mtp_b or any(
-        getattr(c, "is_paged_batch", False) or getattr(c, "is_paged", False)
+        getattr(c, "is_paged_batch", False)
+        or getattr(c, "is_paged", False)
+        or getattr(c, "kv_quant_scheme", None) == "kvarn"
         for c in prompt_cache
     )
-    # gmlx: align per-layer for paged batches and dense hybrid rotating batches.
-    _align_per_layer_b = _has_paged_view_b or any(
-        hasattr(c, "rotated") for c in prompt_cache
+    # gmlx: align per-layer for paged/kvarn batches, raw KV views, and dense hybrid rotating batches.
+    _align_per_layer_b = (
+        _has_paged_view_b
+        or any(hasattr(c, "rotated") for c in prompt_cache)
+        or (
+            bool(shared_kv_states)
+            and any(
+                _gmlx_is_kv_view(v[0]) or _gmlx_is_kv_view(v[1])
+                for v in shared_kv_states.values()
+            )
+        )
     )
     init_reread_aligned = False
     if _paged_mtp_b:

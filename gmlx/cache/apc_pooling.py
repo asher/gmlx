@@ -647,7 +647,23 @@ def install_batched_cachelist_admission() -> None:
         if _is_batched_cache(c):
             return c
         merge = getattr(type(c), "merge", None) or _kvarn_batch_merge(c)
-        return merge([c]) if merge is not None else c
+        if merge is not None:
+            return merge([c])
+        from .kv_cache import BatchQuantizedKVCache, QuantizedKVCache
+
+        if type(c) is QuantizedKVCache:
+            import mlx.core as mx
+
+            b = BatchQuantizedKVCache(
+                [0], group_size=int(c.group_size), bits=int(c.bits)
+            )
+            if c.keys is not None and int(c.offset) > 0:
+                b.keys = c.keys
+                b.values = c.values
+                b._idx = int(c.offset)
+                b.offset = mx.array([int(c.offset)])
+            return b
+        return c
 
     def _extend_cache(cache_a, cache_b):
         if not cache_a:
@@ -713,6 +729,19 @@ def install_batched_cachelist_admission() -> None:
                         to_dense = getattr(cb, "to_dense_batch", None)
                         if callable(to_dense):
                             cb = to_dense()
+                if not (ca_paged and cb_paged):
+                    if getattr(ca, "is_paged_batch", False) and getattr(
+                        ca, "_dense_fallback", False
+                    ):
+                        to_dense = getattr(ca, "to_dense_batch", None)
+                        if callable(to_dense):
+                            ca = to_dense()
+                    if getattr(cb, "is_paged_batch", False) and getattr(
+                        cb, "_dense_fallback", False
+                    ):
+                        to_dense = getattr(cb, "to_dense_batch", None)
+                        if callable(to_dense):
+                            cb = to_dense()
                 ca.extend(cb)
                 if not _collect_no_copy_eval(ca, batched_eval):
                     eval_cache(ca)
@@ -726,8 +755,10 @@ def install_batched_cachelist_admission() -> None:
                     replaced.append(cb)
                 extended.append(ca)
         except BaseException:
+            if extended:
+                release_prompt_cache(extended, exclude=cache_a)
             if ingested_b is not None:
-                release_prompt_cache(ingested_b, exclude=extended)
+                release_prompt_cache(ingested_b, exclude=cache_a)
             raise
         if batched_eval:
             mx.eval(batched_eval)

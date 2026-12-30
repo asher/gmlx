@@ -162,14 +162,15 @@ def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
         return
     if callable(getattr(obj, "release", None)):
         seen.add(oid)
-        lease = getattr(obj, "_lease", None)
-        if lease is not None:
-            seen.add(id(lease))
-        leases = getattr(obj, "leases", None)
-        if isinstance(leases, (list, tuple)):
-            for ls in leases:
-                if ls is not None:
-                    seen.add(id(ls))
+        if not getattr(obj, "_dense_fallback", False):
+            lease = getattr(obj, "_lease", None)
+            if lease is not None:
+                seen.add(id(lease))
+            leases = getattr(obj, "leases", None)
+            if isinstance(leases, (list, tuple)):
+                for ls in leases:
+                    if ls is not None:
+                        seen.add(id(ls))
         for attr in ("caches", "rows"):
             nested = getattr(obj, attr, None)
             if isinstance(nested, (list, tuple)):
@@ -204,23 +205,25 @@ def release_prompt_cache(
     rel = getattr(caches, "release", None)
     if callable(rel):
         cid = id(caches)
-        lease = getattr(caches, "_lease", None)
+        is_fb = bool(getattr(caches, "_dense_fallback", False))
+        lease = None if is_fb else getattr(caches, "_lease", None)
         lid = id(lease) if lease is not None else None
         leases = getattr(caches, "leases", None)
         if isinstance(leases, (list, tuple)) and seen is not None:
             if cid not in seen:
                 seen.add(cid)
-                for ls in list(leases):
-                    if ls is not None:
-                        ls.unregister_batch_owner(caches)
-                        if id(ls) not in seen:
-                            seen.add(id(ls))
-                            ls.release()
-                if isinstance(leases, list):
-                    leases.clear()
-                inv = getattr(caches, "_invalidate_run_view", None)
-                if callable(inv):
-                    inv()
+                if not is_fb:
+                    for ls in list(leases):
+                        if ls is not None:
+                            ls.unregister_batch_owner(caches)
+                            if id(ls) not in seen:
+                                seen.add(id(ls))
+                                ls.release()
+                    if isinstance(leases, list):
+                        leases.clear()
+                    inv = getattr(caches, "_invalidate_run_view", None)
+                    if callable(inv):
+                        inv()
             return
         rows = getattr(caches, "rows", None)
         if isinstance(rows, (list, tuple)) and seen is not None:
@@ -233,7 +236,8 @@ def release_prompt_cache(
                     if not callable(r_rel):
                         continue
                     rid = id(r)
-                    r_lease = getattr(r, "_lease", None)
+                    r_fb = bool(getattr(r, "_dense_fallback", False))
+                    r_lease = None if r_fb else getattr(r, "_lease", None)
                     rlid = id(r_lease) if r_lease is not None else None
                     if rid not in seen and (rlid is None or rlid not in seen):
                         seen.add(rid)
@@ -279,24 +283,26 @@ def release_prompt_cache(
                 seen = set()
                 seen.add(id(caches))
             cid = id(c)
-            lease = getattr(c, "_lease", None)
+            c_fb = bool(getattr(c, "_dense_fallback", False))
+            lease = None if c_fb else getattr(c, "_lease", None)
             lid = id(lease) if lease is not None else None
             leases = getattr(c, "leases", None)
             rows = getattr(c, "rows", None)
             if isinstance(leases, (list, tuple)):
                 if cid not in seen:
                     seen.add(cid)
-                    for ls in list(leases):
-                        if ls is not None:
-                            ls.unregister_batch_owner(c)
-                            if id(ls) not in seen:
-                                seen.add(id(ls))
-                                ls.release()
-                    if isinstance(leases, list):
-                        leases.clear()
-                    inv = getattr(c, "_invalidate_run_view", None)
-                    if callable(inv):
-                        inv()
+                    if not c_fb:
+                        for ls in list(leases):
+                            if ls is not None:
+                                ls.unregister_batch_owner(c)
+                                if id(ls) not in seen:
+                                    seen.add(id(ls))
+                                    ls.release()
+                        if isinstance(leases, list):
+                            leases.clear()
+                        inv = getattr(c, "_invalidate_run_view", None)
+                        if callable(inv):
+                            inv()
             elif isinstance(rows, (list, tuple)):
                 if cid not in seen:
                     seen.add(cid)
@@ -307,7 +313,8 @@ def release_prompt_cache(
                         if not callable(r_rel):
                             continue
                         rid = id(r)
-                        r_lease = getattr(r, "_lease", None)
+                        r_fb = bool(getattr(r, "_dense_fallback", False))
+                        r_lease = None if r_fb else getattr(r, "_lease", None)
                         rlid = id(r_lease) if r_lease is not None else None
                         if rid not in seen and (rlid is None or rlid not in seen):
                             seen.add(rid)

@@ -373,7 +373,11 @@ def _collect_snapshot_arrays(snaps: list[Any], out: list[mx.array]) -> None:
             out.extend([snap[0], snap[1]])
 
 
-def _span_nbytes(snaps: list[Any], seen: set[int] | None = None) -> int:
+def _span_nbytes(
+    snaps: list[Any],
+    seen: set[int] | None = None,
+    evictable_pools: set[int] | None = None,
+) -> int:
     """Pool-slab bytes held by spans in ``snaps`` (side buffers on
     KVarNPageSpan are collected separately via ``_collect_snapshot_arrays``)."""
     total = 0
@@ -386,11 +390,20 @@ def _span_nbytes(snaps: list[Any], seen: set[int] | None = None) -> int:
                 sid = id(span)
                 if sid not in seen:
                     seen.add(sid)
+                    if evictable_pools is not None:
+                        inner = getattr(span, "span", None)
+                        pool = (
+                            getattr(inner, "pool", None)
+                            if inner is not None
+                            else getattr(span, "pool", None)
+                        )
+                        if id(pool) not in evictable_pools:
+                            continue
                     nb = int(getattr(span, "nbytes", 0) or 0)
                     side_b = int(getattr(span, "side_nbytes", 0) or 0)
                     total += max(0, nb - side_b)
             elif snap[0] == _CACHELIST_TAG:
-                total += _span_nbytes(snap[1], seen)
+                total += _span_nbytes(snap[1], seen, evictable_pools)
     return total
 
 
@@ -828,19 +841,11 @@ class SpecPrefixCache:
                     os_b = max(0, int(cand.nbytes) - all_span_b)
                     elig_p = 0
                     if include_paged and cand.kv_snaps:
-                        spans_here: list[Any] = []
-                        _iter_snap_spans(cand.kv_snaps, spans_here)
-                        seen_sp: set[int] = set()
-                        for sp in spans_here:
-                            if id(sp) in seen_sp:
-                                continue
-                            seen_sp.add(id(sp))
-                            if (
-                                evictable_pools is None
-                                or id(getattr(sp, "pool", None))
-                                in evictable_pools
-                            ):
-                                elig_p += int(getattr(sp, "nbytes", 0) or 0)
+                        elig_p = int(
+                            _span_nbytes(
+                                cand.kv_snaps, evictable_pools=evictable_pools
+                            )
+                        )
                     if (include_non_paged and os_b > 0) or (
                         include_paged
                         and (

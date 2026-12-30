@@ -71,22 +71,25 @@ def _min_safe_trim_target(lease: RowLease, local_target: int) -> int:
     """Keep lease.offset and pending_len wide enough for sibling layers that
     have not yet read the reopened seal group during multi-layer trim."""
     target = int(local_target)
+    batch_layers: set[int] = set()
+    for owner in lease.live_batch_owners():
+        if getattr(owner, "_dense_fallback", False):
+            continue
+        if not hasattr(owner, "n_sealed_row") or not hasattr(owner, "leases"):
+            continue
+        batch_layers.add(int(owner.layer_idx))
+        for bi, ls in enumerate(owner.leases):
+            if ls is lease and bi < len(owner.ends):
+                target = max(target, int(owner.n_sealed_row(bi)) * GROUP)
     for ref in list(lease._layers):
         sib = ref()
         if (
             sib is not None
             and not getattr(sib, "_dense_fallback", False)
             and hasattr(sib, "n_sealed")
+            and int(getattr(sib, "layer_idx", -1)) not in batch_layers
         ):
             target = max(target, int(sib.n_sealed) * GROUP)
-    for owner in lease.live_batch_owners():
-        if getattr(owner, "_dense_fallback", False):
-            continue
-        if not hasattr(owner, "n_sealed_row") or not hasattr(owner, "leases"):
-            continue
-        for bi, ls in enumerate(owner.leases):
-            if ls is lease and bi < len(owner.ends):
-                target = max(target, int(owner.n_sealed_row(bi)) * GROUP)
     return target
 
 
@@ -134,37 +137,9 @@ class PagedKVarNKVCache(KVarNKVCache):
         self._split_deps: list[mx.array] = []
         self._dense_fallback: bool = False
         self._dense: KVarNKVCache | None = None
-        if template is not None:
-            skip = {
-                "codes_k",
-                "axes_k",
-                "codes_v",
-                "axes_v",
-                "stage_k",
-                "stage_v",
-                "horizon_k",
-                "horizon_v",
-                "tail_k",
-                "tail_v",
-                "offset",
-                "n_sealed",
-                "k_bits",
-                "v_bits",
-                "sink_cap",
-                "tail_cap",
-                "tail_start",
-                "tail_end",
-                "horizon_valid",
-                "evicted",
-                "keys",
-                "values",
-                "_kv_own",
-                "_kv_hw",
-            }
-            for k, v in vars(template).items():
-                if k in skip:
-                    continue
-                setattr(self, k, v)
+        from gmlx.cache.paged_kv import _copy_template_flags
+
+        _copy_template_flags(self, template)
         lease.register_layer(self)
 
     @classmethod
@@ -254,7 +229,11 @@ class PagedKVarNKVCache(KVarNKVCache):
             kq_m.KVStream(h, v_words, GROUP, mx.uint32),
             kq_m.KVStream(h, ax_w, GROUP, mx.float16),
         ]
-        pool.bind_layer(self.layer_idx, streams)
+        try:
+            pool.bind_layer(self.layer_idx, streams)
+        except ValueError:
+            self._fall_back_dense()
+            return False
         return True
 
     def _ensure_run_views(self) -> tuple[mx.array, ...]:
@@ -351,7 +330,9 @@ class PagedKVarNKVCache(KVarNKVCache):
             dense = self._detached_dense_copy()
             self._dense = dense
             self._dense_fallback = True
-            self._pool.refuse_layer(self.layer_idx)
+            self._invalidate_run_view()
+            if self._pool.layer_streams(self.layer_idx) is None:
+                self._pool.refuse_layer(self.layer_idx)
             lease = self._lease
             if (
                 not lease.live_batch_owners()
@@ -827,6 +808,7 @@ class PagedKVarNKVCache(KVarNKVCache):
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
+        lease._l0_capture_group = None
         if lease.admitted:
             p = pool.page_size
             for i, pid in enumerate(lease.pages):
@@ -876,8 +858,17 @@ class PagedKVarNKVCache(KVarNKVCache):
                 )
                 if rec_span is None:
                     return None
-        sides = {f: owned_copy(self._side_content(f)) for f in _SIDE_FIELDS}
-        mx.async_eval(*sides.values())
+        from gmlx.eval_guard import guard
+
+        try:
+            sides = {f: owned_copy(self._side_content(f)) for f in _SIDE_FIELDS}
+            guard.async_eval(
+                *sides.values(), site="paged-kvarn-capture", owner="scratch"
+            )
+        except BaseException:
+            if rec_span is not None:
+                rec_span.release()
+            raise
         return KVarNPageSpan(
             rec_span,
             self.layer_idx,
@@ -940,53 +931,103 @@ class PagedKVarNKVCache(KVarNKVCache):
             raise RuntimeError("cannot restore KVarNPageSpan with missing side buffers")
         lease = self._lease
         sp = kspan.span if n_sealed > 0 else None
+        if n_sealed > 0 and sp is None:
+            raise ValueError(
+                "cannot restore KVarNPageSpan with n_sealed > 0 and missing records span"
+            )
+        if (
+            self.offset == 0
+            and self.n_sealed == 0
+            and (sp is None or lease.pending_span is not sp)
+            and any(
+                (sib := ref()) is not None
+                and sib is not self
+                and not getattr(sib, "_dense_fallback", False)
+                and (
+                    int(getattr(sib, "offset", 0)) > 0
+                    or int(getattr(sib, "n_sealed", 0)) > 0
+                )
+                for ref in list(lease._layers)
+            )
+            and lease.admitted
+        ):
+            # Reverse-order mixed L0 restore: an earlier sibling already wrote
+            # dense KVarN records onto this admitted lease; scatter into this
+            # layer rather than resetting the shared lease.
+            self.restore_dense_kvarn(kspan.to_dense_kvarn())
+            return
+        pinned_now = False
+        if sp is not None and lease.pending_span is not sp:
+            if not sp.pin():
+                raise RuntimeError("cannot restore a released PageSpan")
+            pinned_now = True
         need_reset = (
             self.n_sealed > 0
             or self.offset > 0
+            or lease.admitted
             or lease.pending_blocks is not None
             or (lease.pending_span is not None and lease.pending_span is not sp)
         )
-        if need_reset and (sp is None or lease.pending_span is not sp):
-            for ref in list(lease._layers):
-                sib = ref()
-                if sib is not None and hasattr(sib, "n_sealed"):
-                    sib.n_sealed = 0
-                    sib.offset = 0
-            self._pool._release_lease_now(lease)
-        self.offset = offset
-        self.n_sealed = n_sealed
-        self.tail_start = tail_start
-        self.tail_end = tail_end
-        self.horizon_valid = bool(horizon_valid)
-        if allocated and kspan.stage_k is not None:
-            self.stage_k = owned_copy(kspan.stage_k)
-            self.stage_v = owned_copy(kspan.stage_v)
-            self.horizon_k = owned_copy(kspan.horizon_k)
-            self.horizon_v = owned_copy(kspan.horizon_v)
-            self.tail_k = owned_copy(kspan.tail_k)
-            self.tail_v = owned_copy(kspan.tail_v)
-            mx.async_eval(
-                self.stage_k,
-                self.stage_v,
-                self.horizon_k,
-                self.horizon_v,
-                self.tail_k,
-                self.tail_v,
-            )
-        else:
-            for f in _SIDE_FIELDS:
-                setattr(self, f, None)
-        if n_sealed > 0 and sp is not None:
-            if lease.pending_span is not sp:
-                if not sp.pin():
-                    raise RuntimeError("cannot restore a released PageSpan")
-                lease.pending_span = sp
-            lease.pending_len = int(n_sealed * GROUP)
-            lease._sync_leak_box()
+        try:
+            if need_reset and (sp is None or lease.pending_span is not sp):
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if sib is not None and hasattr(sib, "n_sealed"):
+                        sib.n_sealed = 0
+                        sib.offset = 0
+                self._pool._release_lease_now(lease)
+            if allocated and kspan.stage_k is not None:
+                from gmlx.eval_guard import guard
+
+                sk = owned_copy(kspan.stage_k)
+                sv = owned_copy(kspan.stage_v)
+                hk = owned_copy(kspan.horizon_k)
+                hv = owned_copy(kspan.horizon_v)
+                tk = owned_copy(kspan.tail_k)
+                tv = owned_copy(kspan.tail_v)
+                guard.async_eval(
+                    sk,
+                    sv,
+                    hk,
+                    hv,
+                    tk,
+                    tv,
+                    site="paged-kvarn-restore",
+                    owner="scratch",
+                )
+                self.stage_k, self.stage_v = sk, sv
+                self.horizon_k, self.horizon_v = hk, hv
+                self.tail_k, self.tail_v = tk, tv
+            else:
+                for f in _SIDE_FIELDS:
+                    setattr(self, f, None)
+            self.offset = offset
+            self.n_sealed = n_sealed
+            self.tail_start = tail_start
+            self.tail_end = tail_end
+            self.horizon_valid = bool(horizon_valid)
+            if sp is not None:
+                if pinned_now:
+                    lease.pending_span = sp
+                    pinned_now = False
+                lease.pending_len = int(n_sealed * GROUP)
+                lease._sync_leak_box()
+        except BaseException:
+            if pinned_now and sp is not None:
+                sp.unpin()
+            raise
 
     def restore_dense_kvarn(self, dense: KVarNKVCache) -> None:
         """Ingest a standalone dense KVarNKVCache (e.g. from disk restore)
         into this paged layer, scattering its sealed records into ``kvarn_pool``."""
+        if (
+            int(dense.k_bits),
+            int(dense.v_bits),
+            int(dense.sink_cap),
+            int(dense.tail_cap),
+        ) != (self.k_bits, self.v_bits, self.sink_cap, self.tail_cap):
+            raise ValueError("[kvarn] dense restore geometry mismatch")
+
         def _clone_dense(src: KVarNKVCache) -> KVarNKVCache:
             if not src._allocated():
                 return KVarNKVCache(
@@ -1005,15 +1046,32 @@ class PagedKVarNKVCache(KVarNKVCache):
             return
         pool = self._pool
         lease = self._lease
-        if (
-            self.n_sealed > 0
-            or self.offset > 0
-            or lease.pending_span is not None
-            or lease.pending_blocks is not None
-        ):
+        other_sib_populated = any(
+            (sib := ref()) is not None
+            and sib is not self
+            and not getattr(sib, "_dense_fallback", False)
+            and (
+                int(getattr(sib, "offset", 0)) > 0
+                or int(getattr(sib, "n_sealed", 0)) > 0
+            )
+            for ref in list(lease._layers)
+        )
+        need_reset = (self.n_sealed > 0 or self.offset > 0) or (
+            not other_sib_populated
+            and (
+                lease.admitted
+                or lease.pending_span is not None
+                or lease.pending_blocks is not None
+            )
+        )
+        if need_reset:
             for ref in list(lease._layers):
                 sib = ref()
-                if sib is not None and hasattr(sib, "n_sealed"):
+                if (
+                    sib is not None
+                    and not getattr(sib, "_dense_fallback", False)
+                    and hasattr(sib, "n_sealed")
+                ):
                     sib.n_sealed = 0
                     sib.offset = 0
             pool._release_lease_now(lease)
@@ -1039,9 +1097,23 @@ class PagedKVarNKVCache(KVarNKVCache):
                 return
             try:
                 if not lease.admitted:
-                    pool.admit_lease(lease, rec_tok, stream=cur_stream)
-                if rec_tok > lease.capacity_rows:
-                    pool.ensure_capacity(lease, rec_tok, stream=cur_stream)
+                    pool.admit_lease(
+                        lease,
+                        max(rec_tok, int(lease.pending_len)),
+                        stream=cur_stream,
+                    )
+                need_rows = max(rec_tok, int(lease.offset))
+                is_rollback = bool(lease.trimmed and 0 < lease.max_written)
+                if is_rollback or pool.would_overwrite_shared(lease, 0, rec_tok):
+                    pool.ensure_capacity(
+                        lease,
+                        need_rows,
+                        stream=cur_stream,
+                        for_rollback=is_rollback,
+                        force_move=True,
+                    )
+                elif need_rows > lease.capacity_rows:
+                    pool.ensure_capacity(lease, need_rows, stream=cur_stream)
             except (PagePoolOutOfMemoryError, ValueError):
                 self._switch_lease_to_dense()
                 self._dense = _clone_dense(dense)
@@ -1091,6 +1163,7 @@ class PagedKVarNKVCache(KVarNKVCache):
             self._split_deps = list(res)
             mx.async_eval(*res)
         pool.note_layer_appended(lease, rec_tok, prev_offset=0, stream=cur_stream)
+        lease.committed = max(lease.committed, rec_tok)
 
     def capture_l0_span(self) -> KVarNPageSpan | None:
         if self._dense_fallback or not self._allocated() or self.offset <= 0:
@@ -1220,8 +1293,25 @@ class PagedKVarNKVCache(KVarNKVCache):
     def state(self, v):
         if self._dense_fallback:
             self._dense.state = v
+            self._sync_from_dense()
             return
         raise TypeError("direct state assignment is forbidden on PagedKVarNKVCache")
+
+    @property
+    def meta_state(self):
+        if self._dense_fallback:
+            return self._dense.meta_state
+        return super().meta_state
+
+    @meta_state.setter
+    def meta_state(self, v):
+        if self._dense_fallback:
+            self._dense.meta_state = v
+            self._sync_from_dense()
+            return
+        raise TypeError(
+            "direct meta_state assignment is forbidden on PagedKVarNKVCache"
+        )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> KVarNKVCache:
         return self._detached_dense_copy()
@@ -1325,7 +1415,12 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             kq_m.KVStream(h, v_words, GROUP, mx.uint32),
             kq_m.KVStream(h, ax_w, GROUP, mx.float16),
         ]
-        pool.bind_layer(self.layer_idx, streams)
+        try:
+            pool.bind_layer(self.layer_idx, streams)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            return False
         return True
 
     def _ensure_single_run_views(self) -> tuple[mx.array, ...]:
@@ -1511,6 +1606,9 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         self.horizon_v = d.horizon_v
         self.tail_k = d.tail_k
         self.tail_v = d.tail_v
+        self._right_padding = (
+            list(d._right_padding) if d._right_padding is not None else None
+        )
         self._set_pads(list(d._pads))
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
@@ -1930,7 +2028,9 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             self._dense.filter(batch_indices)
             self._sync_batch_from_dense()
             return
-        idx = _int_list(batch_indices)
+        raw_idx = _int_list(batch_indices)
+        n_rows = len(self.leases)
+        idx = [i if i >= 0 else n_rows + i for i in raw_idx]
         keep_set = set(idx)
         for i, lease in enumerate(self.leases):
             if i not in keep_set:
@@ -1991,12 +2091,11 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         if isinstance(other, PagedKVarNKVCache):
             other = PagedBatchKVarNKVCache.merge([other])
         if self._dense_fallback:
-            other_d = (
-                other.to_dense_batch()
-                if isinstance(other, PagedBatchKVarNKVCache)
-                else other
-            )
+            other_is_paged = isinstance(other, PagedBatchKVarNKVCache)
+            other_d = other.to_dense_batch() if other_is_paged else other
             self._dense.extend(other_d)
+            if other_is_paged and not other._dense_fallback:
+                other.release()
             self._sync_batch_from_dense()
             return
         if not self._compatible_paged(other):
@@ -2127,7 +2226,7 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         new_idx = max(max_end, max((max(0, o) for o in new_offs), default=0))
         new_pads = [new_idx - o for o in new_offs]
         self.starts = [
-            s if e > 0 else max(0, -o)
+            s if e > s else e + max(0, -o)
             for s, e, o in zip(self.starts, self.ends, new_offs)
         ]
         self._idx = int(new_idx)
@@ -2282,16 +2381,18 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         if not caches:
             raise ValueError("[kvarn] merge requires at least one cache.")
         first = caches[0]
-        if not isinstance(first, PagedKVarNKVCache):
-            return BatchKVarNKVCache.merge(caches)
-        if first._dense_fallback or any(
-            not isinstance(c, PagedKVarNKVCache)
-            or c._dense_fallback
-            or c.pool is not first.pool
-            or c.layer_idx != first.layer_idx
-            or (c.k_bits, c.v_bits, c.sink_cap, c.tail_cap)
-            != (first.k_bits, first.v_bits, first.sink_cap, first.tail_cap)
-            for c in caches
+        if (
+            not isinstance(first, PagedKVarNKVCache)
+            or first._dense_fallback
+            or any(
+                not isinstance(c, PagedKVarNKVCache)
+                or c._dense_fallback
+                or c.pool is not first.pool
+                or c.layer_idx != first.layer_idx
+                or (c.k_bits, c.v_bits, c.sink_cap, c.tail_cap)
+                != (first.k_bits, first.v_bits, first.sink_cap, first.tail_cap)
+                for c in caches
+            )
         ):
             dense_rows = [
                 c._detached_dense_copy() if isinstance(c, PagedKVarNKVCache) else c
@@ -2327,7 +2428,15 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             if not c._allocated():
                 c._alloc_side_buffers(h, d)
         for f in _SIDE_FIELDS:
-            parts = [c._side_content(f) for c in caches]
+            if f.startswith("tail"):
+                parts = [
+                    getattr(c, f)[:, :, c.tail_start : c.tail_end]
+                    if c.tail_len > 0
+                    else mx.zeros((1, h, 1, d), mx.float16)
+                    for c in caches
+                ]
+            else:
+                parts = [c._side_content(f) for c in caches]
             rows = max(int(p.shape[2]) for p in parts)
             grown = []
             for p in parts:
@@ -2347,7 +2456,7 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             )
         out.starts = [0] * len(caches)
         out.ends = list(lengths)
-        out.tail_ends = [int(c.tail_end) for c in caches]
+        out.tail_ends = [int(c.tail_len) for c in caches]
         out.horizon_valid = [bool(c.horizon_valid) for c in caches]
         out._idx = max_len
         out._set_pads(pads)
@@ -2426,9 +2535,26 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
     def state(self, v):
         if self._dense_fallback:
             self._dense.state = v
+            self._sync_batch_from_dense()
             return
         raise TypeError(
             "direct state assignment is forbidden on PagedBatchKVarNKVCache"
+        )
+
+    @property
+    def meta_state(self):
+        if self._dense_fallback:
+            return self._dense.meta_state
+        return super().meta_state
+
+    @meta_state.setter
+    def meta_state(self, v):
+        if self._dense_fallback:
+            self._dense.meta_state = v
+            self._sync_batch_from_dense()
+            return
+        raise TypeError(
+            "direct meta_state assignment is forbidden on PagedBatchKVarNKVCache"
         )
 
     def __reduce__(self):

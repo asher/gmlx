@@ -5117,9 +5117,11 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
                 and hasattr(cache, "_detached_dense_copy")
             ):
                 from gmlx.cache.kv_cache import BatchKVCache
+                from gmlx.upstream.cascade_sdpa import carry_stamp
 
                 dc_live = cache._detached_dense_copy()
                 lifted = BatchKVCache.merge([dc_live])
+                carry_stamp(cache, lifted)
             else:
                 lifted = _lift_live_cache(cache)
             if lifted is not orig_live:
@@ -5152,13 +5154,18 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
                     if other_is_paged:
                         replaced.append(other)
                         other = other.to_dense_batch()
-                elif (
-                    getattr(cache, "is_paged_batch", False)
-                    and getattr(cache, "_dense_fallback", False)
-                    and getattr(other, "is_paged_batch", False)
-                ):
-                    replaced.append(other)
-                    other = other.to_dense_batch()
+                if not (cache_is_paged and other_is_paged):
+                    if getattr(cache, "is_paged_batch", False) and getattr(
+                        cache, "_dense_fallback", False
+                    ):
+                        replaced.append(cache)
+                        prompt_cache[i] = cache = cache.to_dense_batch()
+                        extend_fn = cache.extend
+                    if getattr(other, "is_paged_batch", False) and getattr(
+                        other, "_dense_fallback", False
+                    ):
+                        replaced.append(other)
+                        other = other.to_dense_batch()
                 extend_fn(other)
                 _eval_cache(cache)
                 if orig_inj is not cache:

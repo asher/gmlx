@@ -86,13 +86,29 @@ def dequantize_exact_row(row):
         QuantizedKVCache,
     )
 
-    quant_lease_ids = {
-        id(c._lease)
-        for c in row
-        if getattr(c, "is_paged_quant", False)
-        and not getattr(c, "_dense_fallback", False)
-        and getattr(c, "_lease", None) is not None
-    }
+    quant_lease_ids: set[int] = set()
+
+    def _collect_quant_leases(entry):
+        if isinstance(entry, CacheList):
+            for m in entry.caches:
+                _collect_quant_leases(m)
+            return
+        if getattr(entry, "_dense_fallback", False):
+            return
+        if getattr(entry, "is_paged_quant", False):
+            if getattr(entry, "is_paged_batch", False):
+                for r in getattr(entry, "rows", ()):
+                    if not getattr(r, "_dense_fallback", False):
+                        ls = getattr(r, "_lease", None)
+                        if ls is not None:
+                            quant_lease_ids.add(id(ls))
+            else:
+                ls = getattr(entry, "_lease", None)
+                if ls is not None:
+                    quant_lease_ids.add(id(ls))
+
+    for c in row:
+        _collect_quant_leases(c)
 
     def recover(c):
         if isinstance(c, QuantizedKVCache):
@@ -120,6 +136,18 @@ def dequantize_exact_row(row):
             if out.keys is not None and out.values is not None:
                 mx.async_eval(out.keys, out.values)
             return out
+        if (
+            quant_lease_ids
+            and getattr(c, "is_paged_batch", False)
+            and not getattr(c, "_dense_fallback", False)
+            and hasattr(c, "to_dense_batch")
+            and any(
+                not getattr(r, "_dense_fallback", False)
+                and id(getattr(r, "_lease", None)) in quant_lease_ids
+                for r in getattr(c, "rows", ())
+            )
+        ):
+            return c.to_dense_batch()
         if isinstance(c, BatchQuantizedKVCache):
             return _dequantized_batch(c)
         if isinstance(c, CacheList):
@@ -214,6 +242,66 @@ def lift_single_cache(c):
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
     return lifted
+
+
+def lift_host_cache_stack(caches) -> list:
+    """Lift a host prompt_cache stack to batch caches while detaching any
+    held-fp16 PagedKVCache sibling sharing a RowLease with a lifted
+    PagedQuantizedKVCache so the uniform-pool lease releases immediately."""
+    from gmlx.cache.kv_cache import BatchKVCache, CacheList
+    from gmlx.upstream.cascade_sdpa import carry_stamp
+
+    quant_lease_ids: set[int] = set()
+
+    def _collect(entry):
+        if isinstance(entry, CacheList):
+            for m in entry.caches:
+                _collect(m)
+            return
+        if (
+            getattr(entry, "is_paged_quant", False)
+            and not getattr(entry, "is_paged_batch", False)
+            and not getattr(entry, "_dense_fallback", False)
+            and getattr(entry, "_lease", None) is not None
+        ):
+            quant_lease_ids.add(id(entry._lease))
+
+    for c in caches:
+        _collect(c)
+
+    def _lift_one(c):
+        if isinstance(c, CacheList):
+            if (
+                c.caches
+                and getattr(type(c.caches[0]), "merge_entries", None) is not None
+            ):
+                lifted = type(c).merge([c])
+                carry_stamp(c, lifted)
+                return lifted
+            members = tuple(_lift_one(m) for m in c.caches)
+            if any(m is not o for m, o in zip(members, c.caches)):
+                lifted = type(c)(*members)
+                carry_stamp(c, lifted)
+                return lifted
+            return c
+        if (
+            quant_lease_ids
+            and getattr(c, "is_paged", False)
+            and not getattr(c, "is_paged_batch", False)
+            and not getattr(c, "is_paged_quant", False)
+            and not getattr(c, "_dense_fallback", False)
+            and id(getattr(c, "_lease", None)) in quant_lease_ids
+            and hasattr(c, "_detached_dense_copy")
+        ):
+            dc = c._detached_dense_copy()
+            lifted = BatchKVCache.merge([dc])
+            carry_stamp(c, lifted)
+            return lifted
+        if hasattr(c, "filter") and hasattr(c, "extend"):
+            return c
+        return lift_single_cache(c)
+
+    return [_lift_one(c) for c in caches]
 
 
 def batch_liftable(c) -> bool:

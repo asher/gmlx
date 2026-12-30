@@ -134,22 +134,64 @@ def _version_tuple(text) -> tuple:
     return tuple(parts)
 
 
-_tg_limits: dict[tuple[int, bool], int] = {}
+_tg_limits: dict[tuple, int] = {}
+_tg_lock = __import__("threading").Lock()
 
 
-def _tg_limit(d: int, multi: bool) -> int:
+def _kvarn_ext_class(n_extents: int) -> int:
+    if n_extents <= 1:
+        return 1
+    if n_extents <= 4:
+        return 4
+    return 16
+
+
+def _parse_kvarn_pipeline_limit(msg: str) -> int | None:
+    import re
+
+    m = re.search(r"pipeline limit\s*\((\d+)\)", msg)
+    return int(m.group(1)) if m is not None else None
+
+
+def _tg_limit(
+    d: int,
+    multi: bool,
+    *,
+    is_pool: bool = False,
+    k_bits: int = 6,
+    v_bits: int = 6,
+    n_extents: int = 1,
+) -> int:
     """Largest fused-decode threadgroup this GPU runs for the kernel
-    variant (head_dim, qL > 1), probed once per variant. The pipeline cap
-    depends on the variant's register use as well as the GPU, and an
-    oversized dispatch raises at eval time, past any call site that could
-    catch it."""
-    key = (d, multi)
-    if key not in _tg_limits:
-        _tg_limits[key] = _probe_tg_limit(d, 4 if multi else 1)
-    return _tg_limits[key]
+    variant (device, head_dim, qL > 1, dense vs pool, bit widths, extent class),
+    probed once per variant."""
+    dev_type = mx.default_device().type
+    import mlx_kquant as kq
+
+    ext_c = _kvarn_ext_class(int(n_extents)) if is_pool else 0
+    kb = int(k_bits) if is_pool else 0
+    vb = int(v_bits) if is_pool else 0
+    key = (dev_type, id(kq), int(d), bool(multi), bool(is_pool), kb, vb, ext_c)
+    legacy_key = (int(d), bool(multi))
+    with _tg_lock:
+        if not is_pool and legacy_key in _tg_limits:
+            return _tg_limits[legacy_key]
+        cached = _tg_limits.get(key)
+    if cached is not None:
+        return cached
+    ql = 4 if multi else 1
+    if is_pool:
+        probed = _probe_pool_tg_limit(int(d), ql, kb, vb, ext_c)
+    else:
+        probed = _probe_tg_limit(int(d), ql)
+    if probed is None:
+        return 0
+    with _tg_lock:
+        _tg_limits[key] = probed
+    return probed
 
 
-def _probe_tg_limit(d: int, ql: int) -> int:
+def _probe_tg_limit(d: int, ql: int) -> int | None:
     if kvarn_ops_missing():
         return 0
     from .kvarn_cache import GROUP
@@ -159,18 +201,126 @@ def _probe_tg_limit(d: int, ql: int) -> int:
     c = KVarNKVCache(tail_tokens=0)
     kv = mx.zeros((1, 1, GROUP + 2 * ql, d), mx.float16)
     c.update_and_fetch(kv, kv)
-    for gqa in (16, 8, 4, 2, 1):
-        if gqa * ((ql + 1) // 2) > 32:
-            continue
-        q = mx.zeros((1, gqa, ql, d), mx.float16)
-        try:
-            # Both kernels of the split: records, then the fp16 tail twin.
-            mx.eval(_decode_vector_one(q, c, 1.0))
-            mx.eval(kq.sdpa_decode_gqa(q, kv, kv, 1.0))
-        except Exception:
-            continue
-        return _tg_threads(gqa, ql)
-    return 0
+
+    def _probe_one(fn) -> int | None:
+        from gmlx.eval_guard import guard
+
+        for gqa in (16, 12, 8, 6, 4, 3, 2, 1):
+            if gqa * ((ql + 1) // 2) > 32:
+                continue
+            q = mx.zeros((1, gqa, ql, d), mx.float16)
+            try:
+                guard.eval(fn(q), site="kvarn-sdpa-tg-probe", owner="scratch")
+            except Exception as exc:
+                msg = str(exc)
+                parsed = _parse_kvarn_pipeline_limit(msg)
+                if parsed is not None:
+                    return parsed
+                if "threadgroup" in msg.lower() or "pipeline" in msg.lower():
+                    continue
+                return None
+            return _tg_threads(gqa, ql)
+        return 0
+
+    lim_body = _probe_one(lambda q: _decode_vector_one(q, c, 1.0))
+    if lim_body is None or lim_body <= 0:
+        return lim_body
+    lim_tail = _probe_one(lambda q: kq.sdpa_decode_gqa(q, kv, kv, 1.0))
+    if lim_tail is None:
+        return None
+    return min(lim_body, lim_tail)
+
+
+def _probe_pool_tg_limit(
+    d: int, ql: int, k_bits: int, v_bits: int, ext_class: int
+) -> int | None:
+    import mlx_kquant as kq
+
+    if kvarn_ops_missing() or not hasattr(kq, "sdpa_decode_gqa_kvarn_pool"):
+        return 0
+    from gmlx.cache.page_pool import (
+        REGION_ALIGN_BYTES,
+        _align_up,
+        _stream_region_bytes,
+    )
+    from gmlx.eval_guard import guard
+
+    from .kvarn_cache import GROUP
+
+    slices = d // GROUP
+    k_words = slices * 512 * k_bits
+    v_words = slices * 512 * v_bits
+    ax_w = 3 * d
+    streams = [
+        kq.KVStream(1, k_words, GROUP, mx.uint32),
+        kq.KVStream(1, ax_w, GROUP, mx.float16),
+        kq.KVStream(1, v_words, GROUP, mx.uint32),
+        kq.KVStream(1, ax_w, GROUP, mx.float16),
+    ]
+    page_rows = GROUP
+    offs_one: list[int] = []
+    cur = 0
+    for s in streams:
+        offs_one.append(cur)
+        cur += _stream_region_bytes(s, 1, page_rows)
+    tot = _align_up(cur, REGION_ALIGN_BYTES)
+    n_ext = 1 if ext_class <= 1 else (4 if ext_class <= 4 else 5)
+    slabs = [mx.zeros((tot // 8,), dtype=mx.uint64) for _ in range(n_ext)]
+    extent_pages = [1] * n_ext
+    offs = offs_one * n_ext
+    table = mx.zeros((1, 1), dtype=mx.int32)
+    n_tok = GROUP + GROUP + max(ql, 4)
+    params = mx.array([0, n_tok], dtype=mx.int32)
+    ref = kq.KVPoolRef(
+        slabs, extent_pages, offs, table, page_rows, streams, params, 0, 1
+    )
+    stage = mx.zeros((1, 1, 2 * GROUP, d), dtype=mx.float16)
+    starts = mx.array([0], dtype=mx.int32)
+    ends = mx.array([n_tok], dtype=mx.int32)
+    kv_tail = mx.zeros((1, 1, max(ql, 4), d), dtype=mx.float16)
+
+    def _probe_one(fn, site: str) -> int | None:
+        for gqa in (16, 12, 8, 6, 4, 3, 2, 1):
+            if gqa * ((ql + 1) // 2) > 32:
+                continue
+            q = mx.zeros((1, gqa, ql, d), dtype=mx.float16)
+            try:
+                guard.eval(fn(q), site=site, owner="scratch")
+            except Exception as exc:
+                msg = str(exc)
+                parsed = _parse_kvarn_pipeline_limit(msg)
+                if parsed is not None:
+                    return parsed
+                if "threadgroup" in msg.lower() or "pipeline" in msg.lower():
+                    continue
+                return None
+            return _tg_threads(gqa, ql)
+        return 0
+
+    lim_body = _probe_one(
+        lambda q: kq.sdpa_decode_gqa_kvarn_pool(
+            q,
+            ref,
+            stage,
+            stage,
+            1.0,
+            k_bits,
+            v_bits,
+            starts=starts,
+            ends=ends,
+            max_kv_len=n_tok,
+        ),
+        "kvarn-pool-sdpa-tg-probe",
+    )
+    if lim_body is None or lim_body <= 0:
+        return lim_body
+    lim_tail = _probe_one(
+        lambda q: kq.sdpa_decode_gqa(q, kv_tail, kv_tail, 1.0),
+        "kvarn-pool-tail-tg-probe",
+    )
+    if lim_tail is None:
+        return None
+    return min(lim_body, lim_tail)
 
 
 def _tg_threads(gqa: int, qL: int) -> int:
@@ -178,13 +328,31 @@ def _tg_threads(gqa: int, qL: int) -> int:
     return 32 * gqa * ((qL + 1) // 2)
 
 
-def _vector_chunks(gqa: int, qL: int, d: int):
+def _vector_chunks(gqa: int, qL: int, d: int, *, cache=None, is_pool: bool = False):
     """Head chunks per kv head for the vector kernel: the smallest split of
     the GQA group whose threadgroup fits the probed cap, or None when a
-    single head does not. Each chunk re-sweeps the keys; a GPU that caps
-    the pipeline below the fold (M1-class at gqa 16) keeps the fused route
-    at the cost of the extra sweeps."""
-    limit = _tg_limit(d, qL > 1)
+    single head does not."""
+    if is_pool and cache is not None:
+        n_ext = max(
+            (
+                i + 1
+                for i, ext in enumerate(
+                    getattr(getattr(cache, "pool", None), "_extents", ())
+                )
+                if ext is not None
+            ),
+            default=1,
+        )
+        limit = _tg_limit(
+            d,
+            qL > 1,
+            is_pool=True,
+            k_bits=int(getattr(cache, "k_bits", 6)),
+            v_bits=int(getattr(cache, "v_bits", 6)),
+            n_extents=n_ext,
+        )
+    else:
+        limit = _tg_limit(d, qL > 1)
     for n in (1, 2, 4, 8, 16):
         if gqa % n == 0 and _tg_threads(gqa // n, qL) <= limit:
             return n
@@ -278,7 +446,7 @@ def _fa_route(q, cache) -> bool:
     )
 
 
-def _fused_ok(q, cache) -> bool:
+def _fused_ok(q, cache, *, is_batch: bool = False) -> bool:
     kvh = cache.stage_k.shape[1]
     gqa = q.shape[1] // kvh
     qL = q.shape[2]
@@ -289,9 +457,21 @@ def _fused_ok(q, cache) -> bool:
         and _route_enabled()
     ):
         return False
-    if _fa_route(q, cache):
+    if not is_batch and _fa_route(q, cache):
         return True
-    return qL <= 4 and _vector_chunks(gqa, qL, q.shape[-1]) is not None
+    use_pool_probe = bool(
+        is_batch
+        and getattr(cache, "is_paged_kvarn", False)
+        and not getattr(cache, "_dense_fallback", False)
+        and getattr(cache, "n_sealed", 0) > 0
+    )
+    return (
+        qL <= 4
+        and _vector_chunks(
+            gqa, qL, q.shape[-1], cache=cache, is_pool=use_pool_probe
+        )
+        is not None
+    )
 
 
 def _legs(n: int, tail_len: int, qL: int) -> tuple[int, int]:
@@ -409,7 +589,10 @@ def _decode_paged_single(q, cache, scale):
     if (
         qL <= 4
         and _kvarn_pool_decode_available()
-        and _vector_chunks(gqa, qL, int(q.shape[-1])) is not None
+        and _vector_chunks(
+            gqa, qL, int(q.shape[-1]), cache=cache, is_pool=True
+        )
+        is not None
     ):
         return _decode_vector_pool_single(q, cache, scale)
     return _prefill(q, cache, scale, "causal")
@@ -611,7 +794,12 @@ def _decode_fa_pool_single(q, cache, scale):
 
 def _decode_vector_pool_single(q, cache, scale):
     kvh = cache.stage_k.shape[1]
-    n_chunks = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
+    n_chunks = (
+        _vector_chunks(
+            q.shape[1] // kvh, q.shape[2], q.shape[-1], cache=cache, is_pool=True
+        )
+        or 1
+    )
     if n_chunks == 1:
         return _decode_vector_pool_single_one(q, cache, scale)
     outs = [
@@ -788,7 +976,16 @@ def _decode_batch(q, cache, scale, starts, ends):
 
 def _decode_batch_pool(q, cache, scale, starts, ends):
     kvh = cache.stage_k.shape[1]
-    n = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
+    n = (
+        _vector_chunks(
+            q.shape[1] // kvh,
+            q.shape[2],
+            q.shape[-1],
+            cache=cache,
+            is_pool=getattr(cache, "n_sealed", 0) > 0,
+        )
+        or 1
+    )
     if n == 1:
         return _decode_batch_pool_one(q, cache, scale, starts, ends)
     outs = [
@@ -1015,6 +1212,10 @@ def kvarn_attention(q, cache, scale, mask, sinks=None, starts=None, ends=None):
             "should have been declined at cache build time."
         )
     if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
+        if starts is not None and starts is getattr(cache, "starts_mx", None):
+            starts = cache._dense.starts_mx
+        if ends is not None and ends is getattr(cache, "ends_mx", None):
+            ends = cache._dense.ends_mx
         cache = cache._dense
     if isinstance(cache, BatchKVarNKVCache):
         qL = q.shape[2]
@@ -1026,7 +1227,7 @@ def kvarn_attention(q, cache, scale, mask, sinks=None, starts=None, ends=None):
             1 <= qL <= KVARN_BATCH_QL
             and q.shape[0] == cache.stage_k.shape[0]
             and kvarn_row_ends_ok()
-            and _fused_ok(q, cache)
+            and _fused_ok(q, cache, is_batch=True)
         ):
             return _decode_batch(q, cache, float(scale), starts, ends)
         _note_materialize(qL, cache)

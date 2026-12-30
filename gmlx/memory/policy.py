@@ -2422,8 +2422,21 @@ def project_admission(gen, candidates):
         from gmlx.cache.page_pool import iter_pools, pool_for_kind
 
         has_dense_peer = pool_for_kind(kv_pool, "dense") is not None
+        boot_none_rem = (
+            _priced_rate(rates["_boot:None"]) if "_boot:None" in rates else 0.0
+        )
+        # Claim calibrated boot_per_token_bytes pools before any uncalibrated
+        # peer so peer pools share a single ceiling <= rates["_boot:None"].
+        ordered_pools = sorted(
+            iter_pools(kv_pool),
+            key=lambda p: (
+                0
+                if float(getattr(p, "boot_per_token_bytes", 0.0) or 0.0) > 0.0
+                else 1
+            ),
+        )
         in_pool_credit = 0.0
-        for p in iter_pools(kv_pool):
+        for p in ordered_pools:
             if not getattr(p, "supports_paged_view", False):
                 continue
             try:
@@ -2441,6 +2454,10 @@ def project_admission(gen, candidates):
                 if free_in_live <= 0:
                     continue
                 p_kind = getattr(p, "pool_kind", "dense")
+                boot_bpt = float(
+                    getattr(p, "boot_per_token_bytes", 0.0) or 0.0
+                )
+                boot_win_rem = boot_bpt
                 # Cap credit by the pool's own layer tier share of kv_new
                 # (excluding FixedRows/StepTokens/Arrays/spec state and
                 # subtracting already-live paged tier bytes).
@@ -2457,16 +2474,26 @@ def project_admission(gen, candidates):
                     if name == "_boot:None":
                         if p_kind not in ("dense", "kvarn"):
                             continue
-                        boot_bpt = float(
-                            getattr(p, "boot_per_token_bytes", 0.0) or 0.0
-                        )
+                        if boot_none_rem <= 0.0:
+                            continue
                         if boot_bpt > 0.0:
-                            rate_val = min(rate_val, boot_bpt)
+                            rate_val = min(boot_none_rem, boot_bpt)
                         elif p_kind == "kvarn" and has_dense_peer:
                             continue
+                        else:
+                            rate_val = boot_none_rem
+                        boot_none_rem = max(0.0, boot_none_rem - rate_val)
                     elif p_kind == "window":
-                        if not (is_win_rate and "Paged" in name):
+                        if not (
+                            is_win_rate
+                            and ("Paged" in name or name.startswith("_boot:"))
+                        ):
                             continue
+                        if name.startswith("_boot:") and boot_bpt > 0.0:
+                            if boot_win_rem <= 0.0:
+                                continue
+                            rate_val = min(rate_val, boot_win_rem)
+                            boot_win_rem = max(0.0, boot_win_rem - rate_val)
                     elif p_kind == "kvarn":
                         if not (
                             w is None and "Paged" in name and "KVarN" in name

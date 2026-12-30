@@ -463,32 +463,90 @@ def _per_row_fallback_attention(
     return mx.concatenate(outs, axis=0)
 
 
-_pool_tg_limits: dict[tuple[Any, int, bool, bool], int] = {}
+_pool_tg_limits: dict[tuple[Any, ...], int] = {}
+_pool_tg_lock = __import__("threading").Lock()
 
 
 def _pool_tg_threads(gqa: int, q_len: int) -> int:
     return 32 * gqa * ((q_len + 1) // 2)
 
 
+def _pool_extent_class(n_extents: int) -> int:
+    if n_extents <= 1:
+        return 1
+    if n_extents <= 4:
+        return 4
+    return 16
+
+
+def _pool_default_tile_c(d: int, q_len: int, b_size: int, is_kv8: bool) -> int:
+    default_tile = 32 if d <= 128 else (16 if d == 256 else 8)
+    if d == 128 and q_len == 1 and b_size == 1 and not is_kv8:
+        return 16
+    return default_tile
+
+
+def _parse_pipeline_limit(msg: str) -> int | None:
+    import re
+
+    m = re.search(r"pipeline limit\s*\((\d+)\)", msg)
+    return int(m.group(1)) if m is not None else None
+
+
 def _pool_tg_ok(
-    kq: Any, dtype: Any, d: int, gqa: int, q_len: int, *, is_kv8: bool
+    kq: Any,
+    dtype: Any,
+    d: int,
+    gqa: int,
+    q_len: int,
+    *,
+    is_kv8: bool,
+    b_size: int = 1,
+    n_extents: int = 1,
 ) -> bool:
-    """Probe the sdpa_decode_gqa_pool threadgroup cap once per kernel variant
-    when a dispatch exceeds 256 threads (M1-M4 cap high-register variants)."""
-    need = _pool_tg_threads(gqa, q_len)
-    if need <= 256:
+    """Probe the sdpa_decode_gqa_pool threadgroup cap once per pipeline
+    variant (device, kq, dtype, head_dim, tile_c, qL > 1, is_kv8, ext_class)."""
+    dev_type = mx.default_device().type
+    if dev_type == mx.cpu:
         return True
-    key = (dtype, int(d), q_len > 1, bool(is_kv8))
-    if key not in _pool_tg_limits:
-        _pool_tg_limits[key] = _probe_pool_tg_limit(
-            kq, dtype, int(d), 4 if q_len > 1 else 1, is_kv8=bool(is_kv8)
-        )
-    return need <= _pool_tg_limits[key]
+    need = _pool_tg_threads(gqa, q_len)
+    d_i = int(d)
+    multi = bool(q_len > 1)
+    tile_c = _pool_default_tile_c(d_i, int(q_len), int(b_size), bool(is_kv8))
+    ext_class = _pool_extent_class(int(n_extents))
+    key = (dev_type, id(kq), dtype, d_i, tile_c, multi, bool(is_kv8), ext_class)
+    with _pool_tg_lock:
+        cached = _pool_tg_limits.get(key)
+    if cached is not None:
+        return need <= cached
+    probed = _probe_pool_tg_limit(
+        kq,
+        dtype,
+        d_i,
+        4 if multi else 1,
+        is_kv8=bool(is_kv8),
+        tile_c=tile_c,
+        ext_class=ext_class,
+    )
+    if probed is None:
+        # Transient / mx.compile failure: avoid poisoning cache and fall back
+        # safely to per-row attention until an eager probe succeeds.
+        return False
+    with _pool_tg_lock:
+        _pool_tg_limits[key] = probed
+    return need <= probed
 
 
 def _probe_pool_tg_limit(
-    kq: Any, dtype: Any, d: int, ql: int, *, is_kv8: bool
-) -> int:
+    kq: Any,
+    dtype: Any,
+    d: int,
+    ql: int,
+    *,
+    is_kv8: bool,
+    tile_c: int = 0,
+    ext_class: int = 1,
+) -> int | None:
     from gmlx.cache.page_pool import (
         REGION_ALIGN_BYTES,
         _align_up,
@@ -513,28 +571,42 @@ def _probe_pool_tg_limit(
     else:
         streams = [kq.KVStream(1, d, 1, dtype), kq.KVStream(1, d, 1, dtype)]
     page_rows = 32
-    offs: list[int] = []
+    offs_one: list[int] = []
     cur = 0
     for s in streams:
-        offs.append(cur)
+        offs_one.append(cur)
         cur += _stream_region_bytes(s, 1, page_rows)
     tot = _align_up(cur, REGION_ALIGN_BYTES)
-    slabs = [mx.zeros((tot // 8,), dtype=mx.uint64)]
-    table = mx.zeros((1, 1), dtype=mx.int32)
-    params = mx.array([0, 8], dtype=mx.int32)
-    ref = kq.KVPoolRef(slabs, [1], offs, table, page_rows, streams, params, 0, 1)
-    for gqa in (16, 8, 4, 2, 1):
+    n_ext = 1 if ext_class <= 1 else (4 if ext_class <= 4 else 5)
+    slabs = [mx.zeros((tot // 8,), dtype=mx.uint64) for _ in range(n_ext)]
+    extent_pages = [1] * n_ext
+    offs = offs_one * n_ext
+    b_probe = 2 if (d == 128 and ql == 1 and not is_kv8 and tile_c == 32) else 1
+    table = mx.zeros((b_probe, 1), dtype=mx.int32)
+    params = mx.array(
+        list(range(b_probe)) + [8] * b_probe, dtype=mx.int32
+    )
+    ref = kq.KVPoolRef(
+        slabs, extent_pages, offs, table, page_rows, streams, params, 0, b_probe
+    )
+    for gqa in (16, 12, 8, 6, 4, 3, 2, 1):
         if gqa * ((ql + 1) // 2) > 32:
             continue
-        q = mx.zeros((1, gqa, ql, d), dtype=dtype)
+        q = mx.zeros((b_probe, gqa, ql, d), dtype=dtype)
         try:
             guard.eval(
                 kq.sdpa_decode_gqa_pool(q, ref, 1.0, max_kv_len=8),
                 site="paged-sdpa-tg-probe",
                 owner="scratch",
             )
-        except Exception:
-            continue
+        except Exception as exc:
+            msg = str(exc)
+            parsed = _parse_pipeline_limit(msg)
+            if parsed is not None:
+                return parsed
+            if "threadgroup" in msg.lower() or "pipeline" in msg.lower():
+                continue
+            return None
         return _pool_tg_threads(gqa, ql)
     return 0
 
@@ -643,12 +715,29 @@ def paged_attention(
         ):
             gqa = hq // n_kv_heads
             kq = pool._kq
+            n_ext_live = max(
+                (
+                    i + 1
+                    for i, ext in enumerate(getattr(pool, "_extents", ()))
+                    if ext is not None
+                ),
+                default=1,
+            )
             if (
                 1 <= q_len <= 4
                 and gqa <= 16
                 and (q_len == 1 or gqa * ((q_len + 1) // 2) <= 32)
                 and hasattr(kq, "sdpa_decode_gqa_pool")
-                and _pool_tg_ok(kq, queries.dtype, d, gqa, q_len, is_kv8=True)
+                and _pool_tg_ok(
+                    kq,
+                    queries.dtype,
+                    d,
+                    gqa,
+                    q_len,
+                    is_kv8=True,
+                    b_size=b_size,
+                    n_extents=n_ext_live,
+                )
             ):
                 ref, max_kv_len = pool.make_sdpa_pool_ref(leases, li, lengths)
                 return kq.sdpa_decode_gqa_pool(
@@ -689,13 +778,30 @@ def paged_attention(
 
     # Decode (qL == 1) and narrow pre-wrap verify: sdpa_decode_gqa_pool handles
     # sinks and gqa <= 16 when no key falls outside the sliding window.
+    n_ext_live = max(
+        (
+            i + 1
+            for i, ext in enumerate(getattr(pool, "_extents", ()))
+            if ext is not None
+        ),
+        default=1,
+    )
     can_decode_pool = (
         pre_wrap
         and 1 <= q_len <= 4
         and gqa <= 16
         and (q_len == 1 or gqa * ((q_len + 1) // 2) <= 32)
         and hasattr(kq, "sdpa_decode_gqa_pool")
-        and _pool_tg_ok(kq, queries.dtype, d, gqa, q_len, is_kv8=False)
+        and _pool_tg_ok(
+            kq,
+            queries.dtype,
+            d,
+            gqa,
+            q_len,
+            is_kv8=False,
+            b_size=b_size,
+            n_extents=n_ext_live,
+        )
     )
     fa_chunks = (
         _fa_pool_chunks(gqa, q_len, max_fa_rows)

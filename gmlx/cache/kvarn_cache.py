@@ -1039,7 +1039,7 @@ class BatchKVarNKVCache(_KVarNStorage):
         new_idx = max(max_end, max((max(0, o) for o in new_offs), default=0))
         new_pads = [new_idx - o for o in new_offs]
         self.starts = [
-            s if e > 0 else max(0, -o)
+            s if e > s else e + max(0, -o)
             for s, e, o in zip(self.starts, self.ends, new_offs)
         ]
         self._idx = int(new_idx)
@@ -1721,6 +1721,12 @@ class BatchKVarNKVCache(_KVarNStorage):
         """Append ``other``'s rows: the buffers concatenate as they are (a
         row keeps its physical geometry) and only the shadow right-aligns
         to the larger _idx."""
+        if (
+            getattr(other, "is_paged_kvarn", False)
+            and getattr(other, "_dense_fallback", False)
+            and getattr(other, "_dense", None) is not None
+        ):
+            other = other._dense
         if not self._compatible(other):
             raise ValueError(
                 f"[kvarn] cannot extend with {type(other).__name__} "
@@ -1845,10 +1851,19 @@ class BatchKVarNKVCache(_KVarNStorage):
             return out
         if len(caches) == 1:
             for f in cls._ARRAY_FIELDS:
-                setattr(out, f, mx.contiguous(first._content(f)))
+                if f.startswith("tail"):
+                    if first.tail_len > 0:
+                        arr = getattr(first, f)[:, :, first.tail_start : first.tail_end]
+                    else:
+                        h_t = int(first.stage_k.shape[1])
+                        d_t = int(first.stage_k.shape[-1])
+                        arr = mx.zeros((1, h_t, 1, d_t), mx.float16)
+                    setattr(out, f, mx.contiguous(arr))
+                else:
+                    setattr(out, f, mx.contiguous(first._content(f)))
             out.starts = [0]
             out.ends = [first.offset]
-            out.tail_ends = [first.tail_end]
+            out.tail_ends = [int(first.tail_len)]
             out.horizon_valid = [bool(first.horizon_valid)]
             out._idx = first.offset
             out._set_pads([0])

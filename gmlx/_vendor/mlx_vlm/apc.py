@@ -4776,6 +4776,11 @@ def make_warm_kv_cache_from_layers(
             from gmlx.cache.page_pool import PagePoolOutOfMemoryError
             from gmlx.cache.paged_kv import restore_disk_layers_to_paged
 
+            unsup_mask = None
+            if isinstance(pool_qcfg, dict) and pool_qcfg.get("scheme") == "uniform":
+                unsup_mask = pool_qcfg.get("unsupported_mask")
+                if unsup_mask is None:
+                    unsup_mask = (False,) * len(layer_keys)
             try:
                 out = restore_disk_layers_to_paged(
                     kv_pool,
@@ -4783,6 +4788,7 @@ def make_warm_kv_cache_from_layers(
                     list(layer_values),
                     int(prefix_len),
                     kv_quant_config=kv_quant_config,
+                    unsupported_mask=unsup_mask,
                 )
                 mx.clear_cache()
                 return out
@@ -4791,20 +4797,50 @@ def make_warm_kv_cache_from_layers(
     from .models.cache import should_quantize_kv_layer
 
     num_layers = len(layer_keys)
+    # gmlx: honor per-layer unsupported_mask and quant_mask from the paged pool
+    # on dense fallback so restored layers match kv_policy_flags.
+    pool_qcfg_fb = (
+        getattr(kv_pool, "kv_quant_config", None) if kv_pool is not None else None
+    )
+    unsup_fb = (
+        pool_qcfg_fb.get("unsupported_mask")
+        if isinstance(pool_qcfg_fb, dict)
+        else None
+    )
+    qmask_fb = (
+        pool_qcfg_fb.get("quant_mask")
+        if isinstance(pool_qcfg_fb, dict)
+        else None
+    )
     out: List[Any] = []
     for layer_idx, (k, v) in enumerate(zip(layer_keys, layer_values)):
-        quantize = kv_quant_config is not None and should_quantize_kv_layer(
-            layer_idx, num_layers
+        is_unsup = bool(
+            unsup_fb is not None
+            and layer_idx < len(unsup_fb)
+            and unsup_fb[layer_idx]
         )
-        out.append(
-            _fill_stream_layer_cache(
-                k,
-                v,
-                prefix_len,
-                quantize=quantize,
-                kv_quant_config=kv_quant_config,
+        if qmask_fb is not None and layer_idx < len(qmask_fb):
+            quantize = (
+                kv_quant_config is not None
+                and not is_unsup
+                and bool(qmask_fb[layer_idx])
             )
+        else:
+            quantize = (
+                kv_quant_config is not None
+                and not is_unsup
+                and should_quantize_kv_layer(layer_idx, num_layers)
+            )
+        c_rest = _fill_stream_layer_cache(
+            k,
+            v,
+            prefix_len,
+            quantize=quantize,
+            kv_quant_config=kv_quant_config,
         )
+        if is_unsup and not quantize:
+            setattr(c_rest, "kv_quant_unsupported", True)
+        out.append(c_rest)
     mx.clear_cache()
     return out
 
@@ -4891,10 +4927,9 @@ def make_warm_batch_kv_cache_multi(
             c = warm_cache[layer_idx]
             prefix_len = pick["prefix_len"]
             # gmlx: dequantize packed 3-tuple keys/values when an affine warm
-            # cache routes through make_warm_batch_kv_cache_multi. Read each
-            # property once so paged layers only gather once per side.
-            ck = c.keys
-            cv = c.values
+            # cache routes through make_warm_batch_kv_cache_multi. Read state
+            # once so paged layers only gather once per layer.
+            ck, cv = c.state[:2]
             if isinstance(ck, tuple) and isinstance(cv, tuple):
                 gs = int(getattr(c, "group_size", 64))
                 bits = int(getattr(c, "bits", 8))

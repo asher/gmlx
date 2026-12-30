@@ -937,12 +937,32 @@ def _mtp_verify_without_logits(
         shared_kv_sink=shared_kv_sink,
         skip_final_norm=True,
     )
-    if shared_kv_sink and any(
-        _is_kv_view(kv[0]) or _is_kv_view(kv[1]) for kv in shared_kv_sink.values()
-    ):
-        shared_kv_sink = {
-            k: _unwrap_shared_kv_pair(kv) for k, kv in shared_kv_sink.items()
-        }
+    if shared_kv_sink:
+        has_views = any(
+            _is_kv_view(kv[0]) or _is_kv_view(kv[1])
+            for kv in shared_kv_sink.values()
+        )
+        has_paged = any(
+            getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
+            for c in prompt_cache
+        )
+        if has_views:
+            shared_kv_sink = {
+                k: _unwrap_shared_kv_pair(kv)
+                for k, kv in shared_kv_sink.items()
+            }
+        if has_views or has_paged:
+            from gmlx.cache.page_pool import owned_copy
+
+            detached_arrs_s: list[mx.array] = []
+            detached_sink: dict[Any, tuple[mx.array, mx.array]] = {}
+            for k_lt, (sk, sv) in shared_kv_sink.items():
+                dk, dv = owned_copy(sk), owned_copy(sv)
+                detached_sink[k_lt] = (dk, dv)
+                detached_arrs_s.extend((dk, dv))
+            if detached_arrs_s:
+                mx.async_eval(*detached_arrs_s)
+            shared_kv_sink = detached_sink
     return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_sink)
 
 

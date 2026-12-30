@@ -2909,6 +2909,11 @@ def ckpt_store(
                     holder_refs=1,
                 )
                 if kvarn_span is None or int(kvarn_span.length) != rec_tok:
+                    if kvarn_span is not None:
+                        kvarn_span.release()
+                        kvarn_span = None
+                    if kind == "retire" and not was_k_ret:
+                        kpool.unretire_lease(klease)
                     _ckpt_decline(manager, "span")
                     _release_blocks(manager, main_blocks)
                     _release_blocks(manager, bounded_blocks)
@@ -4016,6 +4021,28 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                     else None
                 )
                 paged_kv = None
+                dense_qcfg = (
+                    getattr(dense_pool, "kv_quant_config", None)
+                    if dense_pool is not None
+                    else None
+                )
+                is_uniform_dense_pool = (
+                    isinstance(dense_qcfg, dict)
+                    and dense_qcfg.get("scheme") == "uniform"
+                    and dense_qcfg.get("bits") is not None
+                )
+                unsup_mask = (
+                    dense_qcfg.get("unsupported_mask")
+                    if is_uniform_dense_pool
+                    else None
+                )
+                quant_mask = (
+                    dense_qcfg.get("quant_mask")
+                    if is_uniform_dense_pool
+                    else None
+                )
+                if is_uniform_dense_pool and unsup_mask is None:
+                    unsup_mask = (False,) * len(plain_kv_slots)
                 if dense_pool is not None:
                     from .page_pool import PagePoolOutOfMemoryError
                     from .paged_kv import restore_disk_layers_to_paged
@@ -4026,12 +4053,51 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                             [st[0] for st in plain_kv_states],
                             [st[1] for st in plain_kv_states],
                             p,
+                            unsupported_mask=unsup_mask,
                         )
                     except (PagePoolOutOfMemoryError, ValueError):
                         paged_kv = None
                 if paged_kv is not None:
                     for slot_i, pk in zip(plain_kv_slots, paged_kv):
                         warm[slot_i] = pk
+                elif is_uniform_dense_pool:
+                    from .kv_cache import QuantizedKVCache, should_quantize_kv_layer
+
+                    q_bits = int(dense_qcfg["bits"])
+                    q_group = int(dense_qcfg.get("group_size", 64))
+                    n_plain = len(plain_kv_slots)
+                    for idx_p, (slot_i, kv_state) in enumerate(
+                        zip(plain_kv_slots, plain_kv_states)
+                    ):
+                        k_st, v_st = kv_state
+                        if int(k_st.shape[2]) != p or int(v_st.shape[2]) != p:
+                            _log.info(
+                                "APC ckpt disk miss: kv assembled %d != %d",
+                                int(k_st.shape[2]),
+                                p,
+                            )
+                            return None, 0
+                        is_unsup = bool(
+                            unsup_mask is not None
+                            and idx_p < len(unsup_mask)
+                            and unsup_mask[idx_p]
+                        )
+                        if quant_mask is not None and idx_p < len(quant_mask):
+                            want_q = (not is_unsup) and bool(quant_mask[idx_p])
+                        else:
+                            want_q = (not is_unsup) and should_quantize_kv_layer(
+                                idx_p, n_plain
+                            )
+                        if want_q:
+                            qc = QuantizedKVCache(group_size=q_group, bits=q_bits)
+                            qc.update_and_fetch(k_st, v_st)
+                            warm[slot_i] = qc
+                        else:
+                            kc = KVCache()
+                            kc.state = kv_state
+                            if is_unsup:
+                                setattr(kc, "kv_quant_unsupported", True)
+                            warm[slot_i] = kc
                 else:
                     for slot_i, kv_state in zip(plain_kv_slots, plain_kv_states):
                         kc = KVCache()
