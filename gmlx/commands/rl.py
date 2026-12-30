@@ -12,6 +12,7 @@ from gmlx.tune.lora import LORA_KEYS, resolve_model_arg
 from gmlx.tune.rl import (
     RLConfig,
     _check_adapter_out_paths,
+    _effective_steps,
     _probe_output_paths,
     eval_rl,
     train_rl,
@@ -57,9 +58,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         prog=prog,
         description=(
             "Train a LoRA adapter or control vector with RLVR (Dr.GRPO, GRPO, "
-            "or DAPO), preference optimization (DPO or SimPO), or zeroth-order "
-            "Evolution Strategies (ES, resident or --stream-experts) over a "
-            "frozen GGUF model and export a GGUF file."
+            "or DAPO), preference optimization (DPO or SimPO), or Evolution "
+            "Strategies (ES, resident or --stream-experts) over a frozen GGUF "
+            "model and export a GGUF file, or run standalone --eval-only "
+            "evaluation and rejection fine-tuning collection."
         ),
     )
     p.add_argument(
@@ -83,8 +85,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help=(
-            "Training prompts JSONL path for RLVR or online DPO/SimPO. Rows "
-            "may include optional 'split': 'train' or 'eval' (default: None)."
+            "Prompts JSONL path for RLVR, online DPO/SimPO, ES, or "
+            "--eval-only. Training separates optional 'split': 'eval' rows "
+            "for held-out eval, while --eval-only evaluates every row "
+            "(default: None)."
         ),
     )
     p.add_argument(
@@ -279,9 +283,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help=(
-            "Output JSONL path writing valid trajectories with reward >= "
-            "--rft-min-reward as chat messages ready for gmlx train "
-            "--mask-prompt (requires --eval-only, default: None)."
+            "Output JSONL path writing complete, valid trajectories with "
+            "reward >= --rft-min-reward as chat messages ready for gmlx train "
+            "--mask-prompt (requires --eval-only, refused with "
+            "--no-chat-template, default: None)."
         ),
     )
     p.add_argument(
@@ -525,8 +530,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="F",
         help=(
             "Nucleus sampling probability mass in (0, 1]. Must be 1.0 during "
-            "RL training to preserve exact TIS logprobs, and allowed in "
-            "(0, 1] under --eval-only (default: 1.0)."
+            "RL training because policy-gradient updates require exact full-"
+            "vocabulary rollout log-probabilities, and allowed in (0, 1] "
+            "under --eval-only (default: 1.0)."
         ),
     )
     p.add_argument(
@@ -712,7 +718,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         help=(
             "Base learning rate (default for backprop: lora 3e-5 RLVR / 1e-5 "
             "dpo and simpo, vera 1e-2 RLVR / 1e-3 dpo and simpo, tinylora "
-            "3e-3, cvec 1e-5; default for es: tinylora 1e-2, vera 1e-2, "
+            "3e-3, cvec 1e-5, and for es: tinylora 1e-2, vera 1e-2, "
             "cvec 5e-3, lora 1e-3)."
         ),
     )
@@ -744,7 +750,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="F",
         help=(
             "Global L2 gradient-norm clip for backprop algorithms. 0 disables "
-            "clipping. Refused with --algo es (default: 1.0 for backprop)."
+            "clipping. Refused with --algo es and --eval-only (default: 1.0 "
+            "for backprop)."
         ),
     )
     p.add_argument(
@@ -927,6 +934,8 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         if a.eval_only:
             if adapter_out is not None:
                 raise ValueError("--adapter-out cannot be combined with --eval-only")
+            if a.keys is not None:
+                raise ValueError("--keys cannot be combined with --eval-only")
             if a.dpo_data is not None:
                 raise ValueError(
                     "--dpo-data cannot be combined with --eval-only; "
@@ -1062,12 +1071,26 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             strict_gap_guard=a.strict_gap_guard,
             hf_source=a.hf_source,
         )
-        validate_rl_inputs(
+        offline_pref = validate_rl_inputs(
             cfg,
             prompts=train_prompts,
             dpo_pairs=train_dpo_pairs,
             has_reward=(a.reward is not None or a.reward_cmd is not None),
             has_env=(a.env is not None or a.env_cmd is not None),
+        )
+        eff_steps_pre = (
+            None
+            if cfg.eval_only
+            else _effective_steps(
+                cfg,
+                offline_pref=offline_pref,
+                n_pairs=len(train_dpo_pairs)
+                if (offline_pref and train_dpo_pairs is not None)
+                else None,
+                n_prompts=len(train_prompts)
+                if (not offline_pref and train_prompts is not None)
+                else None,
+            )
         )
         _check_adapter_out_paths(
             adapter_out,
@@ -1076,6 +1099,8 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             metrics_out=metrics_out,
             rollouts_out=rollouts_out,
             rft_out=rft_out,
+            save_adapter_every=cfg.save_adapter_every,
+            eff_steps=eff_steps_pre,
         )
         _probe_output_paths(
             ("--adapter-out", adapter_out),
@@ -1105,6 +1130,8 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             metrics_out=metrics_out,
             rollouts_out=rollouts_out,
             rft_out=rft_out,
+            save_adapter_every=cfg.save_adapter_every,
+            eff_steps=eff_steps_pre,
         )
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr, flush=True)

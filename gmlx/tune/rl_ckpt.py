@@ -398,11 +398,18 @@ def check_ckpt_fingerprint(
         state = json.load(f)
     saved_fp = state.get("fingerprint") or {}
     skip = set(ignore_keys)
-    diffs = [
-        f"{k}: {saved_fp.get(k)!r} -> {expected_fingerprint.get(k)!r}"
-        for k in sorted(set(saved_fp) | set(expected_fingerprint))
-        if k not in skip and saved_fp.get(k) != expected_fingerprint.get(k)
-    ]
+    diffs = []
+    for k in sorted(set(saved_fp) | set(expected_fingerprint)):
+        if k in skip:
+            continue
+        sv = (
+            "sequential"
+            if (k == "prompt_order" and k not in saved_fp)
+            else saved_fp.get(k)
+        )
+        ev = expected_fingerprint.get(k)
+        if sv != ev:
+            diffs.append(f"{k}: {sv!r} -> {ev!r}")
     if diffs:
         raise ValueError(
             "checkpoint fingerprint mismatch on --resume ("

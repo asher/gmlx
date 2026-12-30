@@ -554,12 +554,16 @@ def test_best_adapter_export_resume_high_water_mark_and_periodic_snapshots(
 
     monkeypatch.setattr(rl_mod, "save_trained_adapter", spy_save)
 
-    # Part 1: stop right after step 1 + eval step 1 complete.
+    # Part 1: stop right after step 1 + eval step 1 + checkpoint commit complete.
     stop_flag = [False]
+    orig_save_ckpt = rl_mod.save_rl_checkpoint
 
-    def _on_log_part1(msg: str) -> None:
-        if msg.startswith("[rl] eval step 1:"):
+    def spy_save_ckpt(ckpt_d, mdl, opt_s, state_s, **kw):
+        orig_save_ckpt(ckpt_d, mdl, opt_s, state_s, **kw)
+        if int(state_s.get("next_step", 0)) >= 1:
             stop_flag[0] = True
+
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", spy_save_ckpt)
 
     m1, a1 = _tiny_dense()
     r1 = rl_mod.train_rl_model(
@@ -589,7 +593,6 @@ def test_best_adapter_export_resume_high_water_mark_and_periodic_snapshots(
             seed=5,
         ),
         should_stop=lambda: stop_flag[0],
-        log_fn=_on_log_part1,
     )
     assert r1["steps_completed"] == 1
     assert r1["best_eval_score"] == pytest.approx(0.90)
@@ -696,7 +699,7 @@ def test_eval_only_and_sampling_guards(tmp_path, capsys):
     with pytest.raises(ValueError, match="temperature"):
         rl_mod.validate_rl_config(rl_mod.RLConfig(eval_only=True, temperature=-0.1))
 
-    # Training-only flags refused in --eval-only.
+    # Training-only and adapter-shaping flags refused in --eval-only.
     for kwargs in (
         {"resume": True, "ckpt_dir": str(tmp_path)},
         {"best_adapter_out": str(tmp_path / "b.gguf")},
@@ -705,9 +708,42 @@ def test_eval_only_and_sampling_guards(tmp_path, capsys):
         {"steps": 5},
         {"epochs": 1.0},
         {"prompt_order": "shuffle"},
+        {"algo": "dpo"},
+        {"algo": "simpo"},
+        {"adapter_type": "cvec"},
+        {"adapter_type": "vera"},
+        {"adapter_type": "tinylora"},
+        {"scale": 2.0},
+        {"lora_alpha": 16.0},
+        {"rslora": True},
+        {"rank": 4},
+        {"num_layers": 2},
+        {"keys": ("lm_head",)},
+        {"keys": ("all",)},
+        {"learning_rate": 1e-4},
+        {"grad_clip": 0.5},
+        {"kl_beta": 0.05},
+        {"entropy_coef": 0.01},
+        {"mu_steps": 2},
+        {"micro_batch": 2},
+        {"prompts_per_step": 8},
+        {"norm_adv": True},
+        {"lora_plus_ratio": 2.0},
+        {"weight_decay": 0.01},
+        {"overlong_handling": "soft_penalty"},
+        {"es_pop": 4},
+        {"es_sigma": 1e-2},
+        {"rft_out": str(tmp_path / "rft.jsonl"), "apply_chat_template": False},
     ):
-        with pytest.raises(ValueError, match="--eval-only"):
+        with pytest.raises(ValueError, match="--eval-only|--rft-out"):
             rl_mod.validate_rl_config(rl_mod.RLConfig(eval_only=True, **kwargs))
+
+    # Shared rollout guards (such as chunk >= 1) still run in --eval-only.
+    with pytest.raises(ValueError, match="chunk"):
+        rl_mod.validate_rl_config(rl_mod.RLConfig(eval_only=True, chunk=0))
+
+    # --eval-only with --stream-experts is valid cleanly.
+    rl_mod.validate_rl_config(rl_mod.RLConfig(eval_only=True, stream_experts=True))
 
     # Eval-only output flags refused during training.
     with pytest.raises(ValueError, match="requires --eval-only"):
@@ -782,9 +818,35 @@ def test_eval_only_and_sampling_guards(tmp_path, capsys):
 
 def test_eval_only_greedy_top_p_init_adapter_rollouts_and_rft(tmp_path):
     tok = _WordTok(eos_id=2)
-    m_base, args = _tiny_dense(seed=0, vocab=len(tok._tokens))
+
+    class _StopAfterOneModel(nn.Module):
+        def __init__(self, vocab_size: int, *, body_id: int = 40, eos_id: int = 2):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab_size, 8)
+            self.vocab_size = vocab_size
+            self.body_id = body_id
+            self.eos_id = eos_id
+            self.layers = []
+
+        def __call__(self, x, cache=None):
+            b, seq = x.shape
+            body_v = np.full((self.vocab_size,), -10.0, dtype=np.float32)
+            body_v[self.body_id] = 10.0
+            eos_v = np.full((self.vocab_size,), -10.0, dtype=np.float32)
+            eos_v[self.eos_id] = 10.0
+            is_body = mx.equal(x[:, -1], self.body_id)[:, None, None]
+            out = mx.where(is_body, mx.array(eos_v), mx.array(body_v))
+            return mx.broadcast_to(out, (b, seq, self.vocab_size))
+
+    m_stop = _StopAfterOneModel(len(tok._tokens))
+    stop_cfg = {
+        "model_type": "llama",
+        "hidden_size": 8,
+        "num_hidden_layers": 0,
+        "vocab_size": len(tok._tokens),
+    }
     base_snapshot = {
-        k: np.array(v, copy=True) for k, v in tree_flatten(m_base.parameters())
+        k: np.array(v, copy=True) for k, v in tree_flatten(m_stop.parameters())
     }
 
     prompts = [
@@ -795,11 +857,11 @@ def test_eval_only_greedy_top_p_init_adapter_rollouts_and_rft(tmp_path):
     rft_path = tmp_path / "rft.jsonl"
     metrics_path = tmp_path / "eval_metrics.jsonl"
 
-    # Greedy eval (temperature=0) on bare base model.
+    # Greedy eval (temperature=0) on bare base model emitting clean EOS.
     res = rl_mod.eval_rl_model(
-        m_base,
+        m_stop,
         tok,
-        _cfg_dict(args),
+        stop_cfg,
         prompts=prompts,
         reward_fn=lambda meta, _t: 1.0 if meta["tag"] == "t1" else 0.0,
         config=rl_mod.RLConfig(
@@ -821,7 +883,7 @@ def test_eval_only_greedy_top_p_init_adapter_rollouts_and_rft(tmp_path):
     assert res["n_rft_written"] == 1
 
     # Base weights untouched.
-    for k, v in tree_flatten(m_base.parameters()):
+    for k, v in tree_flatten(m_stop.parameters()):
         np.testing.assert_array_equal(np.array(v), base_snapshot[k])
 
     # Check --rollouts-out schema.
@@ -930,6 +992,21 @@ def test_eval_only_greedy_top_p_init_adapter_rollouts_and_rft(tmp_path):
     )
 
     m_eval_ad, a_eval_ad = _tiny_dense(seed=0, vocab=len(tok._tokens))
+    res_bare = rl_mod.eval_rl_model(
+        m_eval_ad,
+        tok,
+        _cfg_dict(a_eval_ad),
+        prompts=prompts[:1],
+        reward_fn=lambda _m, _t: 1.0,
+        base_arch="llama",
+        config=rl_mod.RLConfig(
+            eval_only=True,
+            temperature=0.0,
+            max_completion_tokens=4,
+            rollout_batch_size=2,
+            seed=0,
+        ),
+    )
     res_ad = rl_mod.eval_rl_model(
         m_eval_ad,
         tok,
@@ -946,7 +1023,24 @@ def test_eval_only_greedy_top_p_init_adapter_rollouts_and_rft(tmp_path):
             seed=0,
         ),
     )
-    assert res_ad["trajectories"][0].completion_ids != res["trajectories"][0].completion_ids
+    assert res_ad["trajectories"][0].completion_ids != res_bare["trajectories"][0].completion_ids
+    # Subsequent bare eval on the same model must match the original bare eval (adapter detached).
+    res_bare_after = rl_mod.eval_rl_model(
+        m_eval_ad,
+        tok,
+        _cfg_dict(a_eval_ad),
+        prompts=prompts[:1],
+        reward_fn=lambda _m, _t: 1.0,
+        base_arch="llama",
+        config=rl_mod.RLConfig(
+            eval_only=True,
+            temperature=0.0,
+            max_completion_tokens=4,
+            rollout_batch_size=2,
+            seed=0,
+        ),
+    )
+    assert res_bare_after["trajectories"][0].completion_ids == res_bare["trajectories"][0].completion_ids
 
 
 def test_eval_only_multiturn_rollouts_and_rft(tmp_path):
@@ -1245,7 +1339,9 @@ def test_keys_all_train_to_rl_stacked_roundtrip_and_fingerprint(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_metrics_out_truncate_resume_append_and_mismatch_protection(tmp_path):
+def test_metrics_out_truncate_resume_append_and_mismatch_protection(
+    tmp_path, monkeypatch
+):
     tok = _SimpleTok(eos_id=99)
     tr = [{"prompt": "a"}, {"prompt": "b"}]
     ev = [{"prompt": "e"}]
@@ -1256,10 +1352,14 @@ def test_metrics_out_truncate_resume_append_and_mismatch_protection(tmp_path):
     metrics_file.write_text('{"event": "stale"}\n')
 
     stop_flag = [False]
+    orig_save_ckpt = rl_mod.save_rl_checkpoint
 
-    def _on_log_m(msg: str) -> None:
-        if msg.startswith("[rl] eval step 1:"):
+    def spy_save_ckpt(ckpt_d, mdl, opt_s, state_s, **kw):
+        orig_save_ckpt(ckpt_d, mdl, opt_s, state_s, **kw)
+        if int(state_s.get("next_step", 0)) >= 1:
             stop_flag[0] = True
+
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", spy_save_ckpt)
 
     m1, a1 = _tiny_dense()
     rl_mod.train_rl_model(
@@ -1284,7 +1384,6 @@ def test_metrics_out_truncate_resume_append_and_mismatch_protection(tmp_path):
             save_every=1,
         ),
         should_stop=lambda: stop_flag[0],
-        log_fn=_on_log_m,
     )
     rows1 = [json.loads(ln) for ln in metrics_file.read_text().splitlines()]
     assert all(r["event"] != "stale" for r in rows1)
@@ -1500,7 +1599,31 @@ def test_offline_dpo_best_adapter_out_end_to_end(tmp_path):
 
 def test_eval_only_cli_end_to_end_and_top_p_refusal(tmp_path, monkeypatch, capsys):
     tok = _WordTok(eos_id=2)
-    m, args = _tiny_dense(seed=0, vocab=len(tok._tokens))
+
+    class _CliStopModel(nn.Module):
+        def __init__(self, vocab_size: int):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab_size, 8)
+            self.vocab_size = vocab_size
+            self.layers = []
+
+        def __call__(self, x, cache=None):
+            b, seq = x.shape
+            body_v = np.full((self.vocab_size,), -10.0, dtype=np.float32)
+            body_v[40] = 10.0
+            eos_v = np.full((self.vocab_size,), -10.0, dtype=np.float32)
+            eos_v[2] = 10.0
+            is_body = mx.equal(x[:, -1], 40)[:, None, None]
+            out = mx.where(is_body, mx.array(eos_v), mx.array(body_v))
+            return mx.broadcast_to(out, (b, seq, self.vocab_size))
+
+    m = _CliStopModel(len(tok._tokens))
+    args = {
+        "model_type": "llama",
+        "hidden_size": 8,
+        "num_hidden_layers": 0,
+        "vocab_size": len(tok._tokens),
+    }
     # Prompts file containing both train and eval split rows; --eval-only evaluates all rows.
     pfile = tmp_path / "prompts.jsonl"
     pfile.write_text(
@@ -1712,3 +1835,719 @@ def test_shell_completion_includes_new_rl_flags():
         "--metrics-out",
     ):
         assert flag in rl_opts, f"shell completion missing {flag}"
+
+
+# ---------------------------------------------------------------------------
+# Carbon review regression & edge-case tests (Items 1, 3, 4, 5, 6, 7, 8, 9, 12)
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_checkpoint_without_prompt_order_resumes_cleanly(tmp_path, monkeypatch):
+    tok = _SimpleTok(eos_id=99)
+    tr = [{"prompt": "a"}, {"prompt": "b"}]
+    ev = [{"prompt": "e"}]
+    ckpt_dir = tmp_path / "legacy_ckpt"
+
+    stop_flag = [False]
+    orig_save = rl_mod.save_rl_checkpoint
+
+    def spy_save(ckpt_d, mdl, opt_s, state_s, **kw):
+        orig_save(ckpt_d, mdl, opt_s, state_s, **kw)
+        if int(state_s.get("next_step", 0)) >= 1:
+            stop_flag[0] = True
+
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", spy_save)
+
+    m1, a1 = _tiny_dense()
+    rl_mod.train_rl_model(
+        m1,
+        tok,
+        a1,
+        prompts=tr,
+        reward_fn=lambda _m, t: float(t.sample_idx),
+        config=rl_mod.RLConfig(
+            steps=2,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            eval_prompts=ev,
+            eval_every=1,
+            ckpt_dir=str(ckpt_dir),
+            save_every=1,
+        ),
+        should_stop=lambda: stop_flag[0],
+    )
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", orig_save)
+
+    # Simulate a pre-branch checkpoint: remove prompt_order, stratify_key, best_eval_*.
+    state_path = ckpt_dir / "last" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["fingerprint"].pop("prompt_order", None)
+    state["fingerprint"].pop("stratify_key", None)
+    state.pop("best_eval_score", None)
+    state.pop("best_eval_step", None)
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    # Resuming with default prompt_order='sequential' must succeed and recover best_eval_score.
+    m2, a2 = _tiny_dense()
+    res = rl_mod.train_rl_model(
+        m2,
+        tok,
+        a2,
+        prompts=tr,
+        reward_fn=lambda _m, t: float(t.sample_idx),
+        config=rl_mod.RLConfig(
+            steps=2,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            eval_prompts=ev,
+            eval_every=1,
+            ckpt_dir=str(ckpt_dir),
+            resume=True,
+        ),
+    )
+    assert res["steps_completed"] == 2
+    assert res["best_eval_score"] is not None
+
+    # Resuming a legacy checkpoint with non-sequential prompt_order must still refuse.
+    m3, a3 = _tiny_dense()
+    with pytest.raises(ValueError, match="prompt_order"):
+        rl_mod.train_rl_model(
+            m3,
+            tok,
+            a3,
+            prompts=tr,
+            reward_fn=lambda _m, t: float(t.sample_idx),
+            config=rl_mod.RLConfig(
+                steps=2,
+                prompts_per_step=1,
+                prompt_order="shuffle",
+                group_size=2,
+                rollout_batch_size=2,
+                max_completion_tokens=2,
+                overlong_handling="keep",
+                grad_checkpoint=False,
+                rank=2,
+                eval_prompts=ev,
+                eval_every=1,
+                ckpt_dir=str(ckpt_dir),
+                resume=True,
+            ),
+        )
+
+
+def test_rft_out_filtering_and_real_template_roundtrips():
+    from pathlib import Path
+
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+
+    def _traj(**kw):
+        defaults = dict(
+            prompt_idx=0,
+            sample_idx=0,
+            prompt_id="p0",
+            prompt_text="hi",
+            prompt_ids=[1, 3],
+            completion_ids=[4, 2],
+            rollout_logprobs=[-0.5, -0.5],
+            loss_mask=[True, True],
+            text="final answer",
+            thinking_text="",
+            answer_text="final answer",
+            finish_reason="stop",
+            meta={},
+            num_turns=1,
+            turns=None,
+        )
+        defaults.update(kw)
+        return RolloutTrajectory(**defaults)
+
+    # Disallowed finish reasons, empty answers, thinking-only cutoffs, and unfinished multi-turn are filtered out.
+    item = {"prompt": "solve 2+2"}
+    for bad_reason in ("length", "episode_length", "env_error", "max_turns"):
+        assert rl_mod._build_rft_messages(item, _traj(finish_reason=bad_reason)) is None
+    assert rl_mod._build_rft_messages(item, _traj(text="   ", answer_text="   ")) is None
+    assert (
+        rl_mod._build_rft_messages(
+            item, _traj(text="<think>still thinking", thinking_text="still thinking", answer_text="")
+        )
+        is None
+    )
+    bad_mt = _traj(
+        num_turns=2,
+        turns=[
+            {
+                "turn": 0,
+                "text": "t0",
+                "thinking_text": "",
+                "answer_text": "t0",
+                "finish_reason": "stop",
+                "completion_tokens": 1,
+                "reward": 0.0,
+                "done": False,
+                "observation": "obs",
+                "observation_role": "tool",
+            },
+            {
+                "turn": 1,
+                "text": "t1",
+                "thinking_text": "",
+                "answer_text": "t1",
+                "finish_reason": "stop",
+                "completion_tokens": 1,
+                "reward": 1.0,
+                "done": False,
+                "observation": None,
+                "observation_role": None,
+            },
+        ],
+    )
+    assert rl_mod._build_rft_messages(item, bad_mt) is None
+
+    # Clean multi-turn coerces observation_role='tool' -> 'user'.
+    good_mt = _traj(
+        num_turns=2,
+        turns=[
+            {
+                "turn": 0,
+                "text": "step 1",
+                "thinking_text": "",
+                "answer_text": "step 1",
+                "finish_reason": "stop",
+                "completion_tokens": 2,
+                "reward": 0.0,
+                "done": False,
+                "observation": "tool output",
+                "observation_role": "tool",
+            },
+            {
+                "turn": 1,
+                "text": "4",
+                "thinking_text": "",
+                "answer_text": "4",
+                "finish_reason": "stop",
+                "completion_tokens": 1,
+                "reward": 1.0,
+                "done": True,
+                "observation": None,
+                "observation_role": None,
+            },
+        ],
+    )
+    mt_row = rl_mod._build_rft_messages(item, good_mt)
+    assert mt_row is not None
+    assert [m["role"] for m in mt_row["messages"]] == ["user", "assistant", "user", "assistant"]
+
+    # Round-trip through TemplatedChatDataset(..., mask_prompt=True) on k2_horizon, gptoss, gemma4.
+    class _RealJinjaTok:
+        def __init__(self, tmpl: str):
+            self._tokenizer = self
+            self.chat_template = tmpl
+            self.bos_token = ""
+            self.eos_token = ""
+            self.eos_token_id = 2
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            ids = [3 + (ord(c) % 80) for c in text]
+            return ([1] + ids) if add_special_tokens else ids
+
+        def apply_chat_template(
+            self, messages, tokenize: bool = False, add_generation_prompt: bool = False, **kw
+        ):
+            txt = render_jinja_template(
+                [messages],
+                chat_template=self.chat_template,
+                add_generation_prompt=add_generation_prompt,
+                bos_token="",
+                eos_token="",
+                **kw,
+            )[0][0]
+            return self.encode(txt) if tokenize else txt
+
+    # 1. K2 Horizon: requires thinking field on assistant even when thinking_text == "".
+    k2_tmpl = (fixtures / "k2_horizon_template.jinja").read_text(encoding="utf-8")
+    k2_row = rl_mod._build_rft_messages(item, _traj(), chat_template=k2_tmpl)
+    assert k2_row is not None
+    assert k2_row["messages"][-1]["reasoning_content"] == ""
+    ds_k2 = sft_mod.TemplatedChatDataset([k2_row], _RealJinjaTok(k2_tmpl), mask_prompt=True)
+    toks_k2, off_k2 = ds_k2.process(k2_row)
+    assert 0 < off_k2 < len(toks_k2)
+
+    # 2. GPT-OSS: populates 'thinking' (not 'reasoning_content') so CoT survives rendering.
+    gpt_tmpl = (fixtures / "gptoss_template.jinja").read_text(encoding="utf-8")
+    gpt_traj = _traj(
+        text="raw", thinking_text="check 2+2=4", answer_text="4"
+    )
+    gpt_row = rl_mod._build_rft_messages(item, gpt_traj, chat_template=gpt_tmpl)
+    assert gpt_row is not None
+    assert gpt_row["messages"][-1]["thinking"] == "check 2+2=4"
+    assert "reasoning_content" not in gpt_row["messages"][-1]
+    gpt_tok = _RealJinjaTok(gpt_tmpl)
+    rendered_gpt = gpt_tok.apply_chat_template(gpt_row["messages"], tokenize=False)
+    assert "check 2+2=4" in rendered_gpt
+    ds_gpt = sft_mod.TemplatedChatDataset([gpt_row], gpt_tok, mask_prompt=True)
+    toks_gpt, off_gpt = ds_gpt.process(gpt_row)
+    assert 0 < off_gpt < len(toks_gpt)
+
+    # 3. Gemma 4: renders cleanly through TemplatedChatDataset(..., mask_prompt=True).
+    g4_tmpl = (fixtures / "gemma4_template.jinja").read_text(encoding="utf-8")
+    g4_row = rl_mod._build_rft_messages(item, gpt_traj, chat_template=g4_tmpl)
+    assert g4_row is not None
+    ds_g4 = sft_mod.TemplatedChatDataset([g4_row], _RealJinjaTok(g4_tmpl), mask_prompt=True)
+    toks_g4, off_g4 = ds_g4.process(g4_row)
+    assert 0 < off_g4 < len(toks_g4)
+
+
+def test_keys_all_vera_tinylora_indexer_planar_int8_and_loader_fused():
+    from gmlx.load.modules import LoRAKQuantLinear
+    from gmlx.load.planar_int8 import KQuantInt8Linear
+    from gmlx.tune.tiny_lora import prepare_tinylora_student, prepare_vera_student
+
+    # 1. Idempotence across VeRALinear, TinyLoRALinear, and LoRAKQuantLinear.
+    m_v, _ = _tiny_dense(seed=0)
+    prepare_vera_student(m_v, rank=2, keys=("all",))
+    assert lora_mod.discover_adaptable_dense_keys(m_v) == lora_mod.LORA_KEYS
+
+    m_t, _ = _tiny_dense(seed=0)
+    prepare_tinylora_student(m_t, rank=2, keys=("all",))
+    assert lora_mod.discover_adaptable_dense_keys(m_t) == lora_mod.LORA_KEYS
+
+    m_lk, _ = _tiny_dense(seed=0)
+    layer0 = m_lk.model.layers[0]
+    q_orig = layer0.self_attn.q_proj
+    layer0.self_attn.q_proj = LoRAKQuantLinear(
+        q_orig,
+        mx.zeros((2, q_orig.weight.shape[1]), dtype=mx.float32),
+        mx.zeros((q_orig.weight.shape[0], 2), dtype=mx.float32),
+        1.0,
+    )
+    assert lora_mod.discover_adaptable_dense_keys(m_lk) == lora_mod.LORA_KEYS
+
+    # 2. Sparse-attention indexer.* projections are excluded.
+    class _IndexerBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wq_b = nn.Linear(16, 16, bias=False)
+            self.wk = nn.Linear(16, 16, bias=False)
+            self.weights_proj = nn.Linear(16, 4, bias=False)
+
+    class _IdxAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(16, 16, bias=False)
+            self.o_proj = nn.Linear(16, 16, bias=False)
+            self.indexer = _IndexerBlock()
+
+    class _IdxLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _IdxAttn()
+
+    class _IdxModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [_IdxLayer()]
+
+    assert lora_mod.discover_adaptable_dense_keys(_IdxModel()) == (
+        "self_attn.q_proj",
+        "self_attn.o_proj",
+    )
+
+    # 3. Planar INT8 (KQuantInt8Linear) + float MoE router refuses rather than adapting only mlp.gate.
+    class _FakeInt8(KQuantInt8Linear):
+        def __init__(self):
+            nn.Module.__init__(self)
+
+    class _Int8Mlp(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = nn.Linear(16, 4, bias=False)
+
+    class _Int8Attn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = _FakeInt8()
+
+    class _Int8Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _Int8Attn()
+            self.mlp = _Int8Mlp()
+
+    class _Int8Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [_Int8Layer()]
+
+    with pytest.raises(ValueError, match="Planar INT8"):
+        lora_mod.discover_adaptable_dense_keys(_Int8Model())
+
+    # 4. Unexportable loader-fused dense paths are filtered out when base_arch + base_names are given.
+    m_f, _ = _tiny_dense(seed=0, layers=1)
+    m_f.model.layers[0].mlp.input_linear = nn.Linear(32, 128, bias=False)
+    assert "mlp.input_linear" in lora_mod.discover_adaptable_dense_keys(m_f)
+    llama_base_names = [
+        f"blk.0.{s}.weight"
+        for s in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
+    ]
+    filtered = lora_mod.discover_adaptable_dense_keys(
+        m_f, base_arch="llama", base_names=llama_base_names
+    )
+    assert filtered == lora_mod.LORA_KEYS
+    assert "mlp.input_linear" not in filtered
+
+
+def test_prepare_student_clears_fused_wire_and_router_caches():
+    from gmlx.tune.tiny_lora import prepare_tinylora_student, prepare_vera_student
+
+    for prep_fn in (
+        lambda m: lora_mod.prepare_lora_student(m, rank=2, keys=("all",)),
+        lambda m: prepare_vera_student(m, rank=2, keys=("all",)),
+        lambda m: prepare_tinylora_student(m, rank=2, keys=("all",)),
+    ):
+        m, _ = _tiny_dense(seed=0, layers=1)
+        attn = m.model.layers[0].self_attn
+        mlp = m.model.layers[0].mlp
+        object.__setattr__(attn, "_kq_wqkv", mx.zeros((4, 4)))
+        object.__setattr__(mlp, "_kq_router_cat", mx.zeros((4, 4)))
+        object.__setattr__(mlp, "_kq_router_cat16", mx.zeros((4, 4)))
+        object.__setattr__(mlp, "_gdn_zba_weight", mx.zeros((4, 4)))
+        prep_fn(m)
+        assert vars(attn).get("_kq_wqkv") is None
+        assert vars(mlp).get("_kq_router_cat") is None
+        assert vars(mlp).get("_kq_router_cat16") is None
+        assert vars(mlp).get("_gdn_zba_weight") is None
+
+
+def test_path_collisions_periodic_case_insensitive_and_base_arch_none(tmp_path):
+    # 1. --save-adapter-every snapshot colliding with --init-adapter or --best-adapter-out.
+    out = str(tmp_path / "run.gguf")
+    snap2 = str(tmp_path / "run.step0002.gguf")
+    with pytest.raises(ValueError, match="step 2.*--init-adapter"):
+        rl_mod._check_adapter_out_paths(
+            out,
+            init_adapter=snap2,
+            save_adapter_every=2,
+            eff_steps=5,
+        )
+    with pytest.raises(ValueError, match="step 2.*--best-adapter-out"):
+        rl_mod._check_adapter_out_paths(
+            out,
+            best_adapter_out=snap2,
+            save_adapter_every=2,
+            eff_steps=5,
+        )
+    # Step 4 is NOT < eff_steps=4, so run.step0004.gguf is never written and must not false-collide.
+    rl_mod._check_adapter_out_paths(
+        out,
+        best_adapter_out=str(tmp_path / "run.step0004.gguf"),
+        save_adapter_every=2,
+        eff_steps=4,
+    )
+
+    # 2. Case-only collision on non-existent files on case-insensitive filesystems (APFS).
+    if rl_mod._dir_is_case_insensitive(str(tmp_path)):
+        with pytest.raises(ValueError, match="collide"):
+            rl_mod._check_adapter_out_paths(
+                str(tmp_path / "Best.gguf"),
+                best_adapter_out=str(tmp_path / "best.gguf"),
+            )
+
+    # 3. base_arch=None refuses export paths instead of silently doing a no-op.
+    tok = _SimpleTok(eos_id=99)
+    m, a = _tiny_dense()
+    with pytest.raises(ValueError, match="base_arch is required"):
+        rl_mod.train_rl_model(
+            m,
+            tok,
+            a,
+            prompts=[{"prompt": "hi"}],
+            reward_fn=lambda _m, _t: 1.0,
+            out_path=str(tmp_path / "out.gguf"),
+            base_arch=None,
+            config=rl_mod.RLConfig(
+                steps=1, prompts_per_step=1, group_size=2, grad_checkpoint=False
+            ),
+        )
+    with pytest.raises(ValueError, match="base_arch is required"):
+        rl_mod.train_rl_model(
+            m,
+            tok,
+            a,
+            prompts=[{"prompt": "hi"}],
+            reward_fn=lambda _m, _t: 1.0,
+            out_path=None,
+            base_arch=None,
+            config=rl_mod.RLConfig(
+                steps=1,
+                prompts_per_step=1,
+                group_size=2,
+                grad_checkpoint=False,
+                eval_prompts=[{"prompt": "e"}],
+                best_adapter_out=str(tmp_path / "best.gguf"),
+            ),
+        )
+
+
+def test_step0_stop_eval_only_stop_and_missing_best_resume_warning(tmp_path, monkeypatch):
+    tok = _SimpleTok(eos_id=99)
+    tr = [{"prompt": "train"}]
+    ev = [{"prompt": "eval", "meta": {"is_eval": True}}]
+
+    # 1. Ctrl-C during step-0 eval must NOT write untrained --best-adapter-out or eval metric.
+    stop0 = [False]
+    best_step0 = tmp_path / "step0_best.gguf"
+    metrics_step0 = tmp_path / "step0_metrics.jsonl"
+
+    def reward_stop_at_step0(meta, _traj):
+        if meta.get("is_eval"):
+            stop0[0] = True
+        return 1.0
+
+    m0, a0 = _tiny_dense()
+    r0 = rl_mod.train_rl_model(
+        m0,
+        tok,
+        _cfg_dict(a0),
+        prompts=tr,
+        reward_fn=reward_stop_at_step0,
+        out_path=str(tmp_path / "final0.gguf"),
+        base_arch="llama",
+        config=rl_mod.RLConfig(
+            steps=2,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            eval_prompts=ev,
+            eval_every=1,
+            best_adapter_out=str(best_step0),
+            metrics_out=str(metrics_step0),
+        ),
+        should_stop=lambda: stop0[0],
+    )
+    assert r0["stopped_early"] is True
+    assert r0["steps_completed"] == 0
+    assert not best_step0.exists()
+    assert metrics_step0.read_text(encoding="utf-8") == ""
+
+    # 2. eval_rl_model checks should_stop after scoring and writes no output files.
+    stop_ev = [False]
+    ro_stop = tmp_path / "stop_rollouts.jsonl"
+    rft_stop = tmp_path / "stop_rft.jsonl"
+    met_stop = tmp_path / "stop_metrics.jsonl"
+
+    def reward_interrupt(_meta, _traj):
+        stop_ev[0] = True
+        return 1.0
+
+    m_ev, a_ev = _tiny_dense()
+    res_stop = rl_mod.eval_rl_model(
+        m_ev,
+        tok,
+        _cfg_dict(a_ev),
+        prompts=[{"prompt": "hi"}],
+        reward_fn=reward_interrupt,
+        config=rl_mod.RLConfig(
+            eval_only=True,
+            temperature=0.0,
+            max_completion_tokens=2,
+            rollouts_out=str(ro_stop),
+            rft_out=str(rft_stop),
+            metrics_out=str(met_stop),
+        ),
+        should_stop=lambda: stop_ev[0],
+    )
+    assert res_stop["stopped_early"] is True
+    assert not ro_stop.exists()
+    assert not rft_stop.exists()
+    assert not met_stop.exists()
+
+    # 3. Resuming with newly added --best-adapter-out whose file does not exist yet logs a warning.
+    ckpt_dir = tmp_path / "warn_ckpt"
+    stop_w = [False]
+    orig_save = rl_mod.save_rl_checkpoint
+
+    def spy_save(ckpt_d, mdl, opt_s, state_s, **kw):
+        orig_save(ckpt_d, mdl, opt_s, state_s, **kw)
+        if int(state_s.get("next_step", 0)) >= 1:
+            stop_w[0] = True
+
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", spy_save)
+    m_w1, a_w1 = _tiny_dense()
+    rl_mod.train_rl_model(
+        m_w1,
+        tok,
+        _cfg_dict(a_w1),
+        prompts=tr,
+        reward_fn=lambda meta, t: 0.9 if meta.get("is_eval") else float(t.sample_idx),
+        out_path=str(tmp_path / "w_final.gguf"),
+        base_arch="llama",
+        config=rl_mod.RLConfig(
+            steps=2,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            eval_prompts=ev,
+            eval_every=1,
+            ckpt_dir=str(ckpt_dir),
+            save_every=1,
+        ),
+        should_stop=lambda: stop_w[0],
+    )
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", orig_save)
+
+    warn_logs: list[str] = []
+    missing_best = tmp_path / "newly_added_best.gguf"
+    m_w2, a_w2 = _tiny_dense()
+    rl_mod.train_rl_model(
+        m_w2,
+        tok,
+        _cfg_dict(a_w2),
+        prompts=tr,
+        reward_fn=lambda meta, t: 0.5 if meta.get("is_eval") else float(t.sample_idx),
+        out_path=str(tmp_path / "w_final.gguf"),
+        base_arch="llama",
+        config=rl_mod.RLConfig(
+            steps=2,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            eval_prompts=ev,
+            eval_every=1,
+            best_adapter_out=str(missing_best),
+            ckpt_dir=str(ckpt_dir),
+            resume=True,
+        ),
+        log_fn=warn_logs.append,
+    )
+    assert any("does not exist yet" in line and "best eval score" in line for line in warn_logs)
+    assert not missing_best.exists()
+
+
+def test_stratify_value_normalization():
+    from gmlx.tune.rl_reward import resolve_stratify_value
+
+    assert resolve_stratify_value({"k": "math"}, "k", row_idx=0) == resolve_stratify_value(
+        {"k": "  math  "}, "k", row_idx=1
+    )
+    assert resolve_stratify_value({"k": -0.0}, "k", row_idx=0) == resolve_stratify_value(
+        {"k": 0.0}, "k", row_idx=1
+    )
+    assert resolve_stratify_value({"k": 0}, "k", row_idx=0) == resolve_stratify_value(
+        {"k": -0.0}, "k", row_idx=1
+    )
+    assert resolve_stratify_value({"k": 1}, "k", row_idx=0) == resolve_stratify_value(
+        {"k": 1.0}, "k", row_idx=1
+    )
+    assert resolve_stratify_value({"k": True}, "k", row_idx=0) != resolve_stratify_value(
+        {"k": "true"}, "k", row_idx=1
+    )
+    assert resolve_stratify_value({"k": 1}, "k", row_idx=0) != resolve_stratify_value(
+        {"k": "1"}, "k", row_idx=1
+    )
+
+
+def test_metrics_out_resume_prunes_crash_tail_and_truncated_line(tmp_path, monkeypatch):
+    tok = _SimpleTok(eos_id=99)
+    tr = [{"prompt": "a"}, {"prompt": "b"}]
+    ev = [{"prompt": "e"}]
+    metrics_file = tmp_path / "crash_metrics.jsonl"
+    ckpt_dir = tmp_path / "crash_ckpt"
+
+    stop_flag = [False]
+    orig_save = rl_mod.save_rl_checkpoint
+
+    def spy_save(ckpt_d, mdl, opt_s, state_s, **kw):
+        orig_save(ckpt_d, mdl, opt_s, state_s, **kw)
+        if int(state_s.get("next_step", 0)) >= 1:
+            stop_flag[0] = True
+
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", spy_save)
+
+    m1, a1 = _tiny_dense()
+    rl_mod.train_rl_model(
+        m1,
+        tok,
+        a1,
+        prompts=tr,
+        reward_fn=lambda _m, t: float(t.sample_idx),
+        config=rl_mod.RLConfig(
+            steps=2,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            eval_prompts=ev,
+            eval_every=1,
+            metrics_out=str(metrics_file),
+            ckpt_dir=str(ckpt_dir),
+            save_every=1,
+        ),
+        should_stop=lambda: stop_flag[0],
+    )
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", orig_save)
+
+    # Simulate an uncheckpointed crash tail + truncated final JSON line after checkpoint step 1.
+    with open(metrics_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "step", "step": 1, "stale_tail": True}) + "\n")
+        fh.write(json.dumps({"event": "eval", "step": 2, "stale_tail": True}) + "\n")
+        fh.write('{"event": "step", "step": 2, "truncated')
+
+    m2, a2 = _tiny_dense()
+    rl_mod.train_rl_model(
+        m2,
+        tok,
+        a2,
+        prompts=tr,
+        reward_fn=lambda _m, t: float(t.sample_idx),
+        config=rl_mod.RLConfig(
+            steps=2,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            eval_prompts=ev,
+            eval_every=1,
+            metrics_out=str(metrics_file),
+            ckpt_dir=str(ckpt_dir),
+            resume=True,
+        ),
+    )
+    rows = [json.loads(ln) for ln in metrics_file.read_text(encoding="utf-8").splitlines()]
+    assert all("stale_tail" not in r for r in rows)
+    assert [(r["event"], r["step"]) for r in rows] == [
+        ("eval", 0),
+        ("step", 0),
+        ("eval", 1),
+        ("step", 1),
+        ("eval", 2),
+    ]

@@ -156,23 +156,27 @@ def resolve_stratify_value(
             )
         cur = cur[seg]
     if isinstance(cur, str):
-        if not cur.strip():
+        stripped = cur.strip()
+        if not stripped:
             raise ValueError(
                 f"{label} {row_idx}: stratify key {key!r} is empty; "
                 "expected a non-empty scalar value"
             )
-        return cur
+        return f"str:{stripped}"
     if isinstance(cur, bool):
-        return "true" if cur else "false"
+        return "bool:true" if cur else "bool:false"
     if isinstance(cur, int):
-        return str(cur)
+        return f"num:{cur}"
     if isinstance(cur, float):
         if not math.isfinite(cur):
             raise ValueError(
                 f"{label} {row_idx}: stratify key {key!r} is non-finite ({cur!r}); "
                 "expected a finite scalar value"
             )
-        return str(cur)
+        norm = 0.0 if cur == 0.0 else cur
+        if norm.is_integer():
+            return f"num:{int(norm)}"
+        return f"num:{norm!r}"
     raise ValueError(
         f"{label} {row_idx}: stratify key {key!r} must be a non-empty scalar, "
         f"got {type(cur).__name__}"
