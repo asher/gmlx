@@ -1,0 +1,2505 @@
+"""Paged quantized KV cache tests: uniform affine (kv8) and KVarN.
+
+Covers mode parsing, policy-aware PagePool construction, N-stream and tpr=128
+pool operations, audit alignment, PagedQuantizedKVCache /
+PagedBatchQuantizedKVCache parity and lifecycle, PagedKVarNKVCache /
+PagedBatchKVarNKVCache parity and lifecycle, block/exact/ckpt/L0/disk
+prompt-cache tiers, serve and speculative wiring, memory accounting, and
+end-to-end BatchGenerator parity against dense quantized baselines.
+"""
+
+from __future__ import annotations
+
+import types
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+
+from gmlx.cache.kv_cache import (
+    ArraysCache,
+    BatchKVCache,
+    BatchQuantizedKVCache,
+    KVCache,
+    QuantizedKVCache,
+    RotatingKVCache,
+    make_prompt_cache,
+    release_prompt_cache,
+)
+from gmlx.cache.kv_policy import resolve_kv_quant_policy
+from gmlx.cache.kvarn_cache import (
+    GROUP,
+    BatchKVarNKVCache,
+    KVarNKVCache,
+    kvarn_batch_row,
+)
+from gmlx.cache.kvarn_sdpa import kvarn_attention
+from gmlx.cache.page_pool import (
+    PagePool,
+    iter_pools,
+    paged_any_enabled,
+    paged_dense_enabled,
+    paged_kv8_enabled,
+    paged_kv_modes,
+    paged_kvarn_enabled,
+    paged_window_enabled,
+    pool_for_kind,
+)
+from gmlx.cache.paged_kv import (
+    PagedBatchKVCache,
+    PagedBatchKVarNKVCache,
+    PagedBatchQuantizedKVCache,
+    PagedKVarNKVCache,
+    PagedKVCache,
+    PagedQuantizedKVCache,
+    PagedWindowKVCache,
+    build_page_pool_for_model,
+    commit_prompt_cache,
+    ingest_dense_stack_for_paged_batch,
+    kq_has_paged_batch_ops,
+    kq_has_paged_kvarn_ops,
+    kq_has_paged_pool_ops,
+    paged_no_grow,
+    prepare_paged_capacity,
+)
+from gmlx.cache.paged_sdpa import PagedKVView, paged_attention
+from gmlx.serve.kv_policy import ServeKvPolicy
+
+pytestmark = pytest.mark.skipif(
+    not kq_has_paged_pool_ops(),
+    reason="requires mlx-kquant with paged KV pool ops",
+)
+
+
+def _need_batch_ops():
+    if not kq_has_paged_batch_ops():
+        pytest.skip("requires mlx-kquant with batched pool SDPA ops")
+
+
+def _need_kvarn_pool_ops():
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        pytest.skip("KVarN kernels are Metal-only")
+    if not kq_has_paged_kvarn_ops():
+        pytest.skip("requires mlx-kquant with paged KVarN SDPA ops")
+
+
+def _rand_qkv(
+    b: int,
+    h_q: int,
+    h_kv: int,
+    t_q: int,
+    t_kv: int,
+    d: int,
+    seed: int,
+    dtype=mx.float16,
+):
+    mx.random.seed(seed)
+    q = mx.random.normal((b, h_q, t_q, d)).astype(dtype) * 0.25
+    k = mx.random.normal((b, h_kv, t_kv, d)).astype(dtype) * 0.25
+    v = mx.random.normal((b, h_kv, t_kv, d)).astype(dtype) * 0.25
+    mx.eval(q, k, v)
+    return q, k, v
+
+
+def _rand_kv(b: int, h: int, t: int, d: int, seed: int, dtype=mx.float16):
+    mx.random.seed(seed)
+    k = mx.random.normal((b, h, t, d)).astype(dtype) * 0.25
+    v = mx.random.normal((b, h, t, d)).astype(dtype) * 0.25
+    mx.eval(k, v)
+    return k, v
+
+
+def _max_abs_diff(a: mx.array, b: mx.array) -> float:
+    mx.eval(a, b)
+    return float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))).item())
+
+
+def _make_uniform_pool(
+    num_layers: int = 1,
+    *,
+    bits: int = 8,
+    group_size: int = 64,
+    page_size: int = 128,
+    context_length: int = 2048,
+    budget_bytes: int = 32 * 1024 * 1024,
+) -> PagePool:
+    return PagePool(
+        num_layers=num_layers,
+        page_size=page_size,
+        context_length=context_length,
+        budget_bytes=budget_bytes,
+        pool_kind="dense",
+        kv_quant_config={
+            "scheme": "uniform",
+            "bits": bits,
+            "group_size": group_size,
+        },
+        supports_paged_view=True,
+    )
+
+
+def _make_kvarn_pool(
+    num_layers: int = 1,
+    *,
+    k_bits: int = 6,
+    v_bits: int = 6,
+    tail_tokens: int = 128,
+    page_size: int = 128,
+    context_length: int = 4096,
+    budget_bytes: int = 32 * 1024 * 1024,
+) -> PagePool:
+    return PagePool(
+        num_layers=num_layers,
+        page_size=page_size,
+        context_length=context_length,
+        budget_bytes=budget_bytes,
+        pool_kind="kvarn",
+        kv_quant_config={
+            "scheme": "kvarn",
+            "k_bits": k_bits,
+            "v_bits": v_bits,
+            "tail_tokens": tail_tokens,
+            "sink_cap": GROUP,
+        },
+        supports_paged_view=True,
+    )
+
+
+def _make_stub_lm(num_layers: int = 4, *, head_dim: int = 128, hybrid_win: int = 0):
+    class _Cfg:
+        model_type = "stub_quant"
+        num_hidden_layers = num_layers
+        num_attention_heads = 4
+        num_key_value_heads = 2
+        hidden_size = 4 * head_dim
+        max_position_embeddings = 8192
+
+    _Cfg.head_dim = head_dim
+    if hybrid_win > 0:
+        _Cfg.sliding_window = hybrid_win
+        _Cfg.layer_types = [
+            "sliding_attention" if i % 2 == 0 else "full_attention"
+            for i in range(num_layers)
+        ]
+
+    class _LM:
+        def __init__(self):
+            self.config = _Cfg()
+            self.args = self.config
+            self.layers = [object() for _ in range(num_layers)]
+
+        def make_cache(self):
+            if hybrid_win > 0:
+                return [
+                    RotatingKVCache(max_size=hybrid_win, keep=0)
+                    if i % 2 == 0
+                    else KVCache()
+                    for i in range(num_layers)
+                ]
+            return [KVCache() for _ in range(num_layers)]
+
+    return _LM()
+
+
+class TestPagedQuantModesAndBuilder:
+    def test_mode_parsing_for_kv8_kvarn_and_all(self):
+        assert paged_kv_modes({"GMLX_KV_PAGED": ""}) == frozenset()
+        assert paged_kv_modes({"GMLX_KV_PAGED": "0"}) == frozenset()
+        assert paged_kv_modes({"GMLX_KV_PAGED": "kv8"}) == frozenset(("kv8",))
+        assert paged_kv_modes({"GMLX_KV_PAGED": "kvarn"}) == frozenset(("kvarn",))
+        assert paged_kv_modes({"GMLX_KV_PAGED": "dense,kv8"}) == frozenset(
+            ("dense", "kv8")
+        )
+        assert paged_kv_modes({"GMLX_KV_PAGED": "window,kvarn"}) == frozenset(
+            ("window", "kvarn")
+        )
+        assert paged_kv_modes({"GMLX_KV_PAGED": "all"}) == frozenset(
+            ("dense", "window", "kv8", "kvarn")
+        )
+        assert paged_kv8_enabled({"GMLX_KV_PAGED": "kv8"}) is True
+        assert paged_kv8_enabled({"GMLX_KV_PAGED": "dense"}) is False
+        assert paged_kvarn_enabled({"GMLX_KV_PAGED": "kvarn"}) is True
+        assert paged_kvarn_enabled({"GMLX_KV_PAGED": "kv8"}) is False
+        assert paged_any_enabled({"GMLX_KV_PAGED": "kv8"}) is True
+        assert paged_any_enabled({"GMLX_KV_PAGED": "kvarn"}) is True
+        assert paged_dense_enabled({"GMLX_KV_PAGED": "kv8"}) is False
+        assert paged_window_enabled({"GMLX_KV_PAGED": "kvarn"}) is False
+
+    def test_build_pool_uniform_policy_and_hybrid_budget_peer(self):
+        lm = _make_stub_lm(num_layers=4, head_dim=128, hybrid_win=256)
+        pol_s = resolve_kv_quant_policy(
+            lm.make_cache(),
+            kv_bits=8,
+            kv_group_size=64,
+            scheme="uniform",
+            mode="single",
+            head_dim=128,
+        )
+        pol = ServeKvPolicy(pol_s, pol_s)
+        lm._gmlx_kv_policy = pol
+
+        # dense alone declines when uniform kv_policy is active.
+        assert (
+            build_page_pool_for_model(
+                lm, env={"GMLX_KV_PAGED": "dense"}, context_length=2048, kv_policy=pol
+            )
+            is None
+        )
+
+        # kv8 alone builds uniform dense_pool only.
+        p_kv8 = build_page_pool_for_model(
+            lm, env={"GMLX_KV_PAGED": "kv8"}, context_length=2048, kv_policy=pol
+        )
+        assert p_kv8 is not None
+        try:
+            assert p_kv8.pool_kind == "dense"
+            assert p_kv8.kv_quant_config == {
+                "scheme": "uniform",
+                "bits": 8,
+                "group_size": 64,
+            }
+            assert p_kv8.window_pool is None
+            assert p_kv8.num_layers == 2  # 2 full-attn layers
+        finally:
+            p_kv8.close()
+
+        # all builds uniform dense_pool + window_pool sharing one lock and peer group.
+        p_all = build_page_pool_for_model(
+            lm, env={"GMLX_KV_PAGED": "all"}, context_length=2048, kv_policy=pol
+        )
+        assert p_all is not None
+        try:
+            assert p_all.pool_kind == "dense"
+            assert p_all.window_pool is not None
+            assert p_all.window_pool._lock is p_all._lock
+            assert p_all.budget_peers() == (p_all, p_all.window_pool)
+            assert pool_for_kind(p_all, "dense") is p_all
+            assert pool_for_kind(p_all, "window") is p_all.window_pool
+            assert pool_for_kind(p_all, "kvarn") is None
+            caches = make_prompt_cache(lm, kv_pool=p_all)
+            assert isinstance(caches[0], PagedWindowKVCache)
+            assert isinstance(caches[1], PagedQuantizedKVCache)
+            assert isinstance(caches[2], PagedWindowKVCache)
+            # Last layer of a >2-layer stack stays held fp16 per kv_policy_flags.
+            assert type(caches[3]) is PagedKVCache
+            release_prompt_cache(caches)
+        finally:
+            p_all.close()
+
+    def test_build_pool_kvarn_three_pool_peer_group_and_preflight_steps(self):
+        if not kq_has_paged_kvarn_ops():
+            pytest.skip("requires mlx-kquant with paged KVarN SDPA ops")
+        from gmlx.serve.capacity import _kvarn_boot_pricing
+        from gmlx.serve.kv_policy import region_vector, step_vector
+        from gmlx.serve.mem_preflight import FixedRows, StepTokens, _policy_costs, config_geometry
+
+        # 6-layer hybrid: 3 sliding window + 3 full-attn (2 kvarn + 1 held fp16).
+        lm = _make_stub_lm(num_layers=6, head_dim=128, hybrid_win=256)
+        pol_s = resolve_kv_quant_policy(
+            lm.make_cache(),
+            kv_bits=6,
+            value_bits=4,
+            scheme="kvarn",
+            tail_tokens=256,
+            mode="single",
+            head_dim=128,
+        )
+        pol = ServeKvPolicy(pol_s, pol_s)
+        lm._gmlx_kv_policy = pol
+
+        p_all = build_page_pool_for_model(
+            lm, env={"GMLX_KV_PAGED": "all"}, context_length=4096, kv_policy=pol
+        )
+        assert p_all is not None
+        try:
+            dp = pool_for_kind(p_all, "dense")
+            kp = pool_for_kind(p_all, "kvarn")
+            wp = pool_for_kind(p_all, "window")
+            assert dp is p_all
+            assert kp is not None and wp is not None
+            assert dp.num_layers == 1  # held-fp16 last full-attn layer
+            assert kp.num_layers == 2  # quantized kvarn layers
+            assert wp.num_layers == 3  # sliding-window layers
+            assert kp._lock is dp._lock and wp._lock is dp._lock
+            assert set(iter_pools(p_all)) == {dp, kp, wp}
+            assert set(dp.budget_peers()) == {dp, kp, wp}
+
+            # Wrapping single-row stack places each layer in its exact pool.
+            caches = make_prompt_cache(lm, kv_pool=p_all)
+            assert isinstance(caches[0], PagedWindowKVCache)
+            assert isinstance(caches[1], PagedKVarNKVCache)
+            assert isinstance(caches[2], PagedWindowKVCache)
+            assert isinstance(caches[3], PagedKVarNKVCache)
+            assert isinstance(caches[4], PagedWindowKVCache)
+            assert isinstance(caches[5], PagedKVCache)
+            assert caches[1].k_bits == 6 and caches[1].v_bits == 4
+            assert caches[1].tail_cap == 256
+            assert caches[1].lease is caches[3].lease
+            assert caches[1].lease is not caches[5].lease
+            release_prompt_cache(caches)
+
+            # Preflight: step_vector drops StepTokens(4096) for paged KVarN
+            # while region_vector keeps FixedRows(kvarn_fixed_tokens).
+            rg_dense = types.SimpleNamespace(_gmlx_kv_policy=pol, kv_pool=None)
+            rg_paged = types.SimpleNamespace(_gmlx_kv_policy=pol, kv_pool=p_all)
+            assert step_vector(rg_dense, 6) is not None
+            assert step_vector(rg_paged, 6) is None
+            assert region_vector(rg_paged, 6) == region_vector(rg_dense, 6)
+            costs_dense = _policy_costs(rg_dense, lm)
+            costs_paged = _policy_costs(rg_paged, lm)
+            assert any(isinstance(w, StepTokens) for w, _ in costs_dense)
+            assert not any(isinstance(w, StepTokens) for w, _ in costs_paged)
+            assert any(isinstance(w, FixedRows) for w, _ in costs_paged)
+
+            # Boot pricing also drops StepTokens when GMLX_KV_PAGED=kvarn.
+            geom = config_geometry(lm.config)
+            cfg_d = {
+                "head_dim": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+            }
+            res_off = _kvarn_boot_pricing(
+                geom, {"GMLX_KV_PAGED": "0"}, "6", cfg_d, False
+            )
+            res_on = _kvarn_boot_pricing(
+                geom, {"GMLX_KV_PAGED": "kvarn"}, "6", cfg_d, False
+            )
+            if res_off is not None and res_on is not None:
+                _, _, steps_off = res_off
+                _, _, steps_on = res_on
+                assert any(s > 0 for s in steps_off)
+                assert all(s == 0 for s in steps_on)
+        finally:
+            p_all.close()
+
+
+class TestPagePoolNStreamAndTpr128:
+    def test_tpr128_pool_append_noop_and_audit_alignment(self, monkeypatch):
+        if not kq_has_paged_kvarn_ops():
+            pytest.skip("requires mlx-kquant with paged KVarN SDPA ops")
+        import mlx_kquant as kq
+
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        pool = _make_kvarn_pool(num_layers=1, page_size=128)
+        try:
+            h, d = 2, 128
+            k_words = (d // GROUP) * 512 * 6
+            ax_w = 3 * d
+            streams = [
+                kq.KVStream(h, k_words, GROUP, mx.uint32),
+                kq.KVStream(h, ax_w, GROUP, mx.float16),
+                kq.KVStream(h, k_words, GROUP, mx.uint32),
+                kq.KVStream(h, ax_w, GROUP, mx.float16),
+            ]
+            pool.bind_layer(0, streams)
+            assert pool.layer_bytes_per_token(0) > 0.0
+
+            l0 = pool.create_lease()
+            l1 = pool.create_lease()
+            pool.admit_lease(l0, 256)
+            pool.admit_lease(l1, 256)
+
+            xs = [
+                mx.full((2, h, 1, k_words), 7, dtype=mx.uint32),
+                mx.full((2, h, 1, ax_w), 0.5, dtype=mx.float16),
+                mx.full((2, h, 1, k_words), 9, dtype=mx.uint32),
+                mx.full((2, h, 1, ax_w), 0.25, dtype=mx.float16),
+            ]
+            mx.eval(*xs)
+
+            # Host guard: negative offset rejected unless allow_noop_rows=True.
+            with pytest.raises(ValueError, match="exceeds lease capacity"):
+                pool.append_leases_layer([l0, l1], 0, xs, [0, -1])
+
+            # With allow_noop_rows=True, row 1 is a no-op while row 0 writes.
+            res = pool.append_leases_layer(
+                [l0, l1], 0, xs, [0, -1], allow_noop_rows=True
+            )
+            mx.eval(*res)
+            pool.note_layer_appended(l0, 128, prev_offset=0)
+            g0 = pool.gather_lease_layer(l0, 0, 0, 128)
+            mx.eval(*g0)
+            assert int(mx.min(g0[0]).item()) == 7
+            assert _max_abs_diff(g0[1], xs[1][:1]) == 0.0
+
+            # Unaligned audit range rounds inward to tpr=128 without raising.
+            pool._audit_fill_pages([(l0.pages[0], 17, 64)])
+            # Full aligned page audit fills cleanly.
+            pool._audit_fill_pages([(l0.pages[0], 0, 128)])
+
+            # make_sdpa_pool_ref allows unadmitted row with allow_kvarn_sink_cap.
+            l_un = pool.create_lease()
+            ref, mkl = pool.make_sdpa_pool_ref(
+                [l0, l_un], 0, [190, 90], allow_kvarn_sink_cap=GROUP
+            )
+            assert ref is not None and mkl == 190
+            with pytest.raises(ValueError, match="out of bounds"):
+                pool.make_sdpa_pool_ref(
+                    [l_un], 0, [GROUP + 256], allow_kvarn_sink_cap=GROUP
+                )
+
+            l0.release()
+            l1.release()
+            l_un.release()
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+
+class TestPagedUniformQuantParityAndLifecycle:
+    @pytest.mark.parametrize("bits,head_dim", [(8, 64), (8, 128), (4, 64)])
+    def test_single_run_and_split_run_parity_against_dense(
+        self, bits: int, head_dim: int
+    ):
+        _need_batch_ops()
+        pool = _make_uniform_pool(num_layers=1, bits=bits, group_size=64, page_size=128)
+        try:
+            lease = pool.create_lease()
+            pc = PagedQuantizedKVCache.create(
+                pool, lease, 0, group_size=64, bits=bits
+            )
+            dc = QuantizedKVCache(group_size=64, bits=bits)
+
+            # Multi-chunk prefill crossing page boundary (96 + 80 = 176 tokens).
+            k1, v1 = _rand_kv(1, 2, 96, head_dim, seed=501 + bits)
+            k2, v2 = _rand_kv(1, 2, 80, head_dim, seed=502 + bits)
+            pk1, pv1 = pc.update_and_fetch(k1, v1)
+            dk1, dv1 = dc.update_and_fetch(k1, v1)
+            assert isinstance(pk1, tuple) and len(pk1) == 3
+            for a, b in zip(pk1, dk1):
+                assert _max_abs_diff(a, b) == 0.0
+            for a, b in zip(pv1, dv1):
+                assert _max_abs_diff(a, b) == 0.0
+
+            pk2, pv2 = pc.update_and_fetch(k2, v2)
+            dk2, dv2 = dc.update_and_fetch(k2, v2)
+            for a, b in zip(pk2, dk2):
+                assert _max_abs_diff(a, b) == 0.0
+            for a, b in zip(pv2, dv2):
+                assert _max_abs_diff(a, b) == 0.0
+
+            # Single-run decode parity (qL=1 and qL=3).
+            for q_len in (1, 3):
+                q, k_s, v_s = _rand_qkv(1, 4, 2, q_len, q_len, head_dim, seed=510 + q_len)
+                pks, pvs = pc.update_and_fetch(k_s, v_s)
+                dks, dvs = dc.update_and_fetch(k_s, v_s)
+                scale = head_dim**-0.5
+                mask = "causal" if q_len > 1 else None
+                out_p = paged_attention(q, pc, scale, mask=mask)
+                fk_d = mx.dequantize(*dks, group_size=64, bits=bits)
+                fv_d = mx.dequantize(*dvs, group_size=64, bits=bits)
+                out_d = mx.fast.scaled_dot_product_attention(
+                    q, fk_d, fv_d, scale=scale, mask=mask
+                )
+                assert _max_abs_diff(out_p, out_d) < 3e-3
+
+            # Force split-run (non-contiguous): (8, 64) returns PagedKVView;
+            # other widths return a gathered 3-tuple.
+            lease.single_run = False
+            lease.extent_id = -1
+            k_sp, v_sp = _rand_kv(1, 2, 1, head_dim, seed=520)
+            vk, vv = pc.update_and_fetch(k_sp, v_sp)
+            dc.update_and_fetch(k_sp, v_sp)
+            if bits == 8:
+                assert isinstance(vk, PagedKVView) and isinstance(vv, PagedKVView)
+            else:
+                assert isinstance(vk, tuple) and isinstance(vv, tuple)
+            q1, _, _ = _rand_qkv(1, 4, 2, 1, 1, head_dim, seed=521)
+            out_sp = paged_attention(q1, pc, head_dim**-0.5, mask=None)
+            fk_d = mx.dequantize(*dc.state[0], group_size=64, bits=bits)
+            fv_d = mx.dequantize(*dc.state[1], group_size=64, bits=bits)
+            out_ref = mx.fast.scaled_dot_product_attention(
+                q1, fk_d, fv_d, scale=head_dim**-0.5, mask=None
+            )
+            assert _max_abs_diff(out_sp, out_ref) < 3e-3
+
+            release_prompt_cache([pc])
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_batched_kv8_decode_prefill_filter_extend_and_moved_base(self, monkeypatch):
+        _need_batch_ops()
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        head_dim = 64
+        pool = _make_uniform_pool(num_layers=1, bits=8, group_size=64, page_size=128)
+        try:
+            # Build B=3 batch with unequal left padding [0, 12, 24].
+            pads = [0, 12, 24]
+            leases = [pool.create_lease() for _ in pads]
+            rows = [
+                PagedQuantizedKVCache.create(pool, ls, 0, group_size=64, bits=8)
+                for ls in leases
+            ]
+            pb = PagedBatchQuantizedKVCache(
+                pool, 0, rows, group_size=64, bits=8, left_padding=pads
+            )
+            db = BatchQuantizedKVCache(list(pads), group_size=64, bits=8)
+
+            # Prefill S=40 (larger than all pads).
+            q_p, k_p, v_p = _rand_qkv(3, 4, 2, 40, 40, head_dim, seed=530)
+            vk, vv = pb.update_and_fetch(k_p, v_p)
+            dk, dv = db.update_and_fetch(k_p, v_p)
+            assert isinstance(vk, PagedKVView)
+            assert [int(r.offset) for r in pb.rows] == [40, 28, 16]
+
+            # Decode steps (qL=1 and qL=3 -> 6-stream sdpa_decode_gqa_pool!).
+            for q_len in (1, 3):
+                q, ks, vs = _rand_qkv(3, 4, 2, q_len, q_len, head_dim, seed=531 + q_len)
+                pb.update_and_fetch(ks, vs)
+                dks, dvs = db.update_and_fetch(ks, vs)
+                scale = head_dim**-0.5
+                mask_p = "causal" if q_len > 1 else None
+                out_p = paged_attention(q, pb, scale, mask=mask_p)
+                # Reference per-row attention over dense BatchQuantizedKVCache.
+                fk_d = mx.dequantize(*dks, group_size=64, bits=8)
+                fv_d = mx.dequantize(*dvs, group_size=64, bits=8)
+                for b_i in range(3):
+                    lp_i = int(db.left_padding[b_i].item())
+                    out_bi = mx.fast.scaled_dot_product_attention(
+                        q[b_i : b_i + 1],
+                        fk_d[b_i : b_i + 1, :, lp_i : db._idx, :],
+                        fv_d[b_i : b_i + 1, :, lp_i : db._idx, :],
+                        scale=scale,
+                        mask=mask_p,
+                    )
+                    assert _max_abs_diff(out_p[b_i : b_i + 1], out_bi) < 3e-3
+
+            # Filter to rows [0, 2] (row 1's lease must release + audit fill).
+            pb.filter([0, 2])
+            db.filter([0, 2])
+            pool.drain()
+            assert pb.batch_size == 2
+
+            # Extend with a 1-row dense BatchQuantizedKVCache via ingest.
+            db_new = BatchQuantizedKVCache([0], group_size=64, bits=8)
+            k_n, v_n = _rand_kv(1, 2, 20, head_dim, seed=540)
+            db_new.update_and_fetch(k_n, v_n)
+            ingested = ingest_dense_stack_for_paged_batch([pb], [db_new])
+            assert ingested is not None
+            assert isinstance(ingested[0], PagedBatchQuantizedKVCache)
+            pb.extend(ingested[0])
+            db.extend(db_new)
+            assert pb.batch_size == 3
+
+            # Decode one more step after extend and verify parity across all 3 rows.
+            q_e, k_e, v_e = _rand_qkv(3, 4, 2, 1, 1, head_dim, seed=541)
+            pb.update_and_fetch(k_e, v_e)
+            dks_e, dvs_e = db.update_and_fetch(k_e, v_e)
+            out_e = paged_attention(q_e, pb, head_dim**-0.5, mask=None)
+            fk_e = mx.dequantize(*dks_e, group_size=64, bits=8)
+            fv_e = mx.dequantize(*dvs_e, group_size=64, bits=8)
+            for b_i in range(3):
+                lp_i = int(db.left_padding[b_i].item())
+                ref_bi = mx.fast.scaled_dot_product_attention(
+                    q_e[b_i : b_i + 1],
+                    fk_e[b_i : b_i + 1, :, lp_i : db._idx, :],
+                    fv_e[b_i : b_i + 1, :, lp_i : db._idx, :],
+                    scale=head_dim**-0.5,
+                    mask=None,
+                )
+                assert _max_abs_diff(out_e[b_i : b_i + 1], ref_bi) < 3e-3
+
+            # Direct-replay / moved-base test on row 0 (force move to new slot).
+            r0 = pb.row_cache(0)
+            before_pages = list(r0.lease.pages)
+            pool.ensure_capacity(r0.lease, r0.offset + 1, force_move=True)
+            assert r0.lease.pages != before_pages
+            k_m, v_m = _rand_kv(1, 2, 1, head_dim, seed=542)
+            r0.update_and_fetch(k_m, v_m)
+            mx.eval(*r0.pool_eval_arrays())
+            assert r0.offset == 46
+
+            release_prompt_cache([pb])
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_mixed_quant_and_held_fp16_oom_fallback_and_trim_audit(self, monkeypatch):
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        # Tiny budget so growth past 1 page triggers OOM dense fallback across
+        # both a 6-stream quantized layer and a 2-stream held-fp16 sibling.
+        pool = _make_uniform_pool(
+            num_layers=2,
+            bits=8,
+            group_size=64,
+            page_size=128,
+            context_length=512,
+            budget_bytes=48_000,
+        )
+        try:
+            lease = pool.create_lease()
+            c0 = PagedQuantizedKVCache.create(pool, lease, 0, group_size=64, bits=8)
+            c1 = PagedKVCache.create(pool, lease, 1)
+            d0 = QuantizedKVCache(group_size=64, bits=8)
+            d1 = KVCache()
+
+            k_a, v_a = _rand_kv(1, 2, 64, 64, seed=550)
+            c0.update_and_fetch(k_a, v_a)
+            c1.update_and_fetch(k_a, v_a)
+            d0.update_and_fetch(k_a, v_a)
+            d1.update_and_fetch(k_a, v_a)
+
+            # Trim + commit with audit=1 while paged.
+            assert c0.trim(16) == 16
+            assert c1.trim(16) == 16
+            d0.trim(16)
+            d1.trim(16)
+            commit_prompt_cache([c0, c1])
+            assert c0.offset == 48 and c1.offset == 48
+
+            # Force OOM on extent growth past Extent 0 by failing further extent
+            # allocations (matching a real Metal allocation failure).
+            ext0_pages = pool._extents[0].num_pages
+            monkeypatch.setattr(pool, "_allocate_extent", lambda *a, **kw: None)
+            k_big, v_big = _rand_kv(1, 2, ext0_pages * 128 + 32, 64, seed=551)
+            pk0, pv0 = c0.update_and_fetch(k_big, v_big)
+            pk1, pv1 = c1.update_and_fetch(k_big, v_big)
+            dk0, dv0 = d0.update_and_fetch(k_big, v_big)
+            dk1, dv1 = d1.update_and_fetch(k_big, v_big)
+
+            assert c0._dense_fallback is True
+            assert c1._dense_fallback is True
+            # Immutable class-level identity preserved even in dense fallback!
+            assert c0.is_paged is True and c0.is_paged_quant is True
+            assert c1.is_paged is True
+            for a, b in zip(pk0, dk0):
+                assert _max_abs_diff(a, b) == 0.0
+            assert _max_abs_diff(pk1, dk1) == 0.0
+            assert _max_abs_diff(pv1, dv1) == 0.0
+
+            release_prompt_cache([c0, c1])
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_mixed_dense_and_paged_quant_prefix_merge_detaches_slabs(self, monkeypatch):
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        pool = _make_uniform_pool(num_layers=1, bits=8, group_size=64, page_size=128)
+        try:
+            k0, v0 = _rand_kv(1, 2, 32, 64, seed=560)
+            k1, v1 = _rand_kv(1, 2, 48, 64, seed=561)
+            d_row = QuantizedKVCache(group_size=64, bits=8)
+            d_row.update_and_fetch(k0, v0)
+
+            ls = pool.create_lease()
+            p_row = PagedQuantizedKVCache.create(pool, ls, 0, group_size=64, bits=8)
+            p_row.update_and_fetch(k1, v1)
+            mx.eval(*p_row.pool_eval_arrays())
+
+            # Row 0 is dense QuantizedKVCache -> routes through QuantizedKVCache.prefix_cache_merge.
+            merged = d_row.prefix_cache_merge([d_row, p_row], [32, 48])
+            assert isinstance(merged, BatchQuantizedKVCache)
+            # Immediately release + audit NaN-fill source paged row.
+            release_prompt_cache([p_row])
+            pool.drain()
+            assert pool.live_page_count() == 0
+            # Merged batch must have zero NaNs and exact values.
+            mx.eval(*merged.keys, *merged.values)
+            fk = mx.dequantize(*merged.keys, group_size=64, bits=8)
+            assert not bool(mx.any(mx.isnan(fk)).item())
+            assert _max_abs_diff(fk[1:2, :, :48, :], mx.dequantize(
+                *mx.quantize(k1, group_size=64, bits=8), group_size=64, bits=8
+            )) == 0.0
+        finally:
+            pool.close()
+
+
+class TestPagedUniformQuantPromptCaches:
+    def test_block_tier_exact_tier_l0_and_disk_roundtrip(
+        self, tmp_path: Path, monkeypatch
+    ):
+        _need_batch_ops()
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        from gmlx._vendor.mlx_vlm import apc as _apc
+        from gmlx.cache.apc_blocks import join_blocks
+        from gmlx.cache.apc_manager import GmlxAPCManager
+        from gmlx.cache.prefix_cache import SpecPrefixCache
+
+        disk = _apc.DiskBlockStore(tmp_path / "kv8_disk", namespace="kv8", num_workers=1)
+        mgr = GmlxAPCManager(num_blocks=64, block_size=16, disk=disk)
+        mgr._disk_min_free_ram_bytes = 0
+        mgr.exact_cache_min_tokens = 16
+        # 3 layers: layers 0 and 1 quantized (8-bit g64), layer 2 held fp16.
+        pool = _make_uniform_pool(num_layers=3, bits=8, group_size=64, page_size=128)
+        mgr.kv_pool = pool
+        qcfg = {"bits": 8, "group_size": 64}
+        try:
+            ls = pool.create_lease()
+            stack = [
+                PagedQuantizedKVCache.create(pool, ls, 0, group_size=64, bits=8),
+                PagedQuantizedKVCache.create(pool, ls, 1, group_size=64, bits=8),
+                PagedKVCache.create(pool, ls, 2),
+            ]
+            ks, vs = [], []
+            for li in range(3):
+                kl, vl = _rand_kv(1, 2, 144, 64, seed=570 + li)
+                ks.append(kl)
+                vs.append(vl)
+                stack[li].update_and_fetch(kl, vl)
+            mx.eval(*(a for c in stack for a in c.pool_eval_arrays()))
+
+            ids = list(range(100, 244))
+            # 1) Block-tier zero-copy harvest + disk dequant write.
+            blks = _apc.harvest_blocks_from_batch_cache(
+                mgr, stack, ids, batch_idx=0
+            )
+            assert len(blks) == 144 // 16
+            assert all(getattr(b.kv_handle(), "is_paged", False) for b in blks)
+            disk.flush()
+
+            # Zero-copy block restore into PagedQuantizedKVCache + held-fp16 PagedKVCache.
+            warm = _apc.make_warm_kv_cache(blks, kv_quant_config=qcfg, kv_pool=pool)
+            assert isinstance(warm[0], PagedQuantizedKVCache)
+            assert isinstance(warm[1], PagedQuantizedKVCache)
+            assert isinstance(warm[2], PagedKVCache)
+            k_s, v_s = _rand_kv(1, 2, 4, 64, seed=579)
+            for li in range(3):
+                warm[li].update_and_fetch(k_s, v_s)
+            assert warm[0].offset == 148 and warm[2].offset == 148
+            # join_blocks dequantizes 6-stream paged handles cleanly to float K/V.
+            joined = join_blocks(blks)
+            assert len(joined) == 3
+            assert all(isinstance(k_j, mx.array) for k_j, _ in joined)
+            assert _max_abs_diff(joined[2][0], ks[2]) == 0.0
+            mgr.release(blks)
+            release_prompt_cache(warm)
+
+            # 2) Disk block restore re-quantizes directly into PagePool!
+            mgr.clear()
+            warm_d, ml_d = mgr.lookup_prefix_disk_cache(ids + [999])
+            assert warm_d is not None and ml_d == 144
+            assert isinstance(warm_d[0], PagedQuantizedKVCache)
+            assert isinstance(warm_d[1], PagedQuantizedKVCache)
+            assert isinstance(warm_d[2], PagedKVCache)
+            assert _max_abs_diff(warm_d[2].keys, ks[2]) == 0.0
+            release_prompt_cache(warm_d)
+
+            # 3) Exact-tier zero-copy LayerPageSpan(bits=8) + disk persistence.
+            assert mgr.store_exact_cache(ids, stack, retire=False) is True
+            disk.flush()
+            warm_ex, ml_ex = mgr.lookup_exact_cache(ids + [999])
+            assert warm_ex is not None and ml_ex == 144
+            assert isinstance(warm_ex[0], PagedQuantizedKVCache)
+            assert isinstance(warm_ex[2], PagedKVCache)
+            assert warm_ex[0].bits == 8 and warm_ex[0].group_size == 64
+            release_prompt_cache(warm_ex)
+
+            # Clear RAM -> disk exact reload restores QuantizedKVCache + KVCache!
+            mgr.clear()
+            warm_ex_d, ml_ex_d = mgr.lookup_exact_cache(ids + [999])
+            assert warm_ex_d is not None and ml_ex_d == 144
+            assert isinstance(warm_ex_d[0], QuantizedKVCache)
+            assert isinstance(warm_ex_d[2], KVCache)
+            release_prompt_cache(warm_ex_d)
+
+            # 4) L0 SpecPrefixCache span store + restore into paged and dense.
+            l0 = SpecPrefixCache(max_entries=2, min_prefix=16)
+            hid = mx.zeros((1, 1, 16), dtype=mx.float16)
+            l0.store(mx.array(ids, dtype=mx.int32), stack, hid)
+            hit = l0.lookup(mx.array(ids + [999], dtype=mx.int32), pin=True)
+            assert hit is not None and hit[0] == 144
+            try:
+                ls_r = pool.create_lease()
+                dst_p = [
+                    PagedQuantizedKVCache.create(pool, ls_r, 0, group_size=64, bits=8),
+                    PagedQuantizedKVCache.create(pool, ls_r, 1, group_size=64, bits=8),
+                    PagedKVCache.create(pool, ls_r, 2),
+                ]
+                l0.restore(hit[1], dst_p)
+                assert dst_p[0].offset == 144 and dst_p[2].offset == 144
+                release_prompt_cache(dst_p)
+
+                dst_d = [
+                    QuantizedKVCache(group_size=64, bits=8),
+                    QuantizedKVCache(group_size=64, bits=8),
+                    KVCache(),
+                ]
+                l0.restore(hit[1], dst_d)
+                assert dst_d[0].offset == 144 and dst_d[2].offset == 144
+            finally:
+                hit[1].unpin()
+            l0.clear()
+
+            release_prompt_cache(stack)
+            mgr.clear()
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            disk.close()
+            pool.close()
+
+
+class TestPagedKVarNParityAndLifecycle:
+    @pytest.mark.parametrize(
+        "k_bits,v_bits,tail,head_dim",
+        [
+            (6, 6, 128, 128),
+            (4, 6, 0, 128),
+            (8, 4, 256, 256),
+        ],
+    )
+    def test_single_run_and_split_run_kvarn_parity(
+        self, k_bits: int, v_bits: int, tail: int, head_dim: int
+    ):
+        _need_kvarn_pool_ops()
+        pool = _make_kvarn_pool(
+            num_layers=1,
+            k_bits=k_bits,
+            v_bits=v_bits,
+            tail_tokens=tail,
+            page_size=128,
+        )
+        try:
+            lease = pool.create_lease()
+            pc = PagedKVarNKVCache.create(
+                pool, lease, 0, k_bits=k_bits, v_bits=v_bits, tail_tokens=tail
+            )
+            dc = KVarNKVCache(k_bits=k_bits, v_bits=v_bits, tail_tokens=tail)
+            scale = head_dim**-0.5
+
+            # Stage-only (< 256 tokens, 0 sealed records -> lease stays unadmitted!).
+            k0, v0 = _rand_kv(1, 2, 180, head_dim, seed=601 + k_bits)
+            pc.update_and_fetch(k0, v0)
+            dc.update_and_fetch(k0, v0)
+            assert pc.n_sealed == 0 and not lease.admitted
+            q0, _, _ = _rand_qkv(1, 4, 2, 1, 1, head_dim, seed=602)
+            assert _max_abs_diff(
+                kvarn_attention(q0, pc, scale, None),
+                kvarn_attention(q0, dc, scale, None),
+            ) < 2e-3
+
+            # Cross 2 seal boundaries -> 180 + 260 = 440 tokens (2 sealed groups).
+            k1, v1 = _rand_kv(1, 2, 260, head_dim, seed=603 + v_bits)
+            pc.update_and_fetch(k1, v1)
+            dc.update_and_fetch(k1, v1)
+            assert pc.n_sealed == dc.n_sealed == 2
+            assert lease.admitted and lease.single_run
+
+            # Single-run decode (qL=1..4) and verify (qL=6) parity.
+            for q_len in (1, 3, 6):
+                q, ks, vs = _rand_qkv(1, 4, 2, q_len, q_len, head_dim, seed=610 + q_len)
+                pc.update_and_fetch(ks, vs)
+                dc.update_and_fetch(ks, vs)
+                mask = "causal" if q_len > 1 else None
+                out_p = kvarn_attention(q, pc, scale, mask)
+                out_d = kvarn_attention(q, dc, scale, mask)
+                assert _max_abs_diff(out_p, out_d) < 3e-3
+
+            # Force split-run so kvarn_sdpa routes to sdpa_*_kvarn_pool!
+            lease.single_run = False
+            lease.extent_id = -1
+            for q_len in (1, 4, 6):
+                q, ks, vs = _rand_qkv(1, 4, 2, q_len, q_len, head_dim, seed=620 + q_len)
+                pc.update_and_fetch(ks, vs)
+                dc.update_and_fetch(ks, vs)
+                mask = "causal" if q_len > 1 else None
+                out_p = kvarn_attention(q, pc, scale, mask)
+                out_d = kvarn_attention(q, dc, scale, mask)
+                assert _max_abs_diff(out_p, out_d) < 3e-3
+
+            release_prompt_cache([pc])
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_batched_kvarn_unequal_lengths_trim_filter_extend_and_audit(
+        self, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        head_dim = 128
+        scale = head_dim**-0.5
+        pool = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=4, tail_tokens=128)
+        try:
+            # 3 rows with unequal lengths: row 0 = 420 (2 sealed), row 1 = 300 (1 sealed),
+            # row 2 = 160 (0 sealed -> unadmitted trow=0!).
+            lens = [420, 300, 160]
+            p_rows = []
+            d_rows = []
+            for bi, ln in enumerate(lens):
+                ls = pool.create_lease()
+                pr = PagedKVarNKVCache.create(
+                    pool, ls, 0, k_bits=6, v_bits=4, tail_tokens=128
+                )
+                dr = KVarNKVCache(k_bits=6, v_bits=4, tail_tokens=128)
+                kb, vb = _rand_kv(1, 2, ln, head_dim, seed=630 + bi)
+                pr.update_and_fetch(kb, vb)
+                dr.update_and_fetch(kb, vb)
+                p_rows.append(pr)
+                d_rows.append(dr)
+
+            pb = PagedBatchKVarNKVCache.merge(p_rows)
+            # Build dense BatchKVarNKVCache with the same unshifted physical
+            # row starts ([0, 0, 0]) via merge+extend so BatchKVarNKVCache.merge
+            # does not left-pad and re-quantize shorter rows at shifted boundaries.
+            db = BatchKVarNKVCache.merge([d_rows[0]])
+            db.extend(BatchKVarNKVCache.merge([d_rows[1]]))
+            db.extend(BatchKVarNKVCache.merge([d_rows[2]]))
+            assert isinstance(pb, PagedBatchKVarNKVCache)
+            assert pb.ends == lens
+            assert pb.starts == db.starts == [0, 0, 0]
+            assert pb.leases[2].admitted is False
+
+            # Decode (qL=1, 3) and verify (qL=5) parity across all 3 rows!
+            for q_len in (1, 3, 5):
+                q, ks, vs = _rand_qkv(3, 4, 2, q_len, q_len, head_dim, seed=640 + q_len)
+                pb.update_and_fetch(ks, vs)
+                db.update_and_fetch(ks, vs)
+                mask = "causal" if q_len > 1 else None
+                out_p = kvarn_attention(q, pb, scale, mask)
+                out_d = kvarn_attention(q, db, scale, mask)
+                assert _max_abs_diff(out_p, out_d) < 3e-3
+
+            # Ragged speculative rollback via prepare+finalize (crossing seal boundary on row 0!).
+            pb.prepare(right_padding=[50, 4, 2])
+            pb.finalize()
+            db.prepare(right_padding=[50, 4, 2])
+            db.finalize()
+            commit_prompt_cache([pb])
+            assert pb.ends == db.ends
+            q_r, k_r, v_r = _rand_qkv(3, 4, 2, 1, 1, head_dim, seed=649)
+            pb.update_and_fetch(k_r, v_r)
+            db.update_and_fetch(k_r, v_r)
+            assert _max_abs_diff(
+                kvarn_attention(q_r, pb, scale, None),
+                kvarn_attention(q_r, db, scale, None),
+            ) < 3e-3
+
+            # kvarn_batch_row helper works on PagedBatchKVarNKVCache (1-row identity & PagedKVarNKVCache lift).
+            r0_view = pb.row_cache(0)
+            one_row = kvarn_batch_row(pb, r0_view)
+            assert isinstance(one_row, PagedBatchKVarNKVCache)
+            assert one_row.batch_size == 1 and one_row.leases == [pb.leases[0]]
+            assert kvarn_batch_row(pb, one_row) is one_row
+            one_row.leases = []  # lease stays owned by pb
+
+            # Filter drops row 1 (its lease releases + audit fills).
+            pb.filter([0, 2])
+            db.filter([0, 2])
+            pool.drain()
+            assert pb.batch_size == 2
+
+            # Ingest dense KVarNKVCache and extend!
+            d_join = KVarNKVCache(k_bits=6, v_bits=4, tail_tokens=128)
+            kj, vj = _rand_kv(1, 2, 310, head_dim, seed=650)
+            d_join.update_and_fetch(kj, vj)
+            ing = ingest_dense_stack_for_paged_batch([pb], [d_join])
+            assert ing is not None and isinstance(ing[0], PagedBatchKVarNKVCache)
+            pb.extend(ing[0])
+            db.extend(BatchKVarNKVCache.merge([d_join]))
+            assert pb.batch_size == 3
+            q_j, k_j, v_j = _rand_qkv(3, 4, 2, 1, 1, head_dim, seed=651)
+            pb.update_and_fetch(k_j, v_j)
+            db.update_and_fetch(k_j, v_j)
+            assert _max_abs_diff(
+                kvarn_attention(q_j, pb, scale, None),
+                kvarn_attention(q_j, db, scale, None),
+            ) < 3e-3
+
+            release_prompt_cache([pb])
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_kvarn_trim_across_seal_boundary_oom_fallback_and_side_accounting(
+        self, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        from gmlx.memory.policy import _non_paged_cache_nbytes
+
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        # 4-tier trim crossing seal boundary + memory accounting.
+        pool = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
+        try:
+            ls = pool.create_lease()
+            pc = PagedKVarNKVCache.create(pool, ls, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            dc = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            k0, v0 = _rand_kv(1, 2, 400, 128, seed=660)
+            pc.update_and_fetch(k0, v0)
+            dc.update_and_fetch(k0, v0)
+            assert pc.n_sealed == 2
+
+            # _non_paged_cache_nbytes counts fixed fp16 side buffers (not slabs!).
+            side_b = pc.side_nbytes
+            assert side_b > 0
+            assert _non_paged_cache_nbytes([pc]) == float(side_b)
+            assert pc.nbytes > side_b
+
+            # Trim 60 tokens (crosses back from 2 sealed groups to 1 sealed group!).
+            assert pc.trim(60) == 60
+            assert dc.trim(60) == 60
+            assert pc.n_sealed == dc.n_sealed == 1
+            commit_prompt_cache([pc])
+            # Re-append under prepare_paged_capacity + paged_no_grow.
+            prepare_paged_capacity([pc], 16)
+            with paged_no_grow([pc]):
+                q1, k1, v1 = _rand_qkv(1, 4, 2, 16, 16, 128, seed=661)
+                pc.update_and_fetch(k1, v1)
+                dc.update_and_fetch(k1, v1)
+            assert _max_abs_diff(
+                kvarn_attention(q1, pc, 128**-0.5, "causal"),
+                kvarn_attention(q1, dc, 128**-0.5, "causal"),
+            ) < 3e-3
+            release_prompt_cache([pc])
+            pool.drain()
+            assert pool.live_page_count() == 0
+        finally:
+            pool.close()
+
+        # Failed extent allocation triggers mid-ingest OOM dense fallback cleanly.
+        tiny_pool = _make_kvarn_pool(
+            num_layers=1, k_bits=6, v_bits=6, tail_tokens=128
+        )
+        try:
+            monkeypatch.setattr(tiny_pool, "_allocate_extent", lambda *a, **kw: None)
+            ls_t = tiny_pool.create_lease()
+            pc_t = PagedKVarNKVCache.create(
+                tiny_pool, ls_t, 0, k_bits=6, v_bits=6, tail_tokens=128
+            )
+            dc_t = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            k_big, v_big = _rand_kv(1, 2, 420, 128, seed=665)
+            pc_t.update_and_fetch(k_big, v_big)
+            dc_t.update_and_fetch(k_big, v_big)
+            assert pc_t._dense_fallback is True
+            assert pc_t.is_paged is True and pc_t.is_paged_kvarn is True
+            assert _non_paged_cache_nbytes([pc_t]) == float(pc_t.nbytes)
+            q_t, k_s, v_s = _rand_qkv(1, 4, 2, 1, 1, 128, seed=666)
+            pc_t.update_and_fetch(k_s, v_s)
+            dc_t.update_and_fetch(k_s, v_s)
+            assert _max_abs_diff(
+                kvarn_attention(q_t, pc_t, 128**-0.5, None),
+                kvarn_attention(q_t, dc_t, 128**-0.5, None),
+            ) < 2e-3
+            release_prompt_cache([pc_t])
+            tiny_pool.drain()
+            assert tiny_pool.live_page_count() == 0
+            assert tiny_pool.pool_unclosed_leases == 0
+        finally:
+            tiny_pool.close()
+
+
+class TestPagedKVarNPromptCachesAndServe:
+    def test_exact_ckpt_l0_and_disk_wire_compat_roundtrip(
+        self, tmp_path: Path, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        from gmlx._vendor.mlx_vlm import apc as _apc
+        from gmlx.cache.apc_manager import GmlxAPCManager
+        from gmlx.cache.kvarn_apc import install_kvarn_apc
+        from gmlx.cache.prefix_cache import SpecPrefixCache
+        from gmlx.cache.snapshot import (
+            _ckpt_disk_lookup,
+            ckpt_layout,
+            ckpt_lookup,
+            ckpt_store,
+        )
+
+        install_kvarn_apc()
+        disk = _apc.DiskBlockStore(
+            tmp_path / "kvarn_disk", namespace="kvarn_m5", num_workers=1
+        )
+        mgr = GmlxAPCManager(num_blocks=64, block_size=16, disk=disk)
+        mgr._disk_min_free_ram_bytes = 0
+        mgr.exact_cache_min_tokens = 16
+
+        dp = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=2048,
+            budget_bytes=32 * 1024 * 1024,
+            pool_kind="dense",
+        )
+        kp = _make_kvarn_pool(num_layers=2, k_bits=6, v_bits=6, tail_tokens=128)
+        dp.kvarn_pool = kp
+        dp.attach_budget_peer(kp)
+        mgr.kv_pool = dp
+        try:
+            # 1) Exact-tier store (KVarNPageSpan + LayerPageSpan) + disk kind="kq_kvarn".
+            kl = kp.create_lease()
+            dl = dp.create_lease()
+            c0 = PagedKVarNKVCache.create(kp, kl, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            c1 = PagedKVarNKVCache.create(kp, kl, 1, k_bits=6, v_bits=6, tail_tokens=128)
+            c2 = PagedKVCache.create(dp, dl, 0)
+            k_in, v_in = _rand_kv(1, 2, 416, 128, seed=670)
+            c0.update_and_fetch(k_in, v_in)
+            c1.update_and_fetch(k_in, v_in)
+            c2.update_and_fetch(k_in, v_in)
+            mx.eval(*(a for c in (c0, c1, c2) for a in c.pool_eval_arrays()))
+            stack = [c0, c1, c2]
+            ids = list(range(10, 426))
+
+            assert mgr.store_exact_cache(ids, stack, retire=False) is True
+            disk.flush()
+            # stats_snapshot exposes both kv_pool and kvarn_kv_pool.
+            stats = mgr.stats_snapshot()
+            assert "kv_pool" in stats and "kvarn_kv_pool" in stats
+            # Memory accounting: governor_bytes / reclaimable_bytes count exact
+            # trimmed side_nbytes of KVarNPageSpans while excluding pool slabs.
+            from gmlx.cache.page_pool import KVarNPageSpan
+
+            stored_entry = next(iter(mgr._exact_cache.values()))
+            exp_side = sum(
+                c.side_nbytes
+                for c in stored_entry.prompt_cache
+                if isinstance(c, KVarNPageSpan)
+            )
+            assert exp_side > 0
+            assert exp_side <= c0.side_nbytes + c1.side_nbytes
+            assert mgr.governor_bytes() == exp_side
+            assert mgr.reclaimable_bytes() == exp_side
+
+            # Zero-copy RAM exact lookup restores PagedKVarNKVCache + PagedKVCache.
+            warm, ml = mgr.lookup_exact_cache(ids + [999])
+            assert warm is not None and ml == 416
+            assert isinstance(warm[0], PagedKVarNKVCache)
+            assert isinstance(warm[1], PagedKVarNKVCache)
+            assert isinstance(warm[2], PagedKVCache)
+            assert warm[0].lease is warm[1].lease
+            q1, k1, v1 = _rand_qkv(1, 4, 2, 1, 1, 128, seed=671)
+            warm[0].update_and_fetch(k1, v1)
+            c0_copy = c0._detached_dense_copy()
+            c0_copy.update_and_fetch(k1, v1)
+            assert _max_abs_diff(
+                kvarn_attention(q1, warm[0], 128**-0.5, None),
+                kvarn_attention(q1, c0_copy, 128**-0.5, None),
+            ) < 2e-3
+            release_prompt_cache(warm)
+
+            # Evicting exact entry frees non-paged side_nbytes immediately.
+            freed_os = mgr.evict_exact_bytes(exp_side, include_paged=False)
+            assert freed_os >= exp_side
+
+            # Disk exact reload is wire-compatible with dense KVarNKVCache!
+            warm_disk, ml_disk = mgr.lookup_exact_cache(ids + [999])
+            assert warm_disk is not None and ml_disk == 416
+            assert type(warm_disk[0]) is KVarNKVCache
+            assert type(warm_disk[1]) is KVarNKVCache
+            assert type(warm_disk[2]) is KVCache
+            release_prompt_cache(warm_disk)
+            mgr.clear()
+
+            # 2) Hybrid ckpt tier ([PagedKVarNKVCache, ArraysCache, PagedKVCache]).
+            arr = ArraysCache(size=1)
+            arr.cache[0] = mx.full((1, 4), 3.0, dtype=mx.float16)
+            mx.eval(arr.cache[0])
+            h_stack = [c0, arr, c2]
+            h_layout = tuple(ckpt_layout(h_stack, 16) or ())
+            assert len(h_layout) == 3 and h_layout[0].startswith("kvarn:6:6:128")
+            assert ckpt_store(mgr, ids, h_stack, skeleton_disk=True, kind="retire") == 416
+            disk.flush()
+
+            # RAM ckpt lookup restores PagedKVarNKVCache + ArraysCache + PagedKVCache.
+            w_ck, ml_ck = ckpt_lookup(mgr, ids + [777], layout=h_layout)
+            assert w_ck is not None and ml_ck == 416
+            assert isinstance(w_ck[0], PagedKVarNKVCache)
+            assert isinstance(w_ck[1], ArraysCache)
+            assert isinstance(w_ck[2], PagedKVCache)
+            release_prompt_cache(w_ck)
+
+            # Post-restart disk skeleton lookup restores back into paged pools!
+            mgr.clear()
+            w_dk, ml_dk = _ckpt_disk_lookup(
+                mgr, ids + [777], extra_hash=0, min_prefix_tokens=0, layout=h_layout
+            )
+            assert w_dk is not None and ml_dk == 416
+            assert isinstance(w_dk[0], PagedKVarNKVCache)
+            assert isinstance(w_dk[2], PagedKVCache)
+            release_prompt_cache(w_dk)
+
+            # 3) L0 SpecPrefixCache with KVarNPageSpan + cross-restore.
+            l0 = SpecPrefixCache(max_entries=2, min_prefix=16)
+            hid = mx.zeros((1, 1, 16), dtype=mx.float16)
+            l0.store(mx.array(ids, dtype=mx.int32), stack, hid)
+            assert l0.governor_bytes() >= exp_side
+            hit = l0.lookup(mx.array(ids + [999], dtype=mx.int32), pin=True)
+            assert hit is not None and hit[0] == 416
+            try:
+                kl_r = kp.create_lease()
+                dl_r = dp.create_lease()
+                dst_p = [
+                    PagedKVarNKVCache.create(kp, kl_r, 0, k_bits=6, v_bits=6, tail_tokens=128),
+                    PagedKVarNKVCache.create(kp, kl_r, 1, k_bits=6, v_bits=6, tail_tokens=128),
+                    PagedKVCache.create(dp, dl_r, 0),
+                ]
+                l0.restore(hit[1], dst_p)
+                assert dst_p[0].offset == 416 and dst_p[0].n_sealed == 2
+                release_prompt_cache(dst_p)
+
+                dst_d = [
+                    KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128),
+                    KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128),
+                    KVCache(),
+                ]
+                l0.restore(hit[1], dst_d)
+                assert dst_d[0].offset == 416 and dst_d[0].n_sealed == 2
+            finally:
+                hit[1].unpin()
+            l0.clear()
+
+            release_prompt_cache(stack)
+            mgr.clear()
+            dp.drain()
+            kp.drain()
+            assert dp.live_page_count() == 0 and kp.live_page_count() == 0
+            assert dp.pool_unclosed_leases == 0 and kp.pool_unclosed_leases == 0
+        finally:
+            disk.close()
+            dp.close()
+
+    def test_serve_and_spec_wiring_for_kv8(self):
+        from gmlx._vendor.mlx_vlm import apc_adapters as _adapters
+        from gmlx._vendor.mlx_vlm.generate import ar as _ar
+        from gmlx._vendor.mlx_vlm.speculative import utils as _su
+        from gmlx.spec.kv_quant import install_spec_kv_quant, lift_single_cache
+
+        install_spec_kv_quant()
+
+        # Capability resolution: paged uniform quant is PAGEABLE / block-eligible.
+        qp = _make_uniform_pool(num_layers=2, bits=8, group_size=64)
+        try:
+            ql = qp.create_lease()
+            pq = PagedQuantizedKVCache.create(qp, ql, 0, group_size=64, bits=8)
+            pbq = PagedBatchQuantizedKVCache(qp, 0, [pq], group_size=64, bits=8)
+            assert _adapters.resolve_capability(pq) == _adapters.Capability.PAGEABLE
+            assert _adapters.resolve_capability(pbq) == _adapters.Capability.PAGEABLE
+            assert _adapters.apc_block_eligible(pq) is True
+            assert _adapters.apc_block_eligible(pbq) is True
+            k_q, v_q = _rand_kv(1, 2, 16, 64, seed=680)
+            pq.update_and_fetch(k_q, v_q)
+            lifted_q = lift_single_cache(pq)
+            assert type(lifted_q) is BatchKVCache and int(lifted_q.offset[0].item()) == 16
+            release_prompt_cache([pq])
+            qp.drain()
+            assert qp.pool_unclosed_leases == 0
+        finally:
+            qp.close()
+
+        # Speculative cache construction:
+        # B=1 uniform kv8 -> PagedQuantizedKVCache; B>1 uniform MTP -> dense fp16 BatchKVCache.
+        lm_u = _make_stub_lm(num_layers=3, head_dim=128)
+        pol_u = resolve_kv_quant_policy(
+            lm_u.make_cache(),
+            kv_bits=8,
+            kv_group_size=64,
+            scheme="uniform",
+            mode="single",
+            head_dim=128,
+        )
+        lm_u._gmlx_kv_policy = ServeKvPolicy(pol_u, pol_u)
+        p_u = build_page_pool_for_model(
+            lm_u, env={"GMLX_KV_PAGED": "kv8"}, context_length=1024
+        )
+        assert p_u is not None
+        try:
+            c_b1 = _su.make_speculative_prompt_cache(
+                lm_u,
+                draft_kind="mtp",
+                batch_size=1,
+                left_padding=[0],
+                make_cache=lambda m, lp: _ar._make_cache(m, lp, kv_bits=8),
+                kv_pool=p_u,
+            )
+            assert isinstance(c_b1[0], PagedQuantizedKVCache)
+            assert isinstance(c_b1[1], PagedQuantizedKVCache)
+            assert isinstance(c_b1[2], PagedKVCache)
+            release_prompt_cache(c_b1)
+
+            c_b2 = _su.make_speculative_prompt_cache(
+                lm_u,
+                draft_kind="mtp",
+                batch_size=2,
+                left_padding=[0, 4],
+                make_cache=lambda m, lp: _ar._make_cache(m, lp, kv_bits=8),
+                kv_pool=p_u,
+            )
+            assert all(type(c) is BatchKVCache for c in c_b2)
+            p_u.drain()
+            assert p_u.pool_unclosed_leases == 0
+        finally:
+            p_u.close()
+
+    def test_serve_and_spec_wiring_for_kvarn(self):
+        _need_kvarn_pool_ops()
+        from gmlx._vendor.mlx_vlm import apc_adapters as _adapters
+        from gmlx._vendor.mlx_vlm.generate import ar as _ar
+        from gmlx._vendor.mlx_vlm.speculative import utils as _su
+        from gmlx.cache.kvarn_apc import install_kvarn_apc
+        from gmlx.cache.kvarn_serve import install_kvarn_serve
+        from gmlx.spec.kv_quant import install_spec_kv_quant, lift_single_cache
+
+        install_kvarn_serve()
+        install_kvarn_apc()
+        install_spec_kv_quant()
+
+        # Capability resolution: paged kvarn is CHECKPOINT / non-block-eligible.
+        kp = _make_kvarn_pool(num_layers=2, k_bits=6, v_bits=6, tail_tokens=128)
+        try:
+            kl = kp.create_lease()
+            pk = PagedKVarNKVCache.create(kp, kl, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            pbk = PagedBatchKVarNKVCache(kp, 0, [kl], [0], k_bits=6, v_bits=6, tail_tokens=128)
+            assert _adapters.resolve_capability(pk) == _adapters.Capability.CHECKPOINT
+            assert _adapters.resolve_capability(pbk) == _adapters.Capability.CHECKPOINT
+            assert _adapters.apc_block_eligible(pk) is False
+            assert _adapters.apc_block_eligible(pbk) is False
+            # lift_single_cache preserves paged KVarN zero-copy!
+            lifted_k = lift_single_cache(pk)
+            assert isinstance(lifted_k, PagedBatchKVarNKVCache)
+            assert lifted_k.leases == [kl]
+            release_prompt_cache([lifted_k])
+            kp.drain()
+            assert kp.pool_unclosed_leases == 0
+        finally:
+            kp.close()
+
+        # B=1 & B>1 kvarn MTP -> PagedKVarNKVCache / PagedBatchKVarNKVCache!
+        lm_k = _make_stub_lm(num_layers=3, head_dim=128)
+        pol_k = resolve_kv_quant_policy(
+            lm_k.make_cache(),
+            kv_bits=6,
+            value_bits=6,
+            scheme="kvarn",
+            tail_tokens=128,
+            mode="single",
+            head_dim=128,
+        )
+        lm_k._gmlx_kv_policy = ServeKvPolicy(pol_k, pol_k)
+        p_k = build_page_pool_for_model(
+            lm_k, env={"GMLX_KV_PAGED": "all"}, context_length=2048
+        )
+        assert p_k is not None
+        try:
+            ck_b1 = _su.make_speculative_prompt_cache(
+                lm_k,
+                draft_kind="mtp",
+                batch_size=1,
+                left_padding=[0],
+                make_cache=lambda m, lp: _ar._make_cache(
+                    m, lp, kv_quant_scheme="kvarn"
+                ),
+                kv_pool=p_k,
+            )
+            assert isinstance(ck_b1[0], PagedKVarNKVCache)
+            assert isinstance(ck_b1[1], PagedKVarNKVCache)
+            assert isinstance(ck_b1[2], PagedKVCache)
+            release_prompt_cache(ck_b1)
+
+            ck_b2 = _su.make_speculative_prompt_cache(
+                lm_k,
+                draft_kind="mtp",
+                batch_size=2,
+                left_padding=[0, 4],
+                make_cache=lambda m, lp: _ar._make_cache(
+                    m, lp, kv_quant_scheme="kvarn"
+                ),
+                kv_pool=p_k,
+            )
+            assert isinstance(ck_b2[0], PagedBatchKVarNKVCache)
+            assert isinstance(ck_b2[1], PagedBatchKVarNKVCache)
+            assert isinstance(ck_b2[2], PagedBatchKVCache)
+            release_prompt_cache(ck_b2)
+            for pl in iter_pools(p_k):
+                pl.drain()
+                assert pl.pool_unclosed_leases == 0
+        finally:
+            p_k.close()
+
+
+class _TinyQuantAttn(nn.Module):
+    reads_paged_kv = True
+
+    def __init__(self, hidden: int = 256, n_heads: int = 2, head_dim: int = 128):
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = head_dim
+        self.scale = head_dim**-0.5
+        self.q_proj = nn.Linear(hidden, n_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(hidden, n_heads * head_dim, bias=False)
+        self.v_proj = nn.Linear(hidden, n_heads * head_dim, bias=False)
+        self.o_proj = nn.Linear(n_heads * head_dim, hidden, bias=False)
+
+    def __call__(self, x: mx.array, mask=None, cache=None):
+        b, seq_len, _ = x.shape
+        q = self.q_proj(x).reshape(b, seq_len, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+        k = self.k_proj(x).reshape(b, seq_len, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+        v = self.v_proj(x).reshape(b, seq_len, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+        if cache is not None:
+            k, v = cache.update_and_fetch(k, v)
+        if getattr(cache, "kv_quant_scheme", None) == "kvarn":
+            out = kvarn_attention(q, cache, self.scale, mask)
+        elif isinstance(k, PagedKVView) or getattr(cache, "is_paged_quant", False):
+            out = paged_attention(q, cache, self.scale, mask=mask)
+        elif isinstance(k, tuple):
+            fk = mx.dequantize(*k, group_size=cache.group_size, bits=cache.bits)
+            fv = mx.dequantize(*v, group_size=cache.group_size, bits=cache.bits)
+            out = mx.fast.scaled_dot_product_attention(
+                q, fk, fv, scale=self.scale, mask=mask
+            )
+        else:
+            out = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=self.scale, mask=mask
+            )
+        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(b, seq_len, -1))
+
+
+class _TinyQuantLayer(nn.Module):
+    def __init__(self, hidden: int = 256, n_heads: int = 2, head_dim: int = 128):
+        super().__init__()
+        self.self_attn = _TinyQuantAttn(hidden, n_heads, head_dim)
+        self.norm = nn.RMSNorm(hidden)
+
+    def __call__(self, x: mx.array, mask=None, cache=None):
+        return x + self.self_attn(self.norm(x), mask=mask, cache=cache)
+
+
+class _TinyQuantLM(nn.Module):
+    def __init__(
+        self,
+        num_layers: int = 3,
+        vocab: int = 64,
+        hidden: int = 256,
+        n_heads: int = 2,
+        head_dim: int = 128,
+    ):
+        super().__init__()
+        self.args = types.SimpleNamespace(
+            model_type="tiny_quant_e2e",
+            num_hidden_layers=num_layers,
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_heads,
+            hidden_size=hidden,
+            head_dim=head_dim,
+            max_position_embeddings=2048,
+        )
+        self.config = self.args
+        self.embed_tokens = nn.Embedding(vocab, hidden)
+        self.layers = [
+            _TinyQuantLayer(hidden, n_heads, head_dim) for _ in range(num_layers)
+        ]
+        self.norm = nn.RMSNorm(hidden)
+        self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+    def make_cache(self):
+        return [KVCache() for _ in self.layers]
+
+    def get_input_embeddings(self, input_ids: mx.array, **kwargs):
+        return self.embed_tokens(input_ids)
+
+    def __call__(self, inputs: mx.array | None = None, cache=None, inputs_embeds=None, **kwargs):
+        from gmlx._vendor.mlx_lm.models.base import create_attention_mask
+
+        h = inputs_embeds if inputs_embeds is not None else self.embed_tokens(inputs)
+        if cache is not None and len(cache) > 0:
+            mask = create_attention_mask(h, cache[0])
+        else:
+            seq_len = int(h.shape[1])
+            mask = "causal" if seq_len > 1 else None
+        for i, layer in enumerate(self.layers):
+            h = layer(h, mask=mask, cache=None if cache is None else cache[i])
+        return self.lm_head(self.norm(h))
+
+
+class _TinyQuantVLM:
+    """Thin VLM-shaped wrapper exposing language_model + get_input_embeddings
+    for BatchGenerator."""
+
+    def __init__(self, lm: _TinyQuantLM):
+        self.language_model = lm
+        self.config = lm.config
+        self.args = lm.args
+
+    @property
+    def _gmlx_kv_policy(self):
+        return getattr(self.language_model, "_gmlx_kv_policy", None)
+
+    @_gmlx_kv_policy.setter
+    def _gmlx_kv_policy(self, val):
+        self.language_model._gmlx_kv_policy = val
+
+    def make_cache(self):
+        return self.language_model.make_cache()
+
+    def get_input_embeddings(self, input_ids: mx.array, **kwargs):
+        return self.language_model.get_input_embeddings(input_ids, **kwargs)
+
+    def __call__(self, inputs=None, cache=None, **kwargs):
+        return self.language_model(inputs, cache=cache, **kwargs)
+
+
+class TestPagedQuantBatchGeneratorEndToEnd:
+    def _run_batch_gen(
+        self,
+        model: Any,
+        prompts: list[list[int]],
+        *,
+        kv_bits: int | None = None,
+        kv_quant_scheme: str = "uniform",
+        kv_pool: PagePool | None = None,
+        apc_manager=None,
+        max_tokens: int = 6,
+    ) -> list[list[int]]:
+        from gmlx._vendor.mlx_vlm.generate.ar import BatchGenerator
+
+        class _StopCrit:
+            def __call__(self, tok):
+                return int(tok) == 63
+
+            def add_eos_token_ids(self, ids):
+                pass
+
+        dummy_tok = types.SimpleNamespace(
+            eos_token_ids={63},
+            eos_token_id=63,
+            pad_token_id=0,
+            stopping_criteria=_StopCrit(),
+        )
+        dummy_proc = types.SimpleNamespace(tokenizer=dummy_tok)
+        pkw = [
+            {
+                "inputs_embeds": model.get_input_embeddings(
+                    mx.array([p], dtype=mx.int32)
+                ),
+                "_apc_semantic_hash": 0,
+            }
+            for p in prompts
+        ]
+        gen = BatchGenerator(
+            model=model,
+            processor=dummy_proc,
+            max_tokens=max_tokens,
+            stop_tokens={63},
+            sampler=lambda logits: mx.argmax(logits, axis=-1),
+            prefill_step_size=128,
+            kv_bits=kv_bits,
+            kv_group_size=64,
+            kv_quant_scheme=kv_quant_scheme,
+            quantized_kv_start=0,
+            apc_manager=apc_manager,
+            kv_pool=kv_pool,
+        )
+        try:
+            uids = gen.insert(
+                prompts, [max_tokens] * len(prompts), prompt_kwargs=pkw
+            )
+            emitted: dict[int, list[int]] = {u: [] for u in uids}
+            for _ in range(128):
+                pr, gr = gen.next()
+                for r in gr:
+                    emitted[r.uid].append(int(r.token))
+                if (
+                    not pr
+                    and not gr
+                    and gen._prompt_batch is None
+                    and not gen._generation_batch.uids
+                    and not gen._unprocessed_sequences
+                ):
+                    break
+            seqs = [emitted[u] for u in uids]
+            assert all(len(s) > 0 for s in seqs), f"expected generated tokens, got {seqs}"
+            return seqs
+        finally:
+            gen.close()
+
+    def test_e2e_batch_generator_kv8_multi_turn_and_batched_parity(
+        self, monkeypatch
+    ):
+        _need_batch_ops()
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        from gmlx.cache.apc_manager import GmlxAPCManager
+        from gmlx.serve.patches.apc import install_apc_lone_harvest
+
+        install_apc_lone_harvest()
+        mx.random.seed(701)
+        raw = _TinyQuantLM(num_layers=3, vocab=64, hidden=128, n_heads=2, head_dim=64)
+        raw.set_dtype(mx.float16)
+        mx.eval(raw.parameters())
+        model = _TinyQuantVLM(raw)
+
+        pol_s = resolve_kv_quant_policy(
+            model.make_cache(),
+            kv_bits=8,
+            kv_group_size=64,
+            scheme="uniform",
+            mode="single",
+            head_dim=64,
+        )
+        model._gmlx_kv_policy = ServeKvPolicy(pol_s, pol_s)
+
+        shared = [((i * 7 + 3) % 60) + 1 for i in range(48)]
+        p1 = shared + [10, 11, 12, 13]
+        p2 = shared + [20, 21, 22, 23, 24, 25]
+
+        # Dense baseline (GMLX_KV_PAGED off).
+        ref_t1 = self._run_batch_gen(model, [p1], kv_bits=8)
+        ref_b2 = self._run_batch_gen(model, [p1, p2], kv_bits=8)
+
+        # Paged kv8 with APC block tier.
+        mgr = GmlxAPCManager(num_blocks=64, block_size=16)
+        pool = build_page_pool_for_model(
+            model, apc_manager=mgr, env={"GMLX_KV_PAGED": "kv8"}, context_length=1024
+        )
+        assert pool is not None
+        try:
+            got_t1 = self._run_batch_gen(
+                model, [p1], kv_bits=8, kv_pool=pool, apc_manager=mgr
+            )
+            assert got_t1 == ref_t1
+            # Verify layers 0..1 actually bound as 6-stream uniform kv8 and
+            # layer 2 bound as 2-stream held fp16 on the shared dense_pool!
+            assert len(pool.layer_streams(0) or ()) == 6
+            assert len(pool.layer_streams(1) or ()) == 6
+            assert len(pool.layer_streams(2) or ()) == 2
+            assert mgr.stats.stores >= 1
+            # Follow-up warm batch hits the paged block tier!
+            got_b2 = self._run_batch_gen(
+                model, [p1, p2], kv_bits=8, kv_pool=pool, apc_manager=mgr
+            )
+            assert got_b2 == ref_b2
+            assert mgr.stats.hits >= 1
+            mgr.clear()
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_e2e_batch_generator_kvarn_multi_turn_and_batched_parity(
+        self, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        from gmlx.cache.apc_manager import GmlxAPCManager
+        from gmlx.cache.kvarn_apc import install_kvarn_apc
+        from gmlx.cache.kvarn_serve import install_kvarn_serve
+
+        install_kvarn_serve()
+        install_kvarn_apc()
+        mx.random.seed(702)
+        raw = _TinyQuantLM(
+            num_layers=3, vocab=64, hidden=256, n_heads=2, head_dim=128
+        )
+        raw.set_dtype(mx.float16)
+        mx.eval(raw.parameters())
+        model = _TinyQuantVLM(raw)
+
+        pol_s = resolve_kv_quant_policy(
+            model.make_cache(),
+            kv_bits=6,
+            value_bits=6,
+            scheme="kvarn",
+            tail_tokens=128,
+            mode="single",
+            head_dim=128,
+        )
+        model._gmlx_kv_policy = ServeKvPolicy(pol_s, pol_s)
+
+        # Prompt > 256 tokens so KVarN seals at least 1 record group into kvarn_pool!
+        shared = [((i * 11 + 5) % 60) + 1 for i in range(300)]
+        p1 = shared + [1, 2, 3, 4]
+        p2 = shared + [9, 8, 7, 6, 5, 4]
+
+        # Dense baseline (GMLX_KV_PAGED off).
+        ref_t1 = self._run_batch_gen(model, [p1], kv_quant_scheme="kvarn")
+        ref_b2 = self._run_batch_gen(model, [p1, p2], kv_quant_scheme="kvarn")
+
+        # Paged kvarn + held-fp16 dense_pool with APC exact tier.
+        mgr = GmlxAPCManager(num_blocks=64, block_size=16)
+        mgr.exact_cache_min_tokens = 16
+        pool = build_page_pool_for_model(
+            model, apc_manager=mgr, env={"GMLX_KV_PAGED": "all"}, context_length=2048
+        )
+        assert pool is not None
+        kp = pool_for_kind(pool, "kvarn")
+        assert kp is not None
+        try:
+            got_t1 = self._run_batch_gen(
+                model, [p1], kv_quant_scheme="kvarn", kv_pool=pool, apc_manager=mgr
+            )
+            assert got_t1 == ref_t1
+            assert len(kp.layer_streams(0) or ()) == 4
+            assert len(kp.layer_streams(1) or ()) == 4
+            assert len(pool.layer_streams(0) or ()) == 2
+            assert kp.slab_bytes() > 0
+            assert kp.pool_unclosed_leases == 0
+            # Multi-row continuous batching with KVarN records in kvarn_pool!
+            got_b2 = self._run_batch_gen(
+                model, [p1, p2], kv_quant_scheme="kvarn", kv_pool=pool, apc_manager=mgr
+            )
+            assert got_b2 == ref_b2
+            assert mgr.stats.exact_stores >= 1
+            assert mgr.stats.exact_hits >= 1
+            mgr.clear()
+            for pl in iter_pools(pool):
+                pl.drain()
+                assert pl.live_page_count() == 0
+                assert pl.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+
+class TestPagedQuantEdgeCasesAndFallbackSeams:
+    def test_multi_layer_batched_kvarn_oom_fallback_preserves_sibling_layers(
+        self, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        head_dim = 128
+        scale = head_dim**-0.5
+        pool = _make_kvarn_pool(
+            num_layers=3, k_bits=6, v_bits=6, tail_tokens=128, page_size=128
+        )
+        try:
+            leases = [pool.create_lease(), pool.create_lease()]
+            pbs = [
+                PagedBatchKVarNKVCache(
+                    pool, li, leases, [0, 0], k_bits=6, v_bits=6, tail_tokens=128
+                )
+                for li in range(3)
+            ]
+            dbs = [
+                BatchKVarNKVCache([0, 0], k_bits=6, v_bits=6, tail_tokens=128)
+                for _ in range(3)
+            ]
+            # Step 1: seal 1 record group across all 3 layers (300 tokens).
+            for li in range(3):
+                k0, v0 = _rand_kv(2, 2, 300, head_dim, seed=710 + li)
+                pbs[li].update_and_fetch(k0, v0)
+                dbs[li].update_and_fetch(k0, v0)
+            mx.eval(*(a for c in pbs for a in c.pool_eval_arrays()))
+            assert all(c.n_sealed == 1 for c in pbs)
+
+            # Force OOM on the next growth past Extent 0; layer 0 triggers
+            # _switch_batch_to_dense() which must materialize layers 1 and 2
+            # before releasing the shared leases.
+            ext0_pages = pool._extents[0].num_pages
+            need_more = ext0_pages * 128 + 128
+            monkeypatch.setattr(pool, "_allocate_extent", lambda *a, **kw: None)
+            for li in range(3):
+                k1, v1 = _rand_kv(2, 2, need_more, head_dim, seed=720 + li)
+                pbs[li].update_and_fetch(k1, v1)
+                dbs[li].update_and_fetch(k1, v1)
+            assert all(c._dense_fallback is True for c in pbs)
+            assert all(c.leases == [] for c in pbs)
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+
+            # Every layer (including sibling layers 1 and 2) must match dense
+            # attention with zero NaNs!
+            for li in range(3):
+                q, ks, vs = _rand_qkv(2, 4, 2, 1, 1, head_dim, seed=730 + li)
+                pbs[li].update_and_fetch(ks, vs)
+                dbs[li].update_and_fetch(ks, vs)
+                out_p = kvarn_attention(q, pbs[li], scale, None)
+                out_d = kvarn_attention(q, dbs[li], scale, None)
+                assert not bool(mx.any(mx.isnan(out_p)).item())
+                assert _max_abs_diff(out_p, out_d) < 2e-3
+        finally:
+            pool.close()
+
+    def test_prepare_paged_capacity_and_no_grow_on_batched_kvarn(
+        self, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        head_dim = 128
+        pool = _make_kvarn_pool(
+            num_layers=2, k_bits=6, v_bits=6, tail_tokens=128, page_size=128
+        )
+        try:
+            leases = [pool.create_lease()]
+            pbs = [
+                PagedBatchKVarNKVCache(
+                    pool, li, leases, [0], k_bits=6, v_bits=6, tail_tokens=128
+                )
+                for li in range(2)
+            ]
+            for li in range(2):
+                k0, v0 = _rand_kv(1, 2, 300, head_dim, seed=740 + li)
+                pbs[li].update_and_fetch(k0, v0)
+            mx.eval(*(a for c in pbs for a in c.pool_eval_arrays()))
+            ext0_pages = pool._extents[0].num_pages
+            monkeypatch.setattr(pool, "_allocate_extent", lambda *a, **kw: None)
+
+            # Inside paged_no_grow, an OOM growth must raise RuntimeError.
+            with pytest.raises(RuntimeError, match="paged_no_grow"):
+                with paged_no_grow(pbs):
+                    k_g, v_g = _rand_kv(1, 2, ext0_pages * 128 + 128, head_dim, seed=745)
+                    pbs[0].update_and_fetch(k_g, v_g)
+            assert pbs[0]._dense_fallback is False
+
+            # prepare_paged_capacity switches all sibling layers to dense cleanly.
+            prepare_paged_capacity(pbs, ext0_pages * 128 + 256)
+            assert all(c._dense_fallback is True for c in pbs)
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_kvarn_multi_seal_mid_ingest_oom_fallback_no_loop_or_desync(
+        self, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        head_dim = 128
+        scale = head_dim**-0.5
+        pool = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
+        try:
+            lease = pool.create_lease()
+            pc = PagedKVarNKVCache.create(
+                pool, lease, 0, k_bits=6, v_bits=6, tail_tokens=128
+            )
+            dc = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            # Bring offset to 200 (0 sealed groups, 72 live tokens).
+            k0, v0 = _rand_kv(1, 2, 200, head_dim, seed=750)
+            pc.update_and_fetch(k0, v0)
+            dc.update_and_fetch(k0, v0)
+            assert pc.n_sealed == 0
+
+            # Fail extent allocation, then append 260 tokens (200 -> 460),
+            # crossing BOTH group 0 (256) and group 1 (384) with 76 live remainder.
+            monkeypatch.setattr(pool, "_allocate_extent", lambda *a, **kw: None)
+            k1, v1 = _rand_kv(1, 2, 260, head_dim, seed=751)
+            pc.update_and_fetch(k1, v1)
+            dc.update_and_fetch(k1, v1)
+            assert pc._dense_fallback is True
+            assert pc.offset == dc.offset == 460
+            assert pc.n_sealed == pc._dense.n_sealed == dc.n_sealed == 2
+            assert pc.horizon_valid == pc._dense.horizon_valid == dc.horizon_valid
+            q, ks, vs = _rand_qkv(1, 4, 2, 1, 1, head_dim, seed=752)
+            pc.update_and_fetch(ks, vs)
+            dc.update_and_fetch(ks, vs)
+            assert _max_abs_diff(
+                kvarn_attention(q, pc, scale, None),
+                kvarn_attention(q, dc, scale, None),
+            ) < 2e-3
+            release_prompt_cache([pc])
+            pool.drain()
+            assert pool.live_page_count() == 0
+        finally:
+            pool.close()
+
+    def test_muse_glimmer_fa_verify_sdpa_skips_quantized_and_kvarn_views(self):
+        from gmlx.cache.kvarn_cache import KVarNView
+        from gmlx.models.muse_glimmer.model import _fa_verify_sdpa
+
+        q, k, v = _rand_qkv(1, 4, 2, 1, 32, 64, seed=760)
+        qk = mx.quantize(k, group_size=64, bits=8)
+        qv = mx.quantize(v, group_size=64, bits=8)
+        assert _fa_verify_sdpa(q, qk, qv, None, 64**-0.5, None) is None
+        dc = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+        kv_k, kv_v = KVarNView(dc, "k"), KVarNView(dc, "v")
+        assert _fa_verify_sdpa(q, kv_k, kv_v, dc, 64**-0.5, None) is None
+
+    def test_gemma4_quantized_shared_kv_and_mtp_verify_no_double_forward(self):
+        from gmlx.models.gemma4.language import Gemma4TextModel, TextConfig
+        from gmlx.spec.helpers import (
+            _mtp_verify_without_logits,
+            _unwrap_shared_kv_pair,
+        )
+
+        # Gemma 4 config where final cache-bearing layer is sliding_attention
+        # so the last full_attention layer is quantized, plus 1 KV-shared layer.
+        cfg = TextConfig(
+            model_type="gemma4_text",
+            hidden_size=128,
+            num_hidden_layers=3,
+            intermediate_size=256,
+            num_attention_heads=4,
+            head_dim=64,
+            global_head_dim=64,
+            num_key_value_heads=2,
+            num_global_key_value_heads=2,
+            vocab_size=64,
+            sliding_window=32,
+            sliding_window_pattern=2,
+            num_kv_shared_layers=1,
+            layer_types=["full_attention", "sliding_attention", "full_attention"],
+            rope_parameters={
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                "full_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+            },
+        )
+        text_model = Gemma4TextModel(cfg)
+        text_model.set_dtype(mx.float16)
+        mx.eval(text_model.parameters())
+
+        pool = _make_uniform_pool(num_layers=1, bits=8, group_size=64, page_size=128)
+        try:
+            ls = pool.create_lease()
+            c_full = PagedQuantizedKVCache.create(pool, ls, 0, group_size=64, bits=8)
+            c_win = RotatingKVCache(max_size=32, keep=0)
+            sink: dict = {}
+            x = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+            # Single-run PagedQuantizedKVCache + KV-shared consumer layer + shared_kv_sink.
+            h = text_model(x, cache=[c_full, c_win], shared_kv_sink=sink)
+            mx.eval(h, *sink["full_attention"])
+            assert isinstance(sink["full_attention"][0], mx.array)
+            assert sink["full_attention"][0].dtype == mx.float16
+
+            # Split-run PagedKVView unwrap dequantizes cleanly to float arrays.
+            ls.single_run = False
+            ls.extent_id = -1
+            sink_split: dict = {}
+            h2 = text_model(
+                mx.array([[5]], dtype=mx.int32),
+                cache=[c_full, c_win],
+                shared_kv_sink=sink_split,
+            )
+            mx.eval(h2, *sink_split["full_attention"])
+            assert isinstance(sink_split["full_attention"][0], mx.array)
+            assert not isinstance(sink_split["full_attention"][0], tuple)
+            # Direct _unwrap_shared_kv_pair on quantized PagedKVView returns mx.arrays.
+            pk, pv = PagedKVView(c_full, "k"), PagedKVView(c_full, "v")
+            uk, uv = _unwrap_shared_kv_pair((pk, pv))
+            assert isinstance(uk, mx.array) and isinstance(uv, mx.array)
+
+            release_prompt_cache([c_full, c_win])
+            pool.drain()
+            assert pool.live_page_count() == 0
+        finally:
+            pool.close()
+
+        # _mtp_verify_without_logits must NEVER invoke lm.model twice when
+        # prompt_cache contains a kvarn layer.
+        calls = [0]
+
+        class _StubInner:
+            layers = [types.SimpleNamespace(layer_type="full_attention")]
+
+            def __call__(self, inp, cache=None, shared_kv_sink=None, skip_final_norm=False):
+                calls[0] += 1
+                if cache:
+                    cache[0].offset += int(inp.shape[1])
+                if shared_kv_sink is not None:
+                    z = mx.zeros((1, 2, int(inp.shape[1]), 64), dtype=mx.float16)
+                    shared_kv_sink["full_attention"] = (z, z)
+                return mx.zeros((1, int(inp.shape[1]), 128), dtype=mx.float16)
+
+        lm_stub = types.SimpleNamespace(model=_StubInner())
+        c_kv = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+        res = _mtp_verify_without_logits(
+            lm_stub,
+            mx.array([[1, 2, 3]], dtype=mx.int32),
+            [c_kv],
+            need_shared_kv=True,
+        )
+        assert res is not None
+        assert calls[0] == 1
+        assert c_kv.offset == 3
+
+    def test_ingest_kvarn_shares_single_lease_and_preserves_cold_padding(self):
+        _need_kvarn_pool_ops()
+        from gmlx.cache.apc_manager import GmlxAPCManager
+
+        pool = _make_kvarn_pool(num_layers=2, k_bits=6, v_bits=6, tail_tokens=128)
+        mgr = GmlxAPCManager(num_blocks=32, block_size=16)
+        mgr.exact_cache_min_tokens = 16
+        mgr.kv_pool = pool
+        try:
+            leases = [pool.create_lease()]
+            live = [
+                PagedBatchKVarNKVCache(
+                    pool, li, leases, [0], k_bits=6, v_bits=6, tail_tokens=128
+                )
+                for li in range(2)
+            ]
+            for li in range(2):
+                k0, v0 = _rand_kv(1, 2, 300, 128, seed=770 + li)
+                live[li].update_and_fetch(k0, v0)
+
+            # Ingest a 2-layer fp16 KVCache stack (exact/fp16 hit): both layers
+            # must share ONE RowLease so store_exact_cache succeeds!
+            fp16_stack = [KVCache(), KVCache()]
+            for li in range(2):
+                k1, v1 = _rand_kv(1, 2, 280, 128, seed=775 + li)
+                fp16_stack[li].update_and_fetch(k1, v1)
+            ing = ingest_dense_stack_for_paged_batch(live, fp16_stack)
+            assert ing is not None
+            assert all(isinstance(c, PagedBatchKVarNKVCache) for c in ing)
+            assert ing[0].leases[0] is ing[1].leases[0]
+            rows_single = [ing[0].row_cache(0), ing[1].row_cache(0)]
+            assert mgr.store_exact_cache(list(range(280)), rows_single, retire=False) is True
+            release_prompt_cache(ing)
+
+            # Cold unallocated BatchKVarNKVCache preserves left_padding & _right_padding.
+            cold_b = [
+                BatchKVarNKVCache([0, 12], k_bits=6, v_bits=6, tail_tokens=128)
+                for _ in range(2)
+            ]
+            for c in cold_b:
+                c.prepare(right_padding=[3, 0])
+            ing_cold = ingest_dense_stack_for_paged_batch(live, cold_b)
+            assert ing_cold is not None
+            assert ing_cold[0]._pads == [0, 12]
+            assert ing_cold[0]._right_padding == [3, 0]
+            assert ing_cold[0].leases == ing_cold[1].leases
+            release_prompt_cache(ing_cold)
+
+            release_prompt_cache(live)
+            mgr.clear()
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_disk_restore_respects_bound_layer_streams_and_pool_ceiling_rollback(
+        self, monkeypatch
+    ):
+        import mlx_kquant as kq
+        from gmlx.cache.paged_kv import restore_disk_layers_to_paged
+
+        # 3-layer uniform pool where layer 1 was bound as 2-stream held fp16
+        # (opted-out middle layer) rather than 6-stream quantized.
+        pool = _make_uniform_pool(num_layers=3, bits=4, group_size=64, page_size=128)
+        try:
+            q_streams = [
+                kq.KVStream(2, 16, 1, mx.uint32),
+                kq.KVStream(2, 2, 1, mx.float16),
+                kq.KVStream(2, 2, 1, mx.float16),
+                kq.KVStream(2, 16, 1, mx.uint32),
+                kq.KVStream(2, 2, 1, mx.float16),
+                kq.KVStream(2, 2, 1, mx.float16),
+            ]
+            fp_streams = [
+                kq.KVStream(2, 128, 1, mx.float16),
+                kq.KVStream(2, 128, 1, mx.float16),
+            ]
+            pool.bind_layer(0, q_streams)
+            # Before layer 2 binds, ceiling must still cap for full_d=128 fp16!
+            ceil_before = pool.max_pages_by_ceiling()
+            assert ceil_before <= (2**31 - 1) // (2 * 128 * 128)
+
+            pool.bind_layer(1, fp_streams)
+            ks = [_rand_kv(1, 2, 32, 128, seed=780 + i)[0] for i in range(3)]
+            vs = [_rand_kv(1, 2, 32, 128, seed=790 + i)[1] for i in range(3)]
+            restored = restore_disk_layers_to_paged(
+                pool,
+                ks,
+                vs,
+                32,
+                kv_quant_config={"bits": 4, "group_size": 64},
+            )
+            assert isinstance(restored[0], PagedQuantizedKVCache)
+            assert type(restored[1]) is PagedKVCache
+            assert type(restored[2]) is PagedKVCache
+            assert not pool.is_layer_refused(1)
+            release_prompt_cache(restored)
+            pool.drain()
+            assert pool.live_page_count() == 0
+        finally:
+            pool.close()
+
+        # bind_layer rolls back cleanly if slab allocation fails on an existing extent.
+        pool2 = _make_uniform_pool(num_layers=2, bits=8, group_size=64, page_size=128)
+        try:
+            ls = pool2.create_lease()
+            c0 = PagedQuantizedKVCache.create(pool2, ls, 0, group_size=64, bits=8)
+            k0, v0 = _rand_kv(1, 2, 32, 64, seed=795)
+            c0.update_and_fetch(k0, v0)
+            assert pool2._extents[0] is not None
+            monkeypatch.setattr(
+                pool2,
+                "_alloc_extent_layer_slab",
+                lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("OOM slab")),
+            )
+            with pytest.raises(RuntimeError, match="OOM slab"):
+                pool2.bind_layer(
+                    1,
+                    [
+                        kq.KVStream(2, 64, 1, mx.float16),
+                        kq.KVStream(2, 64, 1, mx.float16),
+                    ],
+                )
+            assert pool2.layer_streams(1) is None
+            assert pool2._extents[0].slabs[1] is None
+            release_prompt_cache([c0])
+            pool2.drain()
+        finally:
+            pool2.close()
+
+    def test_l0_quant_span_geometry_validation_and_row_ends_dense_conversion(
+        self, monkeypatch
+    ):
+        from gmlx.cache.prefix_cache import SpecPrefixCache
+
+        p8 = _make_uniform_pool(num_layers=1, bits=8, group_size=64, page_size=128)
+        p4 = _make_uniform_pool(num_layers=1, bits=4, group_size=64, page_size=128)
+        try:
+            ls8 = p8.create_lease()
+            c8 = PagedQuantizedKVCache.create(p8, ls8, 0, group_size=64, bits=8)
+            k0, v0 = _rand_kv(1, 2, 32, 64, seed=800)
+            c8.update_and_fetch(k0, v0)
+            mx.eval(*c8.pool_eval_arrays())
+
+            l0 = SpecPrefixCache(max_entries=2, min_prefix=16)
+            ids = mx.array(list(range(32)), dtype=mx.int32)
+            l0.store(ids, [c8], mx.zeros((1, 1, 16), dtype=mx.float16))
+            hit = l0.lookup(mx.array(list(range(33)), dtype=mx.int32), pin=True)
+            assert hit is not None
+            try:
+                # Same-pool bits mismatch raises ValueError loudly.
+                ls_bad = p8.create_lease()
+                c_bad = PagedQuantizedKVCache.create(
+                    p8, ls_bad, 0, group_size=64, bits=4
+                )
+                with pytest.raises(ValueError, match="geometry mismatch"):
+                    l0.restore(hit[1], [c_bad])
+                release_prompt_cache([c_bad])
+
+                # Cross-pool bits mismatch dequantizes and re-quantizes cleanly.
+                ls4 = p4.create_lease()
+                c4 = PagedQuantizedKVCache.create(p4, ls4, 0, group_size=64, bits=4)
+                l0.restore(hit[1], [c4])
+                assert c4.offset == 32 and c4.bits == 4
+                release_prompt_cache([c4])
+
+                # Dense QuantizedKVCache bits mismatch dequantizes and re-quantizes.
+                dq4 = QuantizedKVCache(group_size=64, bits=4)
+                l0.restore(hit[1], [dq4])
+                assert dq4.offset == 32 and dq4.bits == 4
+                assert int(dq4.keys[0].shape[-1]) == 64 * 4 // 32
+            finally:
+                hit[1].unpin()
+            l0.clear()
+
+            # PagedBatchQuantizedKVCache: _row_bpt on fallback + uneven _row_ends to_dense_batch.
+            ls_a = p8.create_lease()
+            ls_b = p8.create_lease()
+            ra = PagedQuantizedKVCache.create(p8, ls_a, 0, group_size=64, bits=8)
+            rb = PagedQuantizedKVCache.create(p8, ls_b, 0, group_size=64, bits=8)
+            ka, va = _rand_kv(1, 2, 40, 64, seed=801)
+            kb, vb = _rand_kv(1, 2, 24, 64, seed=802)
+            ra.update_and_fetch(ka, va)
+            rb.update_and_fetch(kb, vb)
+            pb = PagedBatchQuantizedKVCache.merge([ra, rb])
+            pb._pads = [0, 0]
+            pb._row_ends = [40, 24]
+            pb._idx = 40
+            dense_b = pb.to_dense_batch()
+            assert dense_b.left_padding.tolist() == [0, 16]
+            fk_d = mx.dequantize(*dense_b.keys, group_size=64, bits=8)
+            ref_b = mx.dequantize(
+                *mx.quantize(kb, group_size=64, bits=8), group_size=64, bits=8
+            )
+            assert _max_abs_diff(fk_d[1:2, :, 16:40, :], ref_b) == 0.0
+
+            # Fallback row _row_bpt matches memory_profile (not 256x inflated at offset=1).
+            ls_fb = p8.create_lease()
+            r_fb = PagedQuantizedKVCache.create(p8, ls_fb, 0, group_size=64, bits=8)
+            r_fb._switch_lease_to_dense()
+            k1, v1 = _rand_kv(1, 2, 1, 64, seed=803)
+            r_fb.update_and_fetch(k1, v1)
+            bpt_fb = pb._row_bpt(r_fb)
+            assert bpt_fb == float(r_fb._dense.memory_profile(0).bytes_per_token)
+            assert bpt_fb < float(r_fb.nbytes) / 10.0
+
+            release_prompt_cache([c8, pb, r_fb])
+            p8.drain()
+            p4.drain()
+            assert p8.live_page_count() == 0 and p4.live_page_count() == 0
+        finally:
+            p8.close()
+            p4.close()
+
+    def test_kvarn_media_salt_block_chain_and_replay_standin_evict_safety(
+        self, tmp_path: Path, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        from gmlx._vendor.mlx_vlm import apc as _apc
+        from gmlx.cache.apc_manager import GmlxAPCManager, block_chain
+        from gmlx.cache.kvarn_apc import install_kvarn_apc
+        from gmlx.cache.media_salt import MediaSalt
+        from gmlx.cache.snapshot import (
+            _ckpt_records,
+            _release_record,
+            ckpt_layout,
+            ckpt_replay_stands_in,
+            ckpt_store,
+        )
+
+        # 1) MediaSalt inside [0, sink_cap) and post-sink both differentiate hashes.
+        toks = tuple(range(1, 513))
+        ms_a = MediaSalt(7, ((10, 111), (200, 222)))
+        ms_b = MediaSalt(7, ((10, 999), (200, 222)))
+        ms_c = MediaSalt(7, ((10, 111), (200, 888)))
+        h_a = [h for _, h in block_chain(toks, ms_a, 2, 128, start_offset=128)]
+        h_b = [h for _, h in block_chain(toks, ms_b, 2, 128, start_offset=128)]
+        h_c = [h for _, h in block_chain(toks, ms_c, 2, 128, start_offset=128)]
+        assert h_a[0] != h_b[0]
+        assert h_a[0] != h_c[0]
+
+        # 2) ckpt_replay_stands_in pins rec.kvarn_span and preserves KVarN side
+        # buffers even if rec is evicted right after manager.lock drops!
+        install_kvarn_apc()
+        disk = _apc.DiskBlockStore(
+            tmp_path / "kvarn_replay_disk", namespace="kvarn_rep", num_workers=1
+        )
+        mgr = GmlxAPCManager(num_blocks=32, block_size=16, disk=disk)
+        mgr._disk_min_free_ram_bytes = 0
+        kp = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
+        mgr.kv_pool = kp
+        try:
+            kl = kp.create_lease()
+            c0 = PagedKVarNKVCache.create(kp, kl, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            k_in, v_in = _rand_kv(1, 2, 320, 128, seed=810)
+            c0.update_and_fetch(k_in, v_in)
+            arr = ArraysCache(size=1)
+            arr.cache[0] = mx.full((1, 4), 2.0, dtype=mx.float16)
+            mx.eval(arr.cache[0], *c0.pool_eval_arrays())
+            stack = [c0, arr]
+            ids = list(range(10, 330))
+            assert ckpt_store(mgr, ids, stack, skeleton_disk=False, kind="replay") == 320
+
+            from gmlx.cache import snapshot as _snap
+
+            orig_dw = _snap._ckpt_disk_write
+            disk_called = [0]
+
+            def _evict_then_write(*a, **kw):
+                # Simulate concurrent governor eviction right after manager.lock drops!
+                with mgr.lock:
+                    idx_map = _ckpt_records(mgr)
+                    for k_r, r_obj in list(idx_map.items()):
+                        idx_map.pop(k_r, None)
+                        _release_record(mgr, r_obj)
+                disk_called[0] += 1
+                return orig_dw(*a, **kw)
+
+            monkeypatch.setattr(_snap, "_ckpt_disk_write", _evict_then_write)
+            assert ckpt_replay_stands_in(
+                mgr, ids + [999], prompt_cache=stack
+            ) is True
+            assert disk_called[0] == 1
+            disk.flush()
+            # Disk skeleton persisted cleanly despite concurrent eviction!
+            layout = tuple(ckpt_layout(stack, 16) or ())
+            w_dk, ml_dk = _snap._ckpt_disk_lookup(
+                mgr, ids + [999], extra_hash=0, min_prefix_tokens=0, layout=layout
+            )
+            assert w_dk is not None and ml_dk == 320
+            release_prompt_cache(w_dk)
+            release_prompt_cache(stack)
+            mgr.clear()
+            kp.drain()
+            assert kp.live_page_count() == 0
+            assert kp.pool_unclosed_leases == 0
+        finally:
+            disk.close()
+            kp.close()
+
+    def test_fused_gemma4_layers_accept_shared_kv_cache_and_kvarn_unwrap(self):
+        from gmlx.load.modules import (
+            _make_fused_gemma_attn,
+            _make_fused_gemma_layer,
+        )
+        from gmlx.models.gemma4.language import (
+            Attention as Gemma4Attention,
+            DecoderLayer as Gemma4DecoderLayer,
+            Gemma4TextModel,
+            TextConfig,
+        )
+        from gmlx.spec.helpers import _unwrap_shared_kv_pair
+
+        cfg = TextConfig(
+            model_type="gemma4_text",
+            hidden_size=128,
+            num_hidden_layers=3,
+            intermediate_size=256,
+            num_attention_heads=4,
+            head_dim=64,
+            global_head_dim=64,
+            num_key_value_heads=2,
+            num_global_key_value_heads=2,
+            vocab_size=64,
+            sliding_window=32,
+            sliding_window_pattern=2,
+            num_kv_shared_layers=1,
+            layer_types=["full_attention", "sliding_attention", "full_attention"],
+            rope_parameters={
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                "full_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+            },
+        )
+        text_model = Gemma4TextModel(cfg)
+        text_model.set_dtype(mx.float16)
+        mx.eval(text_model.parameters())
+
+        caps = types.SimpleNamespace(kq=None, glue_parts=0, has_norm_handoff=False)
+        fused_layer_cls = _make_fused_gemma_layer(Gemma4DecoderLayer, caps)
+        fused_attn_cls = _make_fused_gemma_attn(Gemma4Attention, caps)
+        for layer in text_model.layers:
+            layer.__class__ = fused_layer_cls
+            layer.self_attn.__class__ = fused_attn_cls
+
+        x = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+        # 1) Unquantized / paging-off forward on fused Gemma-4 layers with KV sharing.
+        c_plain = [KVCache(), RotatingKVCache(max_size=32, keep=0)]
+        h_plain = text_model(x, cache=c_plain)
+        mx.eval(h_plain)
+        assert h_plain.shape == (1, 4, 128)
+
+        # 2) Quantized PagedQuantizedKVCache forward + shared_kv_sink on fused layers.
+        pool = _make_uniform_pool(num_layers=1, bits=8, group_size=64, page_size=128)
+        try:
+            ls = pool.create_lease()
+            c_q = PagedQuantizedKVCache.create(pool, ls, 0, group_size=64, bits=8)
+            c_w = RotatingKVCache(max_size=32, keep=0)
+            sink: dict = {}
+            h_q = text_model(x, cache=[c_q, c_w], shared_kv_sink=sink)
+            mx.eval(h_q, *sink["full_attention"])
+            assert isinstance(sink["full_attention"][0], mx.array)
+            release_prompt_cache([c_q, c_w])
+            pool.drain()
+        finally:
+            pool.close()
+
+        # 3) _unwrap_shared_kv_pair unrotates KVarNView to raw float K/V.
+        if mx.default_device() == mx.gpu and mx.metal.is_available():
+            dc = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            k0, v0 = _rand_kv(1, 2, 32, 128, seed=820)
+            kv_views = dc.update_and_fetch(k0, v0)
+            uk, uv = _unwrap_shared_kv_pair(kv_views)
+            assert isinstance(uk, mx.array) and isinstance(uv, mx.array)
+            assert _max_abs_diff(uk, k0) < 3e-3
+            assert _max_abs_diff(uv, v0) < 3e-3
+
+    def test_prepare_capacity_with_live_row_cache_and_ragged_multichunk_oom(
+        self, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        head_dim = 128
+        scale = head_dim**-0.5
+
+        # 1) prepare_paged_capacity OOM while row_cache(0) still lives in lease._layers.
+        pool1 = _make_kvarn_pool(num_layers=2, k_bits=6, v_bits=6, tail_tokens=128)
+        try:
+            leases = [pool1.create_lease()]
+            pbs = [
+                PagedBatchKVarNKVCache(
+                    pool1, li, leases, [0], k_bits=6, v_bits=6, tail_tokens=128
+                )
+                for li in range(2)
+            ]
+            for li in range(2):
+                k0, v0 = _rand_kv(1, 2, 300, head_dim, seed=830 + li)
+                pbs[li].update_and_fetch(k0, v0)
+            mx.eval(*(a for c in pbs for a in c.pool_eval_arrays()))
+            # Keep a live row_cache(0) reference attached to leases[0]._layers!
+            live_rc = pbs[0].row_cache(0)
+            ext0_pages = pool1._extents[0].num_pages
+            monkeypatch.setattr(pool1, "_allocate_extent", lambda *a, **kw: None)
+
+            prepare_paged_capacity(pbs, ext0_pages * 128 + 256)
+            assert all(c._dense_fallback is True for c in pbs)
+            assert live_rc._dense_fallback is True
+            pool1.drain()
+            assert pool1.live_page_count() == 0
+            assert pool1.pool_unclosed_leases == 0
+        finally:
+            pool1.close()
+
+        # 2) Ragged multi-chunk _seal_rows OOM: chunk 0 seals group 0 on BOTH
+        # rows ([200, 150] + 128 -> [328, 278]); chunk 1 (+80 -> [408, 358])
+        # crosses group 1 on row 0 only and hits OOM -> row 1 must NOT lose
+        # its chunk-0 sealed group 0!
+        pool2 = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
+        try:
+            ls0, ls1 = pool2.create_lease(), pool2.create_lease()
+            pr0 = PagedKVarNKVCache.create(pool2, ls0, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            pr1 = PagedKVarNKVCache.create(pool2, ls1, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            dr0 = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            dr1 = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            k_a, v_a = _rand_kv(1, 2, 200, head_dim, seed=840)
+            k_b, v_b = _rand_kv(1, 2, 150, head_dim, seed=841)
+            pr0.update_and_fetch(k_a, v_a)
+            pr1.update_and_fetch(k_b, v_b)
+            dr0.update_and_fetch(k_a, v_a)
+            dr1.update_and_fetch(k_b, v_b)
+            pb = PagedBatchKVarNKVCache.merge([pr0, pr1])
+            db = BatchKVarNKVCache.merge([dr0])
+            db.extend(BatchKVarNKVCache.merge([dr1]))
+
+            # Allow chunk 0's _seal_rows to succeed, then force OOM on chunk 1's _seal_rows.
+            orig_ensure = pb._ensure_lease_capacity
+            seal_calls = [0]
+
+            def _oom_on_second_chunk(b, prev_g, new_g, cur_stream):
+                if new_g >= 2:
+                    from gmlx.cache.page_pool import PagePoolOutOfMemoryError
+
+                    raise PagePoolOutOfMemoryError("simulated chunk-1 OOM")
+                seal_calls[0] += 1
+                return orig_ensure(b, prev_g, new_g, cur_stream)
+
+            monkeypatch.setattr(pb, "_ensure_lease_capacity", _oom_on_second_chunk)
+            k_m, v_m = _rand_kv(2, 2, 208, head_dim, seed=842)
+            pb.update_and_fetch(k_m, v_m)
+            db.update_and_fetch(k_m, v_m)
+            assert seal_calls[0] == 2
+            assert pb._dense_fallback is True
+            q_chk, ks_chk, vs_chk = _rand_qkv(2, 4, 2, 1, 1, head_dim, seed=843)
+            pb.update_and_fetch(ks_chk, vs_chk)
+            db.update_and_fetch(ks_chk, vs_chk)
+            out_p = kvarn_attention(q_chk, pb, scale, None)
+            out_d = kvarn_attention(q_chk, db, scale, None)
+            assert _max_abs_diff(out_p, out_d) < 2e-3
+            pool2.drain()
+            assert pool2.live_page_count() == 0
+            assert pool2.pool_unclosed_leases == 0
+        finally:
+            pool2.close()
+
+    def test_join_injected_caches_preserves_explicit_commit_on_paged_batch_leases(self):
+        _need_kvarn_pool_ops()
+        from gmlx.spec.speculative import _join_injected_caches
+
+        kp = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
+        wp = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=16 * 1024 * 1024,
+            pool_kind="window",
+        )
+        try:
+            kl0, kl1 = kp.create_lease(), kp.create_lease()
+            wl0, wl1 = wp.create_lease(window_size=256), wp.create_lease(window_size=256)
+            live_k = PagedBatchKVarNKVCache(kp, 0, [kl0], [0], k_bits=6, v_bits=6, tail_tokens=128)
+            live_w = PagedWindowKVCache.create(wp, wl0, 0, 256)
+            inj_k = PagedKVarNKVCache.create(kp, kl1, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            inj_w = PagedWindowKVCache.create(wp, wl1, 0, 256)
+            k0, v0 = _rand_kv(1, 2, 64, 128, seed=850)
+            k1, v1 = _rand_kv(1, 2, 48, 128, seed=851)
+            live_k.update_and_fetch(k0, v0)
+            live_w.update_and_fetch(k0, v0)
+            inj_k.update_and_fetch(k1, v1)
+            inj_w.update_and_fetch(k1, v1)
+            live_stack: list[Any] = [live_k, live_w]
+            _join_injected_caches(live_stack, [inj_k, inj_w])
+            assert kl1.explicit_commit is True
+            assert wl1.explicit_commit is True
+            release_prompt_cache(live_stack)
+            kp.drain()
+            wp.drain()
+            assert kp.live_page_count() == 0 and wp.live_page_count() == 0
+        finally:
+            kp.close()
+            wp.close()

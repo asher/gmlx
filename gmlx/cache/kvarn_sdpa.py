@@ -212,6 +212,18 @@ def _fa_available() -> bool:
     return hasattr(kq, "sdpa_fa_verify_kvarn") and env_bool("GMLX_KVARN_FA", True)
 
 
+def _kvarn_pool_decode_available() -> bool:
+    import mlx_kquant as kq
+
+    return hasattr(kq, "sdpa_decode_gqa_kvarn_pool")
+
+
+def _kvarn_pool_fa_available() -> bool:
+    import mlx_kquant as kq
+
+    return hasattr(kq, "sdpa_fa_verify_kvarn_pool") and env_bool("GMLX_KVARN_FA", True)
+
+
 _fa_ok: dict[int, bool] = {}
 
 
@@ -308,9 +320,322 @@ def _lse_merge(out_a, lse_a, out_b, lse_b):
 
 
 def _decode(q, cache, scale):
+    if getattr(cache, "is_paged_kvarn", False) and not getattr(
+        cache, "_dense_fallback", False
+    ):
+        return _decode_paged_single(q, cache, scale)
     if _fa_route(q, cache):
         return _decode_fa(q, cache, scale)
     return _decode_vector(q, cache, scale)
+
+
+def _decode_stage_only(q, cache, scale, n: int, n_body: int, t: int):
+    """Exact fused decode/verify when n_sealed == 0 (all body keys sit in
+    stage_k/stage_v, zero records exist in kvarn_pool)."""
+    import mlx_kquant as kq
+
+    qL = int(q.shape[2])
+    if n_body == 0:
+        tk, tv = cache.tail_slices(t)
+        tk, tv = tk.astype(q.dtype), tv.astype(q.dtype)
+        if qL == 1:
+            return kq.sdpa_decode_gqa(q, tk, tv, scale)
+        return mx.fast.scaled_dot_product_attention(q, tk, tv, scale=scale, mask="causal")
+    sk = cache.stage_k[:, :, :n_body].astype(q.dtype)
+    sv = cache.stage_v[:, :, :n_body].astype(q.dtype)
+    q_rot = kq.kvarn_rotate(q)
+    if t == 0:
+        if qL == 1:
+            return kq.kvarn_rotate(kq.sdpa_decode_gqa(q_rot, sk, sv, scale))
+        out = mx.fast.scaled_dot_product_attention(
+            q_rot, sk, sv, scale=scale, mask="causal"
+        )
+        return kq.kvarn_rotate(out)
+    if qL == 1:
+        body, lse_b = kq.sdpa_decode_gqa(q_rot, sk, sv, scale, return_lse=True)
+        tk, tv = cache.tail_slices(t)
+        tail, lse_t = kq.sdpa_decode_gqa(
+            q, tk.astype(q.dtype), tv.astype(q.dtype), scale, return_lse=True
+        )
+        return _lse_merge(kq.kvarn_rotate(body), lse_b, tail, lse_t).astype(q.dtype)
+    return _prefill(q, cache, scale, "causal")
+
+
+def _decode_paged_single(q, cache, scale):
+    """Single-row paged KVarN decode/verify: zero-copy single-run slab views
+    into stock KVarN kernels, or pool KVarN kernels on split rows."""
+    n = cache.visible
+    qL = int(q.shape[2])
+    n_body, t = _legs(n, cache.tail_len, qL)
+    if cache.n_sealed == 0:
+        return _decode_stage_only(q, cache, scale, n, n_body, t)
+    views = cache.single_run_record_views()
+    if views is not None:
+        ck, ak, cv, av = views
+        if _fa_route(q, cache):
+            return _decode_fa_records(q, cache, ck, ak, cv, av, scale)
+        return _decode_vector_records(q, cache, ck, ak, cv, av, scale)
+    # Split-row paged KVarN: use sdpa_fa_verify_kvarn_pool / sdpa_decode_gqa_kvarn_pool.
+    if _fa_route(q, cache) and _kvarn_pool_fa_available():
+        return _decode_fa_pool_single(q, cache, scale)
+    if qL <= 4 and _kvarn_pool_decode_available():
+        return _decode_vector_pool_single(q, cache, scale)
+    return _prefill(q, cache, scale, "causal")
+
+
+def _decode_fa_records(q, cache, ck, ak, cv, av, scale):
+    import mlx_kquant as kq
+
+    _, hq, qL, d = q.shape
+    kvh = cache.stage_k.shape[1]
+    gqa = hq // kvh
+    n = cache.visible
+    n_body, t = _legs(n, cache.tail_len, qL)
+    g = gqa // _fa_chunks(gqa, qL, _fa_row_cap(d))
+    rows = g * qL
+    q5 = q.reshape(1, kvh, gqa, qL, d)
+    q_rot5 = kq.kvarn_rotate(q).reshape(1, kvh, gqa, qL, d) if n_body else None
+    if t:
+        tk, tv = cache.tail_slices(t)
+        tk, tv = tk.astype(q.dtype), tv.astype(q.dtype)
+    outs = []
+    for g0 in range(0, gqa, g):
+        qf = mx.contiguous(q5[:, :, g0 : g0 + g]).reshape(1, kvh, rows, d)
+        if n_body == 0:
+            outs.append(kq.sdpa_fa_verify(qf, tk, tv, scale, qL))
+            continue
+        qf_rot = mx.contiguous(q_rot5[:, :, g0 : g0 + g]).reshape(1, kvh, rows, d)
+        body_args = (
+            qf_rot,
+            ck,
+            ak,
+            cv,
+            av,
+            cache.stage_k,
+            cache.stage_v,
+            n,
+            scale,
+            cache.k_bits,
+            cache.v_bits,
+            qL,
+        )
+        if t == 0:
+            outs.append(kq.kvarn_rotate(kq.sdpa_fa_verify_kvarn(*body_args)))
+            continue
+        body, lse_b = kq.sdpa_fa_verify_kvarn(
+            *body_args, n_attend=n_body, full_visibility=True, return_lse=True
+        )
+        tail, lse_t = kq.sdpa_fa_verify(qf, tk, tv, scale, qL, return_lse=True)
+        merged = _lse_merge(kq.kvarn_rotate(body), lse_b, tail, lse_t)
+        outs.append(merged.astype(q.dtype))
+    if len(outs) == 1:
+        return outs[0].reshape(1, hq, qL, d)
+    out = mx.concatenate([o.reshape(1, kvh, g, qL, d) for o in outs], axis=2)
+    return out.reshape(1, hq, qL, d)
+
+
+def _decode_vector_records(q, cache, ck, ak, cv, av, scale):
+    kvh = cache.stage_k.shape[1]
+    n_chunks = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
+    if n_chunks == 1:
+        return _decode_vector_records_one(q, cache, ck, ak, cv, av, scale)
+    outs = [
+        _decode_vector_records_one(qc, cache, ck, ak, cv, av, scale)
+        for qc in _split_heads(q, kvh, n_chunks)
+    ]
+    return _join_heads(outs, kvh, q.shape[1])
+
+
+def _decode_vector_records_one(q, cache, ck, ak, cv, av, scale):
+    import mlx_kquant as kq
+
+    n = cache.visible
+    n_body, t = _legs(n, cache.tail_len, q.shape[2])
+    if n_body == 0:
+        tk, tv = cache.tail_slices(t)
+        return kq.sdpa_decode_gqa(q, tk.astype(q.dtype), tv.astype(q.dtype), scale)
+    q_rot = kq.kvarn_rotate(q)
+    body_args = (
+        q_rot,
+        ck,
+        ak,
+        cv,
+        av,
+        cache.stage_k,
+        cache.stage_v,
+        n,
+        scale,
+        cache.k_bits,
+        cache.v_bits,
+    )
+    if t == 0:
+        return kq.kvarn_rotate(kq.sdpa_decode_gqa_kvarn(*body_args))
+    body, lse_b = kq.sdpa_decode_gqa_kvarn(
+        *body_args, n_attend=n_body, full_visibility=True, return_lse=True
+    )
+    tk, tv = cache.tail_slices(t)
+    tail, lse_t = kq.sdpa_decode_gqa(
+        q, tk.astype(q.dtype), tv.astype(q.dtype), scale, return_lse=True
+    )
+    merged = _lse_merge(kq.kvarn_rotate(body), lse_b, tail, lse_t)
+    return merged.astype(q.dtype)
+
+
+def _decode_fa_pool_single(q, cache, scale):
+    import mlx_kquant as kq
+
+    _, hq, qL, d = q.shape
+    kvh = cache.stage_k.shape[1]
+    gqa = hq // kvh
+    n = cache.visible
+    n_body, t = _legs(n, cache.tail_len, qL)
+    if n_body == 0:
+        tk, tv = cache.tail_slices(t)
+        tk, tv = tk.astype(q.dtype), tv.astype(q.dtype)
+        g = gqa // _fa_chunks(gqa, qL, _fa_row_cap(d))
+        rows = g * qL
+        q5 = q.reshape(1, kvh, gqa, qL, d)
+        outs = [
+            kq.sdpa_fa_verify(
+                mx.contiguous(q5[:, :, g0 : g0 + g]).reshape(1, kvh, rows, d),
+                tk,
+                tv,
+                scale,
+                qL,
+            )
+            for g0 in range(0, gqa, g)
+        ]
+        if len(outs) == 1:
+            return outs[0].reshape(1, hq, qL, d)
+        return mx.concatenate(
+            [o.reshape(1, kvh, g, qL, d) for o in outs], axis=2
+        ).reshape(1, hq, qL, d)
+    ref, max_kv_len = cache.pool.make_sdpa_pool_ref(
+        [cache.lease],
+        cache.layer_idx,
+        [n],
+        allow_kvarn_sink_cap=cache.sink_cap,
+    )
+    chunks = _fa_chunks(gqa, qL, _fa_row_cap(d))
+    g = gqa // chunks
+    rows = g * qL
+    qf_rot = mx.contiguous(
+        kq.kvarn_rotate(q).reshape(1, kvh * chunks, rows, d)
+    )
+    if t == 0:
+        body = kq.sdpa_fa_verify_kvarn_pool(
+            qf_rot,
+            ref,
+            cache.stage_k,
+            cache.stage_v,
+            scale,
+            qL,
+            cache.k_bits,
+            cache.v_bits,
+            max_kv_len=max(1, max_kv_len),
+        )
+        return kq.kvarn_rotate(body.reshape(1, hq, qL, d))
+    body, lse_b = kq.sdpa_fa_verify_kvarn_pool(
+        qf_rot,
+        ref,
+        cache.stage_k,
+        cache.stage_v,
+        scale,
+        qL,
+        cache.k_bits,
+        cache.v_bits,
+        tail_rows=t,
+        full_visibility=True,
+        max_kv_len=max(1, max_kv_len),
+        return_lse=True,
+    )
+    tk, tv = cache.tail_slices(t)
+    tk, tv = tk.astype(q.dtype), tv.astype(q.dtype)
+    q5 = q.reshape(1, kvh, gqa, qL, d)
+    tail_outs, lse_outs = [], []
+    for g0 in range(0, gqa, g):
+        qf = mx.contiguous(q5[:, :, g0 : g0 + g]).reshape(1, kvh, rows, d)
+        to, lt = kq.sdpa_fa_verify(qf, tk, tv, scale, qL, return_lse=True)
+        tail_outs.append(to.reshape(1, kvh, g, qL, d))
+        lse_outs.append(lt.reshape(1, kvh, g, qL))
+    tail_full = (
+        tail_outs[0].reshape(1, hq, qL, d)
+        if len(tail_outs) == 1
+        else mx.concatenate(tail_outs, axis=2).reshape(1, hq, qL, d)
+    )
+    lse_t = (
+        lse_outs[0].reshape(1, hq, qL)
+        if len(lse_outs) == 1
+        else mx.concatenate(lse_outs, axis=2).reshape(1, hq, qL)
+    )
+    merged = _lse_merge(
+        kq.kvarn_rotate(body.reshape(1, hq, qL, d)),
+        lse_b.reshape(1, hq, qL),
+        tail_full,
+        lse_t,
+    )
+    return merged.astype(q.dtype)
+
+
+def _decode_vector_pool_single(q, cache, scale):
+    kvh = cache.stage_k.shape[1]
+    n_chunks = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
+    if n_chunks == 1:
+        return _decode_vector_pool_single_one(q, cache, scale)
+    outs = [
+        _decode_vector_pool_single_one(qc, cache, scale)
+        for qc in _split_heads(q, kvh, n_chunks)
+    ]
+    return _join_heads(outs, kvh, q.shape[1])
+
+
+def _decode_vector_pool_single_one(q, cache, scale):
+    import mlx_kquant as kq
+
+    n = cache.visible
+    n_body, t = _legs(n, cache.tail_len, q.shape[2])
+    if n_body == 0:
+        tk, tv = cache.tail_slices(t)
+        return kq.sdpa_decode_gqa(q, tk.astype(q.dtype), tv.astype(q.dtype), scale)
+    ref, max_kv_len = cache.pool.make_sdpa_pool_ref(
+        [cache.lease],
+        cache.layer_idx,
+        [n],
+        allow_kvarn_sink_cap=cache.sink_cap,
+    )
+    q_rot = kq.kvarn_rotate(q)
+    if t == 0:
+        return kq.kvarn_rotate(
+            kq.sdpa_decode_gqa_kvarn_pool(
+                q_rot,
+                ref,
+                cache.stage_k,
+                cache.stage_v,
+                scale,
+                cache.k_bits,
+                cache.v_bits,
+                max_kv_len=max(1, max_kv_len),
+            )
+        )
+    body, lse_b = kq.sdpa_decode_gqa_kvarn_pool(
+        q_rot,
+        ref,
+        cache.stage_k,
+        cache.stage_v,
+        scale,
+        cache.k_bits,
+        cache.v_bits,
+        tail_rows=t,
+        full_visibility=True,
+        max_kv_len=max(1, max_kv_len),
+        return_lse=True,
+    )
+    tk, tv = cache.tail_slices(t)
+    tail, lse_t = kq.sdpa_decode_gqa(
+        q, tk.astype(q.dtype), tv.astype(q.dtype), scale, return_lse=True
+    )
+    merged = _lse_merge(kq.kvarn_rotate(body), lse_b, tail, lse_t)
+    return merged.astype(q.dtype)
 
 
 def _decode_fa(q, cache, scale):
@@ -414,6 +739,10 @@ def _decode_vector_one(q, cache, scale):
 
 
 def _decode_batch(q, cache, scale, starts, ends):
+    if getattr(cache, "is_paged_kvarn", False) and not getattr(
+        cache, "_dense_fallback", False
+    ):
+        return _decode_batch_pool(q, cache, scale, starts, ends)
     kvh = cache.stage_k.shape[1]
     n = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
     if n == 1:
@@ -423,6 +752,109 @@ def _decode_batch(q, cache, scale, starts, ends):
         for qc in _split_heads(q, kvh, n)
     ]
     return _join_heads(outs, kvh, q.shape[1])
+
+
+def _decode_batch_pool(q, cache, scale, starts, ends):
+    kvh = cache.stage_k.shape[1]
+    n = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
+    if n == 1:
+        return _decode_batch_pool_one(q, cache, scale, starts, ends)
+    outs = [
+        _decode_batch_pool_one(qc, cache, scale, starts, ends)
+        for qc in _split_heads(q, kvh, n)
+    ]
+    return _join_heads(outs, kvh, q.shape[1])
+
+
+def _decode_batch_pool_one(q, cache, scale, starts, ends):
+    """Batched decode/verify over ``PagedBatchKVarNKVCache`` via
+    ``kq.sdpa_decode_gqa_kvarn_pool`` + fp16 tail LSE merge."""
+    import mlx_kquant as kq
+
+    own = starts is cache.starts_mx and ends is cache.ends_mx
+    if cache.tail_cap > 0 and own and all(
+        e - cache.tail_cap <= s for s, e in zip(cache.starts, cache.ends)
+    ):
+        tail_k = cache.tail_k.astype(q.dtype)
+        tail_v = cache.tail_v.astype(q.dtype)
+        return kq.sdpa_decode_gqa(
+            q,
+            tail_k,
+            tail_v,
+            scale,
+            starts=cache.tail_leg_starts_mx,
+            ends=cache.tail_ends_mx,
+        )
+    if cache.n_sealed == 0:
+        # No row has sealed any record group yet; stage_k/stage_v hold every key.
+        q_rot = kq.kvarn_rotate(q)
+        sk = cache.stage_k.astype(q.dtype)
+        sv = cache.stage_v.astype(q.dtype)
+        if cache.tail_cap == 0:
+            return kq.kvarn_rotate(
+                kq.sdpa_decode_gqa(q_rot, sk, sv, scale, starts=starts, ends=ends)
+            )
+        return _prefill(q, cache, scale, _ragged_mask(starts, ends, cache._pos, q.shape[2]))
+
+    if not _kvarn_pool_decode_available():
+        return _prefill(q, cache, scale, _ragged_mask(starts, ends, cache._pos, q.shape[2]))
+
+    ref, max_kv_len = cache.pool.make_sdpa_pool_ref(
+        cache.leases,
+        cache.layer_idx,
+        cache.ends,
+        allow_kvarn_sink_cap=cache.sink_cap,
+    )
+    q_rot = kq.kvarn_rotate(q)
+    if cache.tail_cap == 0:
+        return kq.kvarn_rotate(
+            kq.sdpa_decode_gqa_kvarn_pool(
+                q_rot,
+                ref,
+                cache.stage_k,
+                cache.stage_v,
+                scale,
+                cache.k_bits,
+                cache.v_bits,
+                starts=starts,
+                ends=ends,
+                max_kv_len=max(1, max_kv_len),
+            )
+        )
+    if own:
+        tail_starts = cache.tail_leg_starts_mx
+    else:
+        tail_starts = cache.tail_ends_mx - mx.minimum(
+            mx.maximum(ends - starts, 0), cache.tail_cap
+        ).astype(mx.int32)
+    tail_k = cache.tail_k.astype(q.dtype)
+    tail_v = cache.tail_v.astype(q.dtype)
+    body, lse_b = kq.sdpa_decode_gqa_kvarn_pool(
+        q_rot,
+        ref,
+        cache.stage_k,
+        cache.stage_v,
+        scale,
+        cache.k_bits,
+        cache.v_bits,
+        starts=starts,
+        ends=ends,
+        tail_rows=cache.tail_cap,
+        full_visibility=cache.tail_cap >= q.shape[2],
+        max_kv_len=max(1, max_kv_len),
+        return_lse=True,
+    )
+    tail, lse_t = kq.sdpa_decode_gqa(
+        q,
+        tail_k,
+        tail_v,
+        scale,
+        starts=tail_starts,
+        ends=cache.tail_ends_mx,
+        return_lse=True,
+    )
+    merged = _lse_merge(kq.kvarn_rotate(body), lse_b, tail, lse_t)
+    return merged.astype(q.dtype)
 
 
 def _decode_batch_one(q, cache, scale, starts, ends):
@@ -550,6 +982,8 @@ def kvarn_attention(q, cache, scale, mask, sinks=None, starts=None, ends=None):
             "[kvarn] attention sinks reached the kvarn route; this arch "
             "should have been declined at cache build time."
         )
+    if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
+        cache = cache._dense
     if isinstance(cache, BatchKVarNKVCache):
         qL = q.shape[2]
         if starts is None:

@@ -317,10 +317,14 @@ def resolve_capability(
         return overrides[t]
     if t in _CAPABILITY:
         return _CAPABILITY[t]
-    # gmlx: paged window caches are WINDOWED; plain KV subclasses and
-    # PagedBatchKVCache keep PAGEABLE capability.
+    # gmlx: paged window caches are WINDOWED, paged kvarn caches are CHECKPOINT,
+    # and plain KV / paged affine / paged batch caches keep PAGEABLE capability.
     if getattr(cache, "is_paged_window", False):
         return Capability.WINDOWED
+    if getattr(cache, "is_paged_kvarn", False):
+        return Capability.CHECKPOINT
+    if getattr(cache, "is_paged_quant", False):
+        return Capability.PAGEABLE
     from .models.cache import is_plain_kv_cache
 
     if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
@@ -367,9 +371,11 @@ def apc_block_eligible(cache: Any) -> bool:
     """True if ``cache`` supports block-level (pageable KV) APC reuse."""
     if hasattr(cache, "dequantize_for_apc"):
         return True
-    # gmlx: paged window caches are not block-eligible; plain KV subclasses and
-    # PagedBatchKVCache are block-eligible.
-    if getattr(cache, "is_paged_window", False):
+    # gmlx: paged window and paged kvarn caches are not block-eligible; plain KV
+    # subclasses and other paged batch caches are block-eligible.
+    if getattr(cache, "is_paged_window", False) or getattr(
+        cache, "is_paged_kvarn", False
+    ):
         return False
     from .models.cache import is_plain_kv_cache
 

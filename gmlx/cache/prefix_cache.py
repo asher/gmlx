@@ -200,6 +200,16 @@ def _restore_dense_kv(
     if callable(restore_dense):
         restore_dense(keys, values, int(offset))
         return
+    from .kv_cache import QuantizedKVCache
+
+    if isinstance(c, QuantizedKVCache):
+        c.keys = None
+        c.values = None
+        c.offset = 0
+        off = int(offset)
+        if off > 0:
+            c.update_and_fetch(keys[:, :, :off, :], values[:, :, :off, :])
+        return
     from .kv_append import release_ring
     release_ring(c)
     c.keys, c.values = _owned_pair(keys, values)
@@ -216,9 +226,31 @@ def _restore_entry(c: Any, snap: Any) -> None:
         if callable(restore_span):
             restore_span(span)
             return
+        to_dense_kv = getattr(span, "to_dense_kvarn", None)
+        if callable(to_dense_kv):
+            dense = to_dense_kv()
+            c.state = dense.state
+            c.meta_state = dense.meta_state
+            return
         materialize = getattr(span, "materialize", None)
         if callable(materialize):
             keys, values, offset = materialize()
+            if isinstance(keys, tuple) and isinstance(values, tuple):
+                from .kv_cache import QuantizedKVCache
+
+                gs = int(getattr(span, "group_size", 64) or 64)
+                bits = int(getattr(span, "bits", 8) or 8)
+                if (
+                    isinstance(c, QuantizedKVCache)
+                    and int(getattr(c, "bits", 0) or 0) == bits
+                    and int(getattr(c, "group_size", 0) or 0) == gs
+                ):
+                    c.keys = tuple(mx.contiguous(a) for a in keys)
+                    c.values = tuple(mx.contiguous(a) for a in values)
+                    c.offset = int(offset)
+                    return
+                keys = mx.dequantize(*keys, group_size=gs, bits=bits)
+                values = mx.dequantize(*values, group_size=gs, bits=bits)
             _restore_dense_kv(
                 c, keys, values, int(offset), _idx=int(keys.shape[2])
             )
@@ -254,6 +286,15 @@ def _restore_entry(c: Any, snap: Any) -> None:
         return
     if isinstance(snap, tuple) and snap[0] == _KVARN_TAG:
         _, state, meta_state = snap
+        restore_kv = getattr(c, "restore_dense_kvarn", None)
+        if callable(restore_kv):
+            from .kvarn_cache import KVarNKVCache
+
+            dense = KVarNKVCache.from_state(
+                tuple(mx.contiguous(a) for a in state), meta_state
+            )
+            restore_kv(dense)
+            return
         # Owned copies again: the restored cache mutates its buffers in
         # place, and the stored entry may be restored more than once.
         c.state = tuple(mx.contiguous(a) for a in state)
@@ -261,6 +302,10 @@ def _restore_entry(c: Any, snap: Any) -> None:
         return
     if isinstance(snap, tuple) and snap[0] == _QUANT_TAG:
         _, keys, values, offset = snap
+        restore_q = getattr(c, "restore_quantized_kv", None)
+        if callable(restore_q):
+            restore_q(keys, values, int(offset))
+            return
         c.keys = tuple(mx.contiguous(a) for a in keys)
         c.values = tuple(mx.contiguous(a) for a in values)
         c.offset = offset
@@ -290,6 +335,19 @@ def _eval_snapshot(snaps: list[Any]) -> None:
 def _collect_snapshot_arrays(snaps: list[Any], out: list[mx.array]) -> None:
     for snap in snaps:
         if isinstance(snap, tuple) and len(snap) >= 2 and snap[0] == _SPAN_TAG:
+            sp = snap[1]
+            if hasattr(sp, "stage_k"):
+                for attr in (
+                    "stage_k",
+                    "stage_v",
+                    "horizon_k",
+                    "horizon_v",
+                    "tail_k",
+                    "tail_v",
+                ):
+                    arr = getattr(sp, attr, None)
+                    if isinstance(arr, mx.array):
+                        out.append(arr)
             continue
         elif isinstance(snap, tuple) and len(snap) >= 2 and snap[0] == _CACHELIST_TAG:
             _collect_snapshot_arrays(snap[1], out)
@@ -316,6 +374,8 @@ def _collect_snapshot_arrays(snaps: list[Any], out: list[mx.array]) -> None:
 
 
 def _span_nbytes(snaps: list[Any], seen: set[int] | None = None) -> int:
+    """Pool-slab bytes held by spans in ``snaps`` (side buffers on
+    KVarNPageSpan are collected separately via ``_collect_snapshot_arrays``)."""
     total = 0
     if seen is None:
         seen = set()
@@ -326,7 +386,9 @@ def _span_nbytes(snaps: list[Any], seen: set[int] | None = None) -> int:
                 sid = id(span)
                 if sid not in seen:
                     seen.add(sid)
-                    total += int(getattr(span, "nbytes", 0) or 0)
+                    nb = int(getattr(span, "nbytes", 0) or 0)
+                    side_b = int(getattr(span, "side_nbytes", 0) or 0)
+                    total += max(0, nb - side_b)
             elif snap[0] == _CACHELIST_TAG:
                 total += _span_nbytes(snap[1], seen)
     return total

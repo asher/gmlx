@@ -187,6 +187,7 @@ def install_kvarn_apc() -> None:
         KVarNKVCache,
         ensure_registered,
     )
+    from .paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
 
     ensure_registered()
 
@@ -194,6 +195,8 @@ def install_kvarn_apc() -> None:
     # KVCache base, and the batch class has no stock base at all.
     register_capability(KVarNKVCache, checkpoint)
     register_capability(BatchKVarNKVCache, checkpoint)
+    register_capability(PagedKVarNKVCache, checkpoint)
+    register_capability(PagedBatchKVarNKVCache, checkpoint)
 
     def clone_entry(c, *, min_capacity_tokens, eval_targets):
         # min_capacity_tokens is a K/V-padding hint; kvarn grows its own
@@ -202,6 +205,10 @@ def install_kvarn_apc() -> None:
             if c.left_padding.shape[0] != 1:
                 return None
             out = c.extract(0)
+            eval_targets.extend(out.state)
+            return out
+        if isinstance(c, PagedKVarNKVCache):
+            out = c._detached_dense_copy()
             eval_targets.extend(out.state)
             return out
         if not isinstance(c, KVarNKVCache):
@@ -222,6 +229,9 @@ def install_kvarn_apc() -> None:
                 # suffix prefill; None falls back to a cold prefill
                 # instead of crashing at finalize.
                 return None
+            e0 = entries[0]
+            if isinstance(e0, PagedKVarNKVCache) and not e0._dense_fallback:
+                return PagedBatchKVarNKVCache.merge([e0])
             return BatchKVarNKVCache.merge(list(entries))
         return stock_merge(entries, prefix_lens)
 

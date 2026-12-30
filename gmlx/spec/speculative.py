@@ -5107,16 +5107,27 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
                 cur_inj_entry = src_inj[i]
                 orig_inj_members = getattr(cur_inj_entry, "caches", None)
                 other = _lift_injected_cache(cache, cur_inj_entry)
-                if getattr(cache, "is_paged_batch", False) != getattr(
-                    other, "is_paged_batch", False
-                ):
-                    if getattr(cache, "is_paged_batch", False):
+                cache_is_paged = getattr(cache, "is_paged_batch", False) and not getattr(
+                    cache, "_dense_fallback", False
+                )
+                other_is_paged = getattr(other, "is_paged_batch", False) and not getattr(
+                    other, "_dense_fallback", False
+                )
+                if cache_is_paged != other_is_paged:
+                    if cache_is_paged:
                         replaced.append(cache)
                         prompt_cache[i] = cache = cache.to_dense_batch()
                         extend_fn = cache.extend
-                    if getattr(other, "is_paged_batch", False):
+                    if other_is_paged:
                         replaced.append(other)
                         other = other.to_dense_batch()
+                elif (
+                    getattr(cache, "is_paged_batch", False)
+                    and getattr(cache, "_dense_fallback", False)
+                    and getattr(other, "is_paged_batch", False)
+                ):
+                    replaced.append(other)
+                    other = other.to_dense_batch()
                 extend_fn(other)
                 _eval_cache(cache)
                 if orig_inj is not cache:
@@ -5142,29 +5153,12 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
         # Restore explicit_commit=False on any src_inj lease that was not
         # transferred into live prompt_cache (for example standalone or
         # un-extended layers).
-        live_lease_ids = {
-            id(ls)
-            for c in prompt_cache
-            for ls in (
-                (getattr(r, "lease", None) for r in getattr(c, "rows", ()))
-                if getattr(c, "holds_row_caches", False)
-                else (getattr(c, "lease", None),)
-            )
-            if ls is not None
-        }
-        untransferred = []
-        for c in src_inj:
-            if getattr(c, "holds_row_caches", False):
-                for r in getattr(c, "rows", ()):
-                    ls = getattr(r, "lease", None)
-                    if ls is not None and id(ls) not in live_lease_ids:
-                        untransferred.append(r)
-            else:
-                ls = getattr(c, "lease", None)
-                if ls is not None and id(ls) not in live_lease_ids:
-                    untransferred.append(c)
-        if untransferred:
-            mark_explicit_commit(untransferred, False)
+        from gmlx.cache.paged_kv import _walk_paged_leases
+
+        live_lease_ids = {id(ls) for ls in _walk_paged_leases(prompt_cache)}
+        for ls in _walk_paged_leases(src_inj):
+            if id(ls) not in live_lease_ids:
+                ls.explicit_commit = False
         if replaced:
             release_prompt_cache(replaced, exclude=prompt_cache)
 

@@ -2742,12 +2742,25 @@ class DiskBlockStore:
                     k_parts = []
                     v_parts = []
                     for r0, r1 in ranges:
-                        gk, gv = pool.gather_pages_layer(
+                        gathered = pool.gather_pages_layer(
                             li,
                             page_span.pages,
                             int(page_span_row_offset) + r0 * bs,
                             (r1 - r0) * bs,
                         )
+                        if len(gathered) == 6:  # gmlx: dequantize 6-stream uniform affine slab pages
+                            qcfg = getattr(pool, "kv_quant_config", None) or {}
+                            q_bits = int(qcfg.get("bits", 8))
+                            q_gs = int(qcfg.get("group_size", 64))
+                            kw, ks, kb, vw, vs, vb = gathered
+                            gk = mx.dequantize(
+                                kw, ks, kb, group_size=q_gs, bits=q_bits
+                            )
+                            gv = mx.dequantize(
+                                vw, vs, vb, group_size=q_gs, bits=q_bits
+                            )
+                        else:
+                            gk, gv = gathered[0], gathered[1]
                         k_parts.append(gk)
                         v_parts.append(gv)
                     k_cat = (
@@ -4636,30 +4649,64 @@ def make_warm_kv_cache(
 
     if not matched_blocks:
         return []
-    # gmlx: zero-copy paged block restore only when every matched block holds a
-    # PagedBlockHandle on the same pool and layer_indices; mixed matches fall
-    # through to join_blocks.
+    # gmlx: zero-copy paged block restore when every matched block holds a
+    # PagedBlockHandle on the same pool and layer_indices (both fp16 and
+    # uniform affine quantized pools); mixed matches fall through to join_blocks.
     handles = [b.kv_handle() for b in matched_blocks]
     first_h = handles[0]
+    first_pool = getattr(first_h, "pool", None)
+    pool_qcfg = getattr(first_pool, "kv_quant_config", None)
+    qcfg_matches = (kv_quant_config is None and pool_qcfg is None) or (
+        isinstance(kv_quant_config, dict)
+        and isinstance(pool_qcfg, dict)
+        and pool_qcfg.get("scheme") == "uniform"
+        and kv_quant_config.get("bits") is not None
+        and int(pool_qcfg.get("bits", 0)) == int(kv_quant_config["bits"])
+        and int(pool_qcfg.get("group_size", 64))
+        == int(kv_quant_config.get("group_size", 64))
+    )
     if (
-        kv_quant_config is None
+        qcfg_matches
         and getattr(first_h, "is_paged", False)
-        and (kv_pool is None or kv_pool is first_h.pool)
+        and (kv_pool is None or kv_pool is first_pool)
         and all(
             getattr(h, "is_paged", False)
-            and h.pool is first_h.pool
+            and h.pool is first_pool
             and h.layer_indices == first_h.layer_indices
             for h in handles[1:]
         )
     ):
         from gmlx.cache.paged_kv import PagedKVCache
 
-        pool = first_h.pool
+        pool = first_pool
         prefix_len = sum(h.tokens for h in handles)
         lease = pool.create_lease()
-        out = [
-            PagedKVCache.create(pool, lease, li) for li in first_h.layer_indices
-        ]
+        if isinstance(kv_quant_config, dict) and kv_quant_config.get("bits") is not None:
+            from gmlx.cache.paged_quant import PagedQuantizedKVCache
+
+            q_bits = int(kv_quant_config["bits"])
+            q_gs = int(kv_quant_config.get("group_size", 64))
+            n_h_layers = len(first_h.layer_indices)
+            out = []
+            for idx_l, li in enumerate(first_h.layer_indices):
+                st_l = pool.layer_streams(li)
+                is_q_layer = (
+                    len(st_l) == 6
+                    if st_l is not None
+                    else should_quantize_kv_layer(idx_l, n_h_layers)
+                )
+                if is_q_layer:
+                    out.append(
+                        PagedQuantizedKVCache.create(
+                            pool, lease, li, group_size=q_gs, bits=q_bits
+                        )
+                    )
+                else:
+                    out.append(PagedKVCache.create(pool, lease, li))
+        else:
+            out = [
+                PagedKVCache.create(pool, lease, li) for li in first_h.layer_indices
+            ]
         # Independent pin handles acquired under pool._lock so pending_blocks
         # release never mutates APCBlock handles.
         pinned = pool.pin_block_handles(handles)
@@ -4712,18 +4759,35 @@ def make_warm_kv_cache_from_layers(
     When *kv_quant_config* is provided, quantizes layers per
     ``should_quantize_kv_layer`` (last layer float when n > 2).
     """
-    if kv_pool is not None and kv_quant_config is None:
-        from gmlx.cache.page_pool import PagePoolOutOfMemoryError
-        from gmlx.cache.paged_kv import restore_disk_layers_to_paged
+    # gmlx: scatter disk-restored float K/V directly into PagePool (fp16 or
+    # uniform affine quantized) when pool config matches kv_quant_config.
+    if kv_pool is not None:
+        pool_qcfg = getattr(kv_pool, "kv_quant_config", None)
+        disk_q_ok = (kv_quant_config is None and pool_qcfg is None) or (
+            isinstance(kv_quant_config, dict)
+            and isinstance(pool_qcfg, dict)
+            and pool_qcfg.get("scheme") == "uniform"
+            and kv_quant_config.get("bits") is not None
+            and int(pool_qcfg.get("bits", 0)) == int(kv_quant_config["bits"])
+            and int(pool_qcfg.get("group_size", 64))
+            == int(kv_quant_config.get("group_size", 64))
+        )
+        if disk_q_ok:
+            from gmlx.cache.page_pool import PagePoolOutOfMemoryError
+            from gmlx.cache.paged_kv import restore_disk_layers_to_paged
 
-        try:
-            out = restore_disk_layers_to_paged(
-                kv_pool, list(layer_keys), list(layer_values), int(prefix_len)
-            )
-            mx.clear_cache()
-            return out
-        except (PagePoolOutOfMemoryError, ValueError):
-            pass  # gmlx: fall through to dense warm restore on pool OOM/mismatch
+            try:
+                out = restore_disk_layers_to_paged(
+                    kv_pool,
+                    list(layer_keys),
+                    list(layer_values),
+                    int(prefix_len),
+                    kv_quant_config=kv_quant_config,
+                )
+                mx.clear_cache()
+                return out
+            except (PagePoolOutOfMemoryError, ValueError):
+                pass  # gmlx: fall through to dense warm restore on pool OOM/mismatch
     from .models.cache import should_quantize_kv_layer
 
     num_layers = len(layer_keys)
@@ -4826,6 +4890,22 @@ def make_warm_batch_kv_cache_multi(
         if warm_cache is not None:
             c = warm_cache[layer_idx]
             prefix_len = pick["prefix_len"]
+            # gmlx: dequantize packed 3-tuple keys/values when an affine warm
+            # cache routes through make_warm_batch_kv_cache_multi.
+            if isinstance(c.keys, tuple) and isinstance(c.values, tuple):
+                gs = int(getattr(c, "group_size", 64))
+                bits = int(getattr(c, "bits", 8))
+                k_f = mx.dequantize(
+                    *(t[..., :prefix_len, :] for t in c.keys),
+                    group_size=gs,
+                    bits=bits,
+                )
+                v_f = mx.dequantize(
+                    *(t[..., :prefix_len, :] for t in c.values),
+                    group_size=gs,
+                    bits=bits,
+                )
+                return k_f, v_f
             return c.keys[..., :prefix_len, :], c.values[..., :prefix_len, :]
         if id(pick) not in joined:
             joined[id(pick)] = join_blocks(pick["matched_blocks"])
@@ -5221,12 +5301,13 @@ def harvest_blocks_from_batch_cache(
     (continuous-batching prefill). With ``batch_idx`` unset, harvests a
     single-request cache. Either way, adds the new prefix to APC.
     """
-    # gmlx: sliding-window caches are not prefix-causal and must never be
-    # harvested into block-mode APC.
+    # gmlx: sliding-window and kvarn caches are not prefix-causal block-tier
+    # caches and must never be harvested into block-mode APC.
     from .models.cache import BatchRotatingKVCache, RotatingKVCache
 
     if any(
         getattr(c, "is_paged_window", False)
+        or getattr(c, "is_paged_kvarn", False)
         or isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
         for c in (batch_caches or ())
     ):
@@ -5239,6 +5320,7 @@ def harvest_blocks_from_batch_cache(
         and all(
             getattr(c, "is_paged", False)
             and not getattr(c, "is_paged_window", False)
+            and not getattr(c, "is_paged_kvarn", False)
             and not getattr(c, "_dense_fallback", False)
             and hasattr(c, "pool")
             and hasattr(c, "lease")

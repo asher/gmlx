@@ -336,9 +336,15 @@ def region_vector(rg, num_layers: int):
 
 def step_vector(rg, num_layers: int):
     """The admission slab-step vector for rg, or None when the scheme
-    grows per token. Length-checked like pricing_vector."""
+    grows per token. Length-checked like pricing_vector. Paged KVarN
+    allocates per pool page instead of 4096-token slabs, so it drops
+    StepTokens while keeping FixedRows side-buffer pricing."""
     pol = getattr(rg, RG_ATTR, None)
     if pol is None:
+        return None
+    from gmlx.cache.page_pool import pool_for_kind
+
+    if pool_for_kind(getattr(rg, "kv_pool", None), "kvarn") is not None:
         return None
     vec = pol.step_vector()
     if len(vec) != num_layers or not any(vec):

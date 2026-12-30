@@ -72,6 +72,12 @@ def _non_paged_cache_nbytes(prompt_cache) -> float:
     for c in _leaf_caches(prompt_cache):
         if getattr(c, "cluster_remote", False):
             continue
+        if getattr(c, "is_paged_kvarn", False):
+            if getattr(c, "_dense_fallback", False):
+                total += float(getattr(c, "nbytes", 0.0) or 0.0)
+            else:
+                total += float(getattr(c, "side_nbytes", 0.0) or 0.0)
+            continue
         if getattr(c, "is_paged_batch", False):
             for r in getattr(c, "rows", ()):
                 if getattr(r, "_dense_fallback", False):
@@ -2413,8 +2419,9 @@ def project_admission(gen, candidates):
     # absorb new paged KV on this model's pool without allocating OS memory
     # (never credited toward transient scores, reserve, or non-paged layers).
     if kv_pool is not None and kv_new > 0.0:
-        from gmlx.cache.page_pool import iter_pools
+        from gmlx.cache.page_pool import iter_pools, pool_for_kind
 
+        has_dense_peer = pool_for_kind(kv_pool, "dense") is not None
         in_pool_credit = 0.0
         for p in iter_pools(kv_pool):
             if not getattr(p, "supports_paged_view", False):
@@ -2448,8 +2455,17 @@ def project_admission(gen, candidates):
                     is_win_rate = type(w) is int and w > 0
                     if p_kind == "window":
                         matched = is_win_rate
+                    elif p_kind == "kvarn":
+                        matched = w is None and (
+                            "KVarN" in name
+                            or (name == "_boot:None" and not has_dense_peer)
+                        )
                     else:
-                        matched = w is None and "Window" not in name
+                        matched = (
+                            w is None
+                            and "Window" not in name
+                            and "KVarN" not in name
+                        )
                     if not matched:
                         continue
                     tier_total += _priced_rate(k) * width * _span(k, tokens)

@@ -30,6 +30,7 @@ from gmlx.cache.kv_cache import (
 )
 from gmlx.cache.page_pool import (
     SMALL_PAGE_SIZE,
+    KVarNPageSpan as KVarNPageSpan,
     LayerPageSpan,
     PagePool,
     PagePoolOutOfMemoryError,
@@ -39,6 +40,8 @@ from gmlx.cache.page_pool import (
     iter_pools,
     owned_copy,
     paged_dense_enabled,
+    paged_kv8_enabled,
+    paged_kvarn_enabled,
     paged_window_enabled,
 )
 
@@ -156,12 +159,37 @@ class PagedKVCache(KVCache):
             self._pool.refuse_layer(self.layer_idx)
         return self._dense
 
+    def _materialize_pending_dense(
+        self,
+        pending_span: PageSpan | None,
+        pending_blocks: Sequence[Any] | None,
+        pending_len: int,
+    ) -> KVCache:
+        pool: PagePool = self._pool
+        dense = KVCache()
+        if pending_span is not None and pending_len > 0:
+            dk, dv = pool.gather_pages_layer(
+                self.layer_idx, pending_span.pages, 0, pending_len
+            )
+            mx.async_eval(dk, dv)
+            dense.keys = dk
+            dense.values = dv
+            dense.offset = pending_len
+        elif pending_blocks is not None and pending_len > 0:
+            dk, dv = pool.gather_blocks_layer(
+                self.layer_idx, pending_blocks, pending_len
+            )
+            mx.async_eval(dk, dv)
+            dense.keys = dk
+            dense.values = dv
+            dense.offset = pending_len
+        return dense
+
     def _switch_lease_to_dense(self) -> KVCache:
         """Per-request capacity fallback when PagePool has no extent slots left:
-        materialize every sibling layer on this RowLease into a dense KVCache
+        materialize every sibling layer on this RowLease into its dense cache
         without refusing the layer permanently on the pool, then release the lease."""
         lease: RowLease = self._lease
-        pool: PagePool = self._pool
         pending_span = lease.pending_span
         pending_blocks = lease.pending_blocks
         pending_len = int(lease.pending_len)
@@ -171,26 +199,10 @@ class PagedKVCache(KVCache):
                 continue
             if lease.admitted and int(sib._offset) > 0:
                 dense = sib._detached_dense_copy()
-            elif pending_span is not None and pending_len > 0:
-                dk, dv = pool.gather_pages_layer(
-                    sib.layer_idx, pending_span.pages, 0, pending_len
-                )
-                mx.async_eval(dk, dv)
-                dense = KVCache()
-                dense.keys = dk
-                dense.values = dv
-                dense.offset = pending_len
-            elif pending_blocks is not None and pending_len > 0:
-                dk, dv = pool.gather_blocks_layer(
-                    sib.layer_idx, pending_blocks, pending_len
-                )
-                mx.async_eval(dk, dv)
-                dense = KVCache()
-                dense.keys = dk
-                dense.values = dv
-                dense.offset = pending_len
             else:
-                dense = KVCache()
+                dense = sib._materialize_pending_dense(
+                    pending_span, pending_blocks, pending_len
+                )
             object.__setattr__(sib, "_dense", dense)
             object.__setattr__(sib, "_dense_fallback", True)
             sib._invalidate_run_view()
@@ -490,17 +502,7 @@ class PagedKVCache(KVCache):
         off = self.offset
         if off <= 0:
             return 0
-        streams = self._pool.layer_streams(self.layer_idx)
-        if not streams:
-            return int(
-                off * self._pool.layer_bytes_per_page(self.layer_idx)
-                / max(1, self._pool.page_size)
-            )
-        total = 0
-        for s in streams:
-            item = int(getattr(s.dtype, "size", 2))
-            total += int(s.heads) * off * int(s.width) * item
-        return total
+        return int(round(off * self._pool.layer_bytes_per_token(self.layer_idx)))
 
     def admit_bytes(self) -> tuple[float, int, float]:
         """Governor / update_kv_rates accounting: price the full dense
@@ -1739,17 +1741,7 @@ class PagedBatchKVCache(_BaseCache):
         return sum(int(r.nbytes) for r in self.rows)
 
     def _row_rate_bytes_per_tok(self) -> float:
-        streams = self.pool.layer_streams(self.layer_idx)
-        if streams:
-            total = 0
-            for s in streams:
-                item = int(getattr(s.dtype, "size", 2))
-                total += int(s.heads) * int(s.width) * item
-            if total > 0:
-                return float(total)
-        return float(self.pool.layer_bytes_per_page(self.layer_idx)) / float(
-            max(1, self.pool.page_size)
-        )
+        return float(self.pool.layer_bytes_per_token(self.layer_idx))
 
     def admit_bytes(self) -> tuple[float, int, float]:
         """Price unpadded real tokens across all rows without double-counting
@@ -2620,17 +2612,9 @@ class PagedWindowKVCache(RotatingKVCache):
         win_toks = self.size()
         if win_toks <= 0:
             return 0
-        streams = self._pool.layer_streams(self.layer_idx)
-        if not streams:
-            return int(
-                win_toks * self._pool.layer_bytes_per_page(self.layer_idx)
-                / max(1, self._pool.page_size)
-            )
-        total = 0
-        for s in streams:
-            item = int(getattr(s.dtype, "size", 2))
-            total += int(s.heads) * win_toks * int(s.width) * item
-        return total
+        return int(
+            round(win_toks * self._pool.layer_bytes_per_token(self.layer_idx))
+        )
 
     def admit_bytes(self) -> tuple[float, int, float]:
         if self._dense_fallback:
@@ -3933,11 +3917,30 @@ def _walk_paged_leases(caches: Any) -> list[RowLease]:
         if oid in seen_obj:
             continue
         seen_obj.add(oid)
-        if isinstance(cur, (PagedKVCache, PagedWindowKVCache)) and not cur._dense_fallback:
-            lid = id(cur._lease)
-            if lid not in seen_lease:
-                seen_lease.add(lid)
-                leases.append(cur._lease)
+        if (
+            getattr(cur, "is_paged", False)
+            and not getattr(cur, "is_paged_batch", False)
+            and not getattr(cur, "_dense_fallback", False)
+            and hasattr(cur, "_lease")
+        ):
+            lease = cur._lease
+            if lease is not None:
+                lid = id(lease)
+                if lid not in seen_lease:
+                    seen_lease.add(lid)
+                    leases.append(lease)
+            continue
+        if (
+            getattr(cur, "is_paged_batch", False)
+            and not getattr(cur, "_dense_fallback", False)
+            and isinstance(getattr(cur, "leases", None), (list, tuple))
+        ):
+            for lease in cur.leases:
+                if lease is not None:
+                    lid = id(lease)
+                    if lid not in seen_lease:
+                        seen_lease.add(lid)
+                        leases.append(lease)
             continue
         if isinstance(cur, (list, tuple)):
             stack.extend(reversed(cur))
@@ -3998,8 +4001,76 @@ def prepare_paged_capacity(
     extra = max(0, int(extra_rows))
     if extra <= 0:
         return
+    # Compute sealed-record token targets for kvarn leases (each record group
+    # covers 128 tokens past sink_cap) and track batch owners for fallback.
+    kvarn_targets: dict[int, int] = {}
+    kvarn_batch_owners: dict[int, list[Any]] = {}
+    walk_stack: list[Any] = [caches] if caches is not None else []
+    seen_w: set[int] = set()
+    while walk_stack:
+        cur = walk_stack.pop()
+        if cur is None or id(cur) in seen_w:
+            continue
+        seen_w.add(id(cur))
+        if getattr(cur, "is_paged_kvarn", False) and not getattr(
+            cur, "_dense_fallback", False
+        ):
+            sc = int(getattr(cur, "sink_cap", 128))
+            if getattr(cur, "is_paged_batch", False):
+                for b_i, lease in enumerate(getattr(cur, "leases", ())):
+                    if lease is None:
+                        continue
+                    end_b = (
+                        int(cur.ends[b_i])
+                        if b_i < len(getattr(cur, "ends", ()))
+                        else 0
+                    )
+                    tgt = max(0, (end_b + extra - sc) // 128) * 128
+                    lid = id(lease)
+                    kvarn_targets[lid] = max(kvarn_targets.get(lid, 0), tgt)
+                    kvarn_batch_owners.setdefault(lid, []).append(cur)
+            elif hasattr(cur, "_lease"):
+                tgt = max(0, (int(getattr(cur, "offset", 0)) + extra - sc) // 128) * 128
+                lid = id(cur._lease)
+                kvarn_targets[lid] = max(kvarn_targets.get(lid, 0), tgt)
+            continue
+        if isinstance(cur, (list, tuple)):
+            walk_stack.extend(cur)
+        else:
+            for attr in ("caches", "rows"):
+                sub = getattr(cur, attr, None)
+                if isinstance(sub, (list, tuple)):
+                    walk_stack.extend(sub)
+
     for lease in _walk_paged_leases(caches):
+        is_kvarn = getattr(lease.pool, "pool_kind", "dense") == "kvarn"
         try:
+            if is_kvarn:
+                target_rec = kvarn_targets.get(id(lease), 0)
+                if target_rec <= 0 and not lease.admitted:
+                    continue
+                if not lease.admitted:
+                    lease.pool.admit_lease(
+                        lease, max(int(lease.pending_len), target_rec), stream=stream
+                    )
+                if lease.admitted and target_rec > 0:
+                    is_rollback = bool(
+                        lease.trimmed and lease.offset < lease.max_written
+                    )
+                    is_shared_cow = lease.pool.would_overwrite_shared(
+                        lease, lease.offset, target_rec
+                    )
+                    if is_rollback or is_shared_cow:
+                        lease.pool.ensure_capacity(
+                            lease,
+                            max(int(lease.offset), target_rec),
+                            stream=stream,
+                            for_rollback=is_rollback,
+                            force_move=True,
+                        )
+                    elif target_rec > lease.capacity_rows:
+                        lease.pool.ensure_capacity(lease, target_rec, stream=stream)
+                continue
             if not lease.admitted:
                 target_off = max(int(lease.pending_len), int(lease.offset)) + extra
                 lease.pool.admit_lease(lease, target_off, stream=stream)
@@ -4033,6 +4104,12 @@ def prepare_paged_capacity(
                 "[paged-kv] PagePool exhausted during prepare_paged_capacity; "
                 "falling back to dense cache"
             )
+            for owner in kvarn_batch_owners.get(id(lease), ()):
+                if not getattr(owner, "_dense_fallback", False) and hasattr(
+                    owner, "_switch_batch_to_dense"
+                ):
+                    owner._switch_batch_to_dense()
+                    break
             for ref in list(lease._layers):
                 sib = ref()
                 if sib is not None and not sib._dense_fallback:
@@ -4054,14 +4131,16 @@ def paged_no_grow(caches: Any) -> Iterator[None]:
 
 
 def paged_caches_of(caches: Any) -> list[Any]:
-    """Return top-level active paged cache layers (dense or window) in list order."""
+    """Return top-level active paged cache layers (dense, window, kv8, kvarn)
+    in list order."""
     if not isinstance(caches, (list, tuple)):
         return []
     return [
         c
         for c in caches
-        if isinstance(c, (PagedKVCache, PagedWindowKVCache))
-        and not c._dense_fallback
+        if getattr(c, "is_paged", False)
+        and not getattr(c, "is_paged_batch", False)
+        and not getattr(c, "_dense_fallback", False)
     ]
 
 
@@ -4072,9 +4151,10 @@ def restore_disk_layers_to_paged(
     prefix_len: int,
     *,
     chunk_tokens: int = 1024,
-) -> list[PagedKVCache]:
-    """Scatter disk-restored per-layer K/V into a fresh PagedKVCache stack in
-    chunks (one-chunk transient) and commit."""
+    kv_quant_config: dict[str, Any] | None = None,
+) -> list[Any]:
+    """Scatter disk-restored per-layer K/V into a fresh PagedKVCache /
+    PagedQuantizedKVCache stack in chunks (one-chunk transient) and commit."""
     n_layers = len(layer_keys)
     plen = int(prefix_len)
     if len(layer_values) != n_layers or plen < 0:
@@ -4091,7 +4171,49 @@ def restore_disk_layers_to_paged(
     pool.ensure_num_layers(n_layers)
     lease = pool.create_lease()
     lease.set_admission_hint(plen, 0)
-    out = [PagedKVCache.create(pool, lease, i) for i in range(n_layers)]
+    use_q = (
+        isinstance(kv_quant_config, dict)
+        and kv_quant_config.get("bits") is not None
+    )
+    if use_q:
+        from gmlx.cache.kv_cache import should_quantize_kv_layer
+        from gmlx.cache.paged_quant import PagedQuantizedKVCache
+
+        q_bits = int(kv_quant_config["bits"])
+        q_group = int(kv_quant_config.get("group_size", 64))
+        out: list[Any] = []
+        for i in range(n_layers):
+            if pool.is_layer_refused(i):
+                raise ValueError(
+                    f"disk restore layer {i} is refused on paged pool"
+                )
+            st_l = pool.layer_streams(i)
+            if st_l is not None:
+                if len(st_l) == 6:
+                    is_q_layer = True
+                elif len(st_l) == 2:
+                    is_q_layer = False
+                else:
+                    raise ValueError(
+                        f"disk restore layer {i} has unexpected stream count {len(st_l)}"
+                    )
+            else:
+                is_q_layer = should_quantize_kv_layer(i, n_layers)
+            if is_q_layer:
+                out.append(
+                    PagedQuantizedKVCache.create(
+                        pool, lease, i, group_size=q_group, bits=q_bits
+                    )
+                )
+            else:
+                out.append(PagedKVCache.create(pool, lease, i))
+    else:
+        for i in range(n_layers):
+            if pool.is_layer_refused(i):
+                raise ValueError(
+                    f"disk restore layer {i} is refused on paged pool"
+                )
+        out = [PagedKVCache.create(pool, lease, i) for i in range(n_layers)]
     step = max(1, int(chunk_tokens))
     from gmlx.eval_guard import guard
 
@@ -4247,6 +4369,11 @@ _REQUIRED_KQ_BATCH_POOL_OPS = (
     "sdpa_fa_verify_pool",
 )
 
+_REQUIRED_KQ_KVARN_POOL_OPS = (
+    "sdpa_decode_gqa_kvarn_pool",
+    "sdpa_fa_verify_kvarn_pool",
+)
+
 
 def kq_has_paged_pool_ops(kq_mod: Any = None) -> bool:
     """True when the installed mlx_kquant exposes all M1 paged KV pool ops."""
@@ -4270,25 +4397,50 @@ def kq_has_paged_batch_ops(kq_mod: Any = None) -> bool:
     )
 
 
+def kq_has_paged_kvarn_ops(kq_mod: Any = None) -> bool:
+    """True when the installed mlx_kquant exposes paged KVarN pool SDPA ops."""
+    if kq_mod is None:
+        try:
+            import mlx_kquant as kq_mod
+        except ImportError:
+            return False
+    return kq_has_paged_batch_ops(kq_mod) and all(
+        hasattr(kq_mod, name) for name in _REQUIRED_KQ_KVARN_POOL_OPS
+    )
+
+
 def ingest_dense_stack_for_paged_batch(
     paged_stack: list[Any], dense_stack: list[Any]
 ) -> list[Any] | None:
     """Ingest incoming dense BatchKVCache / KVCache / BatchRotatingKVCache /
-    RotatingKVCache rows into their target PagePools (dense and/or window)
-    with one shared RowLease per (incoming row, pool) so a dense row joining
-    an active paged batch does not copy the live paged batch to dense."""
+    RotatingKVCache / BatchQuantizedKVCache / QuantizedKVCache /
+    BatchKVarNKVCache / KVarNKVCache rows into their target PagePools with one
+    shared RowLease per (incoming row, pool) so a dense row joining an active
+    paged batch does not copy the live paged batch to dense."""
     from .kv_cache import (
         BatchKVCache,
+        BatchQuantizedKVCache,
         BatchRotatingKVCache,
+        BufferedRotatingKVCache,
         KVCache,
+        QuantizedKVCache,
         RotatingKVCache,
+    )
+    from .kvarn_cache import BatchKVarNKVCache, KVarNKVCache
+    from .paged_kvarn import (
+        PagedBatchKVarNKVCache as _PagedBatchKVarNKVCache,
+        PagedKVarNKVCache as _PagedKVarNKVCache,
+    )
+    from .paged_quant import (
+        PagedBatchQuantizedKVCache as _PagedBatchQuantizedKVCache,
+        PagedQuantizedKVCache as _PagedQuantizedKVCache,
     )
 
     if not paged_stack or not dense_stack or len(paged_stack) != len(dense_stack):
         return None
-    # Group layers to ingest by pool id so dense and window pools each get one
-    # shared RowLease per incoming row.
-    pool_groups: dict[int, tuple[PagePool, list[tuple[int, bool]]]] = {}
+    # Group layers to ingest by pool id so dense, window, and kvarn pools each
+    # get one shared RowLease per incoming row.
+    pool_groups: dict[int, tuple[PagePool, list[tuple[int, str]]]] = {}
     b_in: int | None = None
     for i, (ca, cb) in enumerate(zip(paged_stack, dense_stack)):
         ca_is_paged = (
@@ -4305,10 +4457,8 @@ def ingest_dense_stack_for_paged_batch(
         pool: PagePool = ca.pool
         if not pool.supports_paged_view or not kq_has_paged_batch_ops(pool._kq):
             return None
-        ca_is_win = bool(getattr(ca, "is_paged_window", False))
-        if ca_is_win:
-            from .kv_cache import BufferedRotatingKVCache
-
+        if getattr(ca, "is_paged_window", False):
+            kind = "window"
             is_dense_batch = type(cb) is BatchRotatingKVCache
             is_dense_single = (
                 type(cb) in (RotatingKVCache, BufferedRotatingKVCache)
@@ -4321,7 +4471,33 @@ def ingest_dense_stack_for_paged_batch(
                 return None
             if int(getattr(cb, "max_size", 0) or 0) != int(ca.max_size):
                 return None
+        elif getattr(ca, "is_paged_quant", False):
+            kind = "quant"
+            is_dense_batch = type(cb) is BatchQuantizedKVCache
+            is_dense_single = type(cb) is QuantizedKVCache or (
+                isinstance(cb, _PagedQuantizedKVCache)
+                and getattr(cb, "_dense_fallback", False)
+            )
+            if not (is_dense_batch or is_dense_single):
+                return None
+            if (
+                int(getattr(cb, "bits", 0) or 0) != int(ca.bits)
+                or int(getattr(cb, "group_size", 0) or 0) != int(ca.group_size)
+            ):
+                return None
+        elif getattr(ca, "is_paged_kvarn", False):
+            kind = "kvarn"
+            if not kq_has_paged_kvarn_ops(pool._kq):
+                return None
+            is_dense_batch = type(cb) in (BatchKVarNKVCache, BatchKVCache)
+            is_dense_single = type(cb) in (KVarNKVCache, KVCache) or (
+                isinstance(cb, (_PagedKVarNKVCache, PagedKVCache))
+                and getattr(cb, "_dense_fallback", False)
+            )
+            if not (is_dense_batch or is_dense_single):
+                return None
         else:
+            kind = "dense"
             is_dense_batch = type(cb) is BatchKVCache
             is_dense_single = type(cb) is KVCache or (
                 isinstance(cb, PagedKVCache)
@@ -4329,16 +4505,20 @@ def ingest_dense_stack_for_paged_batch(
             )
             if not (is_dense_batch or is_dense_single):
                 return None
-        b_cur = int(cb.batch_size) if is_dense_batch else 1
+        b_cur = (
+            int(getattr(cb, "batch_size", len(getattr(cb, "ends", ()))))
+            if is_dense_batch
+            else 1
+        )
         if b_in is None:
             b_in = b_cur
         elif b_cur != b_in:
             return None
         grp = pool_groups.get(id(pool))
         if grp is None:
-            pool_groups[id(pool)] = (pool, [(i, ca_is_win)])
+            pool_groups[id(pool)] = (pool, [(i, kind)])
         else:
-            grp[1].append((i, ca_is_win))
+            grp[1].append((i, kind))
 
     if not pool_groups or not b_in:
         return None
@@ -4348,7 +4528,11 @@ def ingest_dense_stack_for_paged_batch(
     try:
         for pool, items in pool_groups.values():
             max_w = max(
-                (int(paged_stack[i].max_size) for i, is_w in items if is_w),
+                (
+                    int(paged_stack[i].max_size)
+                    for i, kind in items
+                    if kind == "window"
+                ),
                 default=0,
             )
             leases = [
@@ -4357,11 +4541,11 @@ def ingest_dense_stack_for_paged_batch(
             for lease in leases:
                 lease.set_hit_route("batch")
             all_leases.extend(leases)
-            for i, is_win in items:
+            for i, kind in items:
                 ca = paged_stack[i]
                 cb = dense_stack[i]
                 li = int(ca.layer_idx)
-                if is_win:
+                if kind == "window":
                     w = int(ca.max_size)
                     win_rows: list[PagedWindowKVCache] = []
                     cb_has_keys = getattr(cb, "keys", None) is not None
@@ -4435,6 +4619,178 @@ def ingest_dense_stack_for_paged_batch(
                     rp = getattr(cb, "_right_padding", None)
                     if rp is not None:
                         wrapped._right_padding = mx.array(rp, dtype=mx.int32)
+                elif kind == "quant":
+                    in_qrows: list[_PagedQuantizedKVCache] = []
+                    cb_has_keys = getattr(cb, "keys", None) is not None
+                    for bi in range(b_in):
+                        rc_q = _PagedQuantizedKVCache.create(
+                            pool,
+                            leases[bi],
+                            li,
+                            group_size=int(ca.group_size),
+                            bits=int(ca.bits),
+                        )
+                        if cb_has_keys:
+                            ex = (
+                                cb.extract(bi)
+                                if type(cb) is BatchQuantizedKVCache
+                                else cb
+                            )
+                            if ex.keys is not None and int(ex.offset) > 0:
+                                rc_q.restore_quantized_kv(
+                                    ex.keys, ex.values, int(ex.offset)
+                                )
+                                if rc_q._dense_fallback:
+                                    raise PagePoolOutOfMemoryError(
+                                        "PagePool exhausted while ingesting dense quantized row"
+                                    )
+                        in_qrows.append(rc_q)
+                    lp_raw = getattr(cb, "left_padding", None)
+                    lp = (
+                        [int(x) for x in lp_raw.tolist()]
+                        if isinstance(lp_raw, mx.array)
+                        else None
+                    )
+                    all_cold_q = all(int(r.offset) == 0 for r in in_qrows)
+                    q_pads_q: list[int] | None = None
+                    cb_offs_q = getattr(cb, "offset", None)
+                    if all_cold_q and isinstance(cb_offs_q, mx.array):
+                        offs_q = [int(x) for x in cb_offs_q.tolist()]
+                        if len(offs_q) == b_in:
+                            lp = [max(0, -x) for x in offs_q]
+                    elif not all_cold_q and isinstance(cb_offs_q, mx.array):
+                        offs_list = [int(x) for x in cb_offs_q.tolist()]
+                        if len(offs_list) == b_in:
+                            cand_q = [
+                                max(0, -offs_list[bi])
+                                if int(in_qrows[bi].offset) == 0
+                                else 0
+                                for bi in range(b_in)
+                            ]
+                            if any(cand_q):
+                                q_pads_q = cand_q
+                    base_lp_q = (
+                        [max(0, p - q) for p, q in zip(lp, q_pads_q)]
+                        if (lp is not None and q_pads_q is not None)
+                        else lp
+                    )
+                    wrapped = _PagedBatchQuantizedKVCache(
+                        pool,
+                        li,
+                        in_qrows,
+                        group_size=int(ca.group_size),
+                        bits=int(ca.bits),
+                        left_padding=base_lp_q,
+                    )
+                    if q_pads_q is not None:
+                        object.__setattr__(wrapped, "_query_left_pad", q_pads_q)
+                        if lp is not None:
+                            wrapped._set_pads(lp)
+                        wrapped._rebind_offset()
+                    rp = getattr(cb, "_right_padding", None)
+                    if rp is not None:
+                        wrapped._right_padding = mx.array(rp, dtype=mx.int32)
+                elif kind == "kvarn":
+                    cb_empty_kv_batch = (
+                        (type(cb) is BatchKVarNKVCache and not cb._allocated())
+                        or (type(cb) is BatchKVCache and cb.keys is None)
+                    )
+                    if cb_empty_kv_batch:
+                        if type(cb) is BatchKVarNKVCache:
+                            cold_pads = list(cb._pads)
+                        else:
+                            lp_raw_k = getattr(cb, "left_padding", None)
+                            cold_pads = (
+                                [max(0, int(x)) for x in lp_raw_k.tolist()]
+                                if isinstance(lp_raw_k, mx.array)
+                                else [0] * b_in
+                            )
+                        wrapped = _PagedBatchKVarNKVCache(
+                            pool,
+                            li,
+                            leases,
+                            cold_pads,
+                            k_bits=int(ca.k_bits),
+                            v_bits=int(ca.v_bits),
+                            tail_tokens=int(ca.tail_cap),
+                            sink_tokens=int(ca.sink_cap),
+                        )
+                        rp_k = getattr(cb, "_right_padding", None)
+                        if rp_k is not None:
+                            wrapped._right_padding = (
+                                [int(x) for x in rp_k.tolist()]
+                                if isinstance(rp_k, mx.array)
+                                else list(rp_k)
+                            )
+                    else:
+                        target_params = (
+                            int(ca.k_bits),
+                            int(ca.v_bits),
+                            int(ca.sink_cap),
+                            int(ca.tail_cap),
+                        )
+                        kv_rows: list[_PagedKVarNKVCache] = []
+                        for bi in range(b_in):
+                            rc_k = _PagedKVarNKVCache.create(
+                                pool,
+                                leases[bi],
+                                li,
+                                k_bits=int(ca.k_bits),
+                                v_bits=int(ca.v_bits),
+                                tail_tokens=int(ca.tail_cap),
+                                sink_tokens=int(ca.sink_cap),
+                            )
+                            if type(cb) in (BatchKVarNKVCache, BatchKVCache):
+                                ex = cb.extract(bi)
+                            elif (
+                                isinstance(cb, (_PagedKVarNKVCache, PagedKVCache))
+                                and cb._dense_fallback
+                            ):
+                                ex = cb._dense
+                            else:
+                                ex = cb
+                            if isinstance(ex, KVarNKVCache):
+                                if ex._allocated() and int(ex.offset) > 0:
+                                    ex_params = (
+                                        int(ex.k_bits),
+                                        int(ex.v_bits),
+                                        int(ex.sink_cap),
+                                        int(ex.tail_cap),
+                                    )
+                                    if ex_params == target_params:
+                                        rc_k.restore_dense_kvarn(ex)
+                                    else:
+                                        rk, rv = ex._raw_single()
+                                        if rk.shape[2]:
+                                            rc_k.update_and_fetch(rk, rv)
+                                    if rc_k._dense_fallback:
+                                        raise PagePoolOutOfMemoryError(
+                                            "kvarn PagePool exhausted while ingesting dense row"
+                                        )
+                            elif ex is not None:
+                                off_ex = int(getattr(ex, "offset", 0) or 0)
+                                if off_ex > 0:
+                                    ek, ev = ex.state[:2]
+                                    rc_k.update_and_fetch(
+                                        ek[:, :, :off_ex], ev[:, :, :off_ex]
+                                    )
+                                    if rc_k._dense_fallback:
+                                        raise PagePoolOutOfMemoryError(
+                                            "kvarn PagePool exhausted while ingesting fp16 row"
+                                        )
+                            kv_rows.append(rc_k)
+                        wrapped = _PagedBatchKVarNKVCache.merge(kv_rows)
+                        if not isinstance(wrapped, _PagedBatchKVarNKVCache):
+                            raise PagePoolOutOfMemoryError(
+                                "kvarn batch merge fell back to dense during ingest"
+                            )
+                        rp_k = getattr(cb, "_right_padding", None)
+                        if rp_k is not None:
+                            wrapped._right_padding = (
+                                [int(x) for x in rp_k.tolist()]
+                                if isinstance(rp_k, mx.array)
+                                else list(rp_k)
+                            )
                 else:
                     in_rows: list[PagedKVCache] = []
                     cb_has_keys = getattr(cb, "keys", None) is not None
@@ -4446,8 +4802,8 @@ def ingest_dense_stack_for_paged_batch(
                                 rc.restore_dense_kv(ex.keys, ex.values, int(ex.offset))
                                 if rc._dense_fallback:
                                     raise PagePoolOutOfMemoryError(
-                                    "PagePool exhausted while ingesting dense row"
-                                )
+                                        "PagePool exhausted while ingesting dense row"
+                                    )
                         in_rows.append(rc)
                     lp_raw = getattr(cb, "left_padding", None)
                     lp = (
@@ -4642,22 +4998,58 @@ def build_page_pool_for_model(
     env: dict[str, Any] | None = None,
     context_length: int = 32768,
     kv_quant_active: bool = False,
+    kv_policy: Any = None,
 ) -> PagePool | None:
     """Construct and governor-register PagePool(s) for a served model when
-    GMLX_KV_PAGED enables ``dense`` and/or ``window`` (or ``all``) and kv quant
-    is off.
+    GMLX_KV_PAGED enables ``dense``, ``window``, ``kv8``, ``kvarn``, or ``all``.
 
-    Hybrid models with both modes active receive a primary dense PagePool with
-    ``window_pool`` attached, sharing one unified 0.65 free-RAM budget peer
-    group. Pure-window models or ``GMLX_KV_PAGED=window`` return the window
-    PagePool directly.
+    Hybrid and quantized models may receive up to three peer pools sharing one
+    lock and one unified 0.65 free-RAM budget peer group:
+    - ``dense_pool``: full-attention fp16 layers (or 6-stream uniform affine
+      quantized + held-fp16 layers when ``kv_policy`` is uniform and ``kv8``
+      is enabled).
+    - ``window_pool``: sliding-window layers (``keep == 0``) when ``window`` is
+      enabled.
+    - ``kvarn_pool``: KVarN sealed-record layers (``tpr == 128``) when
+      ``kv_policy`` is ``kvarn`` and ``kvarn`` is enabled.
     """
     want_dense = paged_dense_enabled(env)
     want_window = paged_window_enabled(env)
-    if kv_quant_active or (not want_dense and not want_window):
+    want_kv8 = paged_kv8_enabled(env)
+    want_kvarn = paged_kvarn_enabled(env)
+    if not (want_dense or want_window or want_kv8 or want_kvarn):
         return None
     if model is None:
         return None
+
+    # Resolve stamped ServeKvPolicy / KvQuantPolicy if caller omitted kv_policy.
+    single_pol = None
+    if kv_policy is not None:
+        single_pol = getattr(kv_policy, "single", kv_policy)
+    else:
+        for obj in (model, getattr(model, "language_model", None)):
+            stamped = getattr(obj, "_gmlx_kv_policy", None) if obj is not None else None
+            if stamped is not None:
+                single_pol = getattr(stamped, "single", stamped)
+                break
+    pol_active = (
+        single_pol is not None
+        and getattr(single_pol, "verdict", None) in ("full", "partial")
+        and int(getattr(single_pol, "n_quant", 0) or 0) > 0
+    )
+    pol_scheme = getattr(single_pol, "scheme", None) if pol_active else None
+    if kv_quant_active and not pol_active:
+        return None
+
+    if pol_scheme == "uniform":
+        if not want_kv8 and not want_window:
+            return None
+    elif pol_scheme == "kvarn":
+        if not want_kvarn and not want_dense and not want_window:
+            return None
+    elif not want_dense and not want_window:
+        return None
+
     try:
         from gmlx.gen.diffusion import is_diffusion_model
 
@@ -4681,7 +5073,7 @@ def build_page_pool_for_model(
     if not kq_has_paged_pool_ops():
         _log.warning(
             "[paged-kv] GMLX_KV_PAGED requested, but installed mlx-kquant "
-            "lacks paged pool ops (requires mlx-kquant>=0.7.3); falling back "
+            "lacks paged pool ops (requires mlx-kquant>=0.7.4); falling back "
             "to dense caches"
         )
         return None
@@ -4705,7 +5097,21 @@ def build_page_pool_for_model(
         _log.debug("[paged-kv] block_costs probe skipped", exc_info=True)
     if total_per_tok <= 0.0:
         boot = getattr(model, "_kq_boot_kv_costs", None)
-        if isinstance(boot, dict):
+        if isinstance(boot, (list, tuple)):
+            try:
+                from gmlx.serve.mem_preflight import FixedRows
+
+                for w, bpt in boot:
+                    if isinstance(w, FixedRows):
+                        continue
+                    total_per_tok += float(bpt)
+                    if w is None:
+                        dense_per_tok += float(bpt)
+                    elif type(w) is int and w > 0:
+                        window_per_tok += float(bpt)
+            except Exception:
+                _log.debug("[paged-kv] boot_kv_costs parse skipped", exc_info=True)
+        elif isinstance(boot, dict):
             total_per_tok = float(boot.get("per_token_bytes", 0.0) or 0.0)
 
     # Probe cache stack (falling back to language_model on VLM wrappers).
@@ -4764,7 +5170,11 @@ def build_page_pool_for_model(
 
     if dense_per_tok <= 0.0 and total_per_tok > 0.0:
         tot_l = max(1, dense_layers + window_layers)
-        dense_per_tok = total_per_tok * (dense_layers / tot_l) if dense_layers else total_per_tok
+        dense_per_tok = (
+            total_per_tok * (dense_layers / tot_l)
+            if dense_layers
+            else total_per_tok
+        )
     if window_per_tok <= 0.0 and total_per_tok > 0.0 and window_layers > 0:
         tot_l = max(1, dense_layers + window_layers)
         window_per_tok = total_per_tok * (window_layers / tot_l)
@@ -4774,20 +5184,134 @@ def build_page_pool_for_model(
 
     dense_pool: PagePool | None = None
     window_pool: PagePool | None = None
+    kvarn_pool: PagePool | None = None
     try:
-        if want_dense and dense_layers > 0:
-            p_dense = choose_page_size(dense_per_tok)
-            dense_pool = PagePool(
-                num_layers=dense_layers,
-                page_size=p_dense,
-                context_length=max(p_dense, ctx),
-                boot_per_token_bytes=dense_per_tok,
-                layout_sig=(model_type, "dense", p_dense, dense_layers),
-                name=f"kvpool:{model_type}",
-                supports_paged_view=supports_view,
-                pool_kind="dense",
-            )
+        if pol_scheme == "uniform" and single_pol is not None:
+            if want_kv8 and dense_layers > 0:
+                q_bits = int(single_pol.bits)
+                q_group = int(single_pol.group_size or 64)
+                from gmlx.cache.kv_policy import FP16_BPE, packed_bytes_per_element
 
+                packed_bpe = packed_bytes_per_element(q_bits, q_group)
+                n_q = min(dense_layers, int(single_pol.n_quant))
+                n_fp = max(0, dense_layers - n_q)
+                eff_ratio = (
+                    (n_q * packed_bpe + n_fp * FP16_BPE)
+                    / (dense_layers * FP16_BPE)
+                )
+                q_per_tok = dense_per_tok * eff_ratio
+                p_dense = choose_page_size(q_per_tok)
+                qcfg_u = {
+                    "scheme": "uniform",
+                    "bits": q_bits,
+                    "group_size": q_group,
+                }
+                dense_pool = PagePool(
+                    num_layers=dense_layers,
+                    page_size=p_dense,
+                    context_length=max(p_dense, ctx),
+                    boot_per_token_bytes=q_per_tok,
+                    layout_sig=(
+                        model_type,
+                        "kv8",
+                        p_dense,
+                        dense_layers,
+                        q_bits,
+                        q_group,
+                    ),
+                    name=f"kvpool-q{q_bits}:{model_type}",
+                    supports_paged_view=supports_view,
+                    pool_kind="dense",
+                    kv_quant_config=qcfg_u,
+                )
+        elif pol_scheme == "kvarn" and single_pol is not None:
+            n_kvarn = min(dense_layers, int(single_pol.n_quant))
+            n_held_fp16 = max(0, dense_layers - n_kvarn)
+            if want_dense and n_held_fp16 > 0:
+                fp_per_tok = (
+                    dense_per_tok * (n_held_fp16 / max(1, dense_layers))
+                    if dense_per_tok > 0.0
+                    else 0.0
+                )
+                p_fp = choose_page_size(fp_per_tok)
+                dense_pool = PagePool(
+                    num_layers=n_held_fp16,
+                    page_size=p_fp,
+                    context_length=max(p_fp, ctx),
+                    boot_per_token_bytes=fp_per_tok,
+                    layout_sig=(model_type, "dense", p_fp, n_held_fp16),
+                    name=f"kvpool:{model_type}",
+                    supports_paged_view=supports_view,
+                    pool_kind="dense",
+                )
+            if want_kvarn and n_kvarn > 0:
+                if not kq_has_paged_kvarn_ops():
+                    _log.warning(
+                        "[paged-kv] GMLX_KV_PAGED=kvarn requested, but installed "
+                        "mlx-kquant lacks paged KVarN SDPA ops (requires "
+                        "mlx-kquant>=0.7.4); keeping KVarN dense"
+                    )
+                else:
+                    k_bits = int(single_pol.bits)
+                    v_bits = int(single_pol.value_bits or k_bits)
+                    tail_tok = int(single_pol.tail_tokens or 0)
+                    from gmlx.cache.kv_policy import FP16_BPE, kvarn_bytes_per_element
+
+                    kv_bpe = kvarn_bytes_per_element(k_bits, v_bits)
+                    kvarn_per_tok = (
+                        dense_per_tok
+                        * (n_kvarn / max(1, dense_layers))
+                        * (kv_bpe / FP16_BPE)
+                        if dense_per_tok > 0.0
+                        else 0.0
+                    )
+                    p_kv = choose_page_size(kvarn_per_tok)
+                    qcfg_k = {
+                        "scheme": "kvarn",
+                        "k_bits": k_bits,
+                        "v_bits": v_bits,
+                        "tail_tokens": tail_tok,
+                        "sink_cap": 128,
+                    }
+                    kvarn_pool = PagePool(
+                        num_layers=n_kvarn,
+                        page_size=p_kv,
+                        context_length=max(p_kv, ctx),
+                        boot_per_token_bytes=kvarn_per_tok,
+                        layout_sig=(
+                            model_type,
+                            "kvarn",
+                            p_kv,
+                            n_kvarn,
+                            k_bits,
+                            v_bits,
+                            tail_tok,
+                        ),
+                        name=f"kvpool-kvarn:{model_type}",
+                        supports_paged_view=supports_view,
+                        pool_kind="kvarn",
+                        lock=dense_pool._lock if dense_pool is not None else None,
+                        kv_quant_config=qcfg_k,
+                    )
+        else:
+            if want_dense and dense_layers > 0:
+                p_dense = choose_page_size(dense_per_tok)
+                dense_pool = PagePool(
+                    num_layers=dense_layers,
+                    page_size=p_dense,
+                    context_length=max(p_dense, ctx),
+                    boot_per_token_bytes=dense_per_tok,
+                    layout_sig=(model_type, "dense", p_dense, dense_layers),
+                    name=f"kvpool:{model_type}",
+                    supports_paged_view=supports_view,
+                    pool_kind="dense",
+                )
+
+        shared_lock = (
+            dense_pool._lock
+            if dense_pool is not None
+            else (kvarn_pool._lock if kvarn_pool is not None else None)
+        )
         if want_window and window_layers > 0:
             p_win = SMALL_PAGE_SIZE
             # Size page-table width from max window + prefill chunk slack rather
@@ -4802,14 +5326,26 @@ def build_page_pool_for_model(
                 name=f"kvpool-win:{model_type}",
                 supports_paged_view=supports_view,
                 pool_kind="window",
-                lock=dense_pool._lock if dense_pool is not None else None,
+                lock=shared_lock,
             )
-        primary = dense_pool if dense_pool is not None else window_pool
+
+        primary = (
+            dense_pool
+            if dense_pool is not None
+            else (kvarn_pool if kvarn_pool is not None else window_pool)
+        )
         if primary is None:
             return None
-        if dense_pool is not None and window_pool is not None:
-            dense_pool.window_pool = window_pool
-            dense_pool.attach_budget_peer(window_pool)
+        if primary is dense_pool:
+            if window_pool is not None:
+                dense_pool.window_pool = window_pool
+                dense_pool.attach_budget_peer(window_pool)
+            if kvarn_pool is not None:
+                dense_pool.kvarn_pool = kvarn_pool
+                dense_pool.attach_budget_peer(kvarn_pool)
+        elif primary is kvarn_pool and window_pool is not None:
+            kvarn_pool.window_pool = window_pool
+            kvarn_pool.attach_budget_peer(window_pool)
 
         # Wire governor and eviction callbacks on every constructed pool.
         spec_cache = getattr(model, "_spec_prefix_cache", None)
@@ -4874,6 +5410,18 @@ def build_page_pool_for_model(
     except BaseException:
         if window_pool is not None:
             window_pool.close()
+        if kvarn_pool is not None:
+            kvarn_pool.close()
         if dense_pool is not None:
             dense_pool.close()
         raise
+
+
+from gmlx.cache.paged_kvarn import (  # noqa: E402, F401
+    PagedBatchKVarNKVCache,
+    PagedKVarNKVCache,
+)
+from gmlx.cache.paged_quant import (  # noqa: E402, F401
+    PagedBatchQuantizedKVCache,
+    PagedQuantizedKVCache,
+)

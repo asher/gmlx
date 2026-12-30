@@ -1338,11 +1338,13 @@ def _make_cache(
             ]
         else:
             out_caches = [cache.BatchKVCache(left_padding) for _ in model.layers]
-    # gmlx: wrap empty top-level BatchKVCache layers into paged batch caches
-    # when a PagePool is active and kv quant is off.
+    # gmlx: wrap empty top-level BatchKVCache / BatchQuantizedKVCache /
+    # BatchRotatingKVCache layers into paged batch caches when a PagePool is
+    # active (fp16 or uniform affine quant; kvarn wraps in kvarn_serve after
+    # kvarn_convert_batch_stack).
     if (
         kv_pool is not None
-        and kv_bits is None
+        and not use_turbo
         and kv_key_bits is None
         and kv_value_bits is None
         and kv_quant_scheme != "kvarn"
@@ -3065,16 +3067,19 @@ class PromptProcessingBatch:
             )
             self._cached_tokens_per_row.append(prefix_len)
 
-        # gmlx: paging applies only when kv quant is off.
-        # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not commit
-        # paged leases, so keep them on dense caches.
+        # gmlx: paging applies to fp16, uniform affine (non-turbo), and kvarn
+        # when no non-MTP speculative drafter is active (eagle3/dflash do not
+        # commit paged leases). For B=1 kvarn, kvarn_serve wraps after
+        # conversion so dense_pool never prematurely wraps kvarn layers.
+        use_turbo_ppb = kv_bits is not None and turboquant_enabled(
+            kv_bits, kv_quant_scheme
+        )
         active_kv_pool = (
             kv_pool
             if kv_pool is not None
-            and kv_bits is None
+            and not use_turbo_ppb
             and kv_key_bits is None
             and kv_value_bits is None
-            and kv_quant_scheme != "kvarn"
             and (draft_model is None or draft_kind is None or draft_kind == "mtp")
             else None
         )
@@ -3105,12 +3110,59 @@ class PromptProcessingBatch:
         elif (
             len(input_ids) == 1
             and right_pad_per_row is None
-            and kv_bits is None
-            and (hasattr(model, "make_cache") or active_kv_pool is not None)
-        ):
-            self.prompt_cache = cache.make_prompt_cache(
-                model, kv_pool=active_kv_pool
+            and (
+                (
+                    kv_bits is None
+                    and (
+                        hasattr(model, "make_cache")
+                        or (active_kv_pool is not None and kv_quant_scheme != "kvarn")
+                    )
+                )
+                or (
+                    kv_bits is not None
+                    and active_kv_pool is not None
+                    and quantized_kv_start == 0
+                    and isinstance(
+                        getattr(active_kv_pool, "kv_quant_config", None), dict
+                    )
+                    and active_kv_pool.kv_quant_config.get("scheme") == "uniform"
+                    and int(active_kv_pool.kv_quant_config.get("bits", 0))
+                    == int(kv_bits)
+                    and int(active_kv_pool.kv_quant_config.get("group_size", 64))
+                    == int(kv_group_size)
+                )
             )
+        ):
+            # gmlx: lone cold uniform-quant requests with a matching paged pool
+            # also build single-row PagedQuantizedKVCache layers (matching lone
+            # warm hits and zero-copy exact/ckpt/block harvest); fall back to
+            # _make_cache if the model stack contains nested CacheList entries.
+            built_lone = cache.make_prompt_cache(
+                model,
+                kv_pool=(None if kv_quant_scheme == "kvarn" else active_kv_pool),
+            )
+            if kv_bits is not None and any(
+                isinstance(c, (cache.CacheList, tuple))
+                or hasattr(c, "to_batch")
+                for c in built_lone
+            ):
+                cache.release_prompt_cache(built_lone)
+                self.prompt_cache = _make_cache(
+                    model,
+                    left_padding,
+                    kv_bits=kv_bits,
+                    kv_key_bits=kv_key_bits,
+                    kv_value_bits=kv_value_bits,
+                    kv_key_scheme=kv_key_scheme,
+                    kv_value_scheme=kv_value_scheme,
+                    kv_group_size=kv_group_size,
+                    kv_quant_scheme=kv_quant_scheme,
+                    quantized_kv_start=quantized_kv_start,
+                    prefill_length=max_length,
+                    kv_pool=active_kv_pool,
+                )
+            else:
+                self.prompt_cache = built_lone
         else:
             self.prompt_cache = _make_cache(
                 model,
@@ -4105,16 +4157,32 @@ class BatchGenerator:
     def _kq_lone_warm_cache(self, picks) -> Optional[List[Any]]:
         """The single-row caches of a lone exact hit, for its suffix
         prefill, where the prompt batch would give a lone fresh request the
-        model's own caches (one row, no KV quantization, no drafter); else
-        None. The lookup handed out a clone, so the batch owns it."""
+        model's own caches (one row, no drafter, and either no KV quant or a
+        matching uniform paged pool); else None. The lookup handed out a
+        clone, so the batch owns it."""
         if len(picks) != 1 or picks[0] is None:
             return None
-        if (self.kv_bits is not None
-                or getattr(self, "draft_model", None) is not None):
+        if getattr(self, "draft_model", None) is not None:
             return None
-        # gmlx: lone block-tier warm hit on a paged pool restores directly as
-        # PagedKVCache (zero copy until first touch) instead of dense BatchKVCache.
         kv_pool = getattr(self, "kv_pool", None)
+        qcfg_lone = None
+        if self.kv_bits is not None:
+            # gmlx: allow lone paged uniform-quant warm restore when pool matches.
+            pq = getattr(kv_pool, "kv_quant_config", None) if kv_pool is not None else None
+            if (
+                not isinstance(pq, dict)
+                or pq.get("scheme") != "uniform"
+                or turboquant_enabled(self.kv_bits, getattr(self, "kv_quant_scheme", DEFAULT_KV_QUANT_SCHEME))
+                or int(pq.get("bits", 0)) != int(self.kv_bits)
+                or int(pq.get("group_size", 64)) != int(getattr(self, "kv_group_size", 64))
+            ):
+                return None
+            qcfg_lone = {
+                "bits": int(self.kv_bits),
+                "group_size": int(getattr(self, "kv_group_size", 64)),
+            }
+        # gmlx: lone block-tier warm hit on a paged pool restores directly as
+        # PagedKVCache / PagedQuantizedKVCache (zero copy until first touch).
         will_batch = bool(getattr(self._generation_batch, "uids", None)) or (
             len(getattr(self, "unprocessed_prompts", None) or ()) > len(picks)
         )
@@ -4131,7 +4199,11 @@ class BatchGenerator:
                     for h in handles
                 )
             ):
-                wc = _apc.make_warm_kv_cache(matched_blocks, kv_pool=kv_pool)
+                wc = _apc.make_warm_kv_cache(
+                    matched_blocks,
+                    kv_quant_config=qcfg_lone,
+                    kv_pool=kv_pool,
+                )
                 if wc is not None and will_batch:
                     for c in wc:
                         lease = getattr(c, "lease", None)
@@ -4158,6 +4230,7 @@ class BatchGenerator:
         paged block/exact hits (setting hit_route='batch' so shared prefix
         pages map zero-copy) when kv_pool and paged batch ops are active."""
         kv_pool = getattr(self, "kv_pool", None)
+        scheme = getattr(self, "kv_quant_scheme", DEFAULT_KV_QUANT_SCHEME)
         if (
             kv_pool is None
             or not getattr(kv_pool, "supports_paged_view", True)
@@ -4166,12 +4239,30 @@ class BatchGenerator:
                 getattr(self, "draft_model", None) is not None
                 and getattr(self, "draft_kind", None) not in (None, "mtp")
             )
-            or self.kv_bits is not None
             or getattr(self, "kv_key_bits", None) is not None
             or getattr(self, "kv_value_bits", None) is not None
-            or getattr(self, "kv_quant_scheme", DEFAULT_KV_QUANT_SCHEME) == "kvarn"
+            or scheme == "kvarn"
         ):
             return None
+        qcfg_batch = None
+        if self.kv_bits is not None:
+            # gmlx: multi-row uniform-quant warm batch only when drafter is off
+            # (B > 1 MTP stays fp16) and dense_pool matches (bits, group_size).
+            pq = getattr(kv_pool, "kv_quant_config", None)
+            if (
+                getattr(self, "draft_model", None) is not None
+                or turboquant_enabled(self.kv_bits, scheme)
+                or not isinstance(pq, dict)
+                or pq.get("scheme") != "uniform"
+                or int(pq.get("bits", 0)) != int(self.kv_bits)
+                or int(pq.get("group_size", 64))
+                != int(getattr(self, "kv_group_size", 64))
+            ):
+                return None
+            qcfg_batch = {
+                "bits": int(self.kv_bits),
+                "group_size": int(getattr(self, "kv_group_size", 64)),
+            }
         from gmlx.cache.paged_kv import kq_has_paged_batch_ops
 
         if not kq_has_paged_batch_ops(getattr(kv_pool, "_kq", None)):
@@ -4203,7 +4294,11 @@ class BatchGenerator:
                             for h in handles
                         )
                     ):
-                        wc = _apc.make_warm_kv_cache(matched_blocks, kv_pool=kv_pool)
+                        wc = _apc.make_warm_kv_cache(
+                            matched_blocks,
+                            kv_quant_config=qcfg_batch,
+                            kv_pool=kv_pool,
+                        )
                         if wc is None:
                             return None
                         for c in wc:

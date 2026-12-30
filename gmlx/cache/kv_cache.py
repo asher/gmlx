@@ -165,6 +165,11 @@ def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
         lease = getattr(obj, "_lease", None)
         if lease is not None:
             seen.add(id(lease))
+        leases = getattr(obj, "leases", None)
+        if isinstance(leases, (list, tuple)):
+            for ls in leases:
+                if ls is not None:
+                    seen.add(id(ls))
         for attr in ("caches", "rows"):
             nested = getattr(obj, attr, None)
             if isinstance(nested, (list, tuple)):
@@ -201,6 +206,17 @@ def release_prompt_cache(
         cid = id(caches)
         lease = getattr(caches, "_lease", None)
         lid = id(lease) if lease is not None else None
+        leases = getattr(caches, "leases", None)
+        if isinstance(leases, (list, tuple)) and seen is not None:
+            if cid not in seen:
+                seen.add(cid)
+                for ls in list(leases):
+                    if ls is not None and id(ls) not in seen:
+                        seen.add(id(ls))
+                        ls.release()
+                if isinstance(leases, list):
+                    leases.clear()
+            return
         if seen is None or (cid not in seen and (lid is None or lid not in seen)):
             if seen is not None:
                 seen.add(cid)
@@ -241,7 +257,17 @@ def release_prompt_cache(
             cid = id(c)
             lease = getattr(c, "_lease", None)
             lid = id(lease) if lease is not None else None
-            if cid not in seen and (lid is None or lid not in seen):
+            leases = getattr(c, "leases", None)
+            if isinstance(leases, (list, tuple)):
+                if cid not in seen:
+                    seen.add(cid)
+                    for ls in list(leases):
+                        if ls is not None and id(ls) not in seen:
+                            seen.add(id(ls))
+                            ls.release()
+                    if isinstance(leases, list):
+                        leases.clear()
+            elif cid not in seen and (lid is None or lid not in seen):
                 seen.add(cid)
                 if lid is not None:
                     seen.add(lid)
@@ -769,21 +795,36 @@ class QuantizedKVCache(_BaseCache):
         ):
             return None
 
+        has_paged_row = any(
+            getattr(r, "is_paged", False) and not getattr(r, "_dense_fallback", False)
+            for r in rows
+        )
         batch_rows = []
         for row in rows:
             batch = BatchQuantizedKVCache(
                 [0], group_size=self.group_size, bits=self.bits
             )
             if isinstance(row, QuantizedKVCache) and row.keys is not None:
-                batch.keys = row.keys
-                batch.values = row.values
-                batch._idx = int(row.offset)
-                batch.offset = mx.array([row.offset])
+                if getattr(row, "is_paged", False) and not getattr(
+                    row, "_dense_fallback", False
+                ):
+                    dc = row._detached_dense_copy()
+                    batch.keys = dc.keys
+                    batch.values = dc.values
+                    batch._idx = int(dc.offset)
+                    batch.offset = mx.array([dc.offset])
+                else:
+                    batch.keys = row.keys
+                    batch.values = row.values
+                    batch._idx = int(row.offset)
+                    batch.offset = mx.array([row.offset])
             batch_rows.append(batch)
 
         out = batch_rows[0]
         for batch in batch_rows[1:]:
             out.extend(batch)
+        if has_paged_row and out.keys is not None:
+            mx.async_eval(*out.keys, *out.values)
         return out
 
     def make_mask(self, *args, **kwargs):

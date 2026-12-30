@@ -232,6 +232,7 @@ class Attention(nn.Module):
         offset: Optional[Any] = None,
         keep_last: Optional[int] = None,
         window: Optional[int] = None,
+        shared_kv_cache: Optional[Any] = None,
     ) -> mx.array:
         B, L, _ = x.shape
         # gmlx: keep_last runs the queries, and so the output, on the last
@@ -279,13 +280,23 @@ class Attention(nn.Module):
             queries, offset=offset if Lq == L else offset + (L - Lq)
         )
 
+        attn_cache = cache
+        if (
+            attn_cache is None
+            and shared_kv_cache is not None
+            and (
+                isinstance(keys, tuple)
+                or getattr(shared_kv_cache, "kv_quant_scheme", None) == "kvarn"
+            )
+        ):
+            attn_cache = shared_kv_cache
         output = window_sdpa.claim(
-            queries, keys, values, cache, self.scale,
+            queries, keys, values, attn_cache, self.scale,
             window if self.is_sliding else None,
         )
         if output is None:
             output = scaled_dot_product_attention(
-                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                queries, keys, values, cache=attn_cache, scale=self.scale, mask=mask
             )
         output = output.transpose(0, 2, 1, 3).reshape(B, Lq, -1)
 
@@ -363,6 +374,7 @@ class DecoderLayer(nn.Module):
         offset: Optional[Any] = None,
         keep_last: Optional[int] = None,
         window: Optional[int] = None,
+        shared_kv_cache: Optional[Any] = None,
     ) -> mx.array:
         # gmlx: keep_last writes the cache from all columns and runs the
         # rest of the layer on the last keep_last.
@@ -374,9 +386,10 @@ class DecoderLayer(nn.Module):
             kept = {"keep_last": keep_last}
 
         h = self.input_layernorm(x)
+        skw = {} if shared_kv_cache is None else {"shared_kv_cache": shared_kv_cache}
         h, shared_kv, offset = self.self_attn(
             h, mask, cache, shared_kv=shared_kv, offset=offset, window=window,
-            **kept
+            **skw, **kept
         )
         h = self.post_attention_layernorm(h)
         h = residual + h
@@ -845,9 +858,15 @@ class Gemma4TextModel(nn.Module):
                         register_paged_mask(m)
             if trimmed_prefix:
                 offset = offset + trimmed_prefix
+            shared_src_cache = (
+                cache[prev_idx]
+                if c is None and kvs is not None and 0 <= prev_idx < len(cache)
+                else None
+            )
+            skw = {} if shared_src_cache is None else {"shared_kv_cache": shared_src_cache}
             h, kvs, offset = layer(
                 h, m, c, per_layer_input=pli, shared_kv=kvs, offset=offset,
-                window=window, **kept
+                window=window, **skw, **kept
             )
             intermediates[idx] = (kvs, offset)
             if hidden_sink is not None and idx in capture_set:
@@ -892,7 +911,12 @@ class Gemma4TextModel(nn.Module):
             for lt, pair in list(shared_kv_sink.items()):
                 if pair is None:
                     continue
-                if hasattr(pair[0], "materialize") or hasattr(pair[1], "materialize"):
+                if (
+                    hasattr(pair[0], "materialize")
+                    or hasattr(pair[1], "materialize")
+                    or hasattr(pair[0], "cache")
+                    or hasattr(pair[1], "cache")
+                ):
                     k_cache = getattr(pair[0], "cache", None)
                     step_n = int(getattr(k_cache, "_last_step_len", 0) or 0)
                     extra_tail = max(0, step_n - 1)
@@ -932,15 +956,31 @@ class Gemma4TextModel(nn.Module):
                         shared_kv_sink.pop(lt, None)
                         continue
                     if getattr(getattr(k_cache, "lease", None), "single_run", False):
-                        uk = _owned_copy(uk)
-                        uv = _owned_copy(uv)
-                    detached_views.extend((uk, uv))
-                    shared_kv_sink[lt] = (uk, uv)
-                elif lt in paged_types:
-                    dk = _owned_copy(pair[0])
-                    dv = _owned_copy(pair[1])
+                        if isinstance(uk, mx.array) and isinstance(uv, mx.array):
+                            uk = _owned_copy(uk)
+                            uv = _owned_copy(uv)
+                    if isinstance(uk, mx.array) and isinstance(uv, mx.array):
+                        detached_views.extend((uk, uv))
+                        shared_kv_sink[lt] = (uk, uv)
+                    else:
+                        shared_kv_sink.pop(lt, None)
+                elif isinstance(pair[0], tuple) and isinstance(pair[1], tuple):
+                    src_idx_t = last_src_by_type.get(lt)
+                    c_src_t = cache[src_idx_t] if src_idx_t is not None else None
+                    gs_t = int(getattr(c_src_t, "group_size", 64) or 64)
+                    bits_t = int(getattr(c_src_t, "bits", 8) or 8)
+                    dk = mx.dequantize(*pair[0], group_size=gs_t, bits=bits_t)
+                    dv = mx.dequantize(*pair[1], group_size=gs_t, bits=bits_t)
                     detached_views.extend((dk, dv))
                     shared_kv_sink[lt] = (dk, dv)
+                elif lt in paged_types:
+                    if isinstance(pair[0], mx.array) and isinstance(pair[1], mx.array):
+                        dk = _owned_copy(pair[0])
+                        dv = _owned_copy(pair[1])
+                        detached_views.extend((dk, dv))
+                        shared_kv_sink[lt] = (dk, dv)
+                    else:
+                        shared_kv_sink.pop(lt, None)
             if detached_views:
                 mx.async_eval(*detached_views)
 

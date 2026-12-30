@@ -1981,16 +1981,76 @@ def _int_list(values):
     return [int(x) for x in values]
 
 
-def kvarn_batch_row(batch, cache):
-    """A one-row BatchKVarNKVCache with ``batch``'s kvarn parameters
-    holding ``cache``'s history, for admission into ``batch``. A
-    single-stream kvarn cache with the same parameters adopts its buffers
-    bit-exactly; an fp16 row (a warm hit from the exact tier, a row
-    prefilled fp16) or a kvarn row at other widths ingests its recovered
-    K/V into a fresh row, one quantization pass."""
+def kvarn_batch_row(batch, cache, *, lease=None):
+    """A one-row BatchKVarNKVCache (or PagedBatchKVarNKVCache when ``batch`` is
+    paged) with ``batch``'s kvarn parameters holding ``cache``'s history, for
+    admission into ``batch``. A single-stream kvarn cache with the same
+    parameters adopts its buffers/lease bit-exactly; an fp16 row or a kvarn row
+    at other widths ingests its recovered K/V into a fresh row."""
+    from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
+
+    if isinstance(batch, PagedBatchKVarNKVCache) and not batch._dense_fallback:
+        if isinstance(cache, PagedBatchKVarNKVCache) and cache.batch_size == 1:
+            if (
+                not cache._dense_fallback
+                and cache.pool is batch.pool
+                and cache.layer_idx == batch.layer_idx
+                and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
+                == (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
+            ):
+                return cache
+        if (
+            isinstance(cache, PagedKVarNKVCache)
+            and not cache._dense_fallback
+            and cache.pool is batch.pool
+            and cache.layer_idx == batch.layer_idx
+            and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
+            == (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
+        ):
+            return PagedBatchKVarNKVCache.merge([cache])
+        if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
+            cache = cache.extract(0)
+        params = (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
+        row_lease = lease if lease is not None else batch.pool.create_lease()
+        row_lease.set_hit_route("batch")
+        row = PagedKVarNKVCache.create(
+            batch.pool,
+            row_lease,
+            batch.layer_idx,
+            k_bits=batch.k_bits,
+            v_bits=batch.v_bits,
+            tail_tokens=batch.tail_cap,
+            sink_tokens=batch.sink_cap,
+        )
+        if (
+            isinstance(cache, KVarNKVCache)
+            and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap) == params
+        ):
+            row.restore_dense_kvarn(
+                cache._detached_dense_copy()
+                if isinstance(cache, PagedKVarNKVCache)
+                else cache
+            )
+            if row._dense_fallback:
+                return BatchKVarNKVCache.merge([row._detached_dense_copy()])
+            return PagedBatchKVarNKVCache.merge([row])
+        if isinstance(cache, KVarNKVCache):
+            keys, values = cache._raw_single()
+        else:
+            off = int(getattr(cache, "offset", 0) or 0)
+            keys, values = cache.state
+            keys, values = keys[:, :, :off], values[:, :, :off]
+        if keys.shape[2]:
+            row.update_and_fetch(keys, values)
+        if row._dense_fallback:
+            return BatchKVarNKVCache.merge([row._detached_dense_copy()])
+        return PagedBatchKVarNKVCache.merge([row])
+
     if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
         cache = cache.extract(0)
     params = (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
+    if isinstance(cache, PagedKVarNKVCache):
+        cache = cache._detached_dense_copy()
     if type(cache) is KVarNKVCache:
         if (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap) == params:
             return BatchKVarNKVCache.merge([cache])
