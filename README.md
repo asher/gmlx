@@ -151,10 +151,11 @@ install method, upgrading and
   quantized GGUF weights, writing GGUF adapters that can be served
   alongside the base model and mixed per request.
 - [Reinforcement learning and preference optimization](https://asher.github.io/gmlx/rl.html)
-  with Dr.GRPO, GRPO, DAPO, DPO, and SimPO (`gmlx rl`) directly over a
-  frozen resident GGUF base, supporting single-turn verifiers, multi-turn
-  RLVR environments, offline preference pairs, and `--init-adapter`
-  continuation from SFT LoRAs.
+  with Dr.GRPO, GRPO, DAPO, DPO, SimPO, and Evolution Strategies (`gmlx rl`)
+  over a frozen GGUF base (including `--stream-experts` on over-RAM MoEs),
+  supporting single-turn verifiers, multi-turn RLVR environments, offline
+  preference pairs, `--init-adapter` SFT continuation, and standalone
+  `--eval-only` evaluation and RFT collection.
 - Offline [distillation](https://asher.github.io/gmlx/distill.html) from a
   larger teacher GGUF into a small student LoRA.
 - [Activation capture and steering](https://asher.github.io/gmlx/capture.html)

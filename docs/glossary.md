@@ -371,6 +371,15 @@ NemoChonk) pass multiple parallel streams between layers instead, so a
 single-vector-per-layer [control vector](#control-vector) cannot steer
 them. See [Activation capture and steering](capture.md).
 
+## RFT
+
+Rejection fine-tuning. Generate replies on prompts with
+`gmlx rl --eval-only --rft-out rft-data/train.jsonl`, keep the complete
+replies that pass the verifier at or above `--rft-min-reward`, and run
+supervised fine-tuning on those filtered replies with
+`gmlx train --data ./rft-data --mask-prompt`. See
+[Reinforcement learning](rl.md#from-smoke-run-to-a-real-run).
+
 ## RLVR
 
 Reinforcement learning with verifiable rewards. The model tries each

@@ -10,6 +10,8 @@ full CLI flag table, see [CLI reference](cli.md#gmlx-rl).
 - [Verifier protocols](#verifier-protocols)
 - [Multi-turn environments](#multi-turn-environments)
 - [Algorithms and training settings](#algorithms-and-training-settings)
+- [Prompt ordering, epochs and adapter exports](#prompt-ordering-epochs-and-adapter-exports)
+- [Standalone evaluation and RFT collection](#standalone-evaluation-and-rft-collection)
 - [Memory preflight and tuning knobs](#memory-preflight-and-tuning-knobs)
 - [Checkpoints, resume and Ctrl-C](#checkpoints-resume-and-ctrl-c)
 - [Python API](#python-api)
@@ -371,13 +373,19 @@ Key RLVR and LoRA options:
   requires `1.0`.
 - `--keys` (default: `self_attn.q_proj`, `self_attn.k_proj`,
   `self_attn.v_proj`, `self_attn.o_proj`, `mlp.gate_proj`, `mlp.up_proj`,
-  `mlp.down_proj`): layer-relative Python module paths to adapt. These 7
-  defaults skip [GDN](glossary.md#gdn) `linear_attn.*` projections on
-  Qwen3.5, 3.6, 3.8, and 4 and routed MoE expert stacks. On these Qwen
-  hybrid GDN and MoE models, add
-  `mlp.shared_expert.gate_proj,mlp.shared_expert.up_proj,mlp.shared_expert.down_proj,linear_attn.out_proj`
-  to `--keys` so the non-attention and shared-expert layers receive
-  adapters. Output head keys are refused.
+  `mlp.down_proj`): layer-relative Python module paths to adapt, or `all`
+  to auto-discover every adaptable dense linear projection in the target
+  layers in canonical order. Discovery includes extra dense projections
+  such as `self_attn.gate_proj` on Muse Glimmer or `linear_attn.*` and
+  shared experts on hybrid GDN models. It excludes `lm_head`, norms,
+  embeddings, routed switch stacks, sparse-attention `indexer` modules,
+  MTP layers, and loader-fused projections that cannot map to a single
+  base GGUF tensor. Target layers containing Planar INT8
+  (`KQuantInt8Linear`) projections are refused with `--keys all` (pass
+  explicit float module paths with `--keys` instead). Mixing `all` with
+  other keys, output head keys, and `--adapter-type cvec` are refused.
+  The resolved key list is logged once at startup and recorded in the
+  checkpoint fingerprint.
 - `--num-layers` (default: all layers): adapt only the top N decoder
   layers.
 - `--rslora` and `--lora-plus-ratio`: see
@@ -567,19 +575,160 @@ and serving per-request strengths. For runnable walkthroughs, see
 (steer tone and brevity without training weights via contrastive capture,
 `pca`, merging, and live strength changes).
 
+## Prompt ordering, epochs and adapter exports
+
+Training batch order over `--prompts` (RLVR, ES, and online DPO/SimPO)
+and `--dpo-data` (offline DPO/SimPO) is controlled by `--prompt-order`:
+
+- `sequential` (default): cycles through rows in file order.
+- `shuffle`: deterministically permutes each epoch using an isolated PRNG
+  keyed by `(seed, epoch)` so global RNG state is untouched and `--resume`
+  replays the exact same sequence.
+- `stratified`: groups rows by the dotted path named in `--stratify-key`
+  (such as `meta.family` or `category`), sorts groups by `(-count, key)`,
+  and places item `i` of a stratum of size `n` at `(i + 0.5) / n` so each
+  batch mirrors the dataset's group proportions. Epochs 1 and up
+  deterministically permute items inside each stratum per `(seed, epoch)`
+  while keeping the same proportional spacing. Every training row is
+  validated before model load to hold a non-empty scalar at
+  `--stratify-key`.
+
+Pass `--epochs F` (positive finite float, mutually exclusive with
+`--steps`) to set training length in epochs over the training rows of
+`--prompts` or `--dpo-data` (counted after separating any `"split":
+"eval"` rows). Step count resolves to
+`max(1, ceil(epochs * n_train / prompts_per_step))`.
+
+Additional export and metric outputs during training:
+
+- `--best-adapter-out PATH`: requires held-out eval data
+  (`--eval-prompts`, `--eval-dpo-data`, or `"split": "eval"` rows). It
+  seeds from the step-0 baseline eval and atomically exports the current
+  adapter whenever a later eval strictly improves on the best score seen
+  so far (higher `eval_reward_mean` online, higher
+  `(eval_pref_acc, -eval_loss)` offline), using the same stacked merge or
+  `--export-delta-only` rules as `--adapter-out`. `best_eval_score` and
+  `best_eval_step` persist in checkpoint `state.json` so `--resume` keeps
+  the high-water mark and never overwrites a stronger pre-resume export.
+  If you add `--best-adapter-out` on `--resume` and that file does not
+  exist yet, `gmlx rl` warns that the file will only be written if a
+  post-resume eval beats the saved score.
+- `--save-adapter-every N`: atomically writes periodic GGUF snapshots
+  named `<stem>.step<step:04d>.gguf` (where `<step:04d>` is the 1-based
+  count of completed steps) beside `--adapter-out` every `N` steps
+  strictly before the final step (never duplicating the final export).
+- `--metrics-out PATH`: streams one flushed JSONL line per step and per
+  eval. Step records carry `event: "step"` plus the step metric fields.
+  For RLVR (`dr_grpo`, `grpo`, `dapo`), step fields are `step`,
+  `reward_mean`, `reward_std`, `mean_completion_len`, `truncated_frac`,
+  `zero_var_group_frac`, `reward_error_frac`, `n_kept`,
+  `all_truncated_step`, `mean_turns` (for multi-turn), `prefill_s`,
+  `decode_s`, `verify_s`, `ref_s`, `train_s`, `pg_loss`, `kl`, `entropy`,
+  `clip_frac`, `tis_clip_frac`, `grad_norm`, `rollout_learner_gap`, and
+  `eta_s`. For `dpo` and `simpo`, step fields include `step`, `pg_loss`,
+  `pref_acc`, `pref_margin`, `grad_norm`, `ref_s`, `train_s`, `eta_s`,
+  and `n_pairs` (plus rollout fields for online preference). For `es`,
+  step fields include `step`, `reward_mean`, `reward_std`, `valid_pairs`,
+  `total_pairs`, `skipped_pairs`, `updated`, `update_norm`, `lr`,
+  `mean_completion_len`, `truncated_frac`, `reward_error_frac`,
+  `completion_tokens`, `mean_turns` (for multi-turn), and `eta_s`. Eval
+  records carry `event: "eval"` plus `step`, `eval_reward_mean`,
+  `eval_mean_len`, `eval_truncated_frac`, `eval_error_frac`, `eval_s`,
+  and `eval_mean_turns` (for multi-turn), or `eval_loss`,
+  `eval_pref_acc`, and `eval_margin_mean` (for offline preference runs).
+  Fresh runs truncate `PATH`. On `--resume`, `gmlx rl` atomically prunes
+  any uncheckpointed crash tail or truncated trailing line and appends.
+
+## Standalone evaluation and RFT collection
+
+Pass `--eval-only` to score `--prompts` with a verifier or multi-turn
+environment without modifying weights or writing a training adapter.
+`--adapter-out` is omitted (and refused if passed), no checkpoints are
+written, `--group-size` defaults to `1`, `--init-adapter` loads
+read-only onto the base model (including adapters with `lm_head` pairs,
+and omitted for bare base-model evaluation), `--temperature 0` runs
+greedy decoding, `--top-p` accepts nucleus sampling values in `(0, 1]`,
+and `--stream-experts` is supported for over-RAM MoE models. RL training
+continues to refuse `--top-p != 1.0` (policy-gradient updates need exact
+full-vocabulary rollout log-probabilities) and `--temperature <= 0`. All
+rows in `--prompts` are evaluated regardless of `"split"`.
+
+`--eval-only` refuses training and adapter-shaping flags upfront:
+`--adapter-out`, `--dpo-data`, `--eval-prompts`, `--eval-dpo-data`,
+`--ckpt-dir`, `--no-ckpt`, `--resume`, `--eval-every`, `--save-every`,
+`--best-adapter-out`, `--save-adapter-every`,
+`--stack-init-adapter`, `--export-delta-only`, `--rescale-init-scale`,
+`--steps`, `--epochs`, `--prompt-order`, `--stratify-key`,
+`--expert-lora`, `--expert-rank`, `--cvec-layers`, `--algo dpo` and
+`simpo`, `--adapter-type` other than `lora`, `--rank`, `--lora-alpha`,
+`--scale`, `--rslora`, `--num-layers`, `--keys`, `--learning-rate`,
+`--warmup`, `--grad-clip`, `--no-grad-checkpoint`, `--strict-gap-guard`,
+`--kl-beta`, `--entropy-coef`, `--mu-steps`,
+`--micro-batch`, `--prompts-per-step`, `--norm-adv`, `--lora-plus-ratio`,
+`--weight-decay`, `--overlong` / `--overlong-buffer` /
+`--overlong-max-penalty`, `--dpo-beta`, `--simpo-gamma`, `--tis-cap`,
+`--clip-low`, `--clip-high`, `--vera-d-init`, `--tinylora-u`,
+`--tinylora-tie`, `--es-sigma`, and `--es-pop`. Pressing Ctrl-C during
+`--eval-only` exits with code `130` without writing `--rollouts-out`,
+`--rft-out`, or `--metrics-out`.
+
+```sh
+gmlx rl Qwen3-0.6B-Q8_0.gguf --eval-only --prompts eval.jsonl \
+    --reward verifier.py:exact_int --init-adapter math-rl.gguf \
+    --temperature 0 --rollouts-out rollouts.jsonl \
+    --rft-out rft-data/train.jsonl --rft-min-reward 1.0 \
+    --metrics-out eval-metrics.jsonl
+```
+
+- `--rollouts-out PATH`: writes one JSONL row per evaluated trajectory
+  with 14 top-level keys: `prompt_id`, `sample_idx`, `prompt`,
+  `completion`, `answer_text`, `thinking_text`, `finish_reason`,
+  `turns`, `reward`, `valid`, `truncated`, `num_turns`,
+  `completion_tokens`, and `meta`. Each element of `turns` holds 10
+  keys: `turn`, `text`, `thinking_text`, `answer_text`, `finish_reason`,
+  `completion_tokens`, `reward`, `done`, `observation`, and
+  `observation_role`.
+- `--rft-out PATH`: writes complete, valid trajectories with
+  `reward >= --rft-min-reward` (default `1.0`) as `{"messages": [...]}`
+  JSONL rows (prepending `--system-prompt` when set) ready for
+  `gmlx train --data ./rft-data --mask-prompt` (write to `<dir>/train.jsonl`
+  because `gmlx train --data` expects a dataset folder). Refused with
+  `--no-chat-template`. Trajectories that stopped on `length`, `episode_length`, `env_error`, or `max_turns`,
+  multi-turn episodes whose last turn has `done=False`, empty replies,
+  and replies cut off inside thinking are excluded. Assistant messages
+  adapt to the model's chat template: templates reading
+  `message.thinking` without `reasoning_content` (such as GPT-OSS)
+  receive `"thinking"`, templates requiring a thinking field on every
+  assistant turn (such as K2 Horizon) always emit `"reasoning_content"`
+  (including `""`), and other templates emit `"reasoning_content"` when
+  non-empty. Multi-turn observations with role `"tool"` are written as
+  `"user"` because assistant turns carry no structured `tool_calls`.
+- `--metrics-out PATH`: in `--eval-only`, writes one flushed JSONL line
+  with `event: "eval"`, `eval_only: true`, `n_prompts`, `group_size`,
+  `n_trajectories`, `n_valid`, `eval_reward_mean`, `eval_reward_std`,
+  `eval_mean_len`, `eval_truncated_frac`, `eval_error_frac`, `eval_s`,
+  `prefill_s`, `decode_s`, `prompt_tokens`, `completion_tokens`,
+  `n_rft_written`, and `eval_mean_turns` (for multi-turn).
+- Python API: call `eval_rl(model_path, prompts=..., reward_fn=..., config=RLConfig(eval_only=True, ...))`
+  or `eval_rl_model(model, tokenizer, model_config, ...)`. When
+  `eval_rl_model` attaches `init_adapter` on a caller-supplied `model`,
+  it installs into a fresh LoRA slot and detaches that slot in a
+  `finally` block before returning so the caller's model and any
+  pre-installed adapters are left unchanged.
+
 ## Memory preflight and tuning knobs
 
 Before training starts, `gmlx rl` estimates peak whole-machine memory
 across resident base weights, trainable adapter or control-vector and
 optimizer state, any cached output head copy, rollout KV cache (zero in
 offline `--dpo-data` mode), training activations, and MLX's buffer cache
-(capped by `--cache-limit-gb`). Under `--algo es` (forward-only), the
-bf16 head cache and training activation peak are `0`, parameter state is
-priced at `4` bytes per trainable parameter for the float32 master copy
-(plus any frozen VeRA or TinyLoRA auxiliary bases), and when
-`--stream-experts` is set, base weights are priced at the streamed
-every-token plus decode arena footprint rather than the full on-disk
-file size.
+(capped by `--cache-limit-gb`). Under `--algo es` and `--eval-only`
+(forward-only), the bf16 head cache and training activation peak are `0`,
+parameter state is priced at `4` bytes per trainable parameter for the
+float32 master copy in `es` (plus any frozen VeRA or TinyLoRA auxiliary
+bases, or `0` in `--eval-only`), and when `--stream-experts` is set, base
+weights are priced at the streamed every-token plus decode arena
+footprint rather than the full on-disk file size.
 
 When known weights (base model plus trainable adapter state and, for
 backprop, AdamW optimizer state) exceed the working budget, preflight
@@ -625,9 +774,11 @@ checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
 `--expert-lora`, `--expert-rank`, training prompts or pairs,
 `--reward-cmd`, `--on-reward-error`, `--env-cmd`, `--on-env-error`,
 `--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`, `--steps`,
-`--temperature`, `--dpo-beta`, `--simpo-gamma`, `--es-sigma`,
-`--es-pop`, `--reasoning-effort`, `--hf-source`, and core training and
-optimizer settings).
+`--epochs` (via resolved `steps`), `--prompt-order`, `--stratify-key`,
+`--keys` (resolved keys when `--keys all` is used), `--temperature`,
+`--dpo-beta`, `--simpo-gamma`, `--es-sigma`, `--es-pop`,
+`--reasoning-effort`, `--hf-source`, and core training and optimizer
+settings).
 Under `--algo es`, checkpoints persist exact float32 master weights in
 `trainable.safetensors`, step metrics, and deterministic RNG metadata in
 `state.json`, and skip `optimizer.safetensors`. `--stream-experts` is
@@ -639,19 +790,23 @@ and `cvec` do not support `--init-adapter`). Eval files, `--reward`,
 `--env`, `--eval-every`, `--save-every`, `--grad-checkpoint`,
 `--stream-experts`, `--chunk`, `--cache-limit-gb`, `--force`,
 `--strict-gap-guard`, `--reward-timeout`, `--env-timeout`,
-`--adapter-out`, and `--export-delta-only` are not fingerprinted.
+`--adapter-out`, `--best-adapter-out`, `--save-adapter-every`,
+`--metrics-out`, and `--export-delta-only` are not fingerprinted.
 
-`--adapter-out` is refused if it matches `--init-adapter` or any base
-model shard (including case-insensitive aliases and symlinks). On
-backprop algorithms, pressing Ctrl-C once finishes the current step,
-saves a checkpoint if enabled and at least one step finished, exports
-the adapter, and exits with code `130`. On `--algo es`, Ctrl-C stops
+All output paths (`--adapter-out`, `--best-adapter-out`, `--metrics-out`,
+`--rollouts-out`, `--rft-out`, and planned `--save-adapter-every`
+snapshot paths) are checked before startup and refused if any two collide
+with each other, with `--init-adapter`, or with any base model shard
+(including symlinks and case-insensitive APFS aliases). On backprop
+algorithms, pressing Ctrl-C once finishes the current step, saves a
+checkpoint if enabled and at least one step finished, exports the
+adapter, and exits with code `130`. On `--algo es`, Ctrl-C stops
 between arms rather than finishing the full population step, restores
 the last completed step's unperturbed float32 master weights, writes the
 checkpoint and adapter if at least one step finished, and exits with
 code `130`. If Ctrl-C arrives before step 0 starts (during model load,
-startup checks, or step-0 eval), no checkpoint and no adapter are
-written.
+startup checks, or step-0 eval), no checkpoint, no `--best-adapter-out`,
+and no final adapter are written.
 Pressing Ctrl-C a second time aborts the run. When no `--reward-cmd` or
 `--env-cmd` worker is running, the default signal handler takes over on
 the first press so the second Ctrl-C stops right away. With a worker
@@ -697,12 +852,14 @@ out_path, n_modules = train_rl(
 In the Python API, these `RLConfig` fields default to `None` and resolve
 automatically:
 
-- `adapter_type`: `"tinylora"` for `es`, `"lora"` otherwise.
-- `group_size`: `1` for `es`, `8` otherwise.
-- `grad_clip`: `1.0` for backprop (`None` for `es`, refused if
-  explicitly passed with `algo="es"`).
+- `adapter_type`: `"tinylora"` for `es` training, `"lora"` otherwise
+  (including `eval_only=True`).
+- `group_size`: `1` for `es` and `eval_only=True`, `8` otherwise.
+- `grad_clip`: `1.0` for backprop (`None` for `es` and `eval_only=True`,
+  refused if explicitly passed with `algo="es"` or `eval_only=True`).
 - `ckpt_dir`: `None` (no checkpoints unless set).
-- `steps`: `100` for rollouts, `1` epoch offline.
+- `steps`: `100` for rollouts, `1` epoch offline (mutually exclusive
+  with `epochs`).
 - `rank`: `8` for `lora` or stacked `init_adapter`, `64` for `vera`, `2`
   for `tinylora`, `None` for `cvec` (refused if set), or inherited from
   in-place `init_adapter`.
@@ -716,8 +873,14 @@ automatically:
 - `max_episode_tokens`: derived from the longest rendered prompt plus
   turn and observation caps.
 
-`RLConfig.cvec_layers` takes the same string spec as `--cvec-layers`
-(such as `"10-27"`). `RLConfig` fields that differ from CLI flags are
+Additional `RLConfig` fields mirror the CLI ergonomics flags directly:
+`epochs`, `prompt_order` (default `"sequential"`), `stratify_key`,
+`best_adapter_out`, `save_adapter_every`, `eval_only` (default `False`),
+`top_p` (default `1.0`), `rollouts_out`, `rft_out`, `rft_min_reward`
+(default `1.0`), and `metrics_out`. `RLConfig.cvec_layers` takes the
+same string spec as `--cvec-layers` (such as `"10-27"`), and
+`RLConfig.keys=("all",)` enables architecture-aware dense key discovery.
+`RLConfig` fields whose names differ from CLI flags are
 `overlong_handling` (`--overlong`), `apply_chat_template=False`
 (`--no-chat-template`), `tis_cap=None` (`--tis-cap 0`), and
 `eval_dpo_pairs` (`--eval-dpo-data`). All prompt and pair arguments
@@ -732,9 +895,20 @@ keyword arguments, returning `(out_path, n_modules)` (for
 `adapter_type="cvec"`, `n_modules` is the number of exported steered
 layers). Pass `log_fn=print` to stream step logs (the default is silent).
 Use `train_rl_model(model, tokenizer, model_config, ...)` when you
-already hold a loaded model from `load_model()`. Note that `load_model()`
-returns `(model, config, tokenizer)`, while `train_rl_model()` takes
-`tokenizer` second and `model_config` third, and returns a summary `dict`. See
+already hold a loaded model from `load_model()`. `load_model()` returns
+`(model, config, tokenizer)`, while `train_rl_model()` takes `tokenizer`
+second and `model_config` third, requires `base_arch` whenever
+`out_path`, `best_adapter_out`, or `save_adapter_every` is set, and
+returns a summary `dict` including `out_path`, `n_modules`, `metrics`,
+`eval_metrics`, `best_eval_score`, `best_eval_step`, `resolved_keys`,
+`memory_plan`, `stopped_early`, and `steps_completed`.
+
+For standalone read-only evaluation or RFT collection, call
+`eval_rl(model_path, prompts=..., reward_fn=..., env_step_fn=..., config=RLConfig(eval_only=True, ...), should_stop=..., log_fn=...)`
+or `eval_rl_model(model, tokenizer, model_config, ...)`. Both return a
+`dict` containing `summary`, `trajectories`, `rewards`, `valid`,
+`n_errors`, `n_rft_written`, `rollouts_out`, `rft_out`, `metrics_out`,
+`memory_plan`, and `stopped_early`. See
 [`examples/rl/README.md`](https://github.com/asher/gmlx/blob/main/examples/rl/README.md)
 for runnable Python API notebooks.
 
@@ -742,13 +916,15 @@ for runnable Python API notebooks.
 
 - Backprop algorithms (`dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`)
   require resident base weights. Over-RAM MoE expert streaming
-  (`--stream-experts`) is supported only with `--algo es` on MoE models
-  (no `--stream-cpu`, and dense models are refused).
+  (`--stream-experts`) is supported with `--algo es` and `--eval-only`
+  on MoE models (no `--stream-cpu`, and dense models are refused).
 - Text-only prompts only (no VLM `--mmproj` image or audio inputs).
   Multi-turn environments (`--env` / `--env-cmd`) support RLVR (`dr_grpo`,
   `grpo`, `dapo`) and `es`, not `dpo` or `simpo`.
-- Rollouts sample from the full vocabulary at `--temperature` only (no
-  `--top-p`, `--top-k`, `--min-p`, or `--thinking-budget`).
+- Training rollouts sample from the full vocabulary at `--temperature`
+  only (`--top-p` must be `1.0`, with no `--top-k`, `--min-p`, or
+  `--thinking-budget`). Standalone `--eval-only` additionally supports
+  `--temperature 0` (greedy) and `--top-p` in `(0, 1]`.
 - Group rollouts do not share prompt KV prefixes. Each completion prefills
   its prompt separately, and multi-turn rollouts re-prefill the growing
   episode history on each turn.
@@ -758,9 +934,9 @@ for runnable Python API notebooks.
   NemoChonk, and Nemotron-H expert blocks are not supported.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
-- `--init-adapter` refuses output head LoRA pairs. `token_embd` LoRA
-  pairs require untied embeddings with `--stack-init-adapter
-  --export-delta-only`.
+- During training, `--init-adapter` refuses output head LoRA pairs
+  (allowed in `--eval-only`). `token_embd` LoRA pairs require untied
+  embeddings with `--stack-init-adapter --export-delta-only`.
 - `--adapter-type vera` and `--adapter-type tinylora` do not support
   `--init-adapter`, `--expert-lora`, `--lora-alpha`, `--rslora`, or
   `--lora-plus-ratio`.

@@ -99,11 +99,34 @@ def effective_learning_rate(cfg: Any) -> float:
 
 
 def effective_steps(
-    cfg: Any, *, offline_pref: bool, n_pairs: int | None = None
+    cfg: Any,
+    *,
+    offline_pref: bool,
+    n_pairs: int | None = None,
+    n_prompts: int | None = None,
 ) -> int:
-    """Resolve default ``steps`` (1 epoch for offline preference mode when ``n_pairs`` is known, else ``100``)."""
+    """Resolve training step count from ``steps``, ``epochs``, or mode defaults.
+
+    When ``epochs`` is set, resolves to
+    ``max(1, ceil(epochs * n_items / prompts_per_step))`` for both online
+    prompts and offline preference pairs. Otherwise defaults to 1 epoch for
+    offline preference mode when ``n_pairs`` is known, else ``100``.
+    """
     if cfg.steps is not None:
         return int(cfg.steps)
+    epochs = getattr(cfg, "epochs", None)
+    if epochs is not None:
+        n_items = n_pairs if offline_pref else n_prompts
+        if n_items is None or int(n_items) <= 0:
+            raise ValueError(
+                "--epochs requires a non-empty training dataset to compute step count"
+            )
+        return max(
+            1,
+            math.ceil(
+                float(epochs) * int(n_items) / max(1, int(cfg.prompts_per_step))
+            ),
+        )
     if offline_pref:
         if n_pairs is not None and n_pairs > 0:
             return max(1, math.ceil(int(n_pairs) / max(1, int(cfg.prompts_per_step))))
@@ -129,6 +152,8 @@ def rl_fingerprint(
     init_adapter_ident: dict[str, Any] | None = None,
     dpo_pairs_hash: str | None = None,
     n_dpo_pairs: int | None = None,
+    n_prompts: int | None = None,
+    resolved_keys: Sequence[str] | None = None,
     has_env: bool = False,
 ) -> dict[str, Any]:
     """Fields that must match when resuming an RL checkpoint."""
@@ -152,13 +177,27 @@ def rl_fingerprint(
     eff_dpo_beta = effective_dpo_beta(cfg)
     eff_lr = effective_learning_rate(cfg)
     eff_steps = effective_steps(
-        cfg, offline_pref=(dpo_pairs_hash is not None), n_pairs=n_dpo_pairs
+        cfg,
+        offline_pref=(dpo_pairs_hash is not None),
+        n_pairs=n_dpo_pairs,
+        n_prompts=n_prompts,
     )
     is_cvec = cfg.adapter_type == "cvec"
+    key_list = (
+        None
+        if is_cvec
+        else (
+            list(resolved_keys)
+            if resolved_keys is not None
+            else (None if cfg.keys is None else list(cfg.keys))
+        )
+    )
     fp: dict[str, Any] = {
         "algo": cfg.algo,
         "steps": eff_steps,
         "prompts_per_step": int(cfg.prompts_per_step),
+        "prompt_order": str(getattr(cfg, "prompt_order", "sequential")),
+        "stratify_key": getattr(cfg, "stratify_key", None),
         "group_size": int(cfg.group_size),
         "rollout_batch_size": (
             cfg.rollout_batch_size
@@ -215,7 +254,7 @@ def rl_fingerprint(
         "weight_decay": float(cfg.weight_decay),
         "grad_clip": 0.0 if cfg.grad_clip is None else float(cfg.grad_clip),
         "num_layers": None if is_cvec else cfg.num_layers,
-        "keys": None if (is_cvec or cfg.keys is None) else list(cfg.keys),
+        "keys": key_list,
         "kv_bits": cfg.kv_bits,
         "system_prompt": cfg.system_prompt,
         "thinking": cfg.thinking,
@@ -345,7 +384,10 @@ def _fsync_dir(path: Path) -> None:
 
 
 def check_ckpt_fingerprint(
-    ckpt_dir: Path, expected_fingerprint: dict[str, Any]
+    ckpt_dir: Path,
+    expected_fingerprint: dict[str, Any],
+    *,
+    ignore_keys: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Validate ``state.json`` fingerprint before spawning workers or loading."""
     last = _restore_old_if_needed(ckpt_dir)
@@ -355,11 +397,19 @@ def check_ckpt_fingerprint(
     with open(state_path, encoding="utf-8") as f:
         state = json.load(f)
     saved_fp = state.get("fingerprint") or {}
-    diffs = [
-        f"{k}: {saved_fp.get(k)!r} -> {expected_fingerprint.get(k)!r}"
-        for k in sorted(set(saved_fp) | set(expected_fingerprint))
-        if saved_fp.get(k) != expected_fingerprint.get(k)
-    ]
+    skip = set(ignore_keys)
+    diffs = []
+    for k in sorted(set(saved_fp) | set(expected_fingerprint)):
+        if k in skip:
+            continue
+        sv = (
+            "sequential"
+            if (k == "prompt_order" and k not in saved_fp)
+            else saved_fp.get(k)
+        )
+        ev = expected_fingerprint.get(k)
+        if sv != ev:
+            diffs.append(f"{k}: {sv!r} -> {ev!r}")
     if diffs:
         raise ValueError(
             "checkpoint fingerprint mismatch on --resume ("

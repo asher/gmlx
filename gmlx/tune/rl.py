@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import functools
+import hashlib
+import json
 import math
 import os
+import random
+import re
 import shlex
+import sys
 import sysconfig
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -42,11 +50,14 @@ from gmlx.tune.head import (
 from gmlx.tune.lora import (
     LORA_KEYS,
     adapter_refusals,
+    is_all_keys,
     lora_scale,
     prepare_lora_student,
     probe_writable,
+    resolve_dense_keys,
     resolve_model_arg,
     save_trained_adapter,
+    validate_keys_arg,
 )
 from gmlx.tune.init_adapter import prepare_lora_student_from_init
 from gmlx.tune.cvec_train import (
@@ -111,16 +122,27 @@ from gmlx.tune.rl_reward import (
     RewardWorker,
     validate_dpo_pair_items,
     validate_prompt_items,
+    validate_stratify_key,
 )
 from gmlx.tune.session import TrainingSession
 
-__all__ = ["RLConfig", "RolloutTrajectory", "train_rl", "train_rl_model", "validate_rl_config"]
+__all__ = [
+    "PromptOrderSchedule",
+    "RLConfig",
+    "RolloutTrajectory",
+    "eval_rl",
+    "eval_rl_model",
+    "train_rl",
+    "train_rl_model",
+    "validate_rl_config",
+]
 
 _FORBIDDEN_HEAD_KEYS = frozenset({"lm_head", "output.weight"})
 _SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo", "dpo", "simpo", "es")
 _PREF_ALGOS = ("dpo", "simpo")
 _SUPPORTED_OVERLONG = ("mask", "soft_penalty", "keep")
 _SUPPORTED_ADAPTER_TYPES = ("lora", "vera", "tinylora", "cvec")
+_SUPPORTED_PROMPT_ORDERS = ("sequential", "shuffle", "stratified")
 
 
 @dataclass
@@ -130,7 +152,10 @@ class RLConfig:
     es_sigma: float = 1e-3
     es_pop: int = 8
     steps: int | None = None
+    epochs: float | None = None
     prompts_per_step: int = 4
+    prompt_order: str = "sequential"
+    stratify_key: str | None = None
     group_size: int = field(default=None)  # type: ignore[assignment]
     rollout_batch_size: int | None = None
     micro_batch: int = 1
@@ -144,6 +169,8 @@ class RLConfig:
     dpo_beta: float | None = None
     simpo_gamma: float = 0.5
     temperature: float = 1.0
+    top_p: float = 1.0
+    eval_only: bool = False
     tis_cap: float | None = 2.0
     clip_low: float = 0.2
     clip_high: float = 0.28
@@ -180,6 +207,12 @@ class RLConfig:
     eval_prompts: Sequence[dict[str, Any]] | None = None
     eval_dpo_pairs: Sequence[dict[str, Any]] | None = None
     eval_every: int = 25
+    best_adapter_out: str | None = None
+    save_adapter_every: int | None = None
+    rollouts_out: str | None = None
+    rft_out: str | None = None
+    rft_min_reward: float = 1.0
+    metrics_out: str | None = None
     reward_cmd: str | Sequence[str] | None = None
     reward_timeout: float = 30.0
     on_reward_error: str = "abort"
@@ -198,19 +231,422 @@ class RLConfig:
     chunk: int = 512
     strict_gap_guard: bool = False
     hf_source: str | None = None
+    _defaulted_adapter_type: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+    _defaulted_group_size: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+    _defaulted_grad_clip: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.adapter_type is None:
-            self.adapter_type = "tinylora" if self.algo == "es" else "lora"
+            self._defaulted_adapter_type = True
+            self.adapter_type = (
+                "tinylora" if (self.algo == "es" and not self.eval_only) else "lora"
+            )
         if self.group_size is None:
-            self.group_size = 1 if self.algo == "es" else 8
-        if self.algo != "es" and self.grad_clip is None:
+            self._defaulted_group_size = True
+            self.group_size = 1 if (self.algo == "es" or self.eval_only) else 8
+        if self.algo != "es" and not self.eval_only and self.grad_clip is None:
+            self._defaulted_grad_clip = True
             self.grad_clip = 1.0
+
+
+def _promote_eval_only_config(config: RLConfig | None) -> RLConfig:
+    """Promote ``config`` to ``eval_only=True``, resetting auto-defaulted training fields."""
+    if config is None:
+        return RLConfig(eval_only=True)
+    if config.eval_only:
+        return config
+    overrides: dict[str, Any] = {"eval_only": True}
+    if config._defaulted_adapter_type:
+        overrides["adapter_type"] = None
+    if config._defaulted_group_size:
+        overrides["group_size"] = None
+    if config._defaulted_grad_clip:
+        overrides["grad_clip"] = None
+    return dataclasses.replace(config, **overrides)
 
 
 _effective_dpo_beta = effective_dpo_beta
 _effective_learning_rate = effective_learning_rate
 _effective_steps = effective_steps
+
+
+class PromptOrderSchedule:
+    """Deterministic epoch-indexed batch ordering over training rows."""
+
+    def __init__(
+        self,
+        n_items: int,
+        *,
+        order: str = "sequential",
+        seed: int = 0,
+        strata: Sequence[str] | None = None,
+    ):
+        if n_items < 1:
+            raise ValueError(f"n_items must be >= 1, got {n_items}")
+        if order not in _SUPPORTED_PROMPT_ORDERS:
+            raise ValueError(
+                f"unsupported prompt_order {order!r}; expected one of "
+                f"{_SUPPORTED_PROMPT_ORDERS}"
+            )
+        self.n_items = int(n_items)
+        self.order = order
+        self.seed = int(seed)
+        self._cache: dict[int, list[int]] = {}
+        self._groups: list[tuple[str, list[int]]] = []
+        if order == "stratified":
+            if strata is None or len(strata) != self.n_items:
+                raise ValueError(
+                    "stratified prompt_order requires a stratum label per row"
+                )
+            grouped: dict[str, list[int]] = {}
+            for idx, label in enumerate(strata):
+                grouped.setdefault(label, []).append(idx)
+            self._groups = sorted(
+                grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])
+            )
+
+    def _epoch_indices(self, epoch: int) -> list[int]:
+        cached = self._cache.get(epoch)
+        if cached is not None:
+            return cached
+        if self.order == "sequential":
+            perm = list(range(self.n_items))
+        elif self.order == "shuffle":
+            digest = hashlib.blake2b(
+                f"gmlx:prompt_order:shuffle:{self.seed}:{epoch}".encode(),
+                digest_size=8,
+            ).digest()
+            rng = random.Random(int.from_bytes(digest, "little"))
+            perm = list(range(self.n_items))
+            rng.shuffle(perm)
+        else:
+            ranked: list[tuple[Fraction, int, int, int]] = []
+            for g_rank, (key_str, base_indices) in enumerate(self._groups):
+                items = list(base_indices)
+                if epoch >= 1:
+                    digest = hashlib.blake2b(
+                        f"gmlx:prompt_order:stratified:{self.seed}:{epoch}:{key_str}".encode(),
+                        digest_size=8,
+                    ).digest()
+                    rng = random.Random(int.from_bytes(digest, "little"))
+                    rng.shuffle(items)
+                n = len(items)
+                for pos, row_idx in enumerate(items):
+                    ranked.append(
+                        (Fraction(2 * pos + 1, 2 * n), g_rank, pos, row_idx)
+                    )
+            ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+            perm = [row_idx for _frac, _gr, _pos, row_idx in ranked]
+        self._cache[epoch] = perm
+        return perm
+
+    def batch_indices(self, step: int, batch_size: int) -> list[int]:
+        out: list[int] = []
+        base = int(step) * int(batch_size)
+        for j in range(int(batch_size)):
+            cursor = base + j
+            epoch = cursor // self.n_items
+            pos = cursor % self.n_items
+            out.append(self._epoch_indices(epoch)[pos])
+        return out
+
+
+def _periodic_adapter_path(out_path: str, step: int) -> str:
+    p = Path(out_path)
+    stem = p.stem if p.suffix.lower() == ".gguf" else p.name
+    return str(p.with_name(f"{stem}.step{int(step):04d}.gguf"))
+
+
+def _eval_score_key(
+    erec: Mapping[str, Any], *, offline_pref: bool
+) -> float | list[float]:
+    if offline_pref:
+        return [float(erec["eval_pref_acc"]), -float(erec["eval_loss"])]
+    return float(erec["eval_reward_mean"])
+
+
+def _is_better_eval_score(
+    cand: float | list[float], best: float | list[float] | None
+) -> bool:
+    if best is None:
+        return True
+    if isinstance(cand, list) and isinstance(best, list):
+        return tuple(cand) > tuple(best)
+    return float(cand) > float(best)
+
+
+def _best_eval_from_history(
+    eval_metrics: Sequence[Mapping[str, Any]], *, offline_pref: bool
+) -> tuple[float | list[float] | None, int | None]:
+    best_score: float | list[float] | None = None
+    best_step: int | None = None
+    for erec in eval_metrics:
+        try:
+            cand = _eval_score_key(erec, offline_pref=offline_pref)
+        except KeyError:
+            continue
+        if _is_better_eval_score(cand, best_score):
+            best_score = cand
+            best_step = int(erec.get("step", 0))
+    return best_score, best_step
+
+
+def _build_rollout_record(
+    item: Mapping[str, Any],
+    traj: RolloutTrajectory,
+    *,
+    reward: float,
+    valid: bool,
+    prompt_global_idx: int,
+) -> dict[str, Any]:
+    comp_toks = sum(1 for m in traj.loss_mask if m)
+    truncated = traj.finish_reason in ("length", "episode_length")
+    prompt_id = (
+        traj.prompt_id if traj.prompt_id is not None else str(prompt_global_idx)
+    )
+    prompt_val = (
+        str(item["prompt"]) if "prompt" in item else traj.prompt_text
+    )
+    if traj.turns is not None:
+        turns = list(traj.turns)
+    else:
+        turns = [
+            {
+                "turn": 0,
+                "text": traj.text,
+                "thinking_text": traj.thinking_text,
+                "answer_text": traj.answer_text,
+                "finish_reason": traj.finish_reason,
+                "completion_tokens": comp_toks,
+                "reward": float(reward),
+                "done": True,
+                "observation": None,
+                "observation_role": None,
+            }
+        ]
+    return {
+        "prompt_id": prompt_id,
+        "sample_idx": int(traj.sample_idx),
+        "prompt": prompt_val,
+        "completion": traj.text,
+        "answer_text": traj.answer_text,
+        "thinking_text": traj.thinking_text,
+        "finish_reason": traj.finish_reason,
+        "turns": turns,
+        "reward": float(reward),
+        "valid": bool(valid),
+        "truncated": bool(truncated),
+        "num_turns": int(traj.num_turns),
+        "completion_tokens": int(comp_toks),
+        "meta": dict(traj.meta),
+    }
+
+
+_RFT_DISALLOWED_FINISH_REASONS = frozenset(
+    {"length", "episode_length", "env_error", "max_turns"}
+)
+
+
+@functools.lru_cache(maxsize=32)
+def _rft_template_policy(chat_template: str | None) -> tuple[str, bool]:
+    """Return ``(thinking_key, require_thinking_field)`` for ``chat_template``.
+
+    Templates that read ``message.thinking`` without ``reasoning_content``
+    (such as GPT-OSS) receive ``"thinking"``; all others receive
+    ``"reasoning_content"``. Templates that raise when an assistant message
+    lacks a thinking key (such as K2 Horizon) set ``require_thinking_field``
+    to ``True`` so empty strings are still emitted.
+    """
+    if not isinstance(chat_template, str) or not chat_template.strip():
+        return "reasoning_content", False
+    from gmlx.tui.reasoning import _jinja_tags
+
+    tags = _jinja_tags(chat_template)
+    reads_rc = "reasoning_content" in tags
+    loop_vars = {"message"}
+    for match in re.finditer(
+        r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+[A-Za-z0-9_.]*messages\b",
+        tags,
+    ):
+        loop_vars.add(match.group(1))
+    reads_msg_thinking = any(
+        re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(v)}"
+            rf"(?:\.thinking\b|\[['\"]thinking['\"]\]|\.get\(\s*['\"]thinking['\"])"
+            rf"|['\"]thinking['\"]\s+in\s+{re.escape(v)}(?![A-Za-z0-9_])",
+            tags,
+        )
+        is not None
+        for v in loop_vars
+    )
+    think_key = "thinking" if (reads_msg_thinking and not reads_rc) else "reasoning_content"
+
+    require_think = False
+    if "missing a thinking field" in chat_template or "raise_exception" in tags:
+        try:
+            from transformers.utils.chat_template_utils import render_jinja_template
+
+            plain = [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+            ]
+            try:
+                render_jinja_template(
+                    [plain],
+                    chat_template=chat_template,
+                    add_generation_prompt=False,
+                    bos_token="",
+                    eos_token="",
+                )
+            except Exception:
+                with_think = [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ok", think_key: ""},
+                ]
+                try:
+                    render_jinja_template(
+                        [with_think],
+                        chat_template=chat_template,
+                        add_generation_prompt=False,
+                        bos_token="",
+                        eos_token="",
+                    )
+                    require_think = True
+                except Exception:
+                    require_think = False
+        except Exception:
+            require_think = "missing a thinking field" in chat_template
+    return think_key, require_think
+
+
+def _is_rft_eligible(traj: RolloutTrajectory) -> bool:
+    """Return True when ``traj`` completed cleanly and is safe for SFT/RFT."""
+    if traj.finish_reason in _RFT_DISALLOWED_FINISH_REASONS:
+        return False
+    if traj.turns is not None:
+        if not traj.turns:
+            return False
+        for turn in traj.turns:
+            if turn.get("finish_reason") in _RFT_DISALLOWED_FINISH_REASONS:
+                return False
+            ans = str(turn.get("answer_text") or "")
+            if not ans.strip():
+                return False
+        if not bool(traj.turns[-1].get("done", False)):
+            return False
+        return True
+    ans = traj.answer_text or ""
+    return bool(ans.strip())
+
+
+def _build_rft_messages(
+    item: Mapping[str, Any],
+    traj: RolloutTrajectory,
+    *,
+    system_prompt: str | None = None,
+    chat_template: str | None = None,
+) -> dict[str, Any] | None:
+    if not _is_rft_eligible(traj):
+        return None
+    if "messages" in item:
+        msgs = [dict(m) for m in item["messages"]]
+    elif "prompt" in item:
+        msgs = [{"role": "user", "content": str(item["prompt"])}]
+    else:
+        return None
+    if system_prompt is not None:
+        msgs = [{"role": "system", "content": system_prompt}, *msgs]
+
+    think_key, require_think = _rft_template_policy(chat_template)
+
+    if traj.turns is not None:
+        for t_idx, turn in enumerate(traj.turns):
+            think = str(turn.get("thinking_text") or "")
+            content = str(turn["answer_text"])
+            asst_msg: dict[str, Any] = {"role": "assistant", "content": content}
+            if think or require_think:
+                asst_msg[think_key] = think
+            msgs.append(asst_msg)
+            if t_idx < len(traj.turns) - 1 and turn.get("observation") is not None:
+                obs_role = str(turn.get("observation_role") or "user")
+                if obs_role == "tool":
+                    obs_role = "user"
+                msgs.append(
+                    {
+                        "role": obs_role,
+                        "content": str(turn["observation"]),
+                    }
+                )
+    else:
+        think = traj.thinking_text or ""
+        asst_msg = {
+            "role": "assistant",
+            "content": traj.answer_text,
+        }
+        if think or require_think:
+            asst_msg[think_key] = think
+        msgs.append(asst_msg)
+    return {"messages": msgs}
+
+
+def _deepest_existing_ancestor(path: str) -> tuple[str, list[str]]:
+    cur = os.path.abspath(os.path.expanduser(path))
+    tail: list[str] = []
+    while cur and not os.path.exists(cur):
+        parent, base = os.path.split(cur)
+        if parent == cur:
+            break
+        if base:
+            tail.append(base)
+        cur = parent
+    tail.reverse()
+    return os.path.realpath(cur) if os.path.exists(cur) else cur, tail
+
+
+def _dir_is_case_insensitive(dirpath: str) -> bool:
+    """Detect whether the filesystem mounted at existing ``dirpath`` is case-insensitive."""
+    cur = os.path.realpath(dirpath)
+    try:
+        dev = os.stat(cur).st_dev
+    except OSError:
+        return sys.platform == "darwin"
+    try:
+        for entry in os.listdir(cur):
+            if entry.swapcase() != entry:
+                p1 = os.path.join(cur, entry)
+                if os.path.islink(p1):
+                    continue
+                p2 = os.path.join(cur, entry.swapcase())
+                if os.path.exists(p2) and os.path.samefile(p1, p2):
+                    return True
+                return False
+    except OSError:
+        pass
+    while True:
+        parent, base = os.path.split(cur)
+        if parent == cur:
+            break
+        try:
+            if os.stat(parent).st_dev != dev:
+                break
+        except OSError:
+            break
+        if base and base.swapcase() != base:
+            alt = os.path.join(parent, base.swapcase())
+            try:
+                if os.path.exists(alt) and os.path.samefile(cur, alt):
+                    return True
+                return False
+            except OSError:
+                return False
+        cur = parent
+    return sys.platform == "darwin"
 
 
 def _same_path(a: str, b: str) -> bool:
@@ -223,7 +659,51 @@ def _same_path(a: str, b: str) -> bool:
             return os.path.samefile(ra, rb)
         except OSError:
             return False
+    anc_a, tail_a = _deepest_existing_ancestor(a)
+    anc_b, tail_b = _deepest_existing_ancestor(b)
+    if os.path.exists(anc_a) and os.path.exists(anc_b):
+        try:
+            if not os.path.samefile(anc_a, anc_b):
+                return False
+        except OSError:
+            return False
+        if tail_a == tail_b:
+            return True
+        if _dir_is_case_insensitive(anc_a):
+            return [s.casefold() for s in tail_a] == [s.casefold() for s in tail_b]
     return False
+
+
+def _periodic_collision_step(
+    out_path: str,
+    candidate: str,
+    *,
+    save_adapter_every: int,
+    eff_steps: int,
+) -> int | None:
+    """Return the first planned snapshot step that collides with ``candidate``, or None."""
+    if save_adapter_every < 1 or eff_steps <= save_adapter_every:
+        return None
+    p_out = Path(os.path.expanduser(out_path))
+    p_cand = Path(os.path.expanduser(candidate))
+    stem = p_out.stem if p_out.suffix.lower() == ".gguf" else p_out.name
+    pat = re.compile(
+        rf"{re.escape(stem)}\.step(\d+)\.gguf",
+        flags=re.IGNORECASE,
+    )
+    names = [p_cand.name]
+    real_name = Path(os.path.realpath(str(p_cand))).name
+    if real_name not in names:
+        names.append(real_name)
+    for name in names:
+        m = pat.fullmatch(name)
+        if m is None:
+            continue
+        step = int(m.group(1))
+        if 0 < step < eff_steps and step % save_adapter_every == 0:
+            if _same_path(_periodic_adapter_path(out_path, step), candidate):
+                return step
+    return None
 
 
 def _check_adapter_out_paths(
@@ -231,25 +711,134 @@ def _check_adapter_out_paths(
     *,
     base_path: str | None = None,
     init_adapter: str | None = None,
+    best_adapter_out: str | None = None,
+    metrics_out: str | None = None,
+    rollouts_out: str | None = None,
+    rft_out: str | None = None,
+    save_adapter_every: int | None = None,
+    eff_steps: int | None = None,
 ) -> None:
-    if out_path is None:
+    labeled: list[tuple[str, str]] = []
+    for label, path in (
+        ("--adapter-out", out_path),
+        ("--best-adapter-out", best_adapter_out),
+        ("--metrics-out", metrics_out),
+        ("--rollouts-out", rollouts_out),
+        ("--rft-out", rft_out),
+    ):
+        if path is not None:
+            labeled.append((label, path))
+    if not labeled:
         return
-    if init_adapter is not None and _same_path(out_path, init_adapter):
-        raise ValueError(
-            f"--adapter-out {out_path} must not overwrite --init-adapter {init_adapter}"
-        )
+
+    base_candidates: list[str] = []
     if base_path is not None:
         base_exp = os.path.expanduser(base_path)
-        candidates = [base_exp]
+        base_candidates = [base_exp]
         if os.path.isfile(base_exp):
             from gmlx.load.preflight import find_split_shards
 
-            candidates.extend(find_split_shards(base_exp))
-        for cand in candidates:
-            if _same_path(out_path, cand):
+            base_candidates.extend(find_split_shards(base_exp))
+
+    for i, (label, path) in enumerate(labeled):
+        if init_adapter is not None and _same_path(path, init_adapter):
+            raise ValueError(
+                f"{label} {path} must not overwrite --init-adapter {init_adapter}"
+            )
+        for cand in base_candidates:
+            if _same_path(path, cand):
                 raise ValueError(
-                    f"--adapter-out {out_path} must not overwrite base model file {cand}"
+                    f"{label} {path} must not overwrite base model file {cand}"
                 )
+        for other_label, other_path in labeled[i + 1 :]:
+            if _same_path(path, other_path):
+                raise ValueError(
+                    f"{other_label} {other_path} must not collide with {label} {path}"
+                )
+
+    if (
+        out_path is not None
+        and save_adapter_every is not None
+        and eff_steps is not None
+        and save_adapter_every >= 1
+    ):
+        check_targets: list[tuple[str, str]] = []
+        if init_adapter is not None:
+            check_targets.append(("--init-adapter", init_adapter))
+        for cand in base_candidates:
+            check_targets.append(("base model file", cand))
+        for other_label, other_path in labeled:
+            check_targets.append((other_label, other_path))
+        for other_label, other_path in check_targets:
+            hit = _periodic_collision_step(
+                out_path,
+                other_path,
+                save_adapter_every=save_adapter_every,
+                eff_steps=eff_steps,
+            )
+            if hit is not None:
+                snap = _periodic_adapter_path(out_path, hit)
+                raise ValueError(
+                    f"--save-adapter-every snapshot {snap} (step {hit}) must "
+                    f"not collide with {other_label} {other_path}"
+                )
+
+
+def _prune_metrics_jsonl_tail(
+    m_path: Path, *, start_step: int, saved_eval_steps: set[int]
+) -> None:
+    """Atomically drop unflushed post-checkpoint crash tail rows before resume append."""
+    if not m_path.is_file():
+        return
+    kept_lines: list[str] = []
+    dirty = False
+    with open(m_path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                dirty = True
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                dirty = True
+                continue
+            if not isinstance(rec, dict):
+                dirty = True
+                continue
+            ev = rec.get("event")
+            step_val = rec.get("step")
+            is_int_step = isinstance(step_val, int) and not isinstance(step_val, bool)
+            if ev == "step" and is_int_step:
+                if step_val < start_step:
+                    kept_lines.append(line)
+                else:
+                    dirty = True
+            elif ev == "eval" and is_int_step:
+                if step_val in saved_eval_steps:
+                    kept_lines.append(line)
+                else:
+                    dirty = True
+            else:
+                kept_lines.append(line)
+    if not dirty:
+        return
+    tmp = m_path.with_name(m_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for line in kept_lines:
+            fh.write(line + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, m_path)
+
+
+def _probe_output_paths(*labeled_paths: tuple[str, str | None]) -> None:
+    for label, path in labeled_paths:
+        if path is None:
+            continue
+        err = probe_writable(os.path.expanduser(path))
+        if err is not None:
+            raise OSError(f"cannot write {label} {path}: {err}")
 
 
 def validate_rl_config(cfg: RLConfig) -> None:
@@ -258,226 +847,511 @@ def validate_rl_config(cfg: RLConfig) -> None:
         raise ValueError(
             f"unsupported algo {cfg.algo!r}; expected one of {_SUPPORTED_ALGOS}"
         )
-    if cfg.stream_experts and cfg.algo != "es":
+    if cfg.prompt_order not in _SUPPORTED_PROMPT_ORDERS:
         raise ValueError(
-            f"--stream-experts is only supported with --algo es, got {cfg.algo!r}"
+            f"unsupported --prompt-order {cfg.prompt_order!r}; expected one of "
+            f"{_SUPPORTED_PROMPT_ORDERS}"
         )
-    if cfg.stream_experts and cfg.expert_lora:
-        raise ValueError("--expert-lora cannot be combined with --stream-experts")
-    if not (math.isfinite(float(cfg.es_sigma)) and float(cfg.es_sigma) > 0.0):
-        raise ValueError(
-            f"--es-sigma must be finite and > 0, got {cfg.es_sigma}"
-        )
+    if cfg.prompt_order == "stratified":
+        if (
+            not isinstance(cfg.stratify_key, str)
+            or not cfg.stratify_key.strip()
+            or cfg.stratify_key != cfg.stratify_key.strip()
+            or any(not seg.strip() for seg in cfg.stratify_key.split("."))
+        ):
+            raise ValueError(
+                "--prompt-order stratified requires a non-empty dotted "
+                f"--stratify-key (such as meta.family), got {cfg.stratify_key!r}"
+            )
+    elif cfg.stratify_key is not None:
+        raise ValueError("--stratify-key requires --prompt-order stratified")
+    if cfg.epochs is not None:
+        if (
+            isinstance(cfg.epochs, bool)
+            or not isinstance(cfg.epochs, (int, float))
+            or not (math.isfinite(float(cfg.epochs)) and float(cfg.epochs) > 0.0)
+        ):
+            raise ValueError(
+                f"--epochs must be a positive finite number, got {cfg.epochs!r}"
+            )
+        if cfg.steps is not None:
+            raise ValueError(
+                "--epochs cannot be combined with --steps; specify at most one"
+            )
+    if cfg.save_adapter_every is not None:
+        if (
+            isinstance(cfg.save_adapter_every, bool)
+            or not isinstance(cfg.save_adapter_every, int)
+            or cfg.save_adapter_every < 1
+        ):
+            raise ValueError(
+                "--save-adapter-every must be a positive integer >= 1, "
+                f"got {cfg.save_adapter_every!r}"
+            )
     if (
-        isinstance(cfg.es_pop, bool)
-        or not isinstance(cfg.es_pop, int)
-        or cfg.es_pop < 2
-        or cfg.es_pop % 2 != 0
+        isinstance(cfg.rft_min_reward, bool)
+        or not isinstance(cfg.rft_min_reward, (int, float))
+        or not math.isfinite(float(cfg.rft_min_reward))
     ):
         raise ValueError(
-            f"--es-pop must be an even integer >= 2, got {cfg.es_pop}"
+            f"--rft-min-reward must be a finite number, got {cfg.rft_min_reward!r}"
         )
-    if cfg.algo != "es":
-        if float(cfg.es_sigma) != 1e-3 or int(cfg.es_pop) != 8:
-            raise ValueError("--es-sigma and --es-pop require --algo es")
-    else:
-        if float(cfg.kl_beta) > 0.0:
-            raise ValueError("--kl-beta > 0 is not supported with --algo es")
-        if int(cfg.mu_steps) > 1:
-            raise ValueError("--mu-steps > 1 is not supported with --algo es")
-        if cfg.tis_cap is None or float(cfg.tis_cap) != 2.0:
-            raise ValueError("--tis-cap is not supported with --algo es")
-        if float(cfg.clip_low) != 0.2 or float(cfg.clip_high) != 0.28:
-            raise ValueError(
-                "--clip-low and --clip-high are not supported with --algo es"
-            )
-        if float(cfg.entropy_coef) > 0.0:
-            raise ValueError("--entropy-coef > 0 is not supported with --algo es")
-        if cfg.grad_clip is not None:
-            raise ValueError("--grad-clip is not supported with --algo es")
-        if float(cfg.lora_plus_ratio) != 1.0:
-            raise ValueError(
-                "--lora-plus-ratio != 1.0 is not supported with --algo es"
-            )
-        if float(cfg.weight_decay) > 0.0:
-            raise ValueError("--weight-decay > 0 is not supported with --algo es")
-        if not cfg.grad_checkpoint:
-            raise ValueError("--no-grad-checkpoint is not supported with --algo es")
-        if cfg.norm_adv is not None:
-            raise ValueError(
-                "--norm-adv and --no-norm-adv are not supported with --algo es"
-            )
-        if int(cfg.micro_batch) > 1:
-            raise ValueError("--micro-batch > 1 is not supported with --algo es")
-    if cfg.adapter_type not in _SUPPORTED_ADAPTER_TYPES:
+    if isinstance(cfg.top_p, bool) or not isinstance(cfg.top_p, (int, float)):
         raise ValueError(
-            f"unsupported --adapter-type {cfg.adapter_type!r}; expected one of "
-            f"{_SUPPORTED_ADAPTER_TYPES}"
+            f"--top-p must be a finite number in (0, 1], got {cfg.top_p!r}"
         )
-    if cfg.adapter_type != "lora":
-        if cfg.init_adapter is not None:
+    top_p_f = float(cfg.top_p)
+    if not (math.isfinite(top_p_f) and 0.0 < top_p_f <= 1.0):
+        raise ValueError(
+            f"--top-p must be finite and in (0, 1], got {cfg.top_p}"
+        )
+    if not cfg.eval_only and top_p_f != 1.0:
+        raise ValueError(
+            f"--top-p {cfg.top_p} is refused during RL training (must be 1.0 "
+            "because policy-gradient updates require exact full-vocabulary "
+            "rollout log-probabilities); use --eval-only for nucleus sampling"
+        )
+    if isinstance(cfg.temperature, bool) or not isinstance(
+        cfg.temperature, (int, float)
+    ):
+        raise ValueError(
+            f"temperature must be a finite number, got {cfg.temperature!r}"
+        )
+    temp_f = float(cfg.temperature)
+    if cfg.eval_only:
+        if not (math.isfinite(temp_f) and temp_f >= 0.0):
             raise ValueError(
-                f"--init-adapter is not supported with --adapter-type {cfg.adapter_type}"
+                f"temperature must be finite and >= 0 in --eval-only mode, "
+                f"got {cfg.temperature}"
             )
-        if cfg.expert_lora:
+        if temp_f > 0.0 and not math.isfinite(1.0 / temp_f):
             raise ValueError(
-                f"--expert-lora is not supported with --adapter-type {cfg.adapter_type}"
+                "temperature must have finite 1/temperature when > 0, "
+                f"got {cfg.temperature}"
             )
-        if cfg.lora_alpha is not None or cfg.rslora:
+        if cfg.resume:
+            raise ValueError("--resume cannot be combined with --eval-only")
+        if cfg.best_adapter_out is not None:
             raise ValueError(
-                "--lora-alpha and --rslora apply only to --adapter-type lora "
-                + (
-                    "(not supported with --adapter-type cvec)"
-                    if cfg.adapter_type == "cvec"
-                    else f"(use --scale for {cfg.adapter_type})"
-                )
+                "--best-adapter-out cannot be combined with --eval-only"
             )
-        if float(cfg.lora_plus_ratio) != 1.0:
+        if cfg.save_adapter_every is not None:
             raise ValueError(
-                f"--lora-plus-ratio applies only to --adapter-type lora "
-                f"(got {cfg.lora_plus_ratio})"
+                "--save-adapter-every cannot be combined with --eval-only"
             )
-    if cfg.adapter_type == "cvec":
         if cfg.stack_init_adapter:
             raise ValueError(
-                "--stack-init-adapter is not supported with --adapter-type cvec"
+                "--stack-init-adapter cannot be combined with --eval-only"
             )
         if cfg.export_delta_only:
             raise ValueError(
-                "--export-delta-only is not supported with --adapter-type cvec"
+                "--export-delta-only cannot be combined with --eval-only"
             )
-        if cfg.expert_rank is not None:
-            raise ValueError(
-                "--expert-rank is not supported with --adapter-type cvec"
-            )
-        if cfg.rank is not None:
-            raise ValueError("--rank is not supported with --adapter-type cvec")
-        if cfg.scale is not None:
-            raise ValueError(
-                "--scale is not supported with --adapter-type cvec "
-                "(controlvector GGUF files train at unit scale 1.0; set "
-                "inference strength via --control-vector PATH:STRENGTH)"
-            )
-        if cfg.num_layers is not None:
-            raise ValueError(
-                "--num-layers is not supported with --adapter-type cvec "
-                "(use --cvec-layers START-END instead)"
-            )
-        if cfg.keys is None or tuple(cfg.keys) != LORA_KEYS:
-            raise ValueError("--keys is not supported with --adapter-type cvec")
         if cfg.rescale_init_scale:
             raise ValueError(
-                "--rescale-init-scale is not supported with --adapter-type cvec"
+                "--rescale-init-scale cannot be combined with --eval-only"
+            )
+        if cfg.steps is not None:
+            raise ValueError("--steps cannot be combined with --eval-only")
+        if cfg.epochs is not None:
+            raise ValueError("--epochs cannot be combined with --eval-only")
+        if cfg.prompt_order != "sequential" or cfg.stratify_key is not None:
+            raise ValueError(
+                "--prompt-order and --stratify-key cannot be combined with --eval-only"
+            )
+        if cfg.eval_prompts is not None:
+            raise ValueError(
+                "--eval-prompts cannot be combined with --eval-only; "
+                "pass your evaluation file to --prompts"
+            )
+        if cfg.eval_dpo_pairs is not None:
+            raise ValueError(
+                "--eval-dpo-data cannot be combined with --eval-only"
+            )
+        if cfg.expert_lora or cfg.expert_rank is not None:
+            raise ValueError(
+                "--expert-lora cannot be combined with --eval-only"
             )
         if cfg.cvec_layers is not None:
-            parse_cvec_layers_syntax(cfg.cvec_layers)
-    elif cfg.cvec_layers is not None:
-        raise ValueError("--cvec-layers requires --adapter-type cvec")
-    if cfg.adapter_type == "vera":
-        if not (math.isfinite(float(cfg.vera_d_init)) and float(cfg.vera_d_init) != 0.0):
             raise ValueError(
-                f"--vera-d-init must be finite and non-zero, got {cfg.vera_d_init}"
+                "--cvec-layers cannot be combined with --eval-only"
             )
-    elif float(cfg.vera_d_init) != 0.1:
-        raise ValueError("--vera-d-init requires --adapter-type vera")
-    if cfg.adapter_type == "tinylora":
-        if int(cfg.tinylora_u) < 1:
-            raise ValueError(f"--tinylora-u must be >= 1, got {cfg.tinylora_u}")
-        if int(cfg.tinylora_tie) < 0:
-            raise ValueError(f"--tinylora-tie must be >= 0, got {cfg.tinylora_tie}")
-    else:
+        if cfg.algo in _PREF_ALGOS:
+            raise ValueError(
+                f"--algo {cfg.algo} cannot be combined with --eval-only"
+            )
+        if cfg.adapter_type != "lora":
+            raise ValueError(
+                f"--adapter-type {cfg.adapter_type} cannot be combined with --eval-only"
+            )
+        if cfg.scale is not None:
+            raise ValueError("--scale cannot be combined with --eval-only")
+        if cfg.lora_alpha is not None:
+            raise ValueError("--lora-alpha cannot be combined with --eval-only")
+        if cfg.rslora:
+            raise ValueError("--rslora cannot be combined with --eval-only")
+        if cfg.rank is not None:
+            raise ValueError("--rank cannot be combined with --eval-only")
+        if cfg.num_layers is not None:
+            raise ValueError("--num-layers cannot be combined with --eval-only")
+        if cfg.keys is None or tuple(cfg.keys) != LORA_KEYS:
+            raise ValueError("--keys cannot be combined with --eval-only")
+        if cfg.learning_rate is not None:
+            raise ValueError("--learning-rate cannot be combined with --eval-only")
+        if cfg.grad_clip is not None:
+            raise ValueError("--grad-clip cannot be combined with --eval-only")
+        if float(cfg.kl_beta) != 0.0:
+            raise ValueError("--kl-beta cannot be combined with --eval-only")
+        if float(cfg.entropy_coef) != 0.0:
+            raise ValueError("--entropy-coef cannot be combined with --eval-only")
+        if int(cfg.mu_steps) != 1:
+            raise ValueError("--mu-steps cannot be combined with --eval-only")
+        if int(cfg.micro_batch) != 1:
+            raise ValueError("--micro-batch cannot be combined with --eval-only")
+        if int(cfg.prompts_per_step) != 4:
+            raise ValueError(
+                "--prompts-per-step cannot be combined with --eval-only"
+            )
+        if cfg.norm_adv is not None:
+            raise ValueError(
+                "--norm-adv and --no-norm-adv cannot be combined with --eval-only"
+            )
+        if float(cfg.lora_plus_ratio) != 1.0:
+            raise ValueError(
+                "--lora-plus-ratio cannot be combined with --eval-only"
+            )
+        if float(cfg.weight_decay) != 0.0:
+            raise ValueError("--weight-decay cannot be combined with --eval-only")
+        if float(cfg.vera_d_init) != 0.1:
+            raise ValueError("--vera-d-init cannot be combined with --eval-only")
         if int(cfg.tinylora_u) != 1 or int(cfg.tinylora_tie) != 1:
-            raise ValueError("--tinylora-u and --tinylora-tie require --adapter-type tinylora")
-    if not (math.isfinite(float(cfg.kl_beta)) and float(cfg.kl_beta) >= 0.0):
-        raise ValueError(f"kl_beta must be finite and >= 0, got {cfg.kl_beta}")
-    eff_beta = _effective_dpo_beta(cfg)
-    if not (math.isfinite(eff_beta) and eff_beta > 0.0):
-        raise ValueError(f"dpo_beta must be finite and > 0, got {cfg.dpo_beta}")
-    if not (math.isfinite(float(cfg.simpo_gamma)) and float(cfg.simpo_gamma) >= 0.0):
-        raise ValueError(
-            f"simpo_gamma must be finite and >= 0, got {cfg.simpo_gamma}"
-        )
-    temp_f = float(cfg.temperature)
-    if not (math.isfinite(temp_f) and temp_f > 0.0 and math.isfinite(1.0 / temp_f)):
-        raise ValueError(
-            f"temperature must be finite and > 0 with finite 1/temperature, got {cfg.temperature}"
-        )
-    if int(cfg.mu_steps) < 1:
-        raise ValueError(f"mu_steps must be >= 1, got {cfg.mu_steps}")
-    if cfg.overlong_handling not in _SUPPORTED_OVERLONG:
-        raise ValueError(
-            f"overlong_handling must be one of {_SUPPORTED_OVERLONG}, "
-            f"got {cfg.overlong_handling!r}"
-        )
-    if cfg.overlong_handling == "soft_penalty" and int(cfg.overlong_buffer) < 1:
-        raise ValueError(
-            f"overlong_buffer must be >= 1 for soft_penalty, got {cfg.overlong_buffer}"
-        )
-    if int(cfg.overlong_buffer) < 0:
-        raise ValueError(
-            f"overlong_buffer must be >= 0, got {cfg.overlong_buffer}"
-        )
-    if not (
-        math.isfinite(float(cfg.overlong_max_penalty))
-        and float(cfg.overlong_max_penalty) >= 0.0
-    ):
-        raise ValueError(
-            f"overlong_max_penalty must be finite and >= 0, "
-            f"got {cfg.overlong_max_penalty}"
-        )
-    if cfg.eval_every < 1:
-        raise ValueError(f"eval_every must be >= 1, got {cfg.eval_every}")
-    if cfg.tis_cap is not None and not (
-        math.isfinite(float(cfg.tis_cap)) and float(cfg.tis_cap) >= 0.0
-    ):
-        raise ValueError(
-            f"tis_cap must be None or finite and >= 0, got {cfg.tis_cap}"
-        )
-    if not (math.isfinite(float(cfg.clip_low)) and 0.0 < float(cfg.clip_low) < 1.0):
-        raise ValueError(
-            f"clip_low must be in (0, 1), got {cfg.clip_low}"
-        )
-    if not (math.isfinite(float(cfg.clip_high)) and float(cfg.clip_high) > 0.0):
-        raise ValueError(f"clip_high must be finite and > 0, got {cfg.clip_high}")
-    if not (
-        math.isfinite(float(cfg.entropy_coef)) and float(cfg.entropy_coef) >= 0.0
-    ):
-        raise ValueError(
-            f"entropy_coef must be finite and >= 0, got {cfg.entropy_coef}"
-        )
-    if cfg.lora_alpha is not None and cfg.scale is not None:
-        raise ValueError("specify at most one of lora_alpha and scale")
-    if cfg.rslora and cfg.scale is not None:
-        raise ValueError("rslora cannot be combined with raw scale; pass lora_alpha")
-    if cfg.lora_alpha is not None and not (
-        math.isfinite(float(cfg.lora_alpha)) and float(cfg.lora_alpha) > 0.0
-    ):
-        raise ValueError(f"lora_alpha must be > 0, got {cfg.lora_alpha}")
-    if cfg.scale is not None and not (
-        math.isfinite(float(cfg.scale)) and float(cfg.scale) > 0.0
-    ):
-        raise ValueError(f"scale must be > 0, got {cfg.scale}")
-    eff_lr = _effective_learning_rate(cfg)
-    if not (math.isfinite(eff_lr) and eff_lr >= 0.0):
-        raise ValueError(
-            f"learning_rate must be finite and >= 0, got {cfg.learning_rate}"
-        )
-    if not (
-        math.isfinite(float(cfg.lora_plus_ratio)) and float(cfg.lora_plus_ratio) > 0.0
-    ):
-        raise ValueError(
-            f"lora_plus_ratio must be finite and > 0, got {cfg.lora_plus_ratio}"
-        )
-    if not (math.isfinite(float(cfg.warmup)) and 0.0 <= float(cfg.warmup) <= 1.0):
-        raise ValueError(f"warmup must be in [0, 1], got {cfg.warmup}")
-    if not (
-        math.isfinite(float(cfg.weight_decay)) and float(cfg.weight_decay) >= 0.0
-    ):
-        raise ValueError(
-            f"weight_decay must be finite and >= 0, got {cfg.weight_decay}"
-        )
-    if float(cfg.dropout) != 0.0:
-        raise ValueError(f"RL training requires dropout=0.0, got {cfg.dropout}")
+            raise ValueError(
+                "--tinylora-u and --tinylora-tie cannot be combined with --eval-only"
+            )
+        if float(cfg.es_sigma) != 1e-3 or int(cfg.es_pop) != 8:
+            raise ValueError(
+                "--es-sigma and --es-pop cannot be combined with --eval-only"
+            )
+        if (
+            cfg.overlong_handling != "mask"
+            or int(cfg.overlong_buffer) != 256
+            or float(cfg.overlong_max_penalty) != 1.0
+        ):
+            raise ValueError(
+                "--overlong, --overlong-buffer, and --overlong-max-penalty "
+                "cannot be combined with --eval-only"
+            )
+        if float(cfg.dropout) != 0.0:
+            raise ValueError("--dropout cannot be combined with --eval-only")
+        if cfg.dpo_beta is not None or float(cfg.simpo_gamma) != 0.5:
+            raise ValueError(
+                "--dpo-beta and --simpo-gamma cannot be combined with --eval-only"
+            )
+        if (
+            cfg.tis_cap is None
+            or float(cfg.tis_cap) != 2.0
+            or float(cfg.clip_low) != 0.2
+            or float(cfg.clip_high) != 0.28
+        ):
+            raise ValueError(
+                "--tis-cap, --clip-low, and --clip-high cannot be combined with --eval-only"
+            )
+        if cfg.rft_out is not None and not cfg.apply_chat_template:
+            raise ValueError(
+                "--rft-out cannot be combined with --no-chat-template; "
+                "raw pre-templated text cannot be converted to chat messages "
+                "for gmlx train without double-templating"
+            )
+        if cfg.ckpt_dir is not None:
+            raise ValueError("--ckpt-dir cannot be combined with --eval-only")
+        if float(cfg.warmup) != 0.05:
+            raise ValueError("--warmup cannot be combined with --eval-only")
+        if int(cfg.eval_every) != 25:
+            raise ValueError("--eval-every cannot be combined with --eval-only")
+        if int(cfg.save_every) != 25:
+            raise ValueError("--save-every cannot be combined with --eval-only")
+        if not cfg.grad_checkpoint:
+            raise ValueError(
+                "--no-grad-checkpoint cannot be combined with --eval-only"
+            )
+        if cfg.strict_gap_guard:
+            raise ValueError(
+                "--strict-gap-guard cannot be combined with --eval-only"
+            )
+    else:
+        if cfg.rollouts_out is not None:
+            raise ValueError("--rollouts-out requires --eval-only")
+        if cfg.rft_out is not None:
+            raise ValueError("--rft-out requires --eval-only")
+        if float(cfg.rft_min_reward) != 1.0:
+            raise ValueError("--rft-min-reward requires --eval-only")
+        if cfg.stream_experts and cfg.algo != "es":
+            raise ValueError(
+                f"--stream-experts is only supported with --algo es, got {cfg.algo!r}"
+            )
+        if cfg.stream_experts and cfg.expert_lora:
+            raise ValueError("--expert-lora cannot be combined with --stream-experts")
+        if not (math.isfinite(float(cfg.es_sigma)) and float(cfg.es_sigma) > 0.0):
+            raise ValueError(
+                f"--es-sigma must be finite and > 0, got {cfg.es_sigma}"
+            )
+        if (
+            isinstance(cfg.es_pop, bool)
+            or not isinstance(cfg.es_pop, int)
+            or cfg.es_pop < 2
+            or cfg.es_pop % 2 != 0
+        ):
+            raise ValueError(
+                f"--es-pop must be an even integer >= 2, got {cfg.es_pop}"
+            )
+        if cfg.algo != "es":
+            if float(cfg.es_sigma) != 1e-3 or int(cfg.es_pop) != 8:
+                raise ValueError("--es-sigma and --es-pop require --algo es")
+        else:
+            if float(cfg.kl_beta) > 0.0:
+                raise ValueError("--kl-beta > 0 is not supported with --algo es")
+            if int(cfg.mu_steps) > 1:
+                raise ValueError("--mu-steps > 1 is not supported with --algo es")
+            if cfg.tis_cap is None or float(cfg.tis_cap) != 2.0:
+                raise ValueError("--tis-cap is not supported with --algo es")
+            if float(cfg.clip_low) != 0.2 or float(cfg.clip_high) != 0.28:
+                raise ValueError(
+                    "--clip-low and --clip-high are not supported with --algo es"
+                )
+            if float(cfg.entropy_coef) > 0.0:
+                raise ValueError("--entropy-coef > 0 is not supported with --algo es")
+            if cfg.grad_clip is not None:
+                raise ValueError("--grad-clip is not supported with --algo es")
+            if float(cfg.lora_plus_ratio) != 1.0:
+                raise ValueError(
+                    "--lora-plus-ratio != 1.0 is not supported with --algo es"
+                )
+            if float(cfg.weight_decay) > 0.0:
+                raise ValueError("--weight-decay > 0 is not supported with --algo es")
+            if not cfg.grad_checkpoint:
+                raise ValueError("--no-grad-checkpoint is not supported with --algo es")
+            if cfg.norm_adv is not None:
+                raise ValueError(
+                    "--norm-adv and --no-norm-adv are not supported with --algo es"
+                )
+            if int(cfg.micro_batch) > 1:
+                raise ValueError("--micro-batch > 1 is not supported with --algo es")
+        if cfg.adapter_type not in _SUPPORTED_ADAPTER_TYPES:
+            raise ValueError(
+                f"unsupported --adapter-type {cfg.adapter_type!r}; expected one of "
+                f"{_SUPPORTED_ADAPTER_TYPES}"
+            )
+        if cfg.adapter_type != "lora":
+            if cfg.init_adapter is not None:
+                raise ValueError(
+                    f"--init-adapter is not supported with --adapter-type {cfg.adapter_type}"
+                )
+            if cfg.expert_lora:
+                raise ValueError(
+                    f"--expert-lora is not supported with --adapter-type {cfg.adapter_type}"
+                )
+            if cfg.lora_alpha is not None or cfg.rslora:
+                raise ValueError(
+                    "--lora-alpha and --rslora apply only to --adapter-type lora "
+                    + (
+                        "(not supported with --adapter-type cvec)"
+                        if cfg.adapter_type == "cvec"
+                        else f"(use --scale for {cfg.adapter_type})"
+                    )
+                )
+            if float(cfg.lora_plus_ratio) != 1.0:
+                raise ValueError(
+                    f"--lora-plus-ratio applies only to --adapter-type lora "
+                    f"(got {cfg.lora_plus_ratio})"
+                )
+        if cfg.adapter_type == "cvec":
+            if cfg.stack_init_adapter:
+                raise ValueError(
+                    "--stack-init-adapter is not supported with --adapter-type cvec"
+                )
+            if cfg.export_delta_only:
+                raise ValueError(
+                    "--export-delta-only is not supported with --adapter-type cvec"
+                )
+            if cfg.expert_rank is not None:
+                raise ValueError(
+                    "--expert-rank is not supported with --adapter-type cvec"
+                )
+            if cfg.rank is not None:
+                raise ValueError("--rank is not supported with --adapter-type cvec")
+            if cfg.scale is not None:
+                raise ValueError(
+                    "--scale is not supported with --adapter-type cvec "
+                    "(controlvector GGUF files train at unit scale 1.0; set "
+                    "inference strength via --control-vector PATH:STRENGTH)"
+                )
+            if cfg.num_layers is not None:
+                raise ValueError(
+                    "--num-layers is not supported with --adapter-type cvec "
+                    "(use --cvec-layers START-END instead)"
+                )
+            if cfg.keys is None or tuple(cfg.keys) != LORA_KEYS:
+                raise ValueError("--keys is not supported with --adapter-type cvec")
+            if cfg.rescale_init_scale:
+                raise ValueError(
+                    "--rescale-init-scale is not supported with --adapter-type cvec"
+                )
+            if cfg.cvec_layers is not None:
+                parse_cvec_layers_syntax(cfg.cvec_layers)
+        elif cfg.cvec_layers is not None:
+            raise ValueError("--cvec-layers requires --adapter-type cvec")
+        if cfg.adapter_type == "vera":
+            if not (math.isfinite(float(cfg.vera_d_init)) and float(cfg.vera_d_init) != 0.0):
+                raise ValueError(
+                    f"--vera-d-init must be finite and non-zero, got {cfg.vera_d_init}"
+                )
+        elif float(cfg.vera_d_init) != 0.1:
+            raise ValueError("--vera-d-init requires --adapter-type vera")
+        if cfg.adapter_type == "tinylora":
+            if int(cfg.tinylora_u) < 1:
+                raise ValueError(f"--tinylora-u must be >= 1, got {cfg.tinylora_u}")
+            if int(cfg.tinylora_tie) < 0:
+                raise ValueError(f"--tinylora-tie must be >= 0, got {cfg.tinylora_tie}")
+        else:
+            if int(cfg.tinylora_u) != 1 or int(cfg.tinylora_tie) != 1:
+                raise ValueError(
+                    "--tinylora-u and --tinylora-tie require --adapter-type tinylora"
+                )
+        if not (math.isfinite(float(cfg.kl_beta)) and float(cfg.kl_beta) >= 0.0):
+            raise ValueError(f"kl_beta must be finite and >= 0, got {cfg.kl_beta}")
+        eff_beta = _effective_dpo_beta(cfg)
+        if not (math.isfinite(eff_beta) and eff_beta > 0.0):
+            raise ValueError(f"dpo_beta must be finite and > 0, got {cfg.dpo_beta}")
+        if not (math.isfinite(float(cfg.simpo_gamma)) and float(cfg.simpo_gamma) >= 0.0):
+            raise ValueError(
+                f"simpo_gamma must be finite and >= 0, got {cfg.simpo_gamma}"
+            )
+        if not (math.isfinite(temp_f) and temp_f > 0.0 and math.isfinite(1.0 / temp_f)):
+            raise ValueError(
+                f"temperature must be finite and > 0 with finite 1/temperature, got {cfg.temperature}"
+            )
+        if int(cfg.mu_steps) < 1:
+            raise ValueError(f"mu_steps must be >= 1, got {cfg.mu_steps}")
+        if cfg.overlong_handling not in _SUPPORTED_OVERLONG:
+            raise ValueError(
+                f"overlong_handling must be one of {_SUPPORTED_OVERLONG}, "
+                f"got {cfg.overlong_handling!r}"
+            )
+        if cfg.overlong_handling == "soft_penalty" and int(cfg.overlong_buffer) < 1:
+            raise ValueError(
+                f"overlong_buffer must be >= 1 for soft_penalty, got {cfg.overlong_buffer}"
+            )
+        if int(cfg.overlong_buffer) < 0:
+            raise ValueError(
+                f"overlong_buffer must be >= 0, got {cfg.overlong_buffer}"
+            )
+        if not (
+            math.isfinite(float(cfg.overlong_max_penalty))
+            and float(cfg.overlong_max_penalty) >= 0.0
+        ):
+            raise ValueError(
+                f"overlong_max_penalty must be finite and >= 0, "
+                f"got {cfg.overlong_max_penalty}"
+            )
+        if cfg.eval_every < 1:
+            raise ValueError(f"eval_every must be >= 1, got {cfg.eval_every}")
+        if cfg.tis_cap is not None and not (
+            math.isfinite(float(cfg.tis_cap)) and float(cfg.tis_cap) >= 0.0
+        ):
+            raise ValueError(
+                f"tis_cap must be None or finite and >= 0, got {cfg.tis_cap}"
+            )
+        if not (math.isfinite(float(cfg.clip_low)) and 0.0 < float(cfg.clip_low) < 1.0):
+            raise ValueError(
+                f"clip_low must be in (0, 1), got {cfg.clip_low}"
+            )
+        if not (math.isfinite(float(cfg.clip_high)) and float(cfg.clip_high) > 0.0):
+            raise ValueError(f"clip_high must be finite and > 0, got {cfg.clip_high}")
+        if not (
+            math.isfinite(float(cfg.entropy_coef)) and float(cfg.entropy_coef) >= 0.0
+        ):
+            raise ValueError(
+                f"entropy_coef must be finite and >= 0, got {cfg.entropy_coef}"
+            )
+        if cfg.lora_alpha is not None and cfg.scale is not None:
+            raise ValueError("specify at most one of lora_alpha and scale")
+        if cfg.rslora and cfg.scale is not None:
+            raise ValueError("rslora cannot be combined with raw scale; pass lora_alpha")
+        if cfg.lora_alpha is not None and not (
+            math.isfinite(float(cfg.lora_alpha)) and float(cfg.lora_alpha) > 0.0
+        ):
+            raise ValueError(f"lora_alpha must be > 0, got {cfg.lora_alpha}")
+        if cfg.scale is not None and not (
+            math.isfinite(float(cfg.scale)) and float(cfg.scale) > 0.0
+        ):
+            raise ValueError(f"scale must be > 0, got {cfg.scale}")
+        eff_lr = _effective_learning_rate(cfg)
+        if not (math.isfinite(eff_lr) and eff_lr >= 0.0):
+            raise ValueError(
+                f"learning_rate must be finite and >= 0, got {cfg.learning_rate}"
+            )
+        if not (
+            math.isfinite(float(cfg.lora_plus_ratio)) and float(cfg.lora_plus_ratio) > 0.0
+        ):
+            raise ValueError(
+                f"lora_plus_ratio must be finite and > 0, got {cfg.lora_plus_ratio}"
+            )
+        if not (math.isfinite(float(cfg.warmup)) and 0.0 <= float(cfg.warmup) <= 1.0):
+            raise ValueError(f"warmup must be in [0, 1], got {cfg.warmup}")
+        if not (
+            math.isfinite(float(cfg.weight_decay)) and float(cfg.weight_decay) >= 0.0
+        ):
+            raise ValueError(
+                f"weight_decay must be finite and >= 0, got {cfg.weight_decay}"
+            )
+        if float(cfg.dropout) != 0.0:
+            raise ValueError(f"RL training requires dropout=0.0, got {cfg.dropout}")
+        if cfg.save_every < 1:
+            raise ValueError(f"save_every must be >= 1, got {cfg.save_every}")
+        if cfg.resume and cfg.ckpt_dir is None:
+            raise ValueError("resume=True requires ckpt_dir to be set")
+        if cfg.keys is not None:
+            norm_k = validate_keys_arg(cfg.keys, flag="--keys")
+            assert norm_k is not None
+            bad = [
+                k
+                for k in norm_k
+                if k in _FORBIDDEN_HEAD_KEYS
+                or k.endswith(".lm_head")
+                or k.endswith(".output.weight")
+            ]
+            if bad:
+                raise ValueError(
+                    f"RL training cannot adapt output head keys {bad}; remove them from keys"
+                )
+        if cfg.rank is not None and cfg.rank < 1:
+            raise ValueError(f"rank must be >= 1, got {cfg.rank}")
+        if cfg.expert_rank is not None:
+            if int(cfg.expert_rank) < 1:
+                raise ValueError(f"--expert-rank must be >= 1, got {cfg.expert_rank}")
+            if not cfg.expert_lora:
+                raise ValueError("--expert-rank requires --expert-lora")
+        if cfg.stack_init_adapter and cfg.init_adapter is None:
+            raise ValueError("--stack-init-adapter requires --init-adapter")
+        if cfg.export_delta_only and not cfg.stack_init_adapter:
+            raise ValueError("--export-delta-only requires --stack-init-adapter")
+        if cfg.stack_init_adapter and cfg.rescale_init_scale:
+            raise ValueError(
+                "--rescale-init-scale cannot be combined with --stack-init-adapter "
+                "(stacked RL layers use their own scale directly)"
+            )
+        if cfg.steps is not None and int(cfg.steps) < 0:
+            raise ValueError(f"steps must be >= 0, got {cfg.steps}")
+        if cfg.prompts_per_step < 1:
+            raise ValueError(f"prompts_per_step must be >= 1, got {cfg.prompts_per_step}")
+        if cfg.micro_batch < 1:
+            raise ValueError(f"micro_batch must be >= 1, got {cfg.micro_batch}")
+        if cfg.grad_clip is not None and not (
+            math.isfinite(float(cfg.grad_clip)) and float(cfg.grad_clip) >= 0.0
+        ):
+            raise ValueError(f"grad_clip must be >= 0, got {cfg.grad_clip}")
+    if cfg.chunk < 1:
+        raise ValueError(f"chunk must be >= 1, got {cfg.chunk}")
     if cfg.on_reward_error not in ("abort", "mask", "zero"):
         raise ValueError(
             f"on_reward_error must be 'abort', 'mask', or 'zero', "
@@ -530,63 +1404,19 @@ def validate_rl_config(cfg: RLConfig) -> None:
         raise ValueError(
             f"max_episode_tokens must be >= 1, got {cfg.max_episode_tokens}"
         )
-    if cfg.save_every < 1:
-        raise ValueError(f"save_every must be >= 1, got {cfg.save_every}")
-    if cfg.resume and cfg.ckpt_dir is None:
-        raise ValueError("resume=True requires ckpt_dir to be set")
-    if cfg.keys is not None:
-        bad = [
-            k
-            for k in cfg.keys
-            if k in _FORBIDDEN_HEAD_KEYS
-            or k.endswith(".lm_head")
-            or k.endswith(".output.weight")
-        ]
-        if bad:
-            raise ValueError(
-                f"RL training cannot adapt output head keys {bad}; remove them from keys"
-            )
-    if cfg.rank is not None and cfg.rank < 1:
-        raise ValueError(f"rank must be >= 1, got {cfg.rank}")
-    if cfg.expert_rank is not None:
-        if int(cfg.expert_rank) < 1:
-            raise ValueError(f"--expert-rank must be >= 1, got {cfg.expert_rank}")
-        if not cfg.expert_lora:
-            raise ValueError("--expert-rank requires --expert-lora")
-    if cfg.stack_init_adapter and cfg.init_adapter is None:
-        raise ValueError("--stack-init-adapter requires --init-adapter")
-    if cfg.export_delta_only and not cfg.stack_init_adapter:
-        raise ValueError("--export-delta-only requires --stack-init-adapter")
-    if cfg.stack_init_adapter and cfg.rescale_init_scale:
-        raise ValueError(
-            "--rescale-init-scale cannot be combined with --stack-init-adapter "
-            "(stacked RL layers use their own scale directly)"
-        )
     if cfg.init_adapter is not None:
         if not os.path.isfile(os.path.expanduser(cfg.init_adapter)):
             raise ValueError(f"init_adapter file not found: {cfg.init_adapter}")
-    if cfg.steps is not None and int(cfg.steps) < 0:
-        raise ValueError(f"steps must be >= 0, got {cfg.steps}")
-    if cfg.prompts_per_step < 1:
-        raise ValueError(f"prompts_per_step must be >= 1, got {cfg.prompts_per_step}")
     if cfg.group_size < 1:
         raise ValueError(f"group_size must be >= 1, got {cfg.group_size}")
     if cfg.rollout_batch_size is not None and int(cfg.rollout_batch_size) < 1:
         raise ValueError(
             f"rollout_batch_size must be >= 1, got {cfg.rollout_batch_size}"
         )
-    if cfg.micro_batch < 1:
-        raise ValueError(f"micro_batch must be >= 1, got {cfg.micro_batch}")
     if cfg.max_completion_tokens < 1:
         raise ValueError(
             f"max_completion_tokens must be >= 1, got {cfg.max_completion_tokens}"
         )
-    if cfg.chunk < 1:
-        raise ValueError(f"chunk must be >= 1, got {cfg.chunk}")
-    if cfg.grad_clip is not None and not (
-        math.isfinite(float(cfg.grad_clip)) and float(cfg.grad_clip) >= 0.0
-    ):
-        raise ValueError(f"grad_clip must be >= 0, got {cfg.grad_clip}")
     if cfg.reasoning_effort is not None and (
         not isinstance(cfg.reasoning_effort, str) or not cfg.reasoning_effort.strip()
     ):
@@ -1156,6 +1986,20 @@ def _validate_data_mode(
         raise ValueError(
             "--max-episode-tokens requires --env or --env-cmd"
         )
+    if cfg.eval_only:
+        if dpo_pairs is not None:
+            raise ValueError(
+                "--dpo-data cannot be combined with --eval-only; "
+                "pass --prompts with a verifier or environment"
+            )
+        if not has_prompts:
+            raise ValueError("--eval-only requires non-empty prompts (--prompts)")
+        if not has_reward and not has_env:
+            raise ValueError(
+                "--eval-only requires exactly one of reward_fn, config.reward_cmd, "
+                "env_step_fn, or config.env_cmd"
+            )
+        return False
     if not is_pref:
         if dpo_pairs is not None:
             raise ValueError(
@@ -1172,6 +2016,11 @@ def _validate_data_mode(
             raise ValueError(
                 "provide exactly one of reward_fn, config.reward_cmd, "
                 "env_step_fn, or config.env_cmd"
+            )
+        if cfg.best_adapter_out is not None and not cfg.eval_prompts:
+            raise ValueError(
+                "--best-adapter-out requires held-out eval prompts "
+                "(--eval-prompts or 'split': 'eval' rows)"
             )
         return False
     if has_env:
@@ -1210,6 +2059,11 @@ def _validate_data_mode(
                 "offline preference training (--dpo-data) does not allocate a rollout "
                 f"KV cache and disallows kv_bits, got {cfg.kv_bits}"
             )
+        if cfg.best_adapter_out is not None and not cfg.eval_dpo_pairs:
+            raise ValueError(
+                "--best-adapter-out requires held-out eval preference pairs "
+                "(--eval-dpo-data or 'split': 'eval' rows)"
+            )
         return True
     if cfg.eval_dpo_pairs is not None:
         raise ValueError(
@@ -1228,6 +2082,11 @@ def _validate_data_mode(
     if cfg.group_size < 2:
         raise ValueError(
             f"online {cfg.algo!r} requires group_size >= 2, got {cfg.group_size}"
+        )
+    if cfg.best_adapter_out is not None and not cfg.eval_prompts:
+        raise ValueError(
+            "--best-adapter-out requires held-out eval prompts "
+            "(--eval-prompts or 'split': 'eval' rows)"
         )
     return False
 
@@ -1265,6 +2124,18 @@ def validate_rl_inputs(
             reasoning_effort=cfg.reasoning_effort,
             apply_chat_template=cfg.apply_chat_template,
         )
+    if cfg.prompt_order == "stratified":
+        assert cfg.stratify_key is not None
+        if offline_pref:
+            assert dpo_pairs is not None
+            validate_stratify_key(
+                dpo_pairs, cfg.stratify_key, label="preference pair"
+            )
+        else:
+            assert prompts is not None
+            validate_stratify_key(
+                prompts, cfg.stratify_key, label="prompt row"
+            )
     if cfg.eval_prompts:
         validate_prompt_items(
             cfg.eval_prompts,
@@ -1313,6 +2184,8 @@ def train_rl_model(
     """Run RLVR (``dr_grpo``, ``grpo``, ``dapo``) or preference (``dpo``,
     ``simpo``) training on a loaded model."""
     cfg = config or RLConfig()
+    if cfg.eval_only:
+        raise ValueError("train_rl_model does not accept eval_only=True; call eval_rl_model instead")
     has_cmd = reward_worker is not None or cfg.reward_cmd is not None
     if reward_fn is not None and has_cmd:
         raise ValueError("provide at most one of reward_fn and reward_cmd/reward_worker")
@@ -1328,6 +2201,19 @@ def train_rl_model(
         has_reward=(reward_fn is not None or has_cmd),
         has_env=has_env,
     )
+    if cfg.save_adapter_every is not None and out_path is None:
+        raise ValueError(
+            "--save-adapter-every requires out_path (--adapter-out) to be set"
+        )
+    if base_arch is None and (
+        out_path is not None
+        or cfg.best_adapter_out is not None
+        or cfg.save_adapter_every is not None
+    ):
+        raise ValueError(
+            "base_arch is required when out_path, best_adapter_out, or "
+            "save_adapter_every is set"
+        )
     if cfg.apply_chat_template and cfg.reasoning_effort is not None:
         validate_reasoning_effort_for_template(
             cfg.reasoning_effort,
@@ -1338,11 +2224,25 @@ def train_rl_model(
         )
     log = log_fn or (lambda _msg: None)
 
-    if out_path is not None:
-        _check_adapter_out_paths(out_path, init_adapter=cfg.init_adapter)
-        err = probe_writable(out_path)
-        if err is not None:
-            raise OSError(f"cannot write adapter to {out_path}: {err}")
+    eff_steps_pre = _effective_steps(
+        cfg,
+        offline_pref=offline_pref,
+        n_pairs=len(dpo_pairs) if (offline_pref and dpo_pairs is not None) else None,
+        n_prompts=len(prompts) if (not offline_pref and prompts is not None) else None,
+    )
+    _check_adapter_out_paths(
+        out_path,
+        init_adapter=cfg.init_adapter,
+        best_adapter_out=cfg.best_adapter_out,
+        metrics_out=cfg.metrics_out,
+        save_adapter_every=cfg.save_adapter_every,
+        eff_steps=eff_steps_pre,
+    )
+    _probe_output_paths(
+        ("--adapter-out", out_path),
+        ("--best-adapter-out", cfg.best_adapter_out),
+        ("--metrics-out", cfg.metrics_out),
+    )
 
     ckpt_path = Path(cfg.ckpt_dir).expanduser() if cfg.ckpt_dir is not None else None
     if ckpt_path is not None:
@@ -1362,6 +2262,21 @@ def train_rl_model(
                 )
 
     mx.random.seed(cfg.seed)
+    resolved_keys = cfg.keys
+    if cfg.adapter_type != "cvec" and is_all_keys(cfg.keys):
+        resolved_keys = resolve_dense_keys(
+            model,
+            cfg.keys,
+            num_layers=cfg.num_layers,
+            base_arch=base_arch,
+            base_names=base_names,
+        )
+        assert resolved_keys is not None
+        log(
+            f"[rl] --keys all resolved to {len(resolved_keys)} keys: "
+            f"{', '.join(resolved_keys)}"
+        )
+
     ref_factors: dict[str, tuple[mx.array, mx.array, float]] | None = None
     init_adapter_ident: dict[str, Any] | None = None
     stacked_init = False
@@ -1381,7 +2296,7 @@ def train_rl_model(
             rescale_init_scale=cfg.rescale_init_scale,
             dropout=0.0,
             num_layers=cfg.num_layers,
-            keys=cfg.keys,
+            keys=resolved_keys,
             expert_lora=cfg.expert_lora,
             expert_rank=cfg.expert_rank,
             stack_init_adapter=cfg.stack_init_adapter,
@@ -1440,7 +2355,7 @@ def train_rl_model(
             d_init=cfg.vera_d_init,
             scale=multiplier,
             num_layers=cfg.num_layers,
-            keys=cfg.keys,
+            keys=resolved_keys,
             seed=cfg.seed,
         )
     elif prepare_lora and cfg.adapter_type == "tinylora":
@@ -1452,7 +2367,7 @@ def train_rl_model(
             tie=cfg.tinylora_tie,
             scale=multiplier,
             num_layers=cfg.num_layers,
-            keys=cfg.keys,
+            keys=resolved_keys,
             seed=cfg.seed,
         )
         log(
@@ -1472,7 +2387,7 @@ def train_rl_model(
             scale=multiplier,
             dropout=0.0,
             num_layers=cfg.num_layers,
-            keys=cfg.keys,
+            keys=resolved_keys,
             expert_lora=cfg.expert_lora,
             expert_rank=exp_rank,
             expert_scale=exp_mult,
@@ -1512,9 +2427,18 @@ def train_rl_model(
             )
 
     export_keys = (
-        None if (cfg.init_adapter is not None or cfg.expert_lora) else cfg.keys
+        None if (cfg.init_adapter is not None or cfg.expert_lora) else resolved_keys
     )
-    if base_arch and base_names is not None and cfg.adapter_type != "cvec":
+    has_export_path = (
+        out_path is not None
+        or cfg.best_adapter_out is not None
+        or cfg.save_adapter_every is not None
+    )
+    if (
+        base_arch
+        and (base_names is not None or has_export_path)
+        and cfg.adapter_type != "cvec"
+    ):
         from gmlx.load.adapter import refusal_summary
 
         refused = adapter_refusals(
@@ -1594,7 +2518,30 @@ def train_rl_model(
             else None
         )
     n_dpo = len(dpo_pairs) if dpo_pairs is not None else None
-    eff_steps = effective_steps(cfg, offline_pref=offline_pref, n_pairs=n_dpo)
+    n_prompts_train = len(prompts) if prompts is not None else None
+    eff_steps = effective_steps(
+        cfg,
+        offline_pref=offline_pref,
+        n_pairs=n_dpo,
+        n_prompts=n_prompts_train,
+    )
+    train_items_raw = dpo_pairs if offline_pref else prompts
+    assert train_items_raw is not None
+    train_strata = (
+        validate_stratify_key(
+            train_items_raw,
+            cfg.stratify_key,
+            label=("preference pair" if offline_pref else "prompt row"),
+        )
+        if cfg.prompt_order == "stratified" and cfg.stratify_key is not None
+        else None
+    )
+    order_sched = PromptOrderSchedule(
+        len(train_items_raw),
+        order=cfg.prompt_order,
+        seed=cfg.seed,
+        strata=train_strata,
+    )
     total_updates = max(1, eff_steps * int(cfg.mu_steps))
     tie_groups = tinylora_tie_groups(model) if cfg.adapter_type == "tinylora" else {}
     es_state: ESMasterState | None = None
@@ -1625,6 +2572,8 @@ def train_rl_model(
         init_adapter_ident=init_adapter_ident,
         dpo_pairs_hash=prompts_digest(dpo_pairs) if dpo_pairs is not None else None,
         n_dpo_pairs=n_dpo,
+        n_prompts=n_prompts_train,
+        resolved_keys=resolved_keys if cfg.adapter_type != "cvec" else None,
         has_env=has_env,
     )
 
@@ -1632,10 +2581,42 @@ def train_rl_model(
     eval_metrics: list[dict[str, Any]] = []
     stopped_early = False
     step0_gap: float | None = None
+    best_eval_score: float | list[float] | None = None
+    best_eval_step: int | None = None
     start_step = 0
     steps_done = 0
     last_saved_step: int | None = None
     want_ent = float(cfg.entropy_coef) > 0.0
+
+    def _export_adapter(target_path: str) -> int:
+        if base_arch is None:
+            return 0
+        if cfg.adapter_type == "cvec":
+            return save_trained_cvec(
+                model,
+                base_arch=base_arch,
+                out_path=target_path,
+                config=model_config,
+            )
+        return save_trained_adapter(
+            model,
+            model_config,
+            base_arch=base_arch,
+            out_path=target_path,
+            scale=export_scale,
+            rank=(
+                None
+                if (
+                    cfg.init_adapter is not None
+                    or cfg.expert_lora
+                    or cfg.adapter_type != "lora"
+                )
+                else eff_rank
+            ),
+            keys=export_keys,
+            base_names=base_names,
+            export_delta_only=cfg.export_delta_only,
+        )
 
     def _ckpt_state(next_step: int) -> dict[str, Any]:
         st: dict[str, Any] = {
@@ -1645,6 +2626,8 @@ def train_rl_model(
             "seed": int(cfg.seed),
             "prompt_cursor": int(next_step * cfg.prompts_per_step),
             "step0_gap": step0_gap,
+            "best_eval_score": best_eval_score,
+            "best_eval_step": best_eval_step,
             "metrics": metrics,
             "eval_metrics": eval_metrics,
             "fingerprint": fingerprint,
@@ -1846,7 +2829,56 @@ def train_rl_model(
             metrics = list(saved.get("metrics") or [])
             eval_metrics = list(saved.get("eval_metrics") or [])
             step0_gap = saved.get("step0_gap")
+            if "best_eval_score" in saved:
+                best_eval_score = saved.get("best_eval_score")
+                raw_bs = saved.get("best_eval_step")
+                best_eval_step = None if raw_bs is None else int(raw_bs)
+            elif eval_metrics:
+                best_eval_score, best_eval_step = _best_eval_from_history(
+                    eval_metrics, offline_pref=offline_pref
+                )
+            if (
+                cfg.best_adapter_out is not None
+                and best_eval_score is not None
+                and not os.path.exists(os.path.expanduser(cfg.best_adapter_out))
+            ):
+                log(
+                    f"[rl] warn: --best-adapter-out {cfg.best_adapter_out} does "
+                    f"not exist yet, but checkpoint already has best eval score "
+                    f"{best_eval_score} from step {best_eval_step}; the file will "
+                    "only be written if a later eval beats it"
+                )
             log(f"[rl] resumed from {ckpt_path / 'last'} at step {start_step}")
+
+        metrics_fh: Any = None
+        if cfg.metrics_out is not None:
+            m_path = Path(os.path.expanduser(cfg.metrics_out))
+            m_path.parent.mkdir(parents=True, exist_ok=True)
+            if cfg.resume:
+                saved_eval_steps = {
+                    int(e["step"]) for e in eval_metrics if "step" in e
+                }
+                _prune_metrics_jsonl_tail(
+                    m_path,
+                    start_step=start_step,
+                    saved_eval_steps=saved_eval_steps,
+                )
+            metrics_fh = stack.enter_context(
+                open(m_path, "a" if cfg.resume else "w", encoding="utf-8")
+            )
+
+        def _emit_metric(event: str, payload: Mapping[str, Any]) -> None:
+            if metrics_fh is None:
+                return
+            metrics_fh.write(
+                json.dumps(
+                    {"event": event, **payload},
+                    sort_keys=True,
+                    ensure_ascii=True,
+                )
+                + "\n"
+            )
+            metrics_fh.flush()
 
         def _run_eval(step_label: int) -> dict[str, Any]:
             te0 = time.perf_counter()
@@ -2023,9 +3055,25 @@ def train_rl_model(
         has_eval = bool(encoded_eval_pairs) if offline_pref else bool(eval_prompts)
 
         def _dispatch_eval(step_label: int) -> dict[str, Any]:
-            if offline_pref:
-                return _run_dpo_eval(step_label)
-            return _run_eval(step_label)
+            nonlocal best_eval_score, best_eval_step, stopped_early
+            erec = _run_dpo_eval(step_label) if offline_pref else _run_eval(step_label)
+            if should_stop is not None and should_stop():
+                if eval_metrics and eval_metrics[-1] is erec:
+                    eval_metrics.pop()
+                stopped_early = True
+                return erec
+            _emit_metric("eval", erec)
+            cand = _eval_score_key(erec, offline_pref=offline_pref)
+            if _is_better_eval_score(cand, best_eval_score):
+                best_eval_score = cand
+                best_eval_step = int(step_label)
+                if cfg.best_adapter_out is not None and base_arch is not None:
+                    best_dst = os.path.expanduser(cfg.best_adapter_out)
+                    _export_adapter(best_dst)
+                    log(
+                        f"[rl] new best eval at step {step_label} -> {best_dst}"
+                    )
+            return erec
 
         if (
             has_eval
@@ -2055,6 +3103,7 @@ def train_rl_model(
             )
             rec["eta_s"] = rem_steps * avg_step_s + rem_evals * avg_eval_s
             metrics.append(rec)
+            _emit_metric("step", rec)
             steps_done = step + 1
             log(log_line.format(eta_s=rec["eta_s"]))
             if (
@@ -2064,6 +3113,19 @@ def train_rl_model(
                 and not (should_stop and should_stop())
             ):
                 _dispatch_eval(step + 1)
+            if (
+                cfg.save_adapter_every is not None
+                and out_path is not None
+                and base_arch is not None
+                and (step + 1) % cfg.save_adapter_every == 0
+                and (step + 1) < eff_steps
+                and not (should_stop and should_stop())
+            ):
+                snap_path = _periodic_adapter_path(out_path, step + 1)
+                _export_adapter(snap_path)
+                log(
+                    f"[rl] saved periodic adapter at step {step + 1} -> {snap_path}"
+                )
             if (
                 ckpt_path is not None
                 and (step + 1) % cfg.save_every == 0
@@ -2076,7 +3138,13 @@ def train_rl_model(
                 return True
             return False
 
-        if offline_pref and n_dpo is not None and cfg.steps is None:
+        if cfg.epochs is not None:
+            kind = "pairs" if offline_pref else "prompts"
+            log(
+                f"[rl] {len(train_items_raw)} {kind}, {eff_steps} steps "
+                f"({float(cfg.epochs):g} epochs)"
+            )
+        elif offline_pref and n_dpo is not None and cfg.steps is None:
             log(f"[rl] {n_dpo} pairs, {eff_steps} steps (1 epoch)")
 
         for step in range(start_step, eff_steps):
@@ -2084,11 +3152,9 @@ def train_rl_model(
                 stopped_early = True
                 break
             ts0 = time.perf_counter()
+            step_indices = order_sched.batch_indices(step, cfg.prompts_per_step)
             if offline_pref:
-                batch_pairs = [
-                    encoded_pairs[(step * cfg.prompts_per_step + j) % len(encoded_pairs)]
-                    for j in range(cfg.prompts_per_step)
-                ]
+                batch_pairs = [encoded_pairs[idx] for idx in step_indices]
                 pmbs = build_pair_microbatches(batch_pairs, micro_batch=cfg.micro_batch)
                 ref_s, train_s, p_loss, p_acc, p_marg, p_gnorm = (
                     _run_preference_microbatches(
@@ -2135,10 +3201,7 @@ def train_rl_model(
                 continue
 
             assert prompts is not None
-            batch_prompts = [
-                prompts[(step * cfg.prompts_per_step + j) % len(prompts)]
-                for j in range(cfg.prompts_per_step)
-            ]
+            batch_prompts = [prompts[idx] for idx in step_indices]
 
             if is_es:
                 assert es_state is not None and es_lr_sched is not None
@@ -2837,34 +3900,7 @@ def train_rl_model(
         memory_plan = sess.memory_plan
 
     if out_path is not None and base_arch is not None and steps_done > 0:
-        if cfg.adapter_type == "cvec":
-            n_saved = save_trained_cvec(
-                model,
-                base_arch=base_arch,
-                out_path=out_path,
-                config=model_config,
-            )
-        else:
-            n_saved = save_trained_adapter(
-                model,
-                model_config,
-                base_arch=base_arch,
-                out_path=out_path,
-                scale=export_scale,
-                rank=(
-                    None
-                    if (
-                        cfg.init_adapter is not None
-                        or cfg.expert_lora
-                        or cfg.adapter_type != "lora"
-                    )
-                    else eff_rank
-                ),
-                keys=export_keys,
-                base_names=base_names,
-                export_delta_only=cfg.export_delta_only,
-            )
-        n_modules = n_saved
+        n_modules = _export_adapter(out_path)
     elif out_path is not None and steps_done == 0:
         n_modules = 0
 
@@ -2873,10 +3909,691 @@ def train_rl_model(
         "n_modules": n_modules,
         "metrics": metrics,
         "eval_metrics": eval_metrics,
+        "best_eval_score": best_eval_score,
+        "best_eval_step": best_eval_step,
+        "resolved_keys": resolved_keys,
         "memory_plan": memory_plan,
         "stopped_early": stopped_early,
         "steps_completed": steps_done,
     }
+
+
+def _preload_validate_template_effort(
+    pf: Any, resolved: str, cfg: RLConfig
+) -> None:
+    if not (cfg.apply_chat_template and cfg.reasoning_effort is not None):
+        return
+    from gmlx.load.tokenizer import bundled_chat_template_for_arch
+
+    tmpl = bundled_chat_template_for_arch(pf.arch)
+    if not tmpl:
+        header_path = pf.shards[0] if getattr(pf, "shards", None) else resolved
+        if os.path.isfile(header_path):
+            from gmlx.load.gguf_meta import read_string
+            from gmlx.load.headerscan import scan_gguf
+
+            kv = scan_gguf(header_path, include_tensors=False).kv
+            tmpl = read_string(kv, "tokenizer.chat_template")
+    if tmpl:
+        validate_reasoning_effort_for_template(
+            cfg.reasoning_effort,
+            tmpl,
+            thinking=cfg.thinking,
+        )
+
+
+def _load_model_for_rl(
+    resolved: str,
+    cfg: RLConfig,
+    stack: contextlib.ExitStack,
+) -> tuple[Any, Any, Any, float, float | None, float, Any]:
+    import gmlx.load.loadlog as loadlog
+    from gmlx.load import expert_store
+    from gmlx.load.adapter import base_tensor_names
+    from gmlx.load.loader import load_model
+    from gmlx.load.preflight import find_split_shards
+    from gmlx.memory import ceiling as mem_ceiling, kernel as kernel_vm
+
+    if cfg.stream_experts:
+        from gmlx.serve.capacity import streamed_expert_bytes
+
+        if os.path.isfile(resolved) and streamed_expert_bytes(resolved) == 0:
+            raise ValueError(
+                "--stream-experts requires a MoE model with routed "
+                "expert stacks; none were found in this GGUF"
+            )
+
+    outside = mem_ceiling.note_outside_wired()
+    unwired_pre = kernel_vm.unwired_bytes()
+    base_names = base_tensor_names(resolved)
+    shards = find_split_shards(resolved) if os.path.isfile(resolved) else []
+    raw_file_bytes = (
+        float(sum(os.path.getsize(p) for p in shards))
+        if shards
+        else (
+            float(os.path.getsize(resolved)) if os.path.isfile(resolved) else 0.0
+        )
+    )
+    base_bytes = resolve_base_bytes(
+        resolved, raw_file_bytes, stream_experts=cfg.stream_experts
+    )
+
+    if cfg.stream_experts:
+        from gmlx.load.loader import moe_streaming_active
+        from gmlx.memory import limits as mem_limits
+        from gmlx.serve import cb_phase
+        from gmlx.stream import installs as stream_installs
+        from gmlx.stream.expert_streaming import install_expert_streaming
+        from gmlx.stream.table_stream import (
+            force_table_stream,
+            table_install_follows,
+        )
+
+        force_table_stream(True)
+        table_install_follows(resolved, True)
+        cb_phase.lift_load()
+        try:
+            with loadlog.load_ui(False, resolved), expert_store.off("training"):
+                model, model_config, tokenizer = load_model(
+                    resolved, hf_source=cfg.hf_source
+                )
+            if moe_streaming_active(model):
+                raise RuntimeError(
+                    "load_model installed expert streaming unexpectedly "
+                    "before --stream-experts setup"
+                )
+            n_streamed, _offloaded = install_expert_streaming(
+                model, gguf_path=resolved, explicit=True
+            )
+            if n_streamed == 0:
+                stream_installs.release(model)
+                if (
+                    not stream_installs.live_arenas()
+                    and stream_installs.live_wired_bytes() == 0
+                ):
+                    with mem_limits.LIMIT_LOCK:
+                        mem_limits.release_memory_limit("expert_streaming")
+                        mem_limits.release_cache_limit("expert_streaming")
+                raise ValueError(
+                    "--stream-experts requires a MoE model with routed "
+                    "expert stacks; none were found on this model"
+                )
+        except BaseException:
+            cb_phase.end_lift()
+            raise
+        finally:
+            table_install_follows(resolved, False)
+            force_table_stream(False)
+
+        def _teardown_stream(m=model) -> None:
+            dfeeder = getattr(m, "_kq_decode_feeder", None)
+            if dfeeder is not None:
+                dfeeder.close(wait=True, report=False)
+            stream_installs.release(m)
+            if (
+                not stream_installs.live_arenas()
+                and stream_installs.live_wired_bytes() == 0
+            ):
+                with mem_limits.LIMIT_LOCK:
+                    mem_limits.release_memory_limit("expert_streaming")
+                    mem_limits.release_cache_limit("expert_streaming")
+
+        stack.callback(_teardown_stream)
+    else:
+        with loadlog.load_ui(False, resolved), expert_store.off("training"):
+            model, model_config, tokenizer = load_model(
+                resolved, hf_source=cfg.hf_source
+            )
+    return (
+        model,
+        model_config,
+        tokenizer,
+        outside,
+        unwired_pre,
+        base_bytes,
+        base_names,
+    )
+
+
+def eval_rl_model(
+    model: Any,
+    tokenizer: Any,
+    model_config: Any,
+    *,
+    prompts: Sequence[dict[str, Any]],
+    reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
+    reward_worker: RewardWorker | None = None,
+    env_step_fn: Callable[
+        [Sequence[EnvStepInput]], Sequence[EnvStepOutput | Mapping[str, Any]]
+    ]
+    | None = None,
+    env_worker: EnvWorker | None = None,
+    config: RLConfig | None = None,
+    base_arch: str | None = None,
+    outside_wired: float | None = None,
+    unwired_pre: float | None = None,
+    base_bytes: float = 0.0,
+    should_stop: Callable[[], bool] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run standalone ``--eval-only`` rollouts and scoring without modifying weights."""
+    cfg = _promote_eval_only_config(config)
+
+    has_cmd = reward_worker is not None or cfg.reward_cmd is not None
+    if reward_fn is not None and has_cmd:
+        raise ValueError(
+            "provide at most one of reward_fn and reward_cmd/reward_worker"
+        )
+    has_env_cmd = env_worker is not None or cfg.env_cmd is not None
+    if env_step_fn is not None and has_env_cmd:
+        raise ValueError(
+            "provide at most one of env_step_fn and env_cmd/env_worker"
+        )
+    has_env = env_step_fn is not None or has_env_cmd
+    eff_max_turns = effective_max_turns(cfg, has_env=has_env)
+    validate_rl_inputs(
+        cfg,
+        prompts=prompts,
+        dpo_pairs=None,
+        has_reward=(reward_fn is not None or has_cmd),
+        has_env=has_env,
+    )
+    if cfg.apply_chat_template and cfg.reasoning_effort is not None:
+        validate_reasoning_effort_for_template(
+            cfg.reasoning_effort,
+            getattr(tokenizer, "chat_template", None),
+            thinking=cfg.thinking,
+            bos_token=str(getattr(tokenizer, "bos_token", None) or ""),
+            eos_token=str(getattr(tokenizer, "eos_token", None) or ""),
+        )
+    _check_adapter_out_paths(
+        None,
+        init_adapter=cfg.init_adapter,
+        metrics_out=cfg.metrics_out,
+        rollouts_out=cfg.rollouts_out,
+        rft_out=cfg.rft_out,
+    )
+    _probe_output_paths(
+        ("--metrics-out", cfg.metrics_out),
+        ("--rollouts-out", cfg.rollouts_out),
+        ("--rft-out", cfg.rft_out),
+    )
+
+    log = log_fn or (lambda _msg: None)
+    eval_slot: int | None = None
+    try:
+        if cfg.init_adapter is not None:
+            from gmlx.load.adapter import apply_gguf_adapter, next_free_lora_slot
+
+            eval_slot = next_free_lora_slot(model)
+            n_applied = apply_gguf_adapter(
+                model,
+                model_config,
+                os.path.expanduser(cfg.init_adapter),
+                base_arch=base_arch,
+                slot=eval_slot,
+            )
+            log(
+                f"[rl] eval-only: loaded read-only adapter ({n_applied} modules) "
+                f"<- {cfg.init_adapter}"
+            )
+
+        max_total = _max_total_tokens(prompts, tokenizer, cfg, has_env=has_env)
+        rollout_bs = (
+            decode_batch()
+            if cfg.rollout_batch_size is None
+            else int(cfg.rollout_batch_size)
+        )
+        mt_formatter = (
+            build_multiturn_formatter(
+                tokenizer,
+                thinking=cfg.thinking,
+                reasoning_effort=cfg.reasoning_effort,
+                apply_chat_template=cfg.apply_chat_template,
+                max_obs_tokens=cfg.max_obs_tokens,
+            )
+            if has_env
+            else None
+        )
+
+        with contextlib.ExitStack() as stack:
+            active_worker = reward_worker
+            if active_worker is None and cfg.reward_cmd is not None:
+                active_worker = stack.enter_context(
+                    RewardWorker(cfg.reward_cmd, timeout=cfg.reward_timeout)
+                )
+            elif active_worker is not None:
+                active_worker.check_alive()
+
+            active_env_worker = env_worker
+            if active_env_worker is None and cfg.env_cmd is not None:
+                active_env_worker = stack.enter_context(
+                    EnvWorker(cfg.env_cmd, timeout=cfg.env_timeout)
+                )
+            elif active_env_worker is not None:
+                active_env_worker.check_alive()
+
+            if should_stop is not None and should_stop():
+                return {
+                    "summary": {},
+                    "trajectories": [],
+                    "rewards": [],
+                    "valid": [],
+                    "n_errors": 0,
+                    "n_rft_written": 0,
+                    "rollouts_out": cfg.rollouts_out,
+                    "rft_out": cfg.rft_out,
+                    "metrics_out": cfg.metrics_out,
+                    "memory_plan": None,
+                    "stopped_early": True,
+                }
+
+            def _score_eval(
+                trajs: Sequence[RolloutTrajectory],
+            ) -> tuple[list[float], list[bool], int]:
+                if active_worker is not None:
+                    return active_worker.score_batch(
+                        0, trajs, on_reward_error=cfg.on_reward_error
+                    )
+                assert reward_fn is not None
+                return _score_trajectories(
+                    trajs, reward_fn, cfg.on_reward_error, log_fn=log
+                )
+
+            logged_env_err = False
+
+            def _env_step_eval(
+                step_idx: int,
+                turn_idx: int,
+                items: Sequence[EnvStepInput],
+            ) -> tuple[list[EnvStepOutput], list[bool], int]:
+                nonlocal logged_env_err
+                if active_env_worker is not None:
+                    return active_env_worker.step_batch(
+                        step_idx, turn_idx, items, on_env_error=cfg.on_env_error
+                    )
+                assert env_step_fn is not None
+                try:
+                    raw = env_step_fn(items)
+                except Exception as exc:
+                    if cfg.on_env_error == "abort":
+                        if isinstance(exc, EnvItemError):
+                            raise
+                        tb = traceback.format_exc().rstrip()
+                        raise EnvItemError(
+                            f"env_step_fn failed: {type(exc).__name__}: {exc}\n{tb}"
+                        ) from exc
+                    if not logged_env_err:
+                        loc = _user_error_location(exc, env_step_fn)
+                        log(
+                            f"[rl] warn: env_step_fn failed ({type(exc).__name__}: "
+                            f"{exc} at {loc}); applying on_env_error={cfg.on_env_error}"
+                        )
+                        logged_env_err = True
+                    return (
+                        [
+                            EnvStepOutput(
+                                observation="",
+                                done=True,
+                                reward=0.0,
+                                error=f"{type(exc).__name__}: {exc}",
+                            )
+                            for _ in items
+                        ],
+                        [cfg.on_env_error != "mask"] * len(items),
+                        len(items),
+                    )
+                return coerce_env_outputs(
+                    raw, len(items), on_env_error=cfg.on_env_error
+                )
+
+            sess = stack.enter_context(
+                TrainingSession(
+                    model,
+                    grad_checkpoint=False,
+                    kv_bits=cfg.kv_bits,
+                    rollout_batch_size=rollout_bs,
+                    max_total_tokens=max_total,
+                    micro_batch=1,
+                    chunk=cfg.chunk,
+                    cache_limit_gb=cfg.cache_limit_gb,
+                    outside_wired=outside_wired,
+                    unwired_pre=unwired_pre,
+                    base_bytes=base_bytes,
+                    lora_opt_bytes=0.0,
+                    head_cache_bytes=0.0,
+                    base_arch=base_arch,
+                    force=cfg.force,
+                    log_fn=log,
+                    forward_only=True,
+                    stream_experts=cfg.stream_experts,
+                    allow_head_lora=True,
+                )
+            )
+
+            te0 = time.perf_counter()
+            greedy_mode = float(cfg.temperature) == 0.0
+            if has_env:
+                assert mt_formatter is not None
+                try:
+                    with sess.rollout():
+                        trajs, rewards, valid, n_err, rstats, _evs = (
+                            rollout_multiturn_batch(
+                                model,
+                                tokenizer,
+                                model_config,
+                                prompts,
+                                _env_step_eval,
+                                mt_formatter,
+                                group_size=cfg.group_size,
+                                max_turns=eff_max_turns,
+                                max_completion_tokens=cfg.max_completion_tokens,
+                                max_episode_tokens=cfg.max_episode_tokens,
+                                rollout_batch_size=rollout_bs,
+                                kv_bits=sess.effective_kv_bits,
+                                seed=cfg.seed,
+                                step=0,
+                                greedy=greedy_mode,
+                                temperature=cfg.temperature,
+                                top_p=cfg.top_p,
+                                system_prompt=cfg.system_prompt,
+                                thinking=cfg.thinking,
+                                reasoning_effort=cfg.reasoning_effort,
+                                apply_chat_template=cfg.apply_chat_template,
+                                on_env_error=cfg.on_env_error,
+                                episode_id_prefix="eval:",
+                                log_fn=log,
+                                allow_eval_sampling=True,
+                            )
+                        )
+                finally:
+                    if active_env_worker is not None:
+                        ids = [
+                            f"eval:0:{p}:{s}"
+                            for p in range(len(prompts))
+                            for s in range(cfg.group_size)
+                        ]
+                        active_env_worker.close_episodes(ids)
+            else:
+                with sess.rollout():
+                    trajs, rstats = rollout_batch(
+                        model,
+                        tokenizer,
+                        model_config,
+                        prompts,
+                        group_size=cfg.group_size,
+                        max_completion_tokens=cfg.max_completion_tokens,
+                        rollout_batch_size=rollout_bs,
+                        kv_bits=sess.effective_kv_bits,
+                        seed=cfg.seed,
+                        step=0,
+                        greedy=greedy_mode,
+                        temperature=cfg.temperature,
+                        top_p=cfg.top_p,
+                        system_prompt=cfg.system_prompt,
+                        thinking=cfg.thinking,
+                        reasoning_effort=cfg.reasoning_effort,
+                        apply_chat_template=cfg.apply_chat_template,
+                        allow_eval_sampling=True,
+                    )
+                rewards, valid, n_err = _score_eval(trajs)
+
+            eval_s = time.perf_counter() - te0
+            memory_plan = sess.memory_plan
+
+        if should_stop is not None and should_stop():
+            return {
+                "summary": {},
+                "trajectories": [],
+                "rewards": [],
+                "valid": [],
+                "n_errors": 0,
+                "n_rft_written": 0,
+                "rollouts_out": cfg.rollouts_out,
+                "rft_out": cfg.rft_out,
+                "metrics_out": cfg.metrics_out,
+                "memory_plan": memory_plan,
+                "stopped_early": True,
+            }
+
+        valid_r = [r for r, ok in zip(rewards, valid) if ok]
+        mean_r = sum(valid_r) / len(valid_r) if valid_r else 0.0
+        var_r = (
+            sum((r - mean_r) ** 2 for r in valid_r) / len(valid_r)
+            if valid_r
+            else 0.0
+        )
+        mean_len = (
+            sum(sum(1 for m in t.loss_mask if m) for t in trajs) / len(trajs)
+            if trajs
+            else 0.0
+        )
+        trunc_frac = (
+            sum(
+                1
+                for t in trajs
+                if t.finish_reason in ("length", "episode_length")
+            )
+            / len(trajs)
+            if trajs
+            else 0.0
+        )
+        err_frac = float(n_err) / len(trajs) if trajs else 0.0
+
+        if cfg.rollouts_out is not None:
+            r_path = Path(os.path.expanduser(cfg.rollouts_out))
+            r_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(r_path, "w", encoding="utf-8") as fh:
+                for traj, rew, ok in zip(trajs, rewards, valid):
+                    rec = _build_rollout_record(
+                        prompts[traj.prompt_idx],
+                        traj,
+                        reward=rew,
+                        valid=ok,
+                        prompt_global_idx=traj.prompt_idx,
+                    )
+                    fh.write(json.dumps(rec, ensure_ascii=True) + "\n")
+                fh.flush()
+
+        n_rft_written = 0
+        if cfg.rft_out is not None:
+            rft_path = Path(os.path.expanduser(cfg.rft_out))
+            rft_path.parent.mkdir(parents=True, exist_ok=True)
+            min_r = float(cfg.rft_min_reward)
+            chat_tmpl = getattr(tokenizer, "chat_template", None)
+            with open(rft_path, "w", encoding="utf-8") as fh:
+                for traj, rew, ok in zip(trajs, rewards, valid):
+                    if not ok or float(rew) < min_r:
+                        continue
+                    row = _build_rft_messages(
+                        prompts[traj.prompt_idx],
+                        traj,
+                        system_prompt=cfg.system_prompt,
+                        chat_template=chat_tmpl,
+                    )
+                    if row is None:
+                        continue
+                    fh.write(json.dumps(row, ensure_ascii=True) + "\n")
+                    n_rft_written += 1
+                fh.flush()
+
+        summary: dict[str, Any] = {
+            "n_prompts": len(prompts),
+            "group_size": int(cfg.group_size),
+            "n_trajectories": len(trajs),
+            "n_valid": len(valid_r),
+            "eval_reward_mean": mean_r,
+            "eval_reward_std": math.sqrt(var_r),
+            "eval_mean_len": mean_len,
+            "eval_truncated_frac": trunc_frac,
+            "eval_error_frac": err_frac,
+            "eval_s": eval_s,
+            "prefill_s": float(rstats.prefill_s),
+            "decode_s": float(rstats.decode_s),
+            "prompt_tokens": int(rstats.prompt_tokens),
+            "completion_tokens": int(rstats.completion_tokens),
+            "n_rft_written": n_rft_written,
+        }
+        if has_env:
+            summary["eval_mean_turns"] = (
+                sum(t.num_turns for t in trajs) / len(trajs) if trajs else 0.0
+            )
+
+        if cfg.metrics_out is not None:
+            m_path = Path(os.path.expanduser(cfg.metrics_out))
+            m_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(m_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {"event": "eval", "eval_only": True, **summary},
+                        sort_keys=True,
+                        ensure_ascii=True,
+                    )
+                    + "\n"
+                )
+                fh.flush()
+
+        turns_str = (
+            f"turns={summary['eval_mean_turns']:.2f} " if has_env else ""
+        )
+        rft_str = f" rft={n_rft_written}" if cfg.rft_out is not None else ""
+        log(
+            f"[rl] eval-only: prompts={len(prompts)} group={cfg.group_size} "
+            f"trajs={len(trajs)} reward={mean_r:.4f} std={math.sqrt(var_r):.4f} "
+            f"{turns_str}len={mean_len:.1f} trunc={trunc_frac:.2f} "
+            f"err={err_frac:.2f}{rft_str} ({eval_s:.1f}s)"
+        )
+
+        return {
+            "summary": summary,
+            "trajectories": trajs,
+            "rewards": rewards,
+            "valid": valid,
+            "n_errors": n_err,
+            "n_rft_written": n_rft_written,
+            "rollouts_out": cfg.rollouts_out,
+            "rft_out": cfg.rft_out,
+            "metrics_out": cfg.metrics_out,
+            "memory_plan": memory_plan,
+            "stopped_early": False,
+        }
+    finally:
+        if eval_slot is not None:
+            from gmlx.load.adapter import remove_gguf_adapter_slot
+
+            remove_gguf_adapter_slot(model, slot=eval_slot)
+
+
+def eval_rl(
+    model_path: str,
+    *,
+    prompts: Sequence[dict[str, Any]],
+    reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
+    env_step_fn: Callable[
+        [Sequence[EnvStepInput]], Sequence[EnvStepOutput | Mapping[str, Any]]
+    ]
+    | None = None,
+    config: RLConfig | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Load a GGUF model (optionally with a read-only ``--init-adapter``) and run ``--eval-only`` rollouts."""
+    cfg = _promote_eval_only_config(config)
+
+    if reward_fn is not None and cfg.reward_cmd is not None:
+        raise ValueError("provide at most one of reward_fn and config.reward_cmd")
+    if env_step_fn is not None and cfg.env_cmd is not None:
+        raise ValueError("provide at most one of env_step_fn and config.env_cmd")
+    has_env = env_step_fn is not None or cfg.env_cmd is not None
+    validate_rl_inputs(
+        cfg,
+        prompts=prompts,
+        dpo_pairs=None,
+        has_reward=(reward_fn is not None or cfg.reward_cmd is not None),
+        has_env=has_env,
+    )
+    _check_adapter_out_paths(
+        None,
+        base_path=model_path,
+        init_adapter=cfg.init_adapter,
+        metrics_out=cfg.metrics_out,
+        rollouts_out=cfg.rollouts_out,
+        rft_out=cfg.rft_out,
+    )
+    _probe_output_paths(
+        ("--metrics-out", cfg.metrics_out),
+        ("--rollouts-out", cfg.rollouts_out),
+        ("--rft-out", cfg.rft_out),
+    )
+
+    from gmlx.load.preflight import preflight
+
+    resolved, _note, res_err = resolve_model_arg(model_path)
+    if res_err is not None:
+        raise ValueError(res_err)
+    _check_adapter_out_paths(
+        None,
+        base_path=resolved,
+        init_adapter=cfg.init_adapter,
+        metrics_out=cfg.metrics_out,
+        rollouts_out=cfg.rollouts_out,
+        rft_out=cfg.rft_out,
+    )
+
+    pf = preflight(resolved, hf_source=cfg.hf_source)
+    base_arch = pf.arch
+    _preload_validate_template_effort(pf, resolved, cfg)
+
+    with contextlib.ExitStack() as stack:
+        worker: RewardWorker | None = None
+        if cfg.reward_cmd is not None:
+            if should_stop is not None and should_stop():
+                return {"summary": {}, "stopped_early": True, "n_rft_written": 0}
+            worker = stack.enter_context(
+                RewardWorker(cfg.reward_cmd, timeout=cfg.reward_timeout)
+            )
+        env_w: EnvWorker | None = None
+        if cfg.env_cmd is not None:
+            if should_stop is not None and should_stop():
+                return {"summary": {}, "stopped_early": True, "n_rft_written": 0}
+            env_w = stack.enter_context(
+                EnvWorker(cfg.env_cmd, timeout=cfg.env_timeout)
+            )
+
+        (
+            model,
+            model_config,
+            tokenizer,
+            outside,
+            unwired_pre,
+            base_bytes,
+            _base_names,
+        ) = _load_model_for_rl(resolved, cfg, stack)
+
+        if should_stop is not None and should_stop():
+            return {"summary": {}, "stopped_early": True, "n_rft_written": 0}
+        if worker is not None:
+            worker.check_alive()
+        if env_w is not None:
+            env_w.check_alive()
+
+        return eval_rl_model(
+            model,
+            tokenizer,
+            model_config,
+            prompts=prompts,
+            reward_fn=reward_fn,
+            reward_worker=worker,
+            env_step_fn=env_step_fn,
+            env_worker=env_w,
+            config=cfg,
+            base_arch=base_arch,
+            outside_wired=outside,
+            unwired_pre=unwired_pre,
+            base_bytes=base_bytes,
+            should_stop=should_stop,
+            log_fn=log_fn,
+        )
 
 
 def train_rl(
@@ -2896,6 +4613,8 @@ def train_rl(
 ) -> tuple[str, int]:
     """Load a resident GGUF model, run RLVR or DPO/SimPO, and export a GGUF adapter or control vector."""
     cfg = config or RLConfig()
+    if cfg.eval_only:
+        raise ValueError("train_rl does not accept eval_only=True; call eval_rl instead")
     if reward_fn is not None and cfg.reward_cmd is not None:
         raise ValueError("provide at most one of reward_fn and config.reward_cmd")
     if env_step_fn is not None and cfg.env_cmd is not None:
@@ -2908,46 +4627,48 @@ def train_rl(
         has_reward=(reward_fn is not None or cfg.reward_cmd is not None),
         has_env=has_env,
     )
-    _check_adapter_out_paths(out_path, base_path=model_path, init_adapter=cfg.init_adapter)
-    err = probe_writable(out_path)
-    if err is not None:
-        raise OSError(f"cannot write adapter to {out_path}: {err}")
+    eff_steps_pre = _effective_steps(
+        cfg,
+        offline_pref=offline_pref,
+        n_pairs=len(dpo_pairs) if (offline_pref and dpo_pairs is not None) else None,
+        n_prompts=len(prompts) if (not offline_pref and prompts is not None) else None,
+    )
+    _check_adapter_out_paths(
+        out_path,
+        base_path=model_path,
+        init_adapter=cfg.init_adapter,
+        best_adapter_out=cfg.best_adapter_out,
+        metrics_out=cfg.metrics_out,
+        save_adapter_every=cfg.save_adapter_every,
+        eff_steps=eff_steps_pre,
+    )
+    _probe_output_paths(
+        ("--adapter-out", out_path),
+        ("--best-adapter-out", cfg.best_adapter_out),
+        ("--metrics-out", cfg.metrics_out),
+    )
     ckpt_path = Path(cfg.ckpt_dir).expanduser() if cfg.ckpt_dir is not None else None
     if ckpt_path is not None:
         check_ckpt_dir_ready(ckpt_path, resume=cfg.resume)
 
-    import gmlx.load.loadlog as loadlog
-    from gmlx.load import expert_store
-    from gmlx.load.adapter import base_tensor_names
-    from gmlx.load.loader import load_model
-    from gmlx.load.preflight import find_split_shards, preflight
-    from gmlx.memory import ceiling as mem_ceiling, kernel as kernel_vm
+    from gmlx.load.preflight import preflight
 
     resolved, _note, res_err = resolve_model_arg(model_path)
     if res_err is not None:
         raise ValueError(res_err)
-    _check_adapter_out_paths(out_path, base_path=resolved, init_adapter=cfg.init_adapter)
+    _check_adapter_out_paths(
+        out_path,
+        base_path=resolved,
+        init_adapter=cfg.init_adapter,
+        best_adapter_out=cfg.best_adapter_out,
+        metrics_out=cfg.metrics_out,
+        save_adapter_every=cfg.save_adapter_every,
+        eff_steps=eff_steps_pre,
+    )
 
     pf = preflight(resolved, hf_source=cfg.hf_source)
     base_arch = pf.arch
-    if cfg.apply_chat_template and cfg.reasoning_effort is not None:
-        from gmlx.load.tokenizer import bundled_chat_template_for_arch
-
-        tmpl = bundled_chat_template_for_arch(base_arch)
-        if not tmpl:
-            header_path = pf.shards[0] if getattr(pf, "shards", None) else resolved
-            if os.path.isfile(header_path):
-                from gmlx.load.gguf_meta import read_string
-                from gmlx.load.headerscan import scan_gguf
-
-                kv = scan_gguf(header_path, include_tensors=False).kv
-                tmpl = read_string(kv, "tokenizer.chat_template")
-        if tmpl:
-            validate_reasoning_effort_for_template(
-                cfg.reasoning_effort,
-                tmpl,
-                thinking=cfg.thinking,
-            )
+    _preload_validate_template_effort(pf, resolved, cfg)
     if cfg.adapter_type == "cvec":
         from gmlx.load.cvec import cvec_arch_refusal, parse_layer_spec
         from gmlx.load.gguf_meta import read_int
@@ -2983,9 +4704,14 @@ def train_rl(
             init_adapter_ident=adapter_file_identity(cfg.init_adapter),
             dpo_pairs_hash=prompts_digest(dpo_pairs) if dpo_pairs is not None else None,
             n_dpo_pairs=len(dpo_pairs) if dpo_pairs is not None else None,
+            n_prompts=len(prompts) if prompts is not None else None,
             has_env=has_env,
         )
-        check_ckpt_fingerprint(ckpt_path, expected_fp)
+        check_ckpt_fingerprint(
+            ckpt_path,
+            expected_fp,
+            ignore_keys=("keys",) if is_all_keys(cfg.keys) else (),
+        )
 
     with contextlib.ExitStack() as stack:
         worker: RewardWorker | None = None
@@ -3003,96 +4729,15 @@ def train_rl(
                 EnvWorker(cfg.env_cmd, timeout=cfg.env_timeout)
             )
 
-        if cfg.stream_experts:
-            from gmlx.serve.capacity import streamed_expert_bytes
-
-            if os.path.isfile(resolved) and streamed_expert_bytes(resolved) == 0:
-                raise ValueError(
-                    "--stream-experts requires a MoE model with routed "
-                    "expert stacks; none were found in this GGUF"
-                )
-
-        outside = mem_ceiling.note_outside_wired()
-        unwired_pre = kernel_vm.unwired_bytes()
-        base_names = base_tensor_names(resolved)
-        shards = find_split_shards(resolved) if os.path.isfile(resolved) else []
-        raw_file_bytes = (
-            float(sum(os.path.getsize(p) for p in shards))
-            if shards
-            else (
-                float(os.path.getsize(resolved)) if os.path.isfile(resolved) else 0.0
-            )
-        )
-        base_bytes = resolve_base_bytes(
-            resolved, raw_file_bytes, stream_experts=cfg.stream_experts
-        )
-
-        if cfg.stream_experts:
-            from gmlx.load.loader import moe_streaming_active
-            from gmlx.memory import limits as mem_limits
-            from gmlx.serve import cb_phase
-            from gmlx.stream import installs as stream_installs
-            from gmlx.stream.expert_streaming import install_expert_streaming
-            from gmlx.stream.table_stream import (
-                force_table_stream,
-                table_install_follows,
-            )
-
-            force_table_stream(True)
-            table_install_follows(resolved, True)
-            cb_phase.lift_load()
-            try:
-                with loadlog.load_ui(False, resolved), expert_store.off("training"):
-                    model, model_config, tokenizer = load_model(
-                        resolved, hf_source=cfg.hf_source
-                    )
-                if moe_streaming_active(model):
-                    raise RuntimeError(
-                        "load_model installed expert streaming unexpectedly "
-                        "before --stream-experts setup"
-                    )
-                n_streamed, _offloaded = install_expert_streaming(
-                    model, gguf_path=resolved, explicit=True
-                )
-                if n_streamed == 0:
-                    stream_installs.release(model)
-                    if (
-                        not stream_installs.live_arenas()
-                        and stream_installs.live_wired_bytes() == 0
-                    ):
-                        with mem_limits.LIMIT_LOCK:
-                            mem_limits.release_memory_limit("expert_streaming")
-                            mem_limits.release_cache_limit("expert_streaming")
-                    raise ValueError(
-                        "--stream-experts requires a MoE model with routed "
-                        "expert stacks; none were found on this model"
-                    )
-            except BaseException:
-                cb_phase.end_lift()
-                raise
-            finally:
-                table_install_follows(resolved, False)
-                force_table_stream(False)
-
-            def _teardown_stream(m=model) -> None:
-                dfeeder = getattr(m, "_kq_decode_feeder", None)
-                if dfeeder is not None:
-                    dfeeder.close(wait=True, report=False)
-                stream_installs.release(m)
-                if (
-                    not stream_installs.live_arenas()
-                    and stream_installs.live_wired_bytes() == 0
-                ):
-                    with mem_limits.LIMIT_LOCK:
-                        mem_limits.release_memory_limit("expert_streaming")
-                        mem_limits.release_cache_limit("expert_streaming")
-
-            stack.callback(_teardown_stream)
-        else:
-            with loadlog.load_ui(False, resolved), expert_store.off("training"):
-                model, model_config, tokenizer = load_model(
-                    resolved, hf_source=cfg.hf_source
-                )
+        (
+            model,
+            model_config,
+            tokenizer,
+            outside,
+            unwired_pre,
+            base_bytes,
+            base_names,
+        ) = _load_model_for_rl(resolved, cfg, stack)
         if should_stop is not None and should_stop():
             return out_path, 0
         if worker is not None:

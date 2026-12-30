@@ -4424,6 +4424,93 @@ def install_lora_adapter(model: nn.Module, plan,
     return len(wrapped)
 
 
+def next_free_lora_slot(model: nn.Module) -> int:
+    """Return the lowest non-negative LoRA slot index not installed on ``model``."""
+    used: set[int] = set()
+    for _path, mod in model.named_modules():
+        if isinstance(mod, (LoRAKQuantLinear, LoRAKQuantEmbedding)):
+            used.update(int(s) for s in mod.slots)
+        else:
+            first = getattr(mod, "_kq_lora", None)
+            if isinstance(first, ExpertLoRA):
+                used.add(int(first.slot))
+                for extra in getattr(mod, "_kq_lora_extra", None) or ():
+                    used.add(int(extra.slot))
+        if "_kq_lora_slots" in mod.__dict__:
+            used.update(int(s) for s in mod.__dict__["_kq_lora_slots"])
+    return (max(used) + 1) if used else 0
+
+
+def remove_lora_slot(model: nn.Module, *, slot: int = 0) -> int:
+    """Detach LoRA adapter ``slot`` installed by :func:`install_lora_adapter`.
+
+    Unwraps ``LoRAKQuantLinear`` and ``LoRAKQuantEmbedding`` modules whose only
+    installed slot is ``slot`` back to their underlying ``.base``, removes
+    ``slot`` from multi-slot wrappers and ``ExpertLoRA`` stamps, and clears
+    gate-slot annotations and cached fused wires. Returns the count updated.
+    """
+    invalidate_recorded_graphs()
+    slot = int(slot)
+    removed = 0
+    unwrap_updates: list[tuple[str, nn.Module]] = []
+
+    for path, mod in model.named_modules():
+        if isinstance(mod, LoRAKQuantLinear) and slot in mod.slots:
+            if not mod._kq_extra:
+                unwrap_updates.append((path, mod.base))
+            elif mod.slot == slot:
+                a_n, b_n, sc_n, sl_n = mod._kq_extra.pop(0)
+                mod.lora_a = a_n
+                mod.lora_b = b_n
+                mod.scale = float(sc_n)
+                mod.slot = int(sl_n)
+                mod._kq_tables.clear()
+            else:
+                mod._kq_extra[:] = [e for e in mod._kq_extra if e[3] != slot]
+                mod._kq_tables.clear()
+            removed += 1
+        elif isinstance(mod, LoRAKQuantEmbedding) and slot in mod.slots:
+            if not mod._kq_extra:
+                unwrap_updates.append((path, mod.base))
+            elif mod.slot == slot:
+                a_n, sc_n, sl_n = mod._kq_extra.pop(0)
+                mod._lora_bt.pop(slot, None)
+                mod.lora_a = a_n
+                mod.scale = float(sc_n)
+                mod.slot = int(sl_n)
+            else:
+                mod._kq_extra[:] = [e for e in mod._kq_extra if e[2] != slot]
+                mod._lora_bt.pop(slot, None)
+            removed += 1
+        else:
+            first = getattr(mod, "_kq_lora", None)
+            if isinstance(first, ExpertLoRA):
+                all_lo = [first, *(getattr(mod, "_kq_lora_extra", None) or ())]
+                kept = [lo for lo in all_lo if lo.slot != slot]
+                if len(kept) != len(all_lo):
+                    if not kept:
+                        object.__setattr__(mod, "_kq_lora", None)
+                        object.__setattr__(mod, "_kq_lora_extra", [])
+                    else:
+                        object.__setattr__(mod, "_kq_lora", kept[0])
+                        object.__setattr__(mod, "_kq_lora_extra", kept[1:])
+                    removed += 1
+        if "_kq_lora_slots" in mod.__dict__:
+            cur = tuple(s for s in mod.__dict__["_kq_lora_slots"] if int(s) != slot)
+            if cur:
+                object.__setattr__(mod, "_kq_lora_slots", cur)
+            else:
+                del mod.__dict__["_kq_lora_slots"]
+
+    if unwrap_updates:
+        from mlx.utils import tree_unflatten
+
+        model.update_modules(tree_unflatten(unwrap_updates))
+    if removed:
+        clear_lora_lut_caches(model)
+    return removed
+
+
 # Fused decode wires the upstream patches cache on the module that owns the
 # projections (occupancy_fuse.py, qkv_fuse.py), and the router concat a
 # fused MoE block caches beside its router. A wire is built on first use
@@ -4480,6 +4567,22 @@ def drop_fused_children(model: nn.Module) -> int:
     return n
 
 
+def clear_lora_lut_caches(model: nn.Module) -> int:
+    """Clear every fused child module, cached fused decode wire, router concat,
+    and GDN concat cache under ``model`` so newly attached LoRA / VeRA /
+    TinyLoRA wrappers are never bypassed in ``model.eval()`` forward passes.
+    Returns the number of slots cleared."""
+    n = drop_fused_children(model)
+    wire_and_cat = _FUSED_WIRE_SLOTS + tuple(_FUSED_CAT_SLOTS)
+    for _, m in model.named_modules():
+        mv = vars(m)
+        for slot in wire_and_cat:
+            if mv.get(slot) is not None:
+                object.__setattr__(m, slot, None)
+                n += 1
+    return n
+
+
 def _drop_fused_wires(by_path: dict, wrapped: set[str]) -> int:
     """Clear cached fused wires and fused child modules on every module
     that owns a wrapped leaf, so the next forward rebuilds the wires or
@@ -4505,6 +4608,10 @@ def _drop_fused_wires(by_path: dict, wrapped: set[str]) -> int:
             grand_path, mid = owner_path.rsplit(".", 1)
             grand = by_path.get(grand_path)
             if grand is not None:
+                for slot in _FUSED_WIRE_SLOTS:
+                    if vars(grand).get(slot) is not None:
+                        object.__setattr__(grand, slot, None)
+                        n += 1
                 dotted = f"{mid}.{leaf}"
                 for slot, members in _FUSED_CHILD_SLOTS.items():
                     if dotted in members:

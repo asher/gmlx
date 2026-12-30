@@ -119,14 +119,15 @@ def _parse_header(buf: bytes) -> tuple[str | None, str | None, list, int | None]
     otherwise carry their base model's arch and would grade as loadable);
     ``hadamard`` is ``prism.hadamard.version`` when the weights were stored
     under a Hadamard rotation."""
-    arch, gguf_type, entries, hadamard, _ = _parse_header_full(buf)
+    arch, gguf_type, entries, hadamard, _, _ = _parse_header_full(buf)
     return arch, gguf_type, [(e[0], e[1]) for e in entries], hadamard
 
 
 def _parse_header_full(buf: bytes):
-    """``_parse_header`` plus each tensor's value count and data offset, and
-    the data section's start: ``(arch, gguf_type, [(name, ggml_type,
-    n_elems, offset), ...], hadamard, (data_start, alignment))``."""
+    """``_parse_header`` plus each tensor's value count and data offset, the
+    data section's start, and any embedded ``tokenizer.chat_template``:
+    ``(arch, gguf_type, [(name, ggml_type, n_elems, offset), ...], hadamard,
+    (data_start, alignment), chat_template)``."""
     r = _Reader(buf)
     if r.raw(4) != b"GGUF":
         raise RemoteError("not a GGUF file (bad magic)")
@@ -141,6 +142,7 @@ def _parse_header_full(buf: bytes):
     arch: str | None = None
     gguf_type: str | None = None
     hadamard: int | None = None
+    chat_template: str | None = None
     alignment = 32
     for _ in range(n_kv):
         key = r.string()
@@ -149,6 +151,8 @@ def _parse_header_full(buf: bytes):
             arch = r.string().decode("utf-8", "replace")
         elif key == b"general.type" and vtype == _GGUF_STRING:
             gguf_type = r.string().decode("utf-8", "replace")
+        elif key == b"tokenizer.chat_template" and vtype == _GGUF_STRING:
+            chat_template = r.string().decode("utf-8", "replace")
         elif key == b"prism.hadamard.version" and vtype in _GGUF_UINT_FMT:
             hadamard = struct.unpack(
                 _GGUF_UINT_FMT[vtype], r.raw(_GGUF_SCALAR_SIZE[vtype]))[0]
@@ -169,7 +173,7 @@ def _parse_header_full(buf: bytes):
         offset = r.u64()
         entries.append((name, ttype, n_elems, offset))
     data_start = (r.i + alignment - 1) // alignment * alignment
-    return arch, gguf_type, entries, hadamard, (data_start, alignment)
+    return arch, gguf_type, entries, hadamard, (data_start, alignment), chat_template
 
 
 def _type_name(ttype: int) -> str:
@@ -191,6 +195,7 @@ class HeaderReport:
     gguf_type: str | None = None                      # general.type ("adapter", ...)
     total_bytes: int | None = None                    # full file size, when known
     hadamard: int | None = None                       # prism.hadamard.version
+    chat_template: str | None = None                  # tokenizer.chat_template from shard 0
 
     @property
     def loadable_codecs(self) -> bool:
@@ -203,7 +208,7 @@ def classify_header(buf: bytes, total: int | None = None) -> HeaderReport:
     end of the file apart (STQ1_0 or MXFP8)."""
     from gmlx.load.headerscan import TYPE_43, type_43_format, type_43_spans
 
-    arch, gguf_type, tensors, hadamard, (data_start, alignment) = \
+    arch, gguf_type, tensors, hadamard, (data_start, alignment), chat_template = \
         _parse_header_full(buf)
     spans = type_43_spans([(t[1], t[3]) for t in tensors],
                           total - data_start if total else None)
@@ -222,7 +227,7 @@ def classify_header(buf: bytes, total: int | None = None) -> HeaderReport:
         if not loadable_type(tn):
             unsup[tn] = unsup.get(tn, 0) + 1
     return HeaderReport(arch, hist, unsup, len(tensors), gguf_type,
-                        hadamard=hadamard)
+                        hadamard=hadamard, chat_template=chat_template)
 
 
 def aggregate_reports(reports: list[HeaderReport]) -> HeaderReport:
@@ -235,6 +240,7 @@ def aggregate_reports(reports: list[HeaderReport]) -> HeaderReport:
     arch: str | None = None
     gguf_type: str | None = None
     hadamard: int | None = None
+    chat_template: str | None = None
     hist: dict[str, int] = {}
     unsup: dict[str, int] = {}
     n = 0
@@ -246,6 +252,8 @@ def aggregate_reports(reports: list[HeaderReport]) -> HeaderReport:
             gguf_type = r.gguf_type
         if hadamard is None and r.hadamard is not None:
             hadamard = r.hadamard
+        if chat_template is None and r.chat_template:
+            chat_template = r.chat_template
         for k, v in r.histogram.items():
             hist[k] = hist.get(k, 0) + v
         for k, v in r.unsupported.items():
@@ -253,7 +261,9 @@ def aggregate_reports(reports: list[HeaderReport]) -> HeaderReport:
         n += r.n_tensors
         if total is not None:
             total = None if r.total_bytes is None else total + r.total_bytes
-    return HeaderReport(arch, hist, unsup, n, gguf_type, total, hadamard)
+    return HeaderReport(
+        arch, hist, unsup, n, gguf_type, total, hadamard, chat_template=chat_template
+    )
 
 
 # Ref parsing + HTTP range read

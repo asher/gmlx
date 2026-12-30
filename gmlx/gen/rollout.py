@@ -59,6 +59,7 @@ class RolloutTrajectory:
     prompt_id: str | None = None
     num_turns: int = 1
     max_turn_completion_tokens: int | None = None
+    turns: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -103,20 +104,57 @@ def validate_rollout_sampling(
     typical_p: float = 1.0,
     logits_processors: Sequence[Any] | None = None,
     thinking_budget: int | None = None,
+    allow_eval_sampling: bool = False,
 ) -> None:
-    """Refuse every biased or unsupported sampler knob on training rollouts."""
-    if greedy:
-        return
-    temp_f = float(temperature)
-    if not (math.isfinite(temp_f) and temp_f > 0.0 and math.isfinite(1.0 / temp_f)):
-        raise ValueError(
-            "training rollouts require finite temperature > 0 with finite "
-            f"1/temperature, got {temperature}"
-        )
-    if float(top_p) != 1.0:
-        raise ValueError(
-            f"training rollouts disallow top_p truncation (expected 1.0, got {top_p})"
-        )
+    """Refuse every biased or unsupported sampler knob on rollouts.
+
+    Training rollouts (``allow_eval_sampling=False``) require ``top_p == 1.0``
+    and ``temperature > 0`` (unless ``greedy=True``) so exact TIS logprobs
+    hold. Eval-only rollouts (``allow_eval_sampling=True``) additionally allow
+    ``temperature == 0.0`` (greedy) and nucleus ``top_p`` in ``(0, 1]``.
+    """
+    if allow_eval_sampling:
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)):
+            raise ValueError(
+                f"eval rollouts require finite top_p in (0, 1], got {top_p!r}"
+            )
+        top_p_f = float(top_p)
+        if not (math.isfinite(top_p_f) and 0.0 < top_p_f <= 1.0):
+            raise ValueError(
+                f"eval rollouts require finite top_p in (0, 1], got {top_p}"
+            )
+        if not greedy:
+            if isinstance(temperature, bool) or not isinstance(
+                temperature, (int, float)
+            ):
+                raise ValueError(
+                    f"eval rollouts require finite temperature >= 0, got {temperature!r}"
+                )
+            temp_f = float(temperature)
+            if not (math.isfinite(temp_f) and temp_f >= 0.0):
+                raise ValueError(
+                    f"eval rollouts require finite temperature >= 0, got {temperature}"
+                )
+            if temp_f > 0.0 and not math.isfinite(1.0 / temp_f):
+                raise ValueError(
+                    "eval rollouts require finite 1/temperature when temperature > 0, "
+                    f"got {temperature}"
+                )
+    else:
+        if greedy:
+            return
+        temp_f = float(temperature)
+        if not (
+            math.isfinite(temp_f) and temp_f > 0.0 and math.isfinite(1.0 / temp_f)
+        ):
+            raise ValueError(
+                "training rollouts require finite temperature > 0 with finite "
+                f"1/temperature, got {temperature}"
+            )
+        if float(top_p) != 1.0:
+            raise ValueError(
+                f"training rollouts disallow top_p truncation (expected 1.0, got {top_p})"
+            )
     if int(top_k) != 0:
         raise ValueError(
             f"training rollouts disallow top_k truncation (expected 0, got {top_k})"
@@ -261,6 +299,7 @@ def rollout_batch(
     typical_p: float = 1.0,
     logits_processors: Sequence[Any] | None = None,
     thinking_budget: int | None = None,
+    allow_eval_sampling: bool = False,
 ) -> tuple[list[RolloutTrajectory], RolloutStats]:
     """Generate ``group_size`` completions per prompt using ``BatchGenerator``
     with explicit ``prefill_batch_size=1`` and ``apc_manager=None``."""
@@ -275,6 +314,7 @@ def rollout_batch(
         typical_p=typical_p,
         logits_processors=logits_processors,
         thinking_budget=thinking_budget,
+        allow_eval_sampling=allow_eval_sampling,
     )
     stats = RolloutStats()
     if not prompt_items or group_size <= 0:
@@ -294,11 +334,19 @@ def rollout_batch(
 
     processor = make_text_processor(tokenizer)
     temp_f = float(temperature)
-    use_recorder = (not greedy) and temp_f != 1.0
+    top_p_f = float(top_p)
+    eff_greedy = bool(greedy) or (bool(allow_eval_sampling) and temp_f == 0.0)
+    want_logprobs = (not eff_greedy) and (not allow_eval_sampling)
+    use_recorder = want_logprobs and temp_f != 1.0
     sampler: PositionedSampler | None
-    if greedy:
+    if eff_greedy:
         sampler = None
         sampler_key: tuple[Any, ...] = GREEDY_KEY
+    elif allow_eval_sampling:
+        sampler = PositionedSampler(
+            temperature=temp_f, top_p=top_p_f, top_k=0, min_p=0.0, seed=seed
+        )
+        sampler_key = ("eval_tp", temp_f, top_p_f)
     elif use_recorder:
         sampler = RecordingPositionedSampler(
             temperature=temp_f, top_p=1.0, top_k=0, min_p=0.0, seed=seed
@@ -318,10 +366,10 @@ def rollout_batch(
         completion_batch_size=batch_size,
         prefill_batch_size=1,
         kv_bits=kv_bits,
-        compute_logprobs=(not greedy) and (not use_recorder),
+        compute_logprobs=want_logprobs and (not use_recorder),
         top_logprobs_k=0,
         apc_manager=None,
-        greedy_sampling=greedy,
+        greedy_sampling=eff_greedy,
     )
 
     try:
@@ -351,7 +399,7 @@ def rollout_batch(
                 row_specs.append((p_idx, s_idx))
                 prompt_id_lists.append(list(pids))
                 prompt_kwargs.append({"inputs_embeds": embeds})
-                if greedy:
+                if eff_greedy:
                     row_settings.append(
                         RowSettings(sampler=None, key=GREEDY_KEY, logprobs=False)
                     )
@@ -361,7 +409,7 @@ def rollout_batch(
                             sampler=sampler,
                             key=sampler_key,
                             seed=row_seed(seed, step, p_idx, s_idx),
-                            logprobs=not use_recorder,
+                            logprobs=want_logprobs and (not use_recorder),
                         )
                     )
 
@@ -407,7 +455,7 @@ def rollout_batch(
                 uid = int(r.uid)
                 tok = int(r.token)
                 tok_idx = len(comp_ids[uid])
-                if not greedy and use_recorder:
+                if use_recorder:
                     assert isinstance(sampler, RecordingPositionedSampler)
                     lp_arr = sampler.recorded_logprobs.pop((uid, tok_idx), None)
                     if lp_arr is None:
@@ -415,7 +463,7 @@ def rollout_batch(
                             f"missing recorded logprob for uid={uid}, pos={tok_idx}"
                         )
                     tok_lp = float(lp_arr.item())
-                elif not greedy:
+                elif want_logprobs:
                     if r.token_logprob is None:
                         raise RuntimeError(
                             f"missing token_logprob for uid={uid} during training rollout"
@@ -842,6 +890,7 @@ def rollout_multiturn_batch(
     on_env_error: str = "abort",
     episode_id_prefix: str = "",
     log_fn: Callable[[str], None] | None = None,
+    allow_eval_sampling: bool = False,
 ) -> tuple[list[RolloutTrajectory], list[float], list[bool], int, RolloutStats, float]:
     """Run batched multi-turn episodes against ``env_step_batch``.
 
@@ -862,6 +911,7 @@ def rollout_multiturn_batch(
         typical_p=typical_p,
         logits_processors=logits_processors,
         thinking_budget=thinking_budget,
+        allow_eval_sampling=allow_eval_sampling,
     )
     if int(max_turns) < 1:
         raise ValueError(f"max_turns must be >= 1, got {max_turns}")
@@ -886,11 +936,19 @@ def rollout_multiturn_batch(
     processor = make_text_processor(tokenizer)
     stop_ids = _stop_token_ids(tokenizer, processor)
     temp_f = float(temperature)
-    use_recorder = (not greedy) and temp_f != 1.0
+    top_p_f = float(top_p)
+    eff_greedy = bool(greedy) or (bool(allow_eval_sampling) and temp_f == 0.0)
+    want_logprobs = (not eff_greedy) and (not allow_eval_sampling)
+    use_recorder = want_logprobs and temp_f != 1.0
     sampler: PositionedSampler | None
-    if greedy:
+    if eff_greedy:
         sampler = None
         sampler_key: tuple[Any, ...] = GREEDY_KEY
+    elif allow_eval_sampling:
+        sampler = PositionedSampler(
+            temperature=temp_f, top_p=top_p_f, top_k=0, min_p=0.0, seed=seed
+        )
+        sampler_key = ("eval_tp", temp_f, top_p_f)
     elif use_recorder:
         sampler = RecordingPositionedSampler(
             temperature=temp_f, top_p=1.0, top_k=0, min_p=0.0, seed=seed
@@ -938,6 +996,7 @@ def rollout_multiturn_batch(
     ep_loss_masks: list[list[int]] = []
     ep_logprobs: list[list[float]] = []
     ep_turn_lens: list[list[int]] = []
+    ep_turns: list[list[dict[str, Any]]] = []
     ep_turn_prompts: list[str] = []
     ep_last_text: list[str] = [""] * n_episodes
     ep_last_thinking: list[str] = [""] * n_episodes
@@ -957,6 +1016,7 @@ def rollout_multiturn_batch(
             ep_loss_masks.append([])
             ep_logprobs.append([])
             ep_turn_lens.append([])
+            ep_turns.append([])
             ep_turn_prompts.append(prompt_text)
 
     n_env_errors = 0
@@ -989,10 +1049,10 @@ def rollout_multiturn_batch(
                 completion_batch_size=batch_size,
                 prefill_batch_size=1,
                 kv_bits=kv_bits,
-                compute_logprobs=(not greedy) and (not use_recorder),
+                compute_logprobs=want_logprobs and (not use_recorder),
                 top_logprobs_k=0,
                 apc_manager=None,
-                greedy_sampling=greedy,
+                greedy_sampling=eff_greedy,
             )
             try:
                 prompt_id_lists: list[list[int]] = []
@@ -1005,7 +1065,7 @@ def rollout_multiturn_batch(
                     embeds = lm.input_embeds(ids_arr)
                     prompt_id_lists.append(list(ids_seq))
                     prompt_kwargs.append({"inputs_embeds": embeds})
-                    if greedy:
+                    if eff_greedy:
                         row_settings.append(
                             RowSettings(sampler=None, key=GREEDY_KEY, logprobs=False)
                         )
@@ -1015,7 +1075,7 @@ def rollout_multiturn_batch(
                                 sampler=sampler,
                                 key=sampler_key,
                                 seed=turn_row_seed(seed, step, p_idx, s_idx, turn),
-                                logprobs=not use_recorder,
+                                logprobs=want_logprobs and (not use_recorder),
                             )
                         )
 
@@ -1060,7 +1120,7 @@ def rollout_multiturn_batch(
                         uid = int(r.uid)
                         tok = int(r.token)
                         tok_idx = len(turn_ids[uid])
-                        if not greedy and use_recorder:
+                        if use_recorder:
                             assert isinstance(sampler, RecordingPositionedSampler)
                             lp_arr = sampler.recorded_logprobs.pop((uid, tok_idx), None)
                             if lp_arr is None:
@@ -1068,7 +1128,7 @@ def rollout_multiturn_batch(
                                     f"missing recorded logprob for uid={uid}, pos={tok_idx}"
                                 )
                             tok_lp = float(lp_arr.item())
-                        elif not greedy:
+                        elif want_logprobs:
                             if r.token_logprob is None:
                                 raise RuntimeError(
                                     f"missing token_logprob for uid={uid} during training rollout"
@@ -1116,6 +1176,20 @@ def rollout_multiturn_batch(
                 ep_last_text[e_idx] = text
                 ep_last_thinking[e_idx] = thinking_text
                 ep_last_answer[e_idx] = answer_text
+                ep_turns[e_idx].append(
+                    {
+                        "turn": int(turn),
+                        "text": text,
+                        "thinking_text": thinking_text,
+                        "answer_text": answer_text,
+                        "finish_reason": treason,
+                        "completion_tokens": len(asst_ids),
+                        "reward": 0.0,
+                        "done": False,
+                        "observation": None,
+                        "observation_role": None,
+                    }
+                )
                 turn_asst_ids[e_idx] = asst_ids
                 turn_hit_length[e_idx] = treason == "length"
                 env_inputs.append(
@@ -1140,7 +1214,9 @@ def rollout_multiturn_batch(
             n_env_errors += turn_errs
 
             for e_idx, out, ok in zip(active_eps, env_outputs, env_valid):
+                trec = ep_turns[e_idx][-1]
                 if not ok:
+                    trec["done"] = False
                     ep_valid[e_idx] = False
                     ep_finish[e_idx] = "env_error"
                     ep_active[e_idx] = False
@@ -1148,6 +1224,7 @@ def rollout_multiturn_batch(
                 if out.error is not None:
                     # on_env_error == "zero": terminate episode with 0 turn
                     # reward, preserving truncation status if the turn hit cap.
+                    trec["done"] = False
                     if turn_hit_length[e_idx]:
                         ep_finish[e_idx] = (
                             "episode_length"
@@ -1159,6 +1236,8 @@ def rollout_multiturn_batch(
                     ep_active[e_idx] = False
                     continue
                 if turn_hit_length[e_idx]:
+                    trec["reward"] = float(out.reward)
+                    trec["done"] = bool(out.done)
                     ep_rewards[e_idx] += float(out.reward)
                     ep_finish[e_idx] = (
                         "episode_length"
@@ -1168,11 +1247,15 @@ def rollout_multiturn_batch(
                     ep_active[e_idx] = False
                     continue
                 if out.done:
+                    trec["reward"] = float(out.reward)
+                    trec["done"] = True
                     ep_rewards[e_idx] += float(out.reward)
                     ep_finish[e_idx] = "env_done"
                     ep_active[e_idx] = False
                     continue
                 if turn == int(max_turns) - 1:
+                    trec["reward"] = float(out.reward)
+                    trec["done"] = False
                     ep_rewards[e_idx] += float(out.reward)
                     ep_finish[e_idx] = "max_turns"
                     ep_active[e_idx] = False
@@ -1203,11 +1286,15 @@ def rollout_multiturn_batch(
                     ep_active[e_idx] = False
                     continue
 
+                trec["reward"] = float(out.reward)
+                trec["done"] = False
                 ep_rewards[e_idx] += float(out.reward)
                 if len(ep_full_ids[e_idx]) + len(obs_ids) >= eff_episode_budget:
                     ep_finish[e_idx] = "episode_length"
                     ep_active[e_idx] = False
                     continue
+                trec["observation"] = str(out.observation)
+                trec["observation_role"] = str(out.role)
                 ep_full_ids[e_idx].extend(obs_ids)
                 ep_comp_ids[e_idx].extend(obs_ids)
                 ep_loss_masks[e_idx].extend([0] * len(obs_ids))
@@ -1236,6 +1323,7 @@ def rollout_multiturn_batch(
                     prompt_id=prompt_id,
                     num_turns=len(ep_turn_lens[e_idx]),
                     max_turn_completion_tokens=max_reply,
+                    turns=ep_turns[e_idx],
                 )
             )
         return results, ep_rewards, ep_valid, n_env_errors, stats, verify_s

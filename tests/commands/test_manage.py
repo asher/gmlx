@@ -2440,3 +2440,142 @@ def test_verify_goes_with_a_download_of_a_model_or_a_ref(tmp_path, capsys):
     assert "--list downloads nothing, so --verify does not go with it" in capsys.readouterr().err
     assert manage.cmd_pull(["z-image-turbo", "--verify", "--to", str(tmp_path)]) == 2
     assert "--verify goes with a model name or an hf: ref" in capsys.readouterr().err
+
+
+def test_validate_json_template_controls_embedded_and_bundled(tmp_path, capsys):
+    from pathlib import Path
+
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+    q4_tmpl = (fixtures / "qwen4_template.jinja").read_text()
+
+    p_q4 = tmp_path / "qwen4.gguf"
+    w = GGUFWriter(str(p_q4), "llama")
+    w.add_chat_template(q4_tmpl)
+    w.add_tensor("blk.0.attn_q.weight", _weight(GT.Q4_0), raw_dtype=GT.Q4_0)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+    rc = manage.cmd_validate([str(p_q4), "--json"])
+    assert rc == 0
+    v_q4 = json.loads(capsys.readouterr().out)
+    assert v_q4["template_controls"] == {
+        "has_template": True,
+        "thinking_var": "enable_thinking",
+        "thinking_modes": ["on", "off"],
+        "off_by_budget": False,
+        "reasoning_effort_var": "reasoning_effort",
+        "reasoning_effort_levels": ["off", "low", "high", "xhigh"],
+        "reasoning_effort_constrained": True,
+        "supports_numeric_effort": False,
+    }
+
+    # Bundled template wins over missing or stale embedded GGUF template (deepseek41).
+    p_ds = tmp_path / "ds41.gguf"
+    w2 = GGUFWriter(str(p_ds), "deepseek41")
+    w2.add_tensor("blk.0.attn_q.weight", _weight(GT.Q4_0), raw_dtype=GT.Q4_0)
+    w2.write_header_to_file()
+    w2.write_kv_data_to_file()
+    w2.write_tensors_to_file()
+    w2.close()
+
+    manage.cmd_validate([str(p_ds), "--json"])
+    v_ds = json.loads(capsys.readouterr().out)
+    assert v_ds["template_controls"]["has_template"] is True
+    assert v_ds["template_controls"]["reasoning_effort_levels"] == ["low", "high", "max"]
+    assert v_ds["template_controls"]["supports_numeric_effort"] is True
+
+    # Bare GGUF without chat template reports has_template=False.
+    p_plain = tmp_path / "plain.gguf"
+    _mint(p_plain, arch="llama", codec=GT.Q4_0)
+    manage.cmd_validate([str(p_plain), "--json"])
+    v_plain = json.loads(capsys.readouterr().out)
+    assert v_plain["template_controls"]["has_template"] is False
+
+    # Companion GGUF (adapter) sets template_controls to None.
+    import gguf
+
+    p_ad = tmp_path / "ad.gguf"
+    w3 = GGUFWriter(str(p_ad), "llama")
+    w3.add_type(gguf.GGUFType.ADAPTER)
+    w3.add_string(gguf.Keys.Adapter.TYPE, "lora")
+    w3.add_tensor(
+        "blk.0.attn_q.weight.lora_a",
+        np.zeros((4, 16), dtype=np.float32),
+        raw_dtype=GT.F32,
+    )
+    w3.write_header_to_file()
+    w3.write_kv_data_to_file()
+    w3.write_tensors_to_file()
+    w3.close()
+    manage.cmd_validate([str(p_ad), "--json"])
+    v_ad = json.loads(capsys.readouterr().out)
+    assert v_ad["template_controls"] is None
+
+
+def test_validate_json_remote_multishard_preserves_shard0_template_controls(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    import gmlx.load.headerscan as hs
+
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+    q4_tmpl = (fixtures / "qwen4_template.jinja").read_text()
+
+    s0 = tmp_path / "shard0.gguf"
+    w0 = GGUFWriter(str(s0), "llama")
+    w0.add_chat_template(q4_tmpl)
+    w0.add_tensor("blk.0.attn_q.weight", _weight(GT.Q4_0), raw_dtype=GT.Q4_0)
+    w0.write_header_to_file()
+    w0.write_kv_data_to_file()
+    w0.write_tensors_to_file()
+    w0.close()
+
+    s1 = _mint(tmp_path / "shard1.gguf", arch="llama", codec=GT.Q4_0)
+    _serve_shards(
+        monkeypatch,
+        {"00001-of-00002": s0.read_bytes(), "00002-of-00002": s1},
+        totals={"00001-of-00002": 1 << 30, "00002-of-00002": 1 << 30},
+    )
+
+    orig_scan = hs.scan_bytes
+    calls = [0]
+
+    def flaky_scan(buf, url, total):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise ValueError("simulated shard-1 header scan failure")
+        return orig_scan(buf, url, total)
+
+    monkeypatch.setattr(hs, "scan_bytes", flaky_scan)
+    _ram(monkeypatch, 64 * 1024**3)
+    rc = manage.cmd_validate(["hf:org/repo/model-00001-of-00002.gguf", "--json"])
+    assert rc == 0
+    v = json.loads(capsys.readouterr().out)
+    assert v["n_shards"] == 2
+    assert v["template_controls"]["has_template"] is True
+    assert v["template_controls"]["reasoning_effort_levels"] == [
+        "off",
+        "low",
+        "high",
+        "xhigh",
+    ]
+
+    # Even if headerscan.scan_bytes fails on shard 0 itself, _parse_header_full
+    # still captures tokenizer.chat_template for remote validate --json.
+    def always_fail_scan(_buf, _url, _total):
+        raise ValueError("simulated shard-0 header scan failure")
+
+    monkeypatch.setattr(hs, "scan_bytes", always_fail_scan)
+    rc2 = manage.cmd_validate(["hf:org/repo/model-00001-of-00002.gguf", "--json"])
+    assert rc2 == 0
+    v2 = json.loads(capsys.readouterr().out)
+    assert v2["template_controls"]["has_template"] is True
+    assert v2["template_controls"]["reasoning_effort_levels"] == [
+        "off",
+        "low",
+        "high",
+        "xhigh",
+    ]

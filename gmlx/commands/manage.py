@@ -140,6 +140,7 @@ def _build_report(ref: remote.Ref, *, arch: str | None = None,
         kwargs["initial"] = min(4 * 1024 * 1024, max_mb * 1024 * 1024)
     urls = _remote_shard_urls(ref)
     reports = []
+    first_scan = None
     scans: list | None = []
     for u in urls:
         buf, total = remote.fetch_header_bytes(u, **kwargs)
@@ -149,12 +150,19 @@ def _build_report(ref: remote.Ref, *, arch: str | None = None,
         if scans is not None:
             try:
                 from gmlx.load.headerscan import scan_bytes
-                scans.append(scan_bytes(buf, u, total or 0))
+                sc = scan_bytes(buf, u, total or 0)
+                if first_scan is None:
+                    first_scan = sc
+                scans.append(sc)
             except Exception:                              # noqa: BLE001
                 scans = None
     report = remote.aggregate_reports(reports)
     if arch:
         report.arch = arch
+    if first_scan is not None and not report.chat_template:
+        from gmlx.load.gguf_meta import read_string
+
+        report.chat_template = read_string(first_scan.kv, "tokenizer.chat_template")
     return report, len(urls), scans
 
 
@@ -372,6 +380,18 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
     resident = None
     if size_bytes and stream and _tables_from_file(stream):
         resident = max(0, size_bytes - stream["box"]["deferred_bytes"])
+    template_controls = None
+    if not (mmproj or adapter or controlvector or drafter or speech or image):
+        from gmlx.load.gguf_meta import read_string
+        from gmlx.load.tokenizer import bundled_chat_template_for_arch
+        from gmlx.tui.reasoning import describe_template_controls
+
+        tmpl = bundled_chat_template_for_arch(report.arch)
+        if not tmpl and scans:
+            tmpl = read_string(scans[0].kv, "tokenizer.chat_template")
+        if not tmpl:
+            tmpl = report.chat_template
+        template_controls = describe_template_controls(tmpl)
     return {
         "ref": ref.raw,
         "kind": ref.kind,
@@ -412,6 +432,7 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
         # The streaming plan (every-token weights, experts, this Mac's
         # arena and verdict) for a MoE file; None for a dense one.
         "stream": stream,
+        "template_controls": template_controls,
         "loadable": runs,
         # loadable = runs standalone; usable also admits a healthy companion
         # (mmproj / LoRA adapter / control vector).
@@ -585,19 +606,20 @@ def _print_repo_listing(e: remote.AmbiguousRepo) -> None:
 def cmd_validate(argv: list | None = None, prog: str = "gmlx validate") -> int:
     ap = argparse.ArgumentParser(
         prog=prog,
-        description="Check that a GGUF will load - locally, or by range-reading "
-                    "just the header of a remote file - without a full download.")
+        description="Check whether a GGUF will load locally, or by range-reading "
+                    "the header of a remote file without a full download.")
     ap.add_argument("ref", help="Local path, hf:<org>/<repo>/<file.gguf>[@rev], "
                                 "or an http(s):// URL.")
     ap.add_argument("--arch", default=None,
-                    help="Override architecture detection.")
+                    help="Override architecture detection (default: from GGUF metadata).")
     ap.add_argument("--hf-source", default=None,
-                    help="Treat the arch as loadable with this config override "
-                         "(matches `run --hf-source`).")
+                    help="Treat the architecture as loadable with this Hugging Face "
+                         "config override, matching run --hf-source (default: none).")
     ap.add_argument("--max-mb", type=int, default=None,
-                    help="Cap the remote header range-read (MB; default 128).")
+                    help="Cap the remote header range-read in MB (default: 128).")
     ap.add_argument("--json", action="store_true",
-                    help="Emit the verdict as JSON instead of a report.")
+                    help="Emit the verdict as JSON, including template_controls for "
+                         "text models, instead of a human-readable report (default: off).")
     a = ap.parse_args(argv)
 
     try:

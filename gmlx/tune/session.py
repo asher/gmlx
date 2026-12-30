@@ -393,10 +393,12 @@ class TrainingSession:
         stacked_init: bool = False,
         forward_only: bool = False,
         stream_experts: bool = False,
+        allow_head_lora: bool = False,
     ):
         self.model = model
         self.forward_only = bool(forward_only)
         self.stream_experts = bool(stream_experts)
+        self.allow_head_lora = bool(allow_head_lora)
         self.grad_checkpoint = False if self.forward_only else bool(grad_checkpoint)
         self.kv_bits = kv_bits
         self.rollout_batch_size = int(rollout_batch_size)
@@ -495,7 +497,8 @@ class TrainingSession:
                         f"RL training cannot run {type(layer).__name__} "
                         f"(even with grad_checkpoint=False): {why}"
                     )
-        check_no_lm_head_lora(self.model)
+        if not self.allow_head_lora:
+            check_no_lm_head_lora(self.model)
         if self.rollout_batch_size == 0:
             self.effective_kv_bits = None
             self.kv_policy = None

@@ -664,18 +664,22 @@ def test_offline_dpo_simpo_and_online_dpo(tmp_path, monkeypatch):
     assert res_full["metrics"][0]["pg_loss"] == pytest.approx(float(np.log(2.0)), abs=1e-4)
 
     ckpt_dir = tmp_path / "dpo_ckpt"
-    hits = [0]
+    stop_flag = [False]
+    orig_save_ckpt = rl_mod.save_rl_checkpoint
 
-    def stop_one():
-        hits[0] += 1
-        return hits[0] >= 3
+    def spy_save_ckpt(ckpt_d, mdl, opt_s, state_s, **kw):
+        orig_save_ckpt(ckpt_d, mdl, opt_s, state_s, **kw)
+        if int(state_s.get("next_step", 0)) >= 1:
+            stop_flag[0] = True
 
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", spy_save_ckpt)
     m_p, a_p = _tiny_dense(seed=0)
     rl_mod.train_rl_model(
         m_p, tok, _cfg_dict(a_p), dpo_pairs=pairs,
         config=rl_mod.RLConfig(**dpo_kw, ckpt_dir=str(ckpt_dir), save_every=1),
-        should_stop=stop_one,
+        should_stop=lambda: stop_flag[0],
     )
+    monkeypatch.setattr(rl_mod, "save_rl_checkpoint", orig_save_ckpt)
     m_r, a_r = _tiny_dense(seed=0)
     res_r = rl_mod.train_rl_model(
         m_r, tok, _cfg_dict(a_r), dpo_pairs=pairs,

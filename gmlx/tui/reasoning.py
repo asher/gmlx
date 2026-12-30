@@ -667,17 +667,27 @@ _THINKING_LEVELS = {"on": "on", "off": "off", "adaptive": "adaptive",
 # A bare `thinking` template variable (not preserve_thinking / enable_thinking).
 _BARE_THINKING_RE = re.compile(r"(?<![A-Za-z_])thinking(?![A-Za-z_])")
 
+_JINJA_COMMENT_RE = re.compile(r"\{#-?.*?-?#\}", re.S)
 _JINJA_TAG_RE = re.compile(r"\{\{.*?\}\}|\{%-?.*?-?%\}", re.S)
 _JINJA_STRING_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"", re.S)
 
 
+def _jinja_tags(template: str) -> str:
+    """Return only Jinja ``{{ ... }}`` and ``{% ... %}`` tags, dropping
+    ``{# ... #}`` comments and literal prose while keeping quoted literals
+    inside expressions."""
+    no_comments = _JINJA_COMMENT_RE.sub("", template)
+    return "\n".join(_JINJA_TAG_RE.findall(no_comments))
+
+
 def _jinja_code(template: str) -> str:
-    """``template`` with its literal prose and string literals dropped. A
-    name that only appears in prose, or in a string such as a
+    """``template`` with its literal prose, comments and string literals
+    dropped. A name that only appears in prose, or in a string such as a
     ``raise_exception`` message, is text, not a variable the template
     reads."""
+    no_comments = _JINJA_COMMENT_RE.sub("", template)
     return "\n".join(_JINJA_STRING_RE.sub("''", tag)
-                     for tag in _JINJA_TAG_RE.findall(template))
+                     for tag in _JINJA_TAG_RE.findall(no_comments))
 
 
 @functools.lru_cache(maxsize=32)
@@ -748,7 +758,7 @@ def _has_thinking_switch(template: str) -> bool:
     return (_reads(template, "thinking_mode")
             or _reads(template, "enable_thinking")
             or _reads_bare_thinking(template)
-            or ("no_think" in template and _reads(template, "reasoning_effort")))
+            or ("no_think" in _jinja_tags(template) and _reads(template, "reasoning_effort")))
 
 
 # MiniMax-M3.1's think pair. Its template has no thinking switch: thinking
@@ -851,8 +861,8 @@ def _qwen4_renders(template: str, effort: str, thinking: bool) -> bool:
     try:
         render_jinja_template(
             [[{"role": "user", "content": "x"}]], chat_template=template,
-            add_generation_prompt=True, reasoning_effort=effort,
-            enable_thinking=thinking)
+            add_generation_prompt=True, bos_token="", eos_token="",
+            reasoning_effort=effort, enable_thinking=thinking)
     except Exception:  # noqa: BLE001
         return False
     return True
@@ -1020,7 +1030,7 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
         # think-open (`thinking is defined and thinking is false` renders
         # the closed pair). The lookarounds skip preserve_thinking etc.
         out["thinking"] = mode == "on"
-    elif "no_think" in template and _reads(template, "reasoning_effort"):
+    elif "no_think" in _jinja_tags(template) and _reads(template, "reasoning_effort"):
         out.setdefault("reasoning_effort",
                        "no_think" if mode == "off" else "high")
     elif inkling_template(template):
@@ -1077,3 +1087,209 @@ def map_enable_thinking(base: dict, on: bool, template: str, *,
             not on or str(out.get(key)).strip().lower() == "no_think"):
         out.pop(key, None)
     return map_thinking_controls(out, "on" if on else "off", None, template)
+
+
+_DESCRIBE_EFFORT_CANDIDATES = (
+    "off",
+    "none",
+    "no_think",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+_EFFORT_PROBE_SENTINEL = "__gmlx_probe_invalid_effort__"
+
+
+def _probe_template_render(template: str, **kwargs) -> tuple[bool, str | None]:
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    try:
+        rendered = render_jinja_template(
+            [[{"role": "user", "content": "x"}]],
+            chat_template=template,
+            add_generation_prompt=True,
+            bos_token="",
+            eos_token="",
+            **kwargs,
+        )[0][0]
+    except Exception:  # noqa: BLE001
+        return False, None
+    return True, rendered
+
+
+def _probe_numeric_effort(
+    template: str, effort_var: str, base_kw: dict[str, object]
+) -> bool:
+    for a, b in ((50, 25), (0.5, 0.25)):
+        ok_a, out_a = _probe_template_render(template, **base_kw, **{effort_var: a})
+        ok_b, out_b = _probe_template_render(template, **base_kw, **{effort_var: b})
+        if ok_a and ok_b and out_a != out_b:
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=64)
+def _describe_template_controls_cached(template: str) -> tuple:
+    # Thinking modes supported directly by the chat template.
+    if _reads(template, "thinking_mode"):
+        thinking_var: str | None = "thinking_mode"
+        thinking_modes: tuple[str, ...] = ("on", "off", "adaptive")
+    elif adaptive_minimax(template):
+        thinking_var = None
+        thinking_modes = ("adaptive",)
+    elif qwen4_template(template) or _reads(template, "enable_thinking"):
+        thinking_var = "enable_thinking"
+        thinking_modes = ("on", "off")
+    elif _reads_bare_thinking(template):
+        thinking_var = "thinking"
+        thinking_modes = ("on", "off")
+    elif "no_think" in _jinja_tags(template) and _reads(template, "reasoning_effort"):
+        thinking_var = "reasoning_effort"
+        thinking_modes = ("on", "off")
+    elif inkling_template(template):
+        thinking_var = "reasoning_effort"
+        thinking_modes = ("on", "off")
+    else:
+        thinking_var = None
+        thinking_modes = ()
+
+    off_budget = bool(off_by_budget("off", template))
+
+    # Reasoning effort variable, levels, and numeric support.
+    if _reads(template, "reasoning_effort"):
+        effort_var: str | None = "reasoning_effort"
+    else:
+        effort_var = next(
+            (alias for alias in _EFFORT_ALIASES if _reads(template, alias)),
+            None,
+        )
+
+    levels: tuple[str, ...] = ()
+    constrained = False
+    supports_numeric = False
+
+    if effort_var is not None:
+        if inkling_template(template):
+            levels = _INKLING_EFFORTS
+            constrained = True
+            supports_numeric = True
+        elif qwen4_template(template):
+            levels = tuple(qwen4_levels(template))
+            constrained = bool(levels)
+            supports_numeric = False
+        else:
+            base_kw: dict[str, object] = {}
+            if thinking_var == "enable_thinking":
+                base_kw["enable_thinking"] = True
+            elif thinking_var == "thinking":
+                base_kw["thinking"] = True
+            elif thinking_var == "thinking_mode":
+                base_kw["thinking_mode"] = "enabled"
+            sent_ok, sent_out = _probe_template_render(
+                template, **base_kw, **{effort_var: _EFFORT_PROBE_SENTINEL}
+            )
+            if not sent_ok:
+                # Strict template: raises on unknown effort strings, unless
+                # even a baseline render without the effort variable fails on
+                # an unrelated missing template input.
+                base_ok, _ = _probe_template_render(template, **base_kw)
+                cand_levels = tuple(
+                    c
+                    for c in _DESCRIBE_EFFORT_CANDIDATES
+                    if _probe_template_render(
+                        template, **base_kw, **{effort_var: c}
+                    )[0]
+                )
+                supports_numeric = _probe_numeric_effort(
+                    template, effort_var, base_kw
+                )
+                if base_ok or cand_levels or supports_numeric:
+                    constrained = True
+                    levels = cand_levels
+                else:
+                    constrained = False
+                    levels = ()
+            elif sent_out is not None and _EFFORT_PROBE_SENTINEL in sent_out:
+                # Pass-through template: interpolates the effort string verbatim.
+                constrained = False
+                levels = ()
+                supports_numeric = False
+            else:
+                # Fallback template: unknown strings fall back to a default branch.
+                probed: list[tuple[str, str | None]] = []
+                diff_levels: list[str] = []
+                for c in _DESCRIBE_EFFORT_CANDIDATES:
+                    ok, out = _probe_template_render(
+                        template, **base_kw, **{effort_var: c}
+                    )
+                    if ok:
+                        probed.append((c, out))
+                        if out != sent_out:
+                            diff_levels.append(c)
+                if diff_levels:
+                    constrained = True
+                    tags = _jinja_tags(template)
+                    fallback_cands = [
+                        c
+                        for c, out in probed
+                        if out == sent_out
+                        and (f"'{c}'" in tags or f'"{c}"' in tags)
+                    ]
+                    keep = set(diff_levels) | set(fallback_cands)
+                    levels = tuple(
+                        c for c in _DESCRIBE_EFFORT_CANDIDATES if c in keep
+                    )
+                supports_numeric = False
+
+    return (
+        thinking_var,
+        thinking_modes,
+        off_budget,
+        effort_var,
+        levels,
+        constrained,
+        supports_numeric,
+    )
+
+
+def describe_template_controls(template: str | None) -> dict[str, object]:
+    """Inspect ``template`` and return its supported thinking and effort controls.
+
+    Returns a JSON-serializable dictionary covering all gmlx chat-template
+    dialects (Qwen4, Qwen3.8, Inkling, DeepSeek V4/V4.1, Beam, Hy4-flash,
+    K2 Horizon, Muse Glimmer, Muse Spark, GLM-5, GPT-OSS, MiniMax, Kimi,
+    Gemma 4, and generic ``enable_thinking`` / ``reasoning_effort`` templates).
+    """
+    if not isinstance(template, str) or not template.strip():
+        return {
+            "has_template": False,
+            "thinking_var": None,
+            "thinking_modes": [],
+            "off_by_budget": False,
+            "reasoning_effort_var": None,
+            "reasoning_effort_levels": [],
+            "reasoning_effort_constrained": False,
+            "supports_numeric_effort": False,
+        }
+    (
+        thinking_var,
+        thinking_modes,
+        off_budget,
+        effort_var,
+        levels,
+        constrained,
+        supports_numeric,
+    ) = _describe_template_controls_cached(template)
+    return {
+        "has_template": True,
+        "thinking_var": thinking_var,
+        "thinking_modes": list(thinking_modes),
+        "off_by_budget": off_budget,
+        "reasoning_effort_var": effort_var,
+        "reasoning_effort_levels": list(levels),
+        "reasoning_effort_constrained": constrained,
+        "supports_numeric_effort": supports_numeric,
+    }

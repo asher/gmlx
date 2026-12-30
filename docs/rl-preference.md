@@ -65,16 +65,23 @@ Safe defaults:
 - `--steps` defaults to `1` epoch in offline `--dpo-data` mode
   (`ceil(n_pairs / --prompts-per-step)`, versus `100` for rollout runs).
   For example, `8` pairs at `--prompts-per-step 4` defaults to `2` steps,
-  and `200` pairs defaults to `50` steps.
+  and `200` pairs defaults to `50` steps. Pass `--epochs F` (mutually
+  exclusive with `--steps`) to set run length directly in epochs,
+  `--prompt-order shuffle` or `--prompt-order stratified --stratify-key
+  meta.family` to mix pairs cleanly across batches, and
+  `--best-adapter-out best-dpo.gguf` alongside held-out eval pairs to
+  save the highest held-out accuracy (ties broken by lower eval loss).
 
 ```sh
 gmlx rl model.gguf --algo dpo --dpo-data pairs.jsonl \
+    --prompt-order shuffle --epochs 2 --best-adapter-out best-dpo.gguf \
     --thinking off --ckpt-dir ./ckpt-dpo --adapter-out dpo-lora.gguf
 
 gmlx rl model.gguf --algo simpo --dpo-data pairs.jsonl \
+    --prompt-order shuffle --epochs 2 --best-adapter-out best-simpo.gguf \
     --thinking off --ckpt-dir ./ckpt-simpo --adapter-out simpo-lora.gguf
 
-gmlx run model.gguf --adapter dpo-lora.gguf --thinking off \
+gmlx run model.gguf --adapter best-dpo.gguf --thinking off \
     --prompt "Capital of Japan?"
 ```
 
@@ -87,9 +94,9 @@ epochs. Offline `chosen` and `rejected` strings are tokenized without
 appending a stop token. `--dpo-data` cannot be combined with `--prompts`,
 `--reward`, or `--reward-cmd`.
 
-Small pair sets overfit fast if you pass extra epochs with `--steps`.
-Check real replies with `gmlx run` and drift with `gmlx kld` on a
-diverse prose file, and stop as soon as `loss` collapses near zero.
+Small pair sets overfit fast if you pass extra epochs with `--epochs` or
+`--steps`. Check real replies with `gmlx run` and drift with `gmlx kld`
+on a diverse prose file, and stop as soon as `loss` collapses near zero.
 
 ## Online DPO and SimPO
 
@@ -113,8 +120,23 @@ varies. Online pairs keep the terminating stop token.
 ## Continuing from an SFT adapter
 
 Pass `--init-adapter path/to/sft.gguf` to start RLVR, DPO, or SimPO from
-an existing GGUF LoRA adapter instead of the raw base model. For RLVR
-(using similar smoke-run settings to [Reinforcement learning](rl.md)):
+an existing GGUF LoRA adapter instead of the raw base model. You have two
+ways to build on that starting adapter:
+
+- Stacked continuation (`--stack-init-adapter`): keeps the starting SFT
+  adapter frozen beside a fresh RL LoRA adapter at its own `--rank` and
+  `--scale`, so a scale-20 `gmlx train` adapter never needs rescaling and
+  you can export either one merged adapter or the RL delta alone
+  (`--export-delta-only`). On DPO and on RLVR with `--kl-beta > 0`, the
+  frozen SFT adapter also serves as the reference policy. Start here when
+  you want an independent RL rank or scale.
+- In-place continuation (default): loads the starting weights as trainable
+  LoRA factors and updates them directly. Covered layers keep the
+  starting adapter's rank and scale unless you pass `--scale 2
+  --rescale-init-scale`.
+
+In-place RLVR example (using similar smoke-run settings to
+[Reinforcement learning](rl.md)):
 
 ```sh
 gmlx rl model.gguf --prompts prompts.jsonl --reward verifier.py:exact_int \
@@ -143,8 +165,10 @@ and `scale` shape each layer update):
   larger and can destabilize training. `gmlx rl` warns whenever the
   effective scale exceeds `4.0`.
 - Pass `--scale 2 --rescale-init-scale` to normalize scale to `2.0`
-  without changing the starting adapter's outputs, lower `--learning-rate`
-  proportionally, or train the SFT adapter at `--scale 2` directly.
+  without changing the starting adapter's outputs, use
+  `--stack-init-adapter` to train fresh RL factors at scale `2.0`, lower
+  `--learning-rate` proportionally, or train the SFT adapter at
+  `--scale 2` directly.
 - On DPO, and on RLVR when `--kl-beta` is above `0`, the starting adapter
   stays frozen in memory as the reference policy (`kl=0.0000` at step 0
   on RLVR, `loss=0.6931` at step 0 on DPO). On RLVR with default
@@ -156,15 +180,21 @@ and `scale` shape each layer update):
   is omitted. Passing `--rank` is allowed only when it matches every
   covered layer (otherwise omit `--rank`). `gmlx train` adapts all dense
   projections in the top `8` layers by default while `gmlx rl` targets all
-  layers and the 7 standard attention and MLP keys, so pass matching
-  `--num-layers` and `--keys` when you want both stages to cover the same
-  modules. External GGUF LoRA adapters from llama.cpp work too, and merged
-  projection pairs are unpacked automatically.
+  layers and the 7 standard attention and MLP keys. Pass `--keys all`
+  (and matching `--num-layers`) in both `gmlx train` and `gmlx rl` when
+  you want both stages to cover every adaptable dense projection on any
+  architecture, including models with extra projections such as Muse
+  Glimmer's `self_attn.gate_proj`. External GGUF LoRA adapters from
+  llama.cpp work too, and merged projection pairs are unpacked
+  automatically.
 - Match `--thinking` and `--reasoning-effort` between `gmlx train` (with
   `--mask-prompt` when required by the chat template) and `gmlx rl` so
-  both stages train on the same template mode.
-- `--adapter-out` must differ from both `--init-adapter` and the base
-  model files.
+  both stages train on the same template mode. Check supported thinking
+  modes and effort levels first with
+  `gmlx validate model.gguf --json | jq '.template_controls'`.
+- `--adapter-out` and `--best-adapter-out` (plus any `--save-adapter-every`
+  snapshot paths) must differ from `--init-adapter` and the base model
+  files.
 
 ### Stacking instead of editing
 
@@ -250,13 +280,13 @@ at default `--simpo-gamma 0.5`).
 Watch out for saturation: the first time offline `loss` drops below `0.01`,
 `gmlx rl` prints a warning. A run can log `loss=0.0000 acc=1.000` while
 damaging facts and fluency on normal prompts. Check replies with `gmlx run`,
-or rerun with fewer `--steps`.
+serve `--best-adapter-out`, or rerun with fewer `--epochs` or `--steps`.
 
 ## Troubleshooting
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| `loss=0.0000`, `acc=1.000`, rising `margin` | Overfitting on a small pair set. | Stop early, test normal prompts with `gmlx run`, lower `--steps` or `--learning-rate`. |
+| `loss=0.0000`, `acc=1.000`, rising `margin` | Overfitting on a small pair set. | Stop early, use `--best-adapter-out`, test normal prompts with `gmlx run`, lower `--epochs`/`--steps` or `--learning-rate`. |
 | `loss` stuck near `0.693` (DPO) or `0.974` (SimPO), `acc` near `0.00` or `0.50` | Pairs look too similar, `--dpo-beta` is too small, or `--learning-rate` is too low. | Check `chosen` vs `rejected` contrast, adjust `--dpo-beta`, or raise `--learning-rate`. |
 | Online DPO/SimPO logs `novar=1.00` and `loss=0.0000` | Every kept reply in each group got the same score, leaving no preference pairs. | Use harder prompts, add partial credit, raise `--group-size`, or fix truncation. |
 | Rank or scale conflict before step 0 | Explicit `--rank`, `--lora-alpha`, `--scale`, or `--rslora` differs from `--init-adapter`. | Omit the conflicting flag, or pass `--rescale-init-scale` to change scale safely. |

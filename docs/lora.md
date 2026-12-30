@@ -43,9 +43,19 @@ Plain `text` records skip the chat template and refuse `--mask-prompt`,
 `--thinking`, and `--reasoning-effort`. By default the loss covers both the
 prompt and the reply. Add `--mask-prompt` to compute loss only on the
 completion or the final assistant turn (which also masks earlier turns in
-multi-turn conversations). With `--mask-prompt`, each `messages` row must
-have at least one prompt message before a final `assistant` turn and leave
-completion tokens within `--max-seq-length`.
+multi-turn conversations). Masking the prompt puts all gradient updates on
+the answer instead of memorizing long instructions or problem statements,
+which matters most for task and rejection fine-tuning (RFT). With
+`--mask-prompt`, each `messages` row must have at least one prompt message
+before a final `assistant` turn and leave completion tokens within
+`--max-seq-length`.
+
+For RFT warm-starts from `gmlx rl`, write filtered trajectories directly to
+`rft-data/train.jsonl` with `gmlx rl --eval-only --rft-out
+rft-data/train.jsonl`, then pass `--data ./rft-data --mask-prompt` to
+`gmlx train`. Before setting `--thinking` or `--reasoning-effort`, check
+what the model's chat template supports with
+`gmlx validate model.gguf --json | jq '.template_controls'`.
 
 For models with thinking or effort template controls, pass `--thinking` or
 `--reasoning-effort` so training renders the same template mode you plan to
@@ -105,8 +115,11 @@ itself.
 
 The adapter covers every dense linear layer in the top `--num-layers`
 layers by default, or only the layer-relative projections named by
-`--keys` (for example `self_attn.q_proj,self_attn.k_proj,mlp.down_proj`).
-`--keys` refuses output head, embedding, routed-expert, and unmatched keys.
+`--keys` (for example `self_attn.q_proj,self_attn.k_proj,mlp.down_proj`,
+or `--keys all` to auto-discover every adaptable dense linear projection
+in canonical order matching `gmlx rl --keys all`).
+`--keys` refuses output head, embedding, routed-expert, mixed `all`, and
+unmatched keys.
 `gmlx train` adapts dense linear projections only (for MoE routed expert
 stacks, see `gmlx rl --expert-lora` in [RL reference](rl-reference.md)).
 On SenseNova Loop, which runs some layers twice, each layer counts once and
@@ -117,15 +130,16 @@ memory, and the defaults of 8 layers at rank 8 are a good start. Each
 adapted weight matrix gets two thin matrices (`lora_a` and `lora_b`) of
 width `rank`, whose product is multiplied by `alpha / rank` (called `scale`)
 and added to the frozen base weight. Higher `rank` stores more capacity, and
-higher `scale` moves the layer output further per update. For longer SFT
-runs, pass `--lr-schedule cosine` (with optional `--min-lr-ratio`, default
-`0.1` of `--learning-rate`, refused with `constant`), integer
-`--warmup-steps` below `--iters` (works with both schedules, unlike
-fractional `--warmup` in `gmlx rl`), and `--grad-clip` (for example `1.0`)
-to stabilize updates. When a longer `--max-seq-length` runs out of memory,
-add `--grad-checkpoint`, which needs `--dropout 0` and costs time.
-[gmlx train](cli.md#gmlx-train) lists the flags. You can continue training
-an exported SFT adapter with RL or preference pairs via
+higher `scale` moves the layer output further per update.
+
+For longer SFT runs, pass `--lr-schedule cosine` (with optional
+`--min-lr-ratio`, default `0.1` of `--learning-rate`, refused with
+`constant`), integer `--warmup-steps` below `--iters` (works with both
+schedules, unlike fractional `--warmup` in `gmlx rl`), and `--grad-clip`
+(for example `1.0`) to stabilize updates. When a longer `--max-seq-length`
+runs out of memory, add `--grad-checkpoint`, which needs `--dropout 0` and
+costs time. [gmlx train](cli.md#gmlx-train) lists the flags. You can
+continue training an exported SFT adapter with RL or preference pairs via
 `gmlx rl --init-adapter`, as described in
 [Continuing from an SFT adapter](rl-preference.md#continuing-from-an-sft-adapter).
 
@@ -328,6 +342,9 @@ describes.
 ## Limitations
 
 - Only LoRA adapters work. DoRA on a quantized model is not supported.
+- Planar INT8 (`GGML_TYPE_I8` + `.qscale`) projections are not
+  LoRA-adaptable in `gmlx train` or `gmlx rl` (use a K-quant or float
+  GGUF base for training).
 - An adapter can change the dense linear layers, the token embedding and
   the [expert down projections](#adapters-on-moe-models).
 - A token embedding pair needs a model with its own output head, so Gemma 4

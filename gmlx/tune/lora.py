@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Iterable
 from typing import Any
 
-from gmlx.load.adapter import adapter_tensor_names, save_lora_adapter
+from gmlx.load.adapter import _gguf_py_names, adapter_tensor_names, save_lora_adapter
 
 _A, _B = ".lora_a", ".lora_b"
 
@@ -26,6 +26,249 @@ _A, _B = ".lora_a", ".lora_b"
 # defaults instead (``keys=None``).
 LORA_KEYS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
              "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+
+ALL_KEYS_SENTINEL = "all"
+
+_CANONICAL_KEY_RANK = {k: i for i, k in enumerate(LORA_KEYS)}
+_NON_ADAPTABLE_KEY_EXACT = frozenset(
+    {
+        "lm_head",
+        "output",
+        "output.weight",
+        "embed_tokens",
+        "token_embd",
+        "token_embd.weight",
+    }
+)
+_NON_ADAPTABLE_KEY_SUFFIXES = (
+    ".lm_head",
+    ".output",
+    ".output.weight",
+    ".embed_tokens",
+    ".token_embd",
+    ".token_embd.weight",
+)
+
+
+def validate_keys_arg(
+    keys: Iterable[str] | None,
+    *,
+    flag: str = "--keys",
+    allow_empty: bool = False,
+) -> tuple[str, ...] | None:
+    """Validate and normalize a target module key list.
+
+    Accepts ``("all",)`` (or ``"all"``) to request architecture-aware dense
+    linear discovery, and refuses mixing ``all`` with any other key.
+    """
+    if keys is None:
+        return None
+    if isinstance(keys, str):
+        raw = [p.strip() for p in keys.split(",")]
+    else:
+        raw = []
+        for item in keys:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"{flag} entries must be strings, got {type(item).__name__}"
+                )
+            raw.append(item.strip())
+    parts = tuple(p for p in raw if p)
+    if not parts:
+        if allow_empty:
+            return ()
+        raise ValueError(f"{flag} list must not be empty")
+    if any(p == ALL_KEYS_SENTINEL for p in parts):
+        if len(parts) > 1:
+            raise ValueError(
+                f"{flag} 'all' cannot be combined with other keys (got {list(parts)}); "
+                f"pass '{flag} all' alone or list specific module paths"
+            )
+        return (ALL_KEYS_SENTINEL,)
+    return parts
+
+
+def is_all_keys(keys: Iterable[str] | None) -> bool:
+    """Return True when ``keys`` is the ``('all',)`` auto-discovery sentinel."""
+    if keys is None or isinstance(keys, str):
+        return keys == ALL_KEYS_SENTINEL
+    return tuple(keys) == (ALL_KEYS_SENTINEL,)
+
+
+def _canonical_dense_key_order(keys: Iterable[str]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            set(keys),
+            key=lambda k: (
+                0 if k in _CANONICAL_KEY_RANK else 1,
+                _CANONICAL_KEY_RANK.get(k, 0),
+                k,
+            ),
+        )
+    )
+
+
+def discover_adaptable_dense_keys(
+    model: Any,
+    *,
+    num_layers: int | None = None,
+    base_arch: str | None = None,
+    base_names: Any = None,
+) -> tuple[str, ...]:
+    """Discover all adaptable dense linear layer-relative paths on ``model``.
+
+    Inspects decoder layers under ``model`` (or ``model.language_model``),
+    excluding ``lm_head``, embeddings, norms, MoE switch/expert projections,
+    sparse-attention indexers, private fused child slots, and MTP
+    ``nextn_predict_layers``. Refuses target layers containing Planar INT8
+    (``KQuantInt8Linear``) projections. When ``base_arch`` is provided,
+    excludes loader-fused dense paths that :func:`adapter_tensor_names` (or
+    gguf-py's map when ``base_names`` is ``None``) cannot map to a single
+    base GGUF tensor. Returns paths in deterministic canonical order.
+    """
+    import mlx.nn as nn
+    from mlx_kquant.nn import KQuantEmbedding, KQuantLinear
+
+    from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
+    from gmlx.load.modules import LoRAKQuantLinear
+    from gmlx.load.planar_int8 import KQuantInt8Linear
+    from gmlx.tune.kquant_lora import (
+        KQuantLoRASwitchLinear,
+        StackedLoRALinear,
+        StackedLoRASwitchLinear,
+    )
+    from gmlx.tune.tiny_lora import TinyLoRALinear, VeRALinear
+
+    layers = _layer_list(model)
+    target_layers = (
+        layers if num_layers is None else layers[-max(int(num_layers), 0) :]
+    )
+    switch_types = _all_switch_types() + (
+        KQuantLoRASwitchLinear,
+        StackedLoRASwitchLinear,
+    )
+    emb_types = (nn.Embedding, nn.QuantizedEmbedding, KQuantEmbedding)
+    linear_types = (nn.Linear, nn.QuantizedLinear, KQuantLinear)
+    lora_dense_types = (
+        LoRALinear,
+        StackedLoRALinear,
+        VeRALinear,
+        TinyLoRALinear,
+        LoRAKQuantLinear,
+    )
+
+    found: set[str] = set()
+    mods_by_key: dict[str, list[Any]] = {}
+    saw_planar_int8 = False
+    for layer in target_layers:
+        skip_prefixes: list[str] = []
+        for k, m in layer.named_modules():
+            if not k:
+                continue
+            if any(k.startswith(p) for p in skip_prefixes):
+                continue
+            segs = k.split(".")
+            if any(s.startswith("_") for s in segs):
+                skip_prefixes.append(k + ".")
+                continue
+            if "nextn_predict_layers" in segs or "indexer" in segs:
+                skip_prefixes.append(k + ".")
+                continue
+            if k in _NON_ADAPTABLE_KEY_EXACT or k.endswith(_NON_ADAPTABLE_KEY_SUFFIXES):
+                skip_prefixes.append(k + ".")
+                continue
+            if isinstance(m, KQuantInt8Linear):
+                saw_planar_int8 = True
+                skip_prefixes.append(k + ".")
+                continue
+            if isinstance(m, switch_types) or isinstance(m, emb_types):
+                skip_prefixes.append(k + ".")
+                continue
+            if isinstance(m, lora_dense_types):
+                inner = getattr(m, "linear", None)
+                if inner is None:
+                    inner = getattr(m, "base", None)
+                if isinstance(inner, linear_types):
+                    found.add(k)
+                    mods_by_key.setdefault(k, []).append(m)
+                elif isinstance(inner, KQuantInt8Linear):
+                    saw_planar_int8 = True
+                skip_prefixes.append(k + ".")
+                continue
+            if isinstance(m, linear_types):
+                found.add(k)
+                mods_by_key.setdefault(k, []).append(m)
+                skip_prefixes.append(k + ".")
+
+    if saw_planar_int8:
+        raise ValueError(
+            "target layers contain Planar INT8 (KQuantInt8Linear) projections, "
+            "which are not LoRA-adaptable; use a K-quant or float GGUF base "
+            "with --keys all, or list explicit float module paths with --keys"
+        )
+
+    if found and base_arch is not None:
+        root = getattr(model, "language_model", model)
+        id_to_path = {id(mod): p for p, mod in root.named_modules()}
+        paths_by_key: dict[str, list[str]] = {}
+        all_paths: list[str] = []
+        for k, mods in mods_by_key.items():
+            k_paths = [
+                id_to_path[id(mod)] for mod in mods if id(mod) in id_to_path
+            ]
+            if k_paths:
+                paths_by_key[k] = k_paths
+                all_paths.extend(k_paths)
+        if all_paths:
+            refused: dict[str, str] = {}
+            if base_names is not None:
+                _mapped, refused = adapter_tensor_names(
+                    all_paths, base_arch=base_arch, base_names=base_names
+                )
+            else:
+                try:
+                    _mapped, refused = _gguf_py_names(
+                        all_paths, base_arch=base_arch, n_layers=len(layers)
+                    )
+                except ValueError:
+                    refused = {}
+            if refused:
+                found = {
+                    k
+                    for k in found
+                    if not any(p in refused for p in paths_by_key.get(k, ()))
+                }
+
+    return _canonical_dense_key_order(found)
+
+
+def resolve_dense_keys(
+    model: Any,
+    keys: Iterable[str] | None,
+    *,
+    num_layers: int | None = None,
+    allow_empty: bool = False,
+    base_arch: str | None = None,
+    base_names: Any = None,
+) -> tuple[str, ...] | None:
+    """Resolve ``('all',)`` against ``model``; pass other key lists through."""
+    if keys is None:
+        return None
+    norm = validate_keys_arg(keys, allow_empty=allow_empty)
+    if is_all_keys(norm):
+        discovered = discover_adaptable_dense_keys(
+            model,
+            num_layers=num_layers,
+            base_arch=base_arch,
+            base_names=base_names,
+        )
+        if not discovered:
+            raise ValueError(
+                "no adaptable dense linear modules found in the target layers "
+                "for --keys all"
+            )
+        return discovered
+    return norm
 
 
 def lora_scale(
@@ -251,7 +494,7 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
     )
     from mlx.utils import tree_unflatten
 
-    from gmlx.load.modules import drop_fused_children
+    from gmlx.load.modules import clear_lora_lut_caches
     from gmlx.tune.kquant_lora import (
         KQuantLoRASwitchLinear,
         is_kquant,
@@ -259,7 +502,7 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
     )
 
     multiplier = lora_scale(rank, scale, alpha, rslora=rslora)
-    drop_fused_children(model)
+    clear_lora_lut_caches(model)
     layers = _layer_list(model)
     switch_types = _all_switch_types()
     dense_types = (
@@ -306,7 +549,10 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
         for layer in layers:
             layer.apply_to_modules(collect_dense)
     else:
-        key_set = set(keys)
+        resolved = resolve_dense_keys(
+            model, keys, num_layers=num_layers, allow_empty=True
+        )
+        key_set = set(resolved or ())
 
     if key_set:
         for layer in target_layers:
@@ -350,6 +596,7 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
             count += 1
 
     model.apply_to_modules(unfreeze)
+    clear_lora_lut_caches(model)
     return count
 
 
@@ -463,7 +710,7 @@ def lora_modules_to_gguf(
     ]
 
 
-def adapter_refusals(model, *, base_arch: str, base_names,
+def adapter_refusals(model, *, base_arch: str, base_names=None,
                      keys: Iterable[str] | None = None,
                      export_delta_only: bool = False) -> dict:
     """The adapted modules :func:`save_trained_adapter` could not write,
@@ -478,7 +725,11 @@ def adapter_refusals(model, *, base_arch: str, base_names,
             export_delta_only=export_delta_only,
         )
     ]
-    return adapter_tensor_names(paths, base_arch=base_arch, base_names=base_names)[1]
+    if base_names is not None:
+        return adapter_tensor_names(paths, base_arch=base_arch, base_names=base_names)[1]
+    return _gguf_py_names(
+        paths, base_arch=base_arch, n_layers=len(_layer_list(model))
+    )[1]
 
 
 def _pad_merged_siblings(

@@ -16,6 +16,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
 - `gmlx train` adds `--mask-prompt`, `--thinking`, `--reasoning-effort`,
   `--keys`, `--lr-schedule`, `--warmup-steps`, `--min-lr-ratio`, and `--grad-clip`.
+- `gmlx rl` adds prompt ordering (`--prompt-order`, `--stratify-key`),
+  `--epochs`, `--best-adapter-out`, `--save-adapter-every`, and `--metrics-out`.
+- `gmlx rl --eval-only` runs read-only evaluation and rejection fine-tuning
+  collection with `--temperature 0`, `--top-p`, `--rollouts-out`, and `--rft-out`.
+- `gmlx train` and `gmlx rl` accept `--keys all` to adapt every exportable
+  dense linear projection automatically.
+- `gmlx validate --json` adds `template_controls` reporting each text model's
+  supported thinking modes and reasoning-effort levels.
 
 ### Fixed
 

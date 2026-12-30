@@ -10,6 +10,7 @@ over rejected ones.
 - [Key terms](#key-terms)
 - [A ten-minute smoke run](#a-ten-minute-smoke-run)
 - [Designing a good reward](#designing-a-good-reward)
+- [From smoke run to a real run](#from-smoke-run-to-a-real-run)
 - [Multi-turn RLVR](#multi-turn-rlvr)
 - [Evolution Strategies and over-RAM MoE RL](#evolution-strategies-and-over-ram-moe-rl)
 - [Time and memory](#time-and-memory)
@@ -48,6 +49,10 @@ Short definitions also live in the [glossary](glossary.md):
   flag over multi-turn RLVR episodes.
 - SFT: supervised fine-tuning, training on target answers directly with
   `gmlx train`.
+- RFT: rejection fine-tuning. Generate replies on prompts with
+  `gmlx rl --eval-only --rft-out`, keep the complete replies that score
+  at or above `--rft-min-reward`, and train on them with
+  `gmlx train --mask-prompt`.
 - Dr.GRPO, GRPO, and DAPO: group-based RL algorithms that compare several
   replies to the same prompt and use backpropagation (gradients computed
   by a backward pass) to reward the better ones.
@@ -175,13 +180,122 @@ A verifier shapes everything the model learns:
 - Pick prompts at the edge of what the base model can do. Prompts it
   always solves or never solves produce zero gradient.
 
-When moving from the 4-prompt smoke run to a real run, prepare a few
-dozen to a few hundred diverse training prompts plus a held-out
-`"split": "eval"` slice (or `--eval-prompts`), and raise `--steps` (for
-example, `50` to `200`). Drop `--learning-rate 1e-4` too. The smoke run
-uses a higher rate so that four steps show a change, and the default is
-steadier over longer runs. Eval runs automatically at step 0, every
-`--eval-every` steps (default `25`), and at completion.
+## From smoke run to a real run
+
+Moving from the 4-prompt smoke check to a real run takes four stages:
+measure a baseline, optionally warm-start with rejection fine-tuning
+(RFT), train with ordered prompts and saved outputs, and measure the
+finished adapter.
+
+### 1. Check template controls and measure a baseline
+
+Before choosing `--thinking` or `--reasoning-effort`, inspect what the
+model's chat template actually accepts:
+
+```sh
+gmlx validate model.gguf --json | jq '.template_controls'
+```
+
+Next, score the base model on a held-out evaluation file with
+`--eval-only`. No weights change and no adapter file is written:
+
+```sh
+gmlx rl model.gguf --eval-only --prompts eval.jsonl \
+    --reward verifier.py:exact_int --temperature 0 \
+    --max-completion-tokens 512 --thinking off \
+    --rollouts-out baseline-rollouts.jsonl \
+    --metrics-out baseline-metrics.jsonl
+```
+
+`--eval-only` evaluates every row in `--prompts` (ignoring any `split`
+marker), defaults `--group-size` to `1`, and allows greedy decoding
+(`--temperature 0`) and nucleus sampling (`--top-p < 1.0`). RL training
+refuses `--temperature 0` and `--top-p < 1.0` because policy-gradient
+updates need multiple diverse replies per prompt and exact
+full-vocabulary probabilities for every sampled token. `--eval-only`
+also works with `--stream-experts` on over-RAM MoE models.
+
+### 2. Optional warm-start with rejection fine-tuning (RFT)
+
+If the base model solves some training prompts when sampled several
+times, you can collect its passing completions into a chat dataset and
+run a quick SFT warm-start before RL:
+
+```sh
+gmlx rl model.gguf --eval-only --prompts train.jsonl \
+    --reward verifier.py:exact_int --group-size 4 \
+    --temperature 0.8 --top-p 0.95 --max-completion-tokens 512 \
+    --thinking off --rft-out rft-data/train.jsonl --rft-min-reward 1.0
+gmlx train model.gguf --data ./rft-data --adapter-out rft-sft.gguf \
+    --mask-prompt --keys all --thinking off --iters 100
+```
+
+Write `--rft-out` to `rft-data/train.jsonl` inside a folder rather than
+a flat filename because `gmlx train --data` reads a dataset directory
+containing `train.jsonl` (with at least `--batch-size` rows). `--rft-out`
+keeps only complete, valid trajectories that finish cleanly without
+truncation or environment errors and meet `--rft-min-reward`. You can
+then pass `--init-adapter rft-sft.gguf --stack-init-adapter` into
+`gmlx rl` to continue with RL at an independent rank and scale.
+
+### 3. Order prompts, set run length, and choose outputs
+
+For a full RL run, prepare a few dozen to a few hundred diverse training
+prompts plus a held-out `"split": "eval"` slice (or `--eval-prompts`),
+and drop `--learning-rate 1e-4` from the smoke command so `gmlx rl` uses
+its steadier default rate:
+
+```sh
+gmlx rl model.gguf --prompts train.jsonl --eval-prompts eval.jsonl \
+    --reward verifier.py:exact_int --adapter-out final-rl.gguf \
+    --best-adapter-out best-rl.gguf --save-adapter-every 25 \
+    --metrics-out metrics.jsonl --ckpt-dir ./rl-ckpt \
+    --prompt-order stratified --stratify-key meta.family \
+    --epochs 2 --keys all --thinking off --max-completion-tokens 512
+```
+
+- Prompt ordering (`--prompt-order`): `sequential` reads rows in file
+  order, `shuffle` runs a deterministic per-epoch permutation keyed by
+  `(--seed, epoch)`, and `stratified` interleaves rows proportionally
+  across `--stratify-key` (a dotted path such as `meta.family`) so every
+  batch sees a balanced mix of categories. Leaving `sequential` on a
+  file grouped by topic or difficulty can put all easy or all hard
+  prompts into the same batch (`novar=1.00`), stalling updates.
+- Run length (`--epochs` vs `--steps`): `--epochs F` runs
+  `max(1, ceil(F * n_train / prompts_per_step))` steps over the training
+  rows and cannot be combined with `--steps`.
+- Target matrices (`--keys all`): inspects the model's decoder layers
+  and adapts every exportable dense linear projection (for example, all
+  7 standard projections on Llama and Qwen, or all 8 including
+  `self_attn.gate_proj` on Muse Glimmer) instead of only the default 7.
+- Live metrics (`--metrics-out`): streams one flushed JSONL record per
+  step and per eval (`event: "step"` and `event: "eval"`). Fresh runs
+  truncate the file, and `--resume` drops any uncheckpointed crash tail
+  and appends cleanly.
+
+`gmlx rl` separates resumable training state from inference-ready
+adapters across four output paths:
+
+| Flag | What it writes | When it writes | Use it for |
+|---|---|---|---|
+| `--ckpt-dir` | Resumable weights, optimizer state, and `state.json` (not a GGUF). | Every `--save-every` steps, on early stop, and on finish. | Continuing an interrupted run with `--resume`. |
+| `--adapter-out` | Final GGUF adapter (or control vector). | Once at completion or Ctrl-C after at least one step. | The end-of-run artifact. |
+| `--best-adapter-out` | GGUF adapter at the highest held-out eval score. | At step 0 and whenever eval strictly beats the best score. | Serving the strongest adapter even if late steps overfit. |
+| `--save-adapter-every N` | `<stem>.step<step:04d>.gguf` beside `--adapter-out`. | Every `N` completed steps strictly before the final step. | Comparing adapters across training without stopping the run. |
+
+### 4. Measure after training
+
+Score the finished or best adapter with `--eval-only --init-adapter` on
+the same held-out prompts used for the baseline, then check general
+drift with `gmlx kld`:
+
+```sh
+gmlx rl model.gguf --eval-only --init-adapter best-rl.gguf \
+    --prompts eval.jsonl --reward verifier.py:exact_int \
+    --temperature 0 --max-completion-tokens 512 --thinking off \
+    --rollouts-out best-rollouts.jsonl --metrics-out best-metrics.jsonl
+gmlx kld model.gguf --adapter best-rl.gguf --text sample.txt
+```
 
 ## Multi-turn RLVR
 
@@ -306,11 +420,12 @@ Backprop algorithms (`dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`) keep base
 weights resident in memory and refuse to start if resident base weights
 plus adapter and optimizer state exceed free GPU working memory (warning
 and reclaiming caches when only estimated KV cache or training
-activations exceed the budget). `--algo es --stream-experts` streams
-routed experts and lookup tables from the internal SSD and sizes
-preflight from the resident every-token weights, decode arena, and
-rollout KV cache instead of the full on-disk file size. Runs are
-text-only, covering single-turn verifiers and multi-turn environments.
+activations exceed the budget). `--algo es --stream-experts` and
+`--eval-only --stream-experts` stream routed experts and lookup tables
+from the internal SSD and size preflight from the resident every-token
+weights, decode arena, and rollout KV cache instead of the full on-disk
+file size. Runs are text-only, covering single-turn verifiers and
+multi-turn environments.
 See [Memory preflight and tuning knobs](rl-reference.md#memory-preflight-and-tuning-knobs)
 and [Limitations](rl-reference.md#limitations) for supported architectures
 and memory knobs.
@@ -360,21 +475,25 @@ loss fields:
 | `std`, `pairs`, `dnorm` | ES fields: reward std across valid arms, valid pairs kept, and update size (L2 norm, `0.0000` when skipped). |
 | `eta` | Estimated wall time left, including upcoming evals. |
 
-In RLVR, `loss` is a policy-gradient surrogate that stays near `0` and
-can be positive or negative even on healthy updates. Judge progress by
-`reward` and held-out `eval` reward rather than expecting `loss` to fall
-(unlike `gmlx train`, DPO, or SimPO). On multi-turn runs, watch `turns`
-alongside `reward` and `trunc`: `turns` near `1.00` with high `trunc`
-means turn 0 is hitting `--max-completion-tokens` before the environment
-can respond, while `turns` pinned at `--max-turns` with low `reward`
-means episodes are running out of turns before finishing.
+In RLVR, `loss` reflects how strongly each step shifts token
+probabilities up on above-average replies and down on below-average
+ones, so it stays near `0` and can be positive or negative even while
+the model is improving. Judge progress by `reward` and held-out `eval`
+reward rather than expecting `loss` to fall (unlike `gmlx train`, DPO,
+or SimPO). On multi-turn runs, watch `turns` alongside `reward` and
+`trunc`: `turns` near `1.00` with high `trunc` means turn 0 is hitting
+`--max-completion-tokens` before the environment can respond, while
+`turns` pinned at `--max-turns` with low `reward` means episodes are
+running out of turns before finishing.
 
 Values of `gap` around `0.2` to `0.5` are normal on quantized runs because
 KV-cached rollout decode and full-sequence training forwards round
-slightly differently on quantized weights. `--tis-cap` limits the
-importance-sampling weights during policy updates so differences do not
-destabilize training (it does not cap `gap` itself). Stop early with
-Ctrl-C once held-out `eval` stops improving. On backprop runs, pressing
+slightly differently on quantized weights. `--tis-cap` clamps the ratio
+between learner and rollout token probabilities during updates so
+rounding differences do not destabilize training (it does not cap `gap`
+itself). Pass `--best-adapter-out` when running long jobs so the highest
+held-out eval adapter is already saved on disk if later steps overfit.
+Stop early with Ctrl-C once held-out `eval` stops improving. On backprop runs, pressing
 Ctrl-C once finishes the current step, writes a checkpoint if enabled,
 exports the adapter (if at least one step finished), and exits with code
 `130`. On `--algo es`, Ctrl-C stops between arms instead of waiting for
@@ -386,13 +505,14 @@ finished, and exits with code `130`.
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| `novar=1.00` and `loss=0.0000` | Every kept reply in each group got the same score (or high `trunc` left fewer than 2 kept replies). | Use harder or more varied prompts, add partial credit, raise `--group-size`, or fix truncation. |
+| `novar=1.00` and `loss=0.0000` | Every kept reply in each group got the same score (or high `trunc` left fewer than 2 kept replies). | Add varied prompts or partial credit, raise `--group-size`, fix truncation, or warm-start via `--eval-only --rft-out`. |
 | High `trunc`, or `all_truncated_step=1` | Replies hit `--max-completion-tokens` (common when thinking is on) or episodes hit `--max-episode-tokens`. | Pass `--thinking off`, raise `--max-completion-tokens`, or raise `--max-episode-tokens` and trim `--max-obs-tokens`. |
 | Verifier or env abort, or `err` above `0.00` | Your verifier or environment raised an error or returned invalid output (`abort` is default, while `mask` and `zero` log `err`). | Fix the error shown (traceback or `file:line` for `--reward`/`--env`, stderr for `--reward-cmd`/`--env-cmd`). |
 | Multi-turn `turns` near `1.00` with high `trunc` | Turn 0 hits `--max-completion-tokens` and ends the episode before turn 1 runs. | Pass `--thinking off` or raise `--max-completion-tokens`. |
 | Multi-turn chat-template probe refused before step 0 | Turn wrapper exceeds `--max-obs-tokens`, or the model's template is not append-only. | Raise `--max-obs-tokens`, or pass `--no-chat-template` and format turns yourself. |
 | Preference `loss` below `0.01`, `acc=1.000`, rising `margin` | Offline DPO or SimPO is overfitting the pair set. | Stop immediately and read replies with `gmlx run`. Lower `--steps` or `--learning-rate`. |
-| Eval drops while train score rises | Overfitting to a small prompt or pair set. | Add more training rows, stop earlier, or lower `--learning-rate`. |
+| Eval drops while train score rises | Overfitting to a small prompt or pair set. | Add more training rows, use `--best-adapter-out`, stop earlier, or lower `--learning-rate`. |
+| `no module matched the requested LoRA keys` | The architecture uses different dense projection names than the default 7 keys. | Pass `--keys all` to discover all exportable dense linear projections automatically. |
 | Replies turn repetitive or `gmlx kld` climbs too far | Updates moved too far from the starting model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
 | High drift right after `--init-adapter` | Inherited `gmlx train` LoRA scale (`20.0`) is much higher than `2.0`. | Pass `--scale 2 --rescale-init-scale` or lower `--learning-rate`. |
 | `rollout_learner_gap` warning | Gap jumped above 5x the step-0 baseline and `0.05`. | Keep `--tis-cap 2.0` or retry without `--kv-bits`. |
