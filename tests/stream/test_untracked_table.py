@@ -465,6 +465,7 @@ _DECIDERS = {("serve/server.py", "_serve"),
              ("commands/cli.py", "_decide_table_cap")}
 _CLI_DECLARERS = {("commands/cli.py", "_main"), ("tui/chat.py", "cmd_chat"),
                   ("commands/capture.py", "cmd_capture"),
+                  ("commands/cvec.py", "_run_recipe"),
                   ("commands/kld.py", "_load")}
 
 

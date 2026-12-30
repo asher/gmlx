@@ -190,14 +190,14 @@ def test_no_emoji_static_and_utf8_byte_guard_spm():
     assert len(procs) == 2  # StaticBiasProcessor + Utf8ByteGuardProcessor
 
     V = len(tok)
-    # Plain ASCII tail: static emoji tokens banned, punctuation/math/special safe.
+    # Plain ASCII tail: static emoji tokens banned, punctuation/math/special/ZWJ safe.
     logits = mx.zeros((1, V))
     for p in procs:
         logits = p(mx.array([3, 4]), logits)
     vals = logits.reshape(-1).tolist()
-    for banned in (7, 8, 9, 10):
+    for banned in (7, 8, 9):
         assert vals[banned] <= BAN_BIAS / 2
-    for safe in (0, 1, 2, 3, 4, 11, 12, 14, 15, 16, 17, 18, 20, 22):
+    for safe in (0, 1, 2, 3, 4, 10, 11, 12, 14, 15, 16, 17, 18, 20, 22):
         assert vals[safe] == 0.0
 
     # After raw 0xF0 (token 15): 0x9F (16) is blocked, 0x9D (17, math) stays 0!
@@ -216,12 +216,13 @@ def test_no_emoji_static_and_utf8_byte_guard_spm():
     assert vals_e2[19] <= BAN_BIAS / 2
     assert vals_e2[20] == 0.0
 
-    # After 0xE2 0x80 (tokens 18, 20): 0x8D (21, ZWJ) blocked, 0x94 (22, em-dash) safe!
+    # After 0xE2 0x80 (tokens 18, 20): 0x8D (21, ZWJ for Indic conjuncts) and
+    # 0x94 (22, em-dash) both stay safe!
     logits_e280 = mx.zeros((1, V))
     for p in procs:
         logits_e280 = p(mx.array([3, 18, 20]), logits_e280)
     vals_e280 = logits_e280.reshape(-1).tolist()
-    assert vals_e280[21] <= BAN_BIAS / 2
+    assert vals_e280[21] == 0.0
     assert vals_e280[22] == 0.0
 
     # After 0xEF 0xB8 (tokens 23, 24): 0x8F (25, VS16) blocked!
@@ -271,7 +272,8 @@ def test_ascii_only_and_no_cjk_presets():
     for safe in (0, 1, 2, 3, 4, 5, 6, 28, 32):
         assert vals[safe] == 0.0
 
-    # no_cjk bans CJK + Kana + 0xE4 byte tokens, leaves emoji/accented Latin/ASCII alone.
+    # no_cjk bans CJK + Kana statically and guards <0xE4> -> <0xB9> while
+    # preserving emoji, accented Latin, and ASCII.
     cjk_procs = make_bias_rule_processors(tok, bias_rules=["no_cjk"])
     logits_cjk = mx.zeros((1, V))
     for p in cjk_procs:
@@ -279,10 +281,15 @@ def test_ascii_only_and_no_cjk_presets():
     vc = logits_cjk.reshape(-1).tolist()
     assert vc[12] <= BAN_BIAS / 2
     assert vc[13] <= BAN_BIAS / 2
-    assert vc[26] <= BAN_BIAS / 2  # raw 0xE4 is strictly CJK range
     assert vc[3] == 0.0
     assert vc[14] == 0.0  # accented Latin preserved
     assert vc[7] == 0.0   # emoji preserved
+
+    # After raw <0xE4> (26), CJK continuation <0xB9> (27) is blocked by byte guard.
+    logits_e4 = mx.zeros((1, V))
+    for p in cjk_procs:
+        logits_e4 = p(mx.array([3, 26]), logits_e4)
+    assert logits_e4.reshape(-1).tolist()[27] <= BAN_BIAS / 2
 
 
 def test_text_bias_word_expansion_and_phrase_trie_no_collateral():
@@ -843,8 +850,8 @@ def test_added_special_tokens_preserved_and_utf8_byte_guard_edge_cases():
     bvocab = {
         0: "<eos>",
         1: _bl(b"\xe2"),
-        2: _bl(b"\x80\x8d"),   # merged 2-byte ZWJ tail
-        3: _bl(b"\x80\x94"),   # merged 2-byte em-dash tail (must stay allowed!)
+        2: _bl(b"\x83\xa3"),   # merged 2-byte combining keycap tail (U+20E3)
+        3: _bl(b"\x80\x8d"),   # merged 2-byte ZWJ tail (Indic conjunct, must stay allowed!)
         4: _bl(b"\xef"),
         5: _bl(b"\xb8\x8f"),   # merged 2-byte VS16 tail
         6: _bl(b"\xe3"),
@@ -854,6 +861,12 @@ def test_added_special_tokens_preserved_and_utf8_byte_guard_edge_cases():
         10: _bl(b"\x20"),
         11: _bl(b"\x0a"),
         12: _bl(b"\x09"),
+        13: _bl(b"\xe4"),
+        14: _bl(b"\xb7"),      # U+4DC0..U+4DFF Yijing hexagram (must stay allowed!)
+        15: _bl(b"\xb9"),      # U+4E00+ CJK (must be blocked after 0xE4!)
+        16: _bl(b"\xed"),
+        17: _bl(b"\x9e\xaf"),  # U+D7AF Hangul Syllables end (must be blocked!)
+        18: _bl(b"\x9e\xb0"),  # U+D7B0 Hangul Jamo Ext-B (must stay allowed!)
     }
     btok = _FakeTokenizer(bvocab, special_ids={0}, eos_token_ids={0})
     btbl = vocab_table(btok)
@@ -866,6 +879,10 @@ def test_added_special_tokens_preserved_and_utf8_byte_guard_edge_cases():
     assert 7 in cjk_guard.get(b"\xe3", ())
     assert 8 in cjk_guard.get(b"\xef", ())
     assert 9 not in cjk_guard.get(b"\xef", ())
+    assert 14 not in cjk_guard.get(b"\xe4", ())
+    assert 15 in cjk_guard.get(b"\xe4", ())
+    assert 17 in cjk_guard.get(b"\xed", ())
+    assert 18 not in cjk_guard.get(b"\xed", ())
 
     # Whitespace-only text_bias in auto mode must NOT ban newline/tab!
     ws_tok = _FakeTokenizer(
@@ -1059,4 +1076,446 @@ def test_dry_penalty_linear_bound_on_long_loop():
     z = dry(mx.array(seq), mx.zeros((1, 32)))
     assert z[0, 11].item() == pytest.approx(-1e6)
     assert z[0, 10].item() == 0.0
+
+
+def test_phrase_first_letter_lowercase_mid_sentence_and_zero_bias_guard():
+    """Mixed-case phrase rules like {'As an AI': -100} also catch mid-sentence
+    'as an AI', and zero-bias presets skip constructing a UTF-8 byte guard."""
+    vocab = {
+        0: "<eos>",
+        1: "As",
+        2: "as",
+        3: " as",
+        4: " an",
+        5: " AI",
+        6: "Hello",
+        7: "\U0001F600",
+        8: "<0xF0>",
+        9: "<0x9F>",
+    }
+    tok = _FakeTokenizer(vocab, special_ids={0}, eos_token_ids={0})
+    procs = make_bias_rule_processors(tok, text_bias={"As an AI": -100.0})
+    V = len(tok)
+
+    # Sentence-initial "As an" -> penalizes " AI".
+    z1 = mx.zeros((1, V))
+    for p in procs:
+        z1 = p(mx.array([1, 4]), z1)
+    assert z1[0, 5].item() == pytest.approx(-100.0)
+
+    # Mid-sentence " as an" -> ALSO penalizes " AI"!
+    z2 = mx.zeros((1, V))
+    for p in procs:
+        z2 = p(mx.array([6, 3, 4]), z2)
+    assert z2[0, 5].item() == pytest.approx(-100.0)
+
+    # Bare "as an" -> ALSO penalizes " AI"!
+    z3 = mx.zeros((1, V))
+    for p in procs:
+        z3 = p(mx.array([2, 4]), z3)
+    assert z3[0, 5].item() == pytest.approx(-100.0)
+
+    # Zero-bias preset produces no StaticBiasProcessor and no Utf8ByteGuardProcessor.
+    zero_procs = make_bias_rule_processors(
+        tok, bias_rules=[{"preset": "no_emoji", "bias": 0}]
+    )
+    assert zero_procs == []
+
+
+def test_inner_tokenizer_preserves_backend_and_fallback_cache_no_aba():
+    """PreTrainedTokenizerFast and a TokenizerWrapper around it share one
+    VocabTable and preserve backend_tokenizer ByteLevel introspection even when
+    an added token contains U+2581; non-weakrefable stubs avoid ABA reuse."""
+    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from gmlx.gen.bias_rules import _GPT2_U2B, _inner_tokenizer
+
+    b2u = {v: k for k, v in _GPT2_U2B.items()}
+    bl_hi = "".join(b2u[b] for b in b" hi")
+    vocab = {"<|eos|>": 0, bl_hi: 1, b2u[0x20]: 2}
+    tok_rs = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<|eos|>"))
+    tok_rs.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok_rs.decoder = decoders.ByteLevel()
+    # Non-special added token containing U+2581 would fool the heuristic fallback
+    # if _inner_tokenizer stripped PreTrainedTokenizerFast down to Rust.
+    tok_rs.add_tokens([AddedToken("\u2581literal", special=False)])
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok_rs, eos_token="<|eos|>")
+
+    class _Wrapper:
+        def __init__(self, inner):
+            self._tokenizer = inner
+
+        def __getattr__(self, name):
+            return getattr(self._tokenizer, name)
+
+    wrapped = _Wrapper(fast)
+    assert _inner_tokenizer(fast) is fast
+    assert _inner_tokenizer(wrapped) is fast
+
+    t_fast = vocab_table(fast)
+    t_wrap = vocab_table(wrapped)
+    assert t_fast is t_wrap
+    # ByteLevel decoding decoded bl_hi -> " hi" (not raw GPT-2 U+0120 glyph).
+    assert t_fast.texts[1] == " hi"
+
+    # Non-weakrefable __slots__ stubs never suffer id() ABA collisions.
+    class _NoWeakrefTok:
+        __slots__ = ("_vocab",)
+
+        def __init__(self, word: str):
+            self._vocab = {"<eos>": 0, word: 1}
+
+        def get_vocab(self):
+            return self._vocab
+
+    t1 = vocab_table(_NoWeakrefTok("alpha"))
+    t2 = vocab_table(_NoWeakrefTok("beta"))
+    assert t1 is not t2
+    assert t1.texts[1] == "alpha"
+    assert t2.texts[1] == "beta"
+
+
+def test_per_request_steering_tables_cached_on_vocab_table():
+    """Repeated requests reuse cached thinking-steering tables, DRY breakers,
+    and compiled text rules on VocabTable without rescanning the vocabulary."""
+    tok = _spm_vocab_tokenizer()
+    tbl = vocab_table(tok)
+
+    tsp1 = make_thinking_steering_processor(
+        tok, thinking_loop_damping=1.0, thinking_soft_budget=16, start_in_thinking=True
+    )
+    tsp2 = make_thinking_steering_processor(
+        tok, thinking_loop_damping=1.5, thinking_soft_budget=32, start_in_thinking=True
+    )
+    assert tsp1 is not None and tsp2 is not None
+    assert tsp1.boundary_ids is tsp2.boundary_ids
+    assert tsp1.pivot_ids is tsp2.pivot_ids
+    assert tsp1.pivot_phrases is tsp2.pivot_phrases
+
+    b1 = resolve_dry_breakers(tok)
+    b2 = resolve_dry_breakers(tok)
+    assert b1 is b2
+
+    s1, p1 = compile_text_rule(tok, "As an AI", -10.0, table=tbl)
+    s2, p2 = compile_text_rule(tok, "As an AI", -25.0, table=tbl)
+    assert set(s1) == set(s2)
+    assert [(a, b) for a, b, _ in p1] == [(a, b) for a, b, _ in p2]
+    assert ("As an AI", "auto") in tbl._text_rule_cache
+
+
+def test_tracker_short_prompt_mutable_numpy_chunked_prefill_and_mtp_rollback():
+    """Covers four ThinkingStateTracker edge cases:
+    1) short prompt [seq[1]] never fabricates 3-token start_seq[:2];
+    2) mutable np.ndarray edited in place is not short-circuited;
+    3) chunked-prefill 1-token step-0 restores multi-token prompt tail from prompt_ids;
+    4) long-context MTP rollback matches fresh-from-scratch counts bit-for-bit."""
+    import numpy as np
+
+    from gmlx.gen.bias_rules import ThinkingStateTracker
+
+    # 1. Short 1-token prompt [11] must NOT match interior of start_seq=(10, 11, 12).
+    tr = ThinkingStateTracker(
+        start_seq=(10, 11, 12), end_seq=(99,), start_in_thinking=False
+    )
+    assert tr.state([11])[0] is False
+    assert tr.state([11, 12])[0] is False
+    # True full prefix [10, 11] followed by [12] DOES enter thinking.
+    tr2 = ThinkingStateTracker(
+        start_seq=(10, 11, 12), end_seq=(99,), start_in_thinking=False
+    )
+    assert tr2.state([10, 11])[0] is False
+    assert tr2.state([10, 11, 12])[0] is True
+
+    # 2. Mutable np.ndarray edited in place is never treated as immutable mx.array.
+    tr_np = ThinkingStateTracker(
+        start_seq=(1,), end_seq=(2,), start_in_thinking=True
+    )
+    arr = np.array([3, 1, 4], dtype=np.int32)
+    assert tr_np.state(arr)[0] is True
+    arr = np.array([3, 1, 4, 4], dtype=np.int32)
+    assert tr_np.state(arr)[0] is True
+    arr[-1] = 2  # in-place mutation to </think> on the SAME ndarray object!
+    assert tr_np.state(arr)[0] is False
+
+    # 3. Chunked prefill (step 0 passes only [prompt_ids[-1]]): prompt_ids restores
+    # multi-token partial start marker [10, 11] so next token [12] enters thinking!
+    tr_chunk = ThinkingStateTracker(
+        start_seq=(10, 11, 12),
+        end_seq=(99,),
+        start_in_thinking=False,
+        prompt_ids=[5, 6, 10, 11],
+    )
+    assert tr_chunk.state(mx.array([11]))[0] is False
+    assert tr_chunk.state(mx.array([11, 12]))[0] is True
+
+    # 4. Long-context MTP rollback parity for ThinkingStateTracker + ThinkingSteeringProcessor.
+    tok = _spm_vocab_tokenizer()
+    V = len(tok)
+    tsp = make_thinking_steering_processor(
+        tok, thinking_loop_damping=1.0, start_in_thinking=True, grace=2
+    )
+    assert tsp is not None
+    prompt = [3, 1]
+    tsp(mx.array(prompt), mx.zeros((1, V)))
+    # Generate 600 tokens with periodic pivots, then simulate MTP draft + rejection.
+    gen = [4, 5] * 290 + [6, 28, 4, 6, 36, 4, 6]  # 2 pivots (hits=2 -> -1.0)
+    z_base = tsp(mx.array(prompt + gen), mx.zeros((1, V)))
+    assert z_base[0, 28].item() == pytest.approx(-1.0)
+    # Speculative drafts add a 3rd pivot + </think>, then reject back to gen + [4, 6].
+    tsp(mx.array(prompt + gen + [37, 4, 6, 2, 3]), mx.zeros((1, V)))
+    z_after_reject = tsp(mx.array(prompt + gen + [4, 6]), mx.zeros((1, V)))
+    assert z_after_reject[0, 28].item() == pytest.approx(-1.0)
+    # Compare against a brand-new processor with no prior rollback history.
+    tsp_fresh = make_thinking_steering_processor(
+        tok, thinking_loop_damping=1.0, start_in_thinking=True, grace=2
+    )
+    assert tsp_fresh is not None
+    tsp_fresh(mx.array(prompt), mx.zeros((1, V)))
+    z_fresh = tsp_fresh(mx.array(prompt + gen + [4, 6]), mx.zeros((1, V)))
+    assert z_after_reject[0, 28].item() == pytest.approx(z_fresh[0, 28].item())
+
+    # 5. Rollback through an intermediate in_thinking=False step must invalidate
+    # cached pivot hits from the discarded branch (Finding #2).
+    tsp_branch = make_thinking_steering_processor(
+        tok, thinking_loop_damping=1.0, start_in_thinking=True, grace=1
+    )
+    assert tsp_branch is not None
+    tsp_branch(mx.array(prompt), mx.zeros((1, V)))
+    # Branch A: has a pivot (28="Wait") -> hits=1.
+    tsp_branch(mx.array(prompt + [6, 28, 4, 4]), mx.zeros((1, V)))
+    # Branch B: rolls back past pivot and closes thinking (2="</think>") -> early return.
+    tsp_branch(mx.array(prompt + [6, 4, 4, 2]), mx.zeros((1, V)))
+    # Branch C: rolls back close marker to boundary (6="\n") with 0 pivots -> 0 penalty!
+    z_zero = tsp_branch(mx.array(prompt + [6, 4, 4, 6]), mx.zeros((1, V)))
+    assert z_zero[0, 28].item() == 0.0
+
+
+def test_dry_prompt_parity_dropped_breaker_and_indexed_mtp_equivalence():
+    """Verifies:
+    1) dropped chars in dry_sequence_breakers never mark bare space as breaker;
+    2) chunked-prefill CLI (prompt_ids + [prompt[-1], gen...]) matches full-history serve;
+    3) indexed DRYPenalty matches a naive reference scan across allowed_length=1 & 2,
+       windows, and MTP rollbacks."""
+    # 1. Tokenizer that drops unknown char '\x00' so " \x00" encodes to bare space (id 1).
+    class _DropTok:
+        all_special_ids = [0]
+
+        def get_vocab(self):
+            return {"<eos>": 0, " ": 1, "foo": 2, ":": 3}
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            cleaned = text.replace("\x00", "")
+            if cleaned == " ":
+                return [1]
+            if cleaned == ":":
+                return [3]
+            return []
+
+    breakers = resolve_dry_breakers(_DropTok(), ["\x00", ":"])
+    assert 3 in breakers
+    assert 1 not in breakers  # bare space MUST NOT be marked as a breaker!
+
+    # 2. Chunked-prefill CLI vs full-history serve DRY parity.
+    prompt = [10, 11, 12, 13, 14]
+    V = 32
+    dry_serve = DRYPenalty(0.8, base=2.0, allowed_length=2, penalty_last_n=-1)
+    dry_cli = DRYPenalty(
+        0.8, base=2.0, allowed_length=2, penalty_last_n=-1, prompt_ids=prompt
+    )
+    # Serve sees full [prompt + gen]; CLI sees [prompt[-1] + gen].
+    for gen in ([], [10], [10, 11], [10, 11, 12]):
+        z_s = dry_serve(mx.array(prompt + gen), mx.zeros((1, V)))
+        z_c = dry_cli(mx.array([prompt[-1]] + gen), mx.zeros((1, V)))
+        assert float(mx.abs(z_s - z_c).max().item()) == 0.0
+
+    # 3. Indexed DRYPenalty vs naive reference across forward + MTP rollback.
+    def _naive_dry(seq, mult, base, alen, last_n, brks, V):
+        s = seq[-last_n:] if last_n > 0 else list(seq)
+        out = [0.0] * V
+        n = len(s)
+        if n <= alen or s[-1] in brks:
+            return out
+        end = n - 1
+        max_m: dict[int, int] = {}
+        for i in range(end - 1, -1, -1):
+            if s[i] != s[end] or s[i + 1] in brks:
+                continue
+            m = 1
+            while i - m >= 0 and s[i - m] == s[end - m] and s[i - m] not in brks:
+                m += 1
+            if m >= alen:
+                max_m[s[i + 1]] = max(max_m.get(s[i + 1], 0), m)
+        for tid, m in max_m.items():
+            out[tid] = -min(1e6, mult * (base ** min(m - alen, 64)))
+        return out
+
+    import random
+
+    rng = random.Random(123)
+    for alen in (1, 2, 3):
+        for last_n in (-1, 40):
+            brks = frozenset({0, 1})
+            proc = DRYPenalty(0.6, base=1.75, allowed_length=alen, penalty_last_n=last_n, breaker_ids=brks)
+            hist = [rng.randint(0, 12) for _ in range(180)]
+            for step in range(40):
+                # Alternate forward append and MTP-style rollback + rewrite.
+                if step % 5 == 3 and len(hist) > 10:
+                    hist = hist[:-4] + [rng.randint(0, 12)]
+                else:
+                    hist = hist + [rng.randint(0, 12)]
+                got = proc(mx.array(hist), mx.zeros((1, V))).reshape(-1).tolist()
+                exp = _naive_dry(hist, 0.6, 1.75, alen, last_n, brks, V)
+                assert got == pytest.approx(exp, abs=1e-4)
+
+
+def test_soft_thinking_budget_gap_aware_closes_large_margin():
+    """On models where </think> sits 20-25 logits behind the top token, the
+    gap-aware soft ramp stays gentle at soft_budget start and overtakes the
+    top logit at a sentence boundary as progress reaches 1.0."""
+    tok = _spm_vocab_tokenizer()
+    V = len(tok)
+    tsp = make_thinking_steering_processor(
+        tok, thinking_soft_budget=4, thinking_budget=8, start_in_thinking=True
+    )
+    assert tsp is not None
+    prompt = [3, 1]
+    tsp(mx.array(prompt), mx.zeros((1, V)))
+
+    # Construct logits with a realistic 25-logit margin: token 4 at +22, </think> (2) at -3.
+    base_logits = mx.full((1, V), -3.0, dtype=mx.float32)
+    base_logits = base_logits.at[0, 4].add(25.0)  # top = +22.0, </think> = -3.0
+
+    # At start of ramp (progress=0.0): still gentle, </think> remains well below top.
+    z_start = tsp(mx.array(prompt + [4, 4, 4, 6]), base_logits)
+    assert float(z_start[0, 2].item()) < float(z_start[0, 4].item()) - 20.0
+
+    # Mid-sentence at progress=1.0: untouched (no mid-sentence cut).
+    z_mid = tsp(mx.array(prompt + [4] * 8), base_logits)
+    assert float(z_mid[0, 2].item()) == pytest.approx(-3.0)
+
+    # At sentence boundary near/at progress=1.0: </think> overtakes top logit (+22)!
+    z_end = tsp(mx.array(prompt + [4] * 7 + [6]), base_logits)
+    assert float(z_end[0, 2].item()) > float(z_end[0, 4].item())
+
+    # Float16 with large margin remains finite and still overtakes top.
+    z_f16 = tsp(mx.array(prompt + [4] * 7 + [6]), base_logits.astype(mx.float16))
+    assert bool(mx.all(mx.isfinite(z_f16)).item())
+    assert float(z_f16[0, 2].item()) > float(z_f16[0, 4].item())
+
+
+def test_serve_steering_runs_before_xtc(monkeypatch):
+    """In serve's _make_logits_processors wrapper, steering processors run
+    BEFORE XTC (both bare and ThinkingAware-wrapped) so banned tokens never
+    cause XTC to mask legitimate candidates."""
+    from gmlx.serve.patches import sampling as sp
+
+    tok = _spm_vocab_tokenizer()
+
+    def _xtc(_tokens, logits):
+        return logits
+
+    _xtc._kq_is_xtc = True
+
+    class _WrappedXtc:
+        def __init__(self, inner):
+            self.processor = inner
+
+        def __call__(self, tokens, logits):
+            return self.processor(tokens, logits)
+
+    class _DummyRG:
+        def __init__(self, procs):
+            self.tokenizer = tok
+            self._procs = procs
+
+        def _make_logits_processors(self, args, input_ids=None):
+            return list(self._procs)
+
+    # Test both bare XTC and ThinkingAware-wrapped XTC without mutating real app module.
+    monkeypatch.setattr(sp, "_install_gen_args_transform", lambda *a, **kw: None)
+    for xtc_entry in (_xtc, _WrappedXtc(_xtc)):
+        fake_mod = SimpleNamespace(ResponseGenerator=_DummyRG)
+        orig_import = sp.importlib.import_module
+        monkeypatch.setattr(
+            sp.importlib,
+            "import_module",
+            lambda name, _orig=orig_import, _fm=fake_mod: (
+                _fm if name == "gmlx._vendor.mlx_vlm.server.generation" else _orig(name)
+            ),
+        )
+        # Re-bind _make_logits_processors fresh on _DummyRG for each sub-case.
+        _DummyRG._make_logits_processors = lambda self, args, input_ids=None: list(self._procs)
+        sp.install_decode_steering()
+        rg = _DummyRG([xtc_entry])
+        args = SimpleNamespace(
+            _kq_decode_steering={
+                "bias_rules": normalize_bias_rules(["no_emoji"]),
+                "dry_multiplier": 0.0,
+                "dry_base": 1.75,
+                "dry_allowed_length": 2,
+                "dry_penalty_last_n": -1,
+                "dry_sequence_breakers": ("\n", ":", '"', "*"),
+                "thinking_loop_damping": 0.0,
+                "thinking_soft_budget": None,
+            },
+            thinking_budget=None,
+            thinking_start_token=None,
+            thinking_end_token=None,
+        )
+        chain = rg._make_logits_processors(args, input_ids=None)
+        assert chain[-1] is xtc_entry
+        assert any(isinstance(p, StaticBiasProcessor) for p in chain[:-1])
+
+
+def test_chat_assistant_rejects_cvec_mode_and_forwards_explicit_disable(monkeypatch):
+    """chat --server/--assistant rejects --control-vector-mode, blocks
+    _auto_server when it is set, and forwards explicit disable overrides
+    (--dry-multiplier 0, --thinking-loop-damping 0, --thinking-soft-budget -1)."""
+    from gmlx.tui import chat as chat_mod
+
+    parser = chat_mod._build_parser("gmlx chat")
+    args_cv = parser.parse_args(["--server", "m", "--control-vector-mode", "clamp"])
+    assert chat_mod._assistant_flag_gate(args_cv, parser) == 2
+
+    args_auto = parser.parse_args(["m", "--control-vector-mode", "clamp"])
+    assert chat_mod._auto_server(args_auto, parser) is False
+
+    # Capture assistant_extra built when explicit disable flags are passed.
+    captured: dict = {}
+
+    def _fake_setup(_args):
+        return (None, "m", "http://127.0.0.1:8080", {})
+
+    def _fake_load(*_a, **_kw):
+        raise SystemExit(0)
+
+    monkeypatch.setattr(chat_mod, "_setup_assistant", _fake_setup)
+    orig_validate = None
+    monkeypatch.setattr(chat_mod, "_load_chat_backend", _fake_load)
+
+    # Intercept right after assistant_extra is populated by capturing the dict
+    # returned by _setup_assistant.
+    def _setup_and_capture(_args):
+        extra: dict = {}
+        captured["extra"] = extra
+        return (None, "m", "http://127.0.0.1:8080", extra)
+
+    monkeypatch.setattr(chat_mod, "_setup_assistant", _setup_and_capture)
+    with pytest.raises(SystemExit):
+        chat_mod.cmd_chat([
+            "--server", "m",
+            "--dry-multiplier", "0",
+            "--dry-base", "2.0",
+            "--dry-penalty-last-n", "0",
+            "--thinking-loop-damping", "0",
+            "--thinking-soft-budget", "-1",
+        ])
+    ex = captured["extra"]
+    assert ex["dry_multiplier"] == 0.0
+    assert ex["dry_base"] == 2.0
+    assert ex["dry_penalty_last_n"] == 0
+    assert ex["thinking_loop_damping"] == 0.0
+    assert ex["thinking_soft_budget"] == -1
+    _ = orig_validate
 

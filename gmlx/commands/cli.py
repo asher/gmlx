@@ -2306,6 +2306,14 @@ def _run_vlm(args) -> int:
 
     install_finish_thinking_key()
     vlm_tok = think_tokenizer_for(processor)
+    vlm_prompt_ids = None
+    if isinstance(prompt, str) and vlm_tok is not None:
+        from gmlx.gen.generation import encode_prompt
+
+        try:
+            vlm_prompt_ids = encode_prompt(vlm_tok, prompt)
+        except Exception:  # noqa: BLE001 - best-effort prompt encoding for DRY/tracker
+            vlm_prompt_ids = None
     vlm_procs = build_steering_processors(
         vlm_tok,
         bias_rules=bias_rules or None,
@@ -2323,6 +2331,7 @@ def _run_vlm(args) -> int:
         thinking_start_token=args.thinking_start_token,
         thinking_end_token=args.thinking_end_token,
         prompt=prompt,
+        prompt_ids=vlm_prompt_ids,
     )
     tbp = make_thinking_budget_processor(
         vlm_tok, None, interruptible=True,

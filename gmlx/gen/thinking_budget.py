@@ -1589,13 +1589,19 @@ def _compile_thinking_steering_tables(
     dict[tuple[int, ...], tuple[int, ...]],
 ]:
     """Compile ``(boundary_ids, whitespace_ids, pivot_ids, pivot_phrases)``
-    for ``tokenizer``."""
-    from .bias_rules import compile_text_rule, vocab_table
+    for ``tokenizer``, cached per tokenizer and opening-marker tail id."""
+    from .bias_rules import _VOCAB_LOCK, compile_text_rule, vocab_table
 
     tbl = vocab_table(tokenizer)
+    cache_key = int(start_seq[-1]) if start_seq else None
+    with _VOCAB_LOCK:
+        cached = tbl._thinking_tables_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
     exclude = set(tbl.special_ids)
-    if start_seq:
-        exclude.add(int(start_seq[-1]))
+    if cache_key is not None:
+        exclude.add(cache_key)
 
     boundaries: set[int] = set()
     whitespace: set[int] = set()
@@ -1630,12 +1636,17 @@ def _compile_thinking_steering_tables(
         for pref, finals in phrase_map.items()
         if finals
     }
-    return (
+    res = (
         frozenset(boundaries),
         frozenset(whitespace),
         tuple(sorted(pivot_static)),
         frozen_phrases,
     )
+    with _VOCAB_LOCK:
+        if len(tbl._thinking_tables_cache) >= 32:
+            tbl._thinking_tables_cache.clear()
+        tbl._thinking_tables_cache[cache_key] = res
+    return res
 
 
 class ThinkingSteeringProcessor:
@@ -1666,7 +1677,9 @@ class ThinkingSteeringProcessor:
         self.end_seq = tuple(int(t) for t in end_seq)
         self.boundary_ids = boundary_ids
         self.whitespace_ids = whitespace_ids
-        self.pivot_ids = tuple(int(t) for t in pivot_ids)
+        self.pivot_ids = (
+            pivot_ids if isinstance(pivot_ids, tuple) else tuple(int(t) for t in pivot_ids)
+        )
         self.pivot_set = frozenset(self.pivot_ids)
         self.pivot_phrases = pivot_phrases
         self._pivot_phrase_finals: dict[tuple[int, ...], frozenset[int]] = {
@@ -1687,12 +1700,16 @@ class ThinkingSteeringProcessor:
         self._phrase_max_len: int = (
             max(self._phrase_lengths) if self._phrase_lengths else 0
         )
-        # Incremental O(1) pivot-hit cache keyed by tracker._block_epoch.
-        self._hits_epoch: int = -1
+        # Incremental O(1) pivot-hit cache with rollback snapshots keyed by
+        # tracker._block_id (stable across rollbacks within the same block).
+        self._hits_block_id: int = -1
         self._hits_block_len: int = 0
         self._hits_count: int = 0
         self._hits_prev_boundary: bool = True
         self._hits_last_idx: int = -1
+        self._hits_valid_gen: int = 0
+        self._hits_snaps: list[tuple[int, int, bool, int]] = []
+        self._hits_recent_snaps: list[tuple[int, int, bool, int]] = []
 
     def clone(self) -> ThinkingSteeringProcessor:
         return ThinkingSteeringProcessor(
@@ -1724,7 +1741,7 @@ class ThinkingSteeringProcessor:
     ) -> int:
         """Count boundary-preceded backtrack pivot tokens and multi-token
         backtrack phrases in the active thinking block (O(1) incremental on
-        forward decode, full rescan on rollback or new block)."""
+        forward decode and MTP rollback via periodic + recent snapshots)."""
         if block_count <= 0 or not gen_ids or (
             not self.pivot_set and not self._pivot_phrase_finals
         ):
@@ -1735,20 +1752,46 @@ class ThinkingSteeringProcessor:
         seeded_mid_block = len(gen_ids) < block_count
         block = gen_ids if seeded_mid_block else gen_ids[-block_count:]
         n_block = len(block)
+        block_start_gen = len(gen_ids) - n_block
         initial_boundary = (
             self._at_boundary(prompt_tail) if seeded_mid_block else True
         )
-        epoch = getattr(self.tracker, "_block_epoch", -1)
-        if epoch >= 0 and epoch == self._hits_epoch and n_block >= self._hits_block_len:
-            start_i = self._hits_block_len
-            hits = self._hits_count
-            prev_boundary = self._hits_prev_boundary
-            last_hit_idx = self._hits_last_idx
+        block_id = getattr(self.tracker, "_block_id", -1)
+        valid_len = max(0, min(self._hits_block_len, self._hits_valid_gen - block_start_gen))
+
+        if block_id >= 0 and block_id == self._hits_block_id:
+            if valid_len == self._hits_block_len and n_block >= self._hits_block_len:
+                start_i = self._hits_block_len
+                hits = self._hits_count
+                prev_boundary = self._hits_prev_boundary
+                last_hit_idx = self._hits_last_idx
+            else:
+                # Rollback within the active thinking block: restore the latest
+                # snapshot at or before valid_len (O(1) on MTP rejections).
+                while self._hits_recent_snaps and self._hits_recent_snaps[-1][0] > valid_len:
+                    self._hits_recent_snaps.pop()
+                while self._hits_snaps and self._hits_snaps[-1][0] > valid_len:
+                    self._hits_snaps.pop()
+                snap = None
+                if self._hits_recent_snaps and self._hits_recent_snaps[-1][0] <= valid_len:
+                    snap = self._hits_recent_snaps[-1]
+                if self._hits_snaps and (snap is None or self._hits_snaps[-1][0] > snap[0]):
+                    snap = self._hits_snaps[-1]
+                if snap is not None:
+                    start_i, hits, prev_boundary, last_hit_idx = snap
+                else:
+                    start_i = 0
+                    hits = 0
+                    prev_boundary = initial_boundary
+                    last_hit_idx = -1
         else:
             start_i = 0
             hits = 0
             prev_boundary = initial_boundary
             last_hit_idx = -1
+            self._hits_snaps = []
+            self._hits_recent_snaps = []
+
         phrase_lens = self._phrase_lengths
         phrase_finals = self._pivot_phrase_finals
         for i in range(start_i, n_block):
@@ -1789,11 +1832,20 @@ class ThinkingSteeringProcessor:
                 prev_boundary = True
             elif tid not in self.whitespace_ids:
                 prev_boundary = False
-        self._hits_epoch = epoch
+            pos_next = i + 1
+            snap_row = (pos_next, hits, prev_boundary, last_hit_idx)
+            self._hits_recent_snaps.append(snap_row)
+            if len(self._hits_recent_snaps) > 32:
+                del self._hits_recent_snaps[:-32]
+            if pos_next % 64 == 0:
+                self._hits_snaps.append(snap_row)
+
+        self._hits_block_id = block_id
         self._hits_block_len = n_block
         self._hits_count = hits
         self._hits_prev_boundary = prev_boundary
         self._hits_last_idx = last_hit_idx
+        self._hits_valid_gen = len(gen_ids)
         return hits
 
     def _soft_progress(self, block_count: int) -> float | None:
@@ -1802,7 +1854,7 @@ class ThinkingSteeringProcessor:
         if self.hard_budget is not None and self.hard_budget > self.soft_budget:
             span = self.hard_budget - self.soft_budget
         else:
-            span = max(256, self.soft_budget // 2)
+            span = max(64, self.soft_budget // 2)
         return min(1.0, (block_count - self.soft_budget) / max(1, span))
 
     def _end_prefix_next(self, ids: list[int]) -> int | None:
@@ -1822,6 +1874,12 @@ class ThinkingSteeringProcessor:
         in_thinking, block_count, gen, prompt_tail = self.tracker.state_with_gen(
             tokens
         )
+        # Track the lowest common-prefix watermark across all calls (including
+        # early returns when not in thinking or block_count == 0) so rolling
+        # back through a closed-thinking draft never leaves stale hit snapshots.
+        self._hits_valid_gen = min(
+            self._hits_valid_gen, getattr(self.tracker, "_last_common_gen", 0)
+        )
         if not in_thinking:
             return logits
 
@@ -1840,10 +1898,12 @@ class ThinkingSteeringProcessor:
                 step = hits - self.grace
                 pivot_penalty = min(50.0, self.damping * min(8.0, 1.0 + 0.75 * step))
 
-        # 2. Soft thinking-budget wrap-up ramp.
+        # 2. Soft thinking-budget wrap-up ramp (gap-aware so families with wide
+        # logit margins between active tokens and </think> still close cleanly
+        # at sentence/paragraph boundaries before the hard cap).
         progress = self._soft_progress(block_count)
         if progress is not None:
-            close_boost = _SOFT_CLOSE_MIN_BOOST + (
+            fixed_boost = _SOFT_CLOSE_MIN_BOOST + (
                 _SOFT_CLOSE_MAX_BOOST - _SOFT_CLOSE_MIN_BOOST
             ) * progress
             cont = self._end_prefix_next(recent)
@@ -1851,9 +1911,22 @@ class ThinkingSteeringProcessor:
                 self.end_seq[0] if at_boundary else None
             )
             if target_close is not None and 0 <= target_close < vocab:
-                logits = logits.at[..., target_close].add(
-                    mx.array(close_boost, dtype=logits.dtype)
+                top_f32 = mx.max(logits.astype(mx.float32), axis=-1)
+                cur_f32 = logits[..., target_close].astype(mx.float32)
+                raw_gap = mx.maximum(0.0, top_f32 - cur_f32)
+                gap = mx.where(
+                    mx.isfinite(raw_gap), raw_gap, mx.zeros_like(raw_gap)
                 )
+                if cont is not None:
+                    gap_boost = gap + 2.0
+                else:
+                    gap_boost = gap * (progress ** 1.5) + 2.0 * (progress ** 3)
+                boost = mx.maximum(
+                    mx.array(fixed_boost, dtype=mx.float32), gap_boost
+                )
+                cap = 1e4 if logits.dtype == mx.float16 else 1e6
+                boost = mx.clip(boost, 0.0, cap).astype(logits.dtype)
+                logits = logits.at[..., target_close].add(boost)
             if at_boundary:
                 soft_pivot = _SOFT_PIVOT_MIN_PENALTY + (
                     _SOFT_PIVOT_MAX_PENALTY - _SOFT_PIVOT_MIN_PENALTY
@@ -1891,7 +1964,11 @@ class ThinkingSteeringProcessor:
                 while pos >= 0 and recent[pos] in self.whitespace_ids:
                     pos -= 1
                 at_phrase_start = (
-                    (block_started_in_gen and pos < block_start_in_recent)
+                    (
+                        block_started_in_gen
+                        and pstart >= block_start_in_recent
+                        and pos < block_start_in_recent
+                    )
                     or (pos >= 0 and recent[pos] in self.boundary_ids)
                 )
                 if not at_phrase_start:
@@ -1956,6 +2033,7 @@ def make_thinking_steering_processor(
         alt_end_seqs=alt_end,
         soft_end_seqs=soft_end,
         count_seed=seed,
+        prompt_ids=prompt_ids,
     )
     boundary_ids, whitespace_ids, pivot_ids, pivot_phrases = (
         _compile_thinking_steering_tables(tokenizer, start_seq)

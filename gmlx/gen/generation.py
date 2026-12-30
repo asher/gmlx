@@ -437,13 +437,30 @@ def generate(
             add_generation_prompt=True,
             **(template_kwargs or {}),
         )
+    # DiffusionGemma is non-autoregressive - route it to the block-diffusion
+    # denoiser (mlx-vlm), which ignores the AR sampler/stop controls below.
+    from .diffusion import is_diffusion_model
+
+    if is_diffusion_model(model):
+        from .diffusion import generate as _diffusion_generate
+
+        return _diffusion_generate(
+            model, tokenizer, prompt, max_tokens=max_tokens, verbose=verbose
+        )
+
+    # mlx-lm encodes a string prompt by its own rule, which drops every
+    # special token of a prompt that opens with BOS. Encode up front so DRY
+    # and thinking-state trackers see the full prompt tokens on chunked prefill.
+    prompt_ids = (
+        encode_prompt(tokenizer, prompt) if isinstance(prompt, str) else prompt
+    )
+
     # Symbolic bias rules, DRY penalty, and thinking-loop damping / soft budget:
     # run ahead of the hard thinking-budget processor so a forced close wins.
     from .thinking_budget import prompt_opens_thinking_any
 
-    _raw_prompt_ids = None if isinstance(prompt, str) else prompt
     _start_in_thinking = prompt_opens_thinking_any(
-        prompt, _raw_prompt_ids, thinking_start_token, thinking_end_token,
+        prompt, prompt_ids, thinking_start_token, thinking_end_token,
         tokenizer=tokenizer,
     )
     steering_procs = build_steering_processors(
@@ -462,7 +479,7 @@ def generate(
         thinking_start_token=thinking_start_token,
         thinking_end_token=thinking_end_token,
         prompt=prompt if isinstance(prompt, str) else None,
-        prompt_ids=_raw_prompt_ids,
+        prompt_ids=prompt_ids,
     )
     if steering_procs:
         logits_processors = list(logits_processors) + steering_procs
@@ -491,22 +508,6 @@ def generate(
         )
         if tbp is not None:
             logits_processors = list(logits_processors) + [tbp]
-
-    # DiffusionGemma is non-autoregressive - route it to the block-diffusion
-    # denoiser (mlx-vlm), which ignores the AR sampler/stop controls below.
-    from .diffusion import is_diffusion_model
-
-    if is_diffusion_model(model):
-        from .diffusion import generate as _diffusion_generate
-
-        return _diffusion_generate(
-            model, tokenizer, prompt, max_tokens=max_tokens, verbose=verbose
-        )
-
-    # mlx-lm encodes a string prompt by its own rule, which drops every
-    # special token of a prompt that opens with BOS.
-    prompt_ids = (encode_prompt(tokenizer, prompt) if isinstance(prompt, str)
-                  else prompt)
     prompt_cache = None
     if kv_quant_scheme in (None, "auto") and kv_bits is not None:
         from gmlx.cache.kv_policy import pick_scheme
@@ -1059,6 +1060,7 @@ def build_steering_processors(
             dry_allowed_length=dry_allowed_length,
             dry_penalty_last_n=dry_penalty_last_n,
             dry_sequence_breakers=dry_sequence_breakers,
+            prompt_ids=prompt_ids,
         )
         if dry is not None:
             out.append(dry)

@@ -515,7 +515,7 @@ profiles:
 | <a id="samplingfrequency_penalty"></a>`frequency_penalty` | off | Lowers the chance of each token in proportion to how often it was generated |
 | <a id="samplingxtc_probability"></a>`xtc_probability` | off | Chance that XTC removes the most likely candidates, to vary the text |
 | <a id="samplingxtc_threshold"></a>`xtc_threshold` | `0.0` | XTC removes candidates whose probability is above this value |
-| <a id="samplingbias_rules"></a>`bias_rules` | none | List of tokenizer-agnostic presets (`no_emoji`, `ascii_only`, `no_cjk`, or `PRESET:SCOPE`) or rule objects `{preset|text, bias, scope, match}` compiled per loaded tokenizer |
+| <a id="samplingbias_rules"></a>`bias_rules` | none | List of presets (`no_emoji`, `ascii_only`, `no_cjk`, or `PRESET:SCOPE`) or rule objects compiled per tokenizer |
 | <a id="samplingtext_bias"></a>`text_bias` | none | Map of words or multi-token phrases to biases (or `{bias, scope, match}` objects), compiled per tokenizer |
 | <a id="samplingdry_multiplier"></a>`dry_multiplier` | off | DRY n-gram repetition penalty multiplier (`0` disables it) |
 | <a id="samplingdry_base"></a>`dry_base` | `1.75` | Exponential growth base for DRY repetition penalties (at least `1.0`) |
@@ -533,6 +533,25 @@ profiles:
 When gmlx detects no markers, a `response_format` schema applies from the
 first token, and the thinking budget looks for `<think>`. Set both markers
 for a model whose reasoning text gmlx does not detect.
+
+In `bias_rules` and `text_bias`, a rule object takes `{preset, bias, scope}`
+or `{text, bias, scope, match}`. `scope` is `all` (default), `thinking`, or
+`answer`. For text rules, `match` is `auto` (default, expanding leading space
+and newline prefixes plus lowercase, uppercase, and sentence-case variants) or
+`exact` (matching only the literal text string). The `no_emoji` preset blocks
+Unicode emoji, pictograph, and dingbat blocks, including symbols such as check
+marks, stars, and checkboxes.
+
+```yaml
+profiles:
+  clean:
+    sampling:
+      bias_rules:
+        - {preset: no_emoji, scope: answer}
+        - {text: "As an AI", bias: -100, scope: answer, match: auto}
+      text_bias:
+        Wait: {bias: -1.5, scope: thinking}
+```
 
 On a model with a built-in drafter, `thinking_budget` can run up to one
 draft round over, and a request that runs in a batch with other requests

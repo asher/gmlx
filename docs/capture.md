@@ -403,15 +403,18 @@ gmlx validate combined.gguf
 
    - `add` (default): adds `strength * v` to every token.
    - `project`: orthogonalizes along the unit direction `u` via
-     `h - strength * (h . u) * u` (`strength=1.0` removes the component).
-   - `clamp`: suppresses only activations aligned with `u` via
-     `h - strength * max(0, h . u) * u` for positive strengths (and the
-     symmetric negative side for negative strengths), leaving unaligned tokens
-     unchanged.
+     `h - strength * (h . u) * u` (`strength=1.0` removes the axis
+     symmetrically from both sides).
+   - `clamp`: suppresses activations aligned with `+u` via
+     `h - strength * max(0, h . u) * u` when `strength > 0` (useful when the
+     vector points toward an unwanted behavior), and suppresses the `-u` side
+     via `h + abs(strength) * max(0, -(h . u)) * u` when `strength < 0`
+     (which steers a `pos - neg` preset vector toward `pos` while leaving
+     aligned tokens unchanged).
 
 ```sh
 gmlx run model.gguf --control-vector mood.gguf:1.5 --prompt "Write a short greeting."
-gmlx run model.gguf --control-vector mood.gguf:1.0 --control-vector-mode clamp \
+gmlx run model.gguf --control-vector concise.gguf:-1.0 --control-vector-mode clamp \
     --prompt "Write a short greeting."
 gmlx run model.gguf --control-vector mood.gguf:-1.5 --control-vector-layer-range 12 18 \
     --prompt "Write a short greeting."

@@ -142,10 +142,10 @@ def _build_parser(prog: str = "gmlx tokenize") -> argparse.ArgumentParser:
     return ap
 
 
-def _resolve_gguf_path(raw: str, config_path: str | None) -> str:
+def _resolve_model(raw: str, config_path: str | None) -> tuple[str, str | None]:
     expanded = os.path.abspath(os.path.expanduser(raw))
     if os.path.isfile(expanded):
-        return expanded
+        return expanded, None
     if "/" in raw or os.sep in raw or raw.lower().endswith(".gguf"):
         raise FileNotFoundError(f"GGUF file not found: {raw}")
 
@@ -161,30 +161,44 @@ def _resolve_gguf_path(raw: str, config_path: str | None) -> str:
     rm = cfgmod.resolve_cli_model(raw, cfg)
     if rm is None:
         raise FileNotFoundError(f"no such file or configured model: {raw}")
-    return rm.path
+    return rm.path, getattr(rm, "chat_template", None)
 
 
 def _load_offline_tokenizer(gguf_path: str, chat_template: str | None = None) -> tuple[Any, str]:
     import contextlib
     import io
 
+    from gmlx.distill.tokens import llamacpp_bos_default
+    from gmlx.load.config_synth import GGUF_ARCH_TO_MODEL_TYPE
     from gmlx.load.headerscan import scan_gguf
     from gmlx.load.loader import _resolve_chat_template
     from gmlx.load.preflight import find_split_shards
-    from gmlx.load.tokenizer import load_tokenizer_from_gguf
+    from gmlx.load.tokenizer import (
+        bundled_chat_template_for_arch,
+        finish_gguf_tokenizer,
+        load_tokenizer_from_gguf,
+    )
 
-    resolved_tmpl = _resolve_chat_template(chat_template)
+    resolved_override = (
+        _resolve_chat_template(chat_template) if chat_template is not None else None
+    )
     # Tokenizer KV metadata lives in shard 1 of a split GGUF.
     shards = find_split_shards(gguf_path)
     meta_path = shards[0] if shards else gguf_path
 
     with contextlib.redirect_stdout(io.StringIO()):
-        scan = scan_gguf(meta_path, include_tensors=False)
+        # Read full tokenizer KV arrays (tokens, merges, scores, token_type).
+        scan = scan_gguf(meta_path, include_tensors=False, array_limit=1 << 62)
         kv = scan.kv
         arch = str(kv.get("general.architecture") or "")
-        tok = load_tokenizer_from_gguf(
-            kv, arch, chat_template_override=resolved_tmpl
+        tmpl = (
+            resolved_override
+            if resolved_override is not None
+            else bundled_chat_template_for_arch(arch)
         )
+        tok = load_tokenizer_from_gguf(kv, arch, chat_template_override=tmpl)
+        finish_gguf_tokenizer(tok, GGUF_ARCH_TO_MODEL_TYPE.get(arch))
+        llamacpp_bos_default(tok, kv)
     return tok, arch
 
 
@@ -219,8 +233,17 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
     previews = [preview_bias_rule(tok, spec) for spec in specs]
     if args.export_logit_bias:
         merged: dict[str, float] = {}
+        dropped_phrases = 0
+        dropped_scopes: list[str] = []
+        dropped_guards = 0
         for pv in previews:
             is_preset = pv.rule.preset is not None
+            if pv.rule.scope != "all":
+                dropped_scopes.append(pv.rule.scope)
+            if pv.phrase_sequences:
+                dropped_phrases += len(pv.phrase_sequences)
+            if pv.has_utf8_guard:
+                dropped_guards += 1
             for tid, _piece, bias in pv.static_tokens:
                 key = str(tid)
                 if is_preset:
@@ -230,6 +253,22 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
                     merged[key] = max(
                         -MAX_BIAS, min(MAX_BIAS, merged.get(key, 0.0) + bias)
                     )
+        notes: list[str] = []
+        if dropped_phrases:
+            notes.append(f"{dropped_phrases} multi-token phrase sequence(s) omitted")
+        if dropped_scopes:
+            notes.append(
+                f"scope ({', '.join(sorted(set(dropped_scopes)))}) flattened to all"
+            )
+        if dropped_guards:
+            notes.append("UTF-8 byte-fallback continuation guard omitted")
+        if notes:
+            print(
+                "note: --export-logit-bias writes a static token-id map only ("
+                + "; ".join(notes)
+                + "); pass --bias-rule or --text-bias at runtime to keep them",
+                file=sys.stderr,
+            )
         print(json.dumps(merged, indent=2))
         return 0
 
@@ -328,13 +367,16 @@ def cmd_tokenize(argv: list[str] | None = None, *, prog: str = "gmlx tokenize") 
         return 2
 
     try:
-        gguf_path = _resolve_gguf_path(args.model, args.config)
+        gguf_path, cfg_template = _resolve_model(args.model, args.config)
     except Exception as e:  # noqa: BLE001
         print(f"error: {e}", file=sys.stderr)
         return 2
 
+    effective_template = (
+        args.chat_template if args.chat_template is not None else cfg_template
+    )
     try:
-        tok, arch = _load_offline_tokenizer(gguf_path, chat_template=args.chat_template)
+        tok, arch = _load_offline_tokenizer(gguf_path, chat_template=effective_template)
     except (FileNotFoundError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

@@ -623,7 +623,23 @@ def install_decode_steering() -> None:
                 prompt_ids=input_ids,
             )
         if extra:
-            processors = list(processors) + extra
+            procs = list(processors)
+
+            def _is_xtc(proc) -> bool:
+                if getattr(proc, "_kq_is_xtc", False):
+                    return True
+                inner = getattr(proc, "processor", None)
+                return bool(inner is not None and getattr(inner, "_kq_is_xtc", False))
+
+            # Insert steering before XTC so bans, DRY, and thinking steering
+            # reshape logits ahead of XTC candidate probability checks (matching
+            # CLI decode order).
+            xtc_idx = next((i for i, p in enumerate(procs) if _is_xtc(p)), None)
+            if xtc_idx is not None:
+                procs[xtc_idx:xtc_idx] = extra
+            else:
+                procs.extend(extra)
+            processors = procs
         return processors
 
     cls._make_logits_processors = link(

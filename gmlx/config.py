@@ -697,7 +697,7 @@ class ModelCfg:
     # strength) pairs in config order. `adapter: X` is ((X, 1.0),).
     adapters: tuple = ()
     # GGUF control vectors applied to the residual stream at load, as
-    # (written path, default strength, layer_range | None) triples.
+    # (written path, default strength, layer_range | None[, mode]) tuples.
     control_vectors: tuple = ()
     # Execution placement (normalized by _normalize_stream): "experts" streams
     # only the routed-expert stacks from disk (every-token layers + KV cache
@@ -1453,6 +1453,7 @@ class ResolvedModel:
     cvec_list: tuple = ()
     control_vectors: tuple = ()
     cvec_slots: tuple = ()
+    cvec_modes: tuple = ()
     # Speech companion: a resolved abspath, or None to let discovery pair one;
     # no_asr turns pairing off. Loaded on first audio, not load-affecting.
     asr: str | None = None
@@ -1518,6 +1519,25 @@ class ResolvedModel:
             key=lambda item: (item[0], item[1] or (-1, -1)),
         ))
 
+    def effective_control_vector_modes(self) -> tuple[str, ...]:
+        """Default apply mode per resident control-vector slot (``"add"``,
+        ``"project"``, or ``"clamp"``). When sibling ids share a slot with
+        differing modes, the slot default falls back to ``"add"`` and each
+        request supplies its per-row mode."""
+        slots = self.effective_control_vectors()
+        if not slots:
+            return ()
+        if self.cvec_modes and len(self.cvec_modes) == len(slots):
+            return tuple(self.cvec_modes)
+        by_key: dict[tuple, set[str]] = {}
+        for c in self.cvec_list:
+            key = (c.path, c.layer_range)
+            by_key.setdefault(key, set()).add(getattr(c, "apply_mode", "add") or "add")
+        return tuple(
+            next(iter(by_key[k])) if len(by_key.get(k, ())) == 1 else "add"
+            for k in slots
+        )
+
     def base_signature(self) -> tuple:
         """:meth:`load_signature` with the adapter and control-vector
         components blanked: ids that agree on it can share one resident entry
@@ -1547,10 +1567,15 @@ class ResolvedModel:
         started), and only when it is not the arch's auto. The env reads happen in the serving
         process, which is also where the load happens, so signature and load
         always see the same values."""
-        return self._signature(self.effective_adapters(),
-                               self.effective_control_vectors())
+        cvecs = self.effective_control_vectors()
+        cvec_modes = self.effective_control_vector_modes() if cvecs else ()
+        return self._signature(
+            self.effective_adapters(),
+            cvecs,
+            cvec_modes if any(m != "add" for m in cvec_modes) else None,
+        )
 
-    def _signature(self, adapters, cvecs=None) -> tuple:
+    def _signature(self, adapters, cvecs=None, cvec_modes=None) -> tuple:
         stream = self.stream or None
         prestage = self.moe_prestage if self.moe_prestage == "keepers" else None
         if self.moe_miss_shed is None:
@@ -1587,6 +1612,7 @@ class ResolvedModel:
             *(("typical_accept", self.typical_accept)
               if self.typical_accept is not None else ()),
             *(("control_vectors", cvecs) if cvecs else ()),
+            *(("control_vector_modes", cvec_modes) if cvec_modes else ()),
         )
 
 

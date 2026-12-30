@@ -2672,13 +2672,14 @@ def _render_turn(tok, state, messages, starts_cache: bool, template_kwargs,
         text, state.thinking_prefill if thinking_prefill is None else thinking_prefill)
 
 
-def _prompt_opens_thinking_cfg(state, prompt_text) -> bool:
+def _prompt_opens_thinking_cfg(state, prompt_text, tokenizer=None) -> bool:
     """:func:`_opens_thinking` with the session's configured markers applied
     (the seed for the MTP path's ^T finish-thinking hook)."""
     from gmlx.gen.thinking_budget import prompt_opens_thinking
 
     return prompt_opens_thinking(
-        prompt_text, state.thinking_start_token, state.thinking_end_token)
+        prompt_text, state.thinking_start_token, state.thinking_end_token,
+        tokenizer=tokenizer)
 
 
 def _opens_header(prompt) -> bool:
@@ -2740,6 +2741,7 @@ _ASSISTANT_REJECT = (
     ("adapter", "--adapter"),
     ("control_vector", "--control-vector"),
     ("control_vector_layer_range", "--control-vector-layer-range"),
+    ("control_vector_mode", "--control-vector-mode"),
     ("mmproj", "--mmproj"),
     ("no_mmproj", "--no-mmproj"),
     ("asr", "--asr"),
@@ -3787,10 +3789,12 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             assistant_extra["stop"] = list(args.stop)
         if logit_bias:
             assistant_extra["logit_bias"] = logit_bias
+        from gmlx.commands.cli import _explicit_dests
         from gmlx.gen.bias_rules import normalize_bias_rules
         from gmlx.gen.penalties import validate_dry_params
         from gmlx.gen.thinking_budget import validate_thinking_steering
 
+        explicit_cli = _explicit_dests(parser, argv)
         bias_rules = normalize_bias_rules(args.bias_rules, args.text_bias)
         dry_mult, dry_base, dry_alen, dry_last_n, dry_breakers = validate_dry_params(
             dry_multiplier=args.dry_multiplier,
@@ -3805,16 +3809,21 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         )
         if bias_rules:
             assistant_extra["bias_rules"] = [r.to_dict() for r in bias_rules]
-        if dry_mult > 0.0:
+        if dry_mult > 0.0 or "dry_multiplier" in explicit_cli:
             assistant_extra["dry_multiplier"] = dry_mult
+        if dry_mult > 0.0 or "dry_base" in explicit_cli:
             assistant_extra["dry_base"] = dry_base
+        if dry_mult > 0.0 or "dry_allowed_length" in explicit_cli:
             assistant_extra["dry_allowed_length"] = dry_alen
+        if dry_mult > 0.0 or "dry_penalty_last_n" in explicit_cli:
             assistant_extra["dry_penalty_last_n"] = dry_last_n
-            if args.dry_sequence_breakers is not None:
-                assistant_extra["dry_sequence_breakers"] = list(dry_breakers)
-        if loop_damping > 0.0:
+        if args.dry_sequence_breakers is not None or "dry_sequence_breakers" in explicit_cli:
+            assistant_extra["dry_sequence_breakers"] = list(dry_breakers)
+        if loop_damping > 0.0 or "thinking_loop_damping" in explicit_cli:
             assistant_extra["thinking_loop_damping"] = loop_damping
-        if soft_budget is not None:
+        if "thinking_soft_budget" in explicit_cli:
+            assistant_extra["thinking_soft_budget"] = args.thinking_soft_budget
+        elif soft_budget is not None:
             assistant_extra["thinking_soft_budget"] = soft_budget
         template_kwargs = {}
         # A 1- or 2-int list, which mlx-vlm's normalize_resize_shape takes.
@@ -4713,7 +4722,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                         thinking_start_token=state.thinking_start_token,
                         thinking_end_token=state.thinking_end_token,
                         start_in_thinking=_prompt_opens_thinking_cfg(
-                            state, prompt_text),
+                            state, prompt_text, tokenizer=tok),
                         prompt_rows=rows,
                         prefill_step_size=args.prefill_step_size,
                     ),
@@ -4831,6 +4840,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             )
 
             vtok = think_tokenizer_for(processor)
+            vlm_prompt_ids = None
+            if isinstance(prompt, str) and vtok is not None:
+                from gmlx.gen.generation import encode_prompt
+
+                try:
+                    vlm_prompt_ids = encode_prompt(vtok, prompt)
+                except Exception:  # noqa: BLE001 - best-effort prompt encoding
+                    vlm_prompt_ids = None
             vlm_start_in = isinstance(prompt, str) and prompt_opens_thinking(
                 prompt, state.thinking_start_token,
                 state.thinking_end_token, tokenizer=vtok)
@@ -4849,6 +4866,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 thinking_start_token=state.thinking_start_token,
                 thinking_end_token=state.thinking_end_token,
                 prompt=prompt if isinstance(prompt, str) else None,
+                prompt_ids=vlm_prompt_ids,
             )
             tbp = make_thinking_budget_processor(
                 vtok,
@@ -4956,7 +4974,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     thinking_start_token=state.thinking_start_token,
                     thinking_end_token=state.thinking_end_token,
                     start_in_thinking=_prompt_opens_thinking_cfg(
-                        state, prompt_text),
+                        state, prompt_text, tokenizer=tok),
                     prefill_step_size=args.prefill_step_size,
                 ),
                 state,
@@ -5062,8 +5080,17 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         )
 
         _chat_start_in = prompt_opens_thinking(
-            prompt_text, state.thinking_start_token, state.thinking_end_token
+            prompt_text, state.thinking_start_token, state.thinking_end_token,
+            tokenizer=tok,
         )
+        _chat_prompt_ids = prompt
+        if isinstance(prompt, str):
+            from gmlx.gen.generation import encode_prompt
+
+            try:
+                _chat_prompt_ids = encode_prompt(tok, prompt)
+            except Exception:  # noqa: BLE001 - best-effort prompt encoding
+                _chat_prompt_ids = None
         steering_procs = build_steering_processors(
             tok,
             bias_rules=bias_rules or None,
@@ -5079,6 +5106,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             thinking_start_token=state.thinking_start_token,
             thinking_end_token=state.thinking_end_token,
             prompt=prompt_text,
+            prompt_ids=_chat_prompt_ids,
         )
         if steering_procs:
             logits_processors = list(logits_processors) + steering_procs

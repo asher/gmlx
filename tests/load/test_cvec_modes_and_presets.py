@@ -306,14 +306,33 @@ def test_auto_layer_band_selection_and_direction_extraction():
         assert float(dirs_mean[k] @ true_dir) > 0.95
         assert float(dirs_pca[k] @ true_dir) > 0.90
 
-    # Calibration recommender picks highest strength <= target_kld.
+    # Calibration recommender picks strongest magnitude <= target_kld, and
+    # returns None (never a failing strength) when all candidates exceed target.
     pts = [
         CalibrationPoint(0.5, 0.002, 0.0001, 0.98, True),
         CalibrationPoint(1.0, 0.008, 0.0002, 0.95, True),
         CalibrationPoint(1.5, 0.025, 0.001, 0.88, False),
     ]
     assert pick_recommended_strength(pts, target_kld=0.01) == 1.0
-    assert pick_recommended_strength([pts[2]], target_kld=0.01) == 1.5
+    assert pick_recommended_strength([pts[2]], target_kld=0.01) is None
+
+    # Negative clamp sweep picks largest magnitude (-1.0 over -0.5) within target.
+    clamp_pts = [
+        CalibrationPoint(-0.25, 0.001, 0.0001, 0.99, True),
+        CalibrationPoint(-0.5, 0.004, 0.0002, 0.97, True),
+        CalibrationPoint(-1.0, 0.009, 0.0003, 0.94, True),
+        CalibrationPoint(-1.5, 0.04, 0.001, 0.85, False),
+    ]
+    assert pick_recommended_strength(clamp_pts, target_kld=0.01) == -1.0
+
+    # When AUROC saturates at 1.0 on every layer, Fisher separation still
+    # distinguishes the strongest band even if late layers have larger raw_l2.
+    sat_stats = [
+        (k, 1.0 + 0.5 * k, 1.0, 8.0 if 4 <= k <= 7 else 0.5)
+        for k in range(1, 12)
+    ]
+    sat_sel, _ = select_layer_band(sat_stats, n_layer=12)
+    assert set(sat_sel) == {4, 5, 6, 7}
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +340,7 @@ def test_auto_layer_band_selection_and_direction_extraction():
 # ---------------------------------------------------------------------------
 
 
-def _write_header_only_gguf(path: Path) -> None:
+def _write_header_only_gguf(path: Path, *, extra_vocab: int = 0) -> None:
     """Write a minimal valid GGUF v3 file with only tokenizer KV metadata
     (0 tensors) for offline ``gmlx tokenize`` tests."""
     # GGUF types: UINT32=4, INT32=5, FLOAT32=6, BOOL=7, STRING=8, ARRAY=9
@@ -379,6 +398,8 @@ def _write_header_only_gguf(path: Path) -> None:
         f"{eb[0]} {eb[1]}", f"{eb[2]} {eb[3]}", f"{e01} {e23}",
     ]
     tokens = specials + alphabet + merged
+    if extra_vocab > 0:
+        tokens.extend(f"tok_{i}" for i in range(extra_vocab))
     ttypes = [3] + [1] * (len(tokens) - 1)
     chat_tmpl = (
         "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
@@ -717,4 +738,298 @@ def test_select_layer_band_gap_and_tokenize_cli_edge_cases(tmp_path: Path, capsy
     exported = json.loads(capsys.readouterr().out)
     assert exported
     assert all(val == pytest.approx(-3.5) for val in exported.values())
+
+    # Realistic vocab (> 2048 scan_gguf default array_limit) succeeds cleanly!
+    big_gguf = tmp_path / "big-vocab.gguf"
+    _write_header_only_gguf(big_gguf, extra_vocab=2500)
+    rc = tokenize_cmd.cmd_tokenize([str(big_gguf), "Hello", "--json"])
+    assert rc == 0
+    big_out = json.loads(capsys.readouterr().out)
+    assert big_out["vocab_size"] > 2500
+    assert big_out["count"] >= 1
+
+    # --export-logit-bias warns on stderr when dropping phrases, scopes, or guards.
+    rc = tokenize_cmd.cmd_tokenize([
+        str(big_gguf),
+        "--preview-rule", "no_emoji:answer",
+        "--text-bias", json.dumps({"As an AI": -100}),
+        "--export-logit-bias",
+    ])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert isinstance(json.loads(captured.out), dict)
+    assert "multi-token phrase" in captured.err
+    assert "scope (answer)" in captured.err
+    assert "UTF-8" in captured.err
+
+
+@f32_exact
+def test_calibrate_nested_vlm_root_clamp_polarity_and_stepdown(tmp_path: Path):
+    """Covers Review 3 findings 2, 3, and 4:
+    - calibrate_cvec_kld unwraps nested TextOnlyModel -> LanguageModel -> VLM.language_model;
+    - default_strength_grid('clamp') sweeps negative strengths (steering toward pos);
+    - auto-grid steps down when weakest point exceeds target_kld, and never recommends a failing point."""
+    from gmlx.models.vlm_text_only import LanguageModel, TextOnlyModel
+    from gmlx.tune.cvec_presets import calibrate_cvec_kld, default_strength_grid
+
+    assert all(s < 0 for s in default_strength_grid("clamp"))
+    assert all(s > 0 for s in default_strength_grid("add"))
+    assert all(s > 0 for s in default_strength_grid("project"))
+
+    vocab, d = 32, 8
+    rng = np.random.default_rng(19)
+    embed = mx.array(rng.standard_normal((vocab, d)).astype(np.float32) * 0.5)
+    head_w = mx.array(rng.standard_normal((vocab, d)).astype(np.float32) * 1.5)
+
+    class _InnerLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _PassTrunk(4, embed)
+            self.lm_head = nn.Linear(d, vocab, bias=False)
+            self.lm_head.weight = head_w
+            self.args = self.model.args
+
+        @property
+        def layers(self):
+            return self.model.layers
+
+        def __call__(self, inputs, cache=None):
+            return self.lm_head(self.model(inputs, cache=cache))
+
+    class _OuterVLM(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.language_model = inner
+            self.args = inner.args
+
+    class _Backend:
+        encode_special_tokens = False
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return SimpleNamespace(ids=[(ord(ch) % (vocab - 2)) + 1 for ch in text])
+
+    class _Tok:
+        bos_token_id = None
+        add_bos_token = False
+        _tokenizer = _Backend()
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [(ord(ch) % (vocab - 2)) + 1 for ch in text]
+
+    # Nest 3 levels deep (exact shape capture.load produces for Qwen3.5 / MiniCPM-V).
+    inner = _InnerLM()
+    wrapped = TextOnlyModel(_OuterVLM(inner), config={"num_hidden_layers": 4, "hidden_size": d})
+    assert isinstance(wrapped.language_model, LanguageModel)
+
+    cv_path = tmp_path / "nested.gguf"
+    vec = np.zeros(d, dtype=np.float32)
+    vec[0] = 1.0
+    save_control_vector({1: vec, 2: vec}, str(cv_path), base_arch="qwen35", n_layer=4)
+
+    cal_text = " ".join(["the quick brown fox jumps over the lazy dog"] * 20)
+    # Clamp auto-grid sweeps negative strengths and succeeds on nested VLM wrapper.
+    pts_clamp = calibrate_cvec_kld(
+        wrapped,
+        _Tok(),
+        {},
+        str(cv_path),
+        base_arch="qwen35",
+        apply_mode="clamp",
+        text=cal_text,
+        n_ctx=16,
+        max_chunks=2,
+        target_kld=0.01,
+    )
+    assert pts_clamp
+    assert all(p.strength < 0.0 for p in pts_clamp)
+    # Sorted ascending by abs(strength).
+    assert [abs(p.strength) for p in pts_clamp] == sorted(abs(p.strength) for p in pts_clamp)
+
+    # Very tight target forces step-down halving below 0.5 (adds 0.25, 0.125, 0.0625)
+    # and returns None from pick_recommended_strength if none passes.
+    pts_tight = calibrate_cvec_kld(
+        wrapped,
+        _Tok(),
+        {},
+        str(cv_path),
+        base_arch="qwen35",
+        apply_mode="add",
+        text=cal_text,
+        strengths=(),  # empty tuple falls back to default auto grid
+        n_ctx=16,
+        max_chunks=2,
+        target_kld=1e-9,
+    )
+    assert any(p.strength < 0.5 for p in pts_tight)
+    assert pick_recommended_strength(pts_tight, target_kld=1e-9) is None
+
+
+@f32_exact
+def test_server_cvec_default_apply_mode_installed_and_overridable(tmp_path: Path, monkeypatch):
+    """Server _fill_adapters and _apply_gguf_cvec preserve configured apply_mode
+    on CvecState and CvecIdentity when unambiguous, while letting conflicting
+    sibling ids share one slot cleanly."""
+    from gmlx.serve.bridge_vlm import _apply_gguf_cvec
+
+    base = tmp_path / "base.gguf"
+    base.write_bytes(b"GGUF")
+    cv = tmp_path / "dir.gguf"
+    save_control_vector({1: np.ones(4, dtype=np.float32)}, str(cv), base_arch="qwen3", n_layer=3)
+    monkeypatch.setattr("gmlx.load.discovery.header_meta", lambda _p: {"arch": "qwen3"})
+
+    cfg_single = build_config({
+        "models": {
+            "m-clamp": {
+                "path": str(base),
+                "control_vectors": [{"path": str(cv), "strength": 1.0, "mode": "clamp"}],
+            }
+        }
+    })
+    rm = resolve_model("m-clamp", cfg_single)
+    _fill_adapters(rm, {"m-clamp": rm})
+    assert rm.effective_control_vector_modes() == ("clamp",)
+
+    # Changing a model's default mode (or introducing a conflicting sibling)
+    # changes load_signature so /v1/reload forks a copy with the right CvecState.
+    cfg_reloaded = build_config({
+        "models": {
+            "m-clamp": {
+                "path": str(base),
+                "control_vectors": [{"path": str(cv), "strength": 1.0, "mode": "clamp"}],
+            },
+            "m-add": {
+                "path": str(base),
+                "control_vectors": [{"path": str(cv), "strength": 1.0, "mode": "add"}],
+            },
+        }
+    })
+    rm_c2 = resolve_model("m-clamp", cfg_reloaded)
+    rm_a2 = resolve_model("m-add", cfg_reloaded)
+    sibs = {"m-clamp": rm_c2, "m-add": rm_a2}
+    _fill_adapters(rm_c2, sibs)
+    _fill_adapters(rm_a2, sibs)
+    assert rm_c2.effective_control_vector_modes() == ("add",)
+    assert rm_c2.load_signature() == rm_a2.load_signature()
+    assert rm_c2.load_signature() != rm.load_signature()
+
+    embed = mx.ones((4, 4), dtype=mx.float32)
+    m = _PassModel(_PassTrunk(3, embed))
+    prev_mode, prev_slots = lora_rows.mode(), lora_rows.n_slots()
+    try:
+        lora_rows.configure("rows", 1)
+        ids = _apply_gguf_cvec(
+            m, {}, rm.effective_control_vectors(),
+            base_gguf_path=str(base),
+            apply_modes=rm.effective_control_vector_modes(),
+        )
+        st = cvec_state(m)
+        assert st is not None
+        assert st.apply_modes == ("clamp",)
+        assert ids[0].apply_mode == "clamp"
+        # Explicit request override to "add" on a "clamp"-default slot populates modes_row=[0].
+        rl = request_lora(
+            rm, SimpleNamespace(control_vectors=[{"id": "dir.gguf", "strength": 1.0, "mode": "add"}])
+        )
+        assert rl.modes == (0,)
+        assert rl.modes_row is not None and int(rl.modes_row[0]) == 0
+        remove_control_vectors(m)
+    finally:
+        lora_rows.configure(prev_mode, prev_slots)
+
+
+def test_cvec_recipe_preflight_same_file_and_streaming_teardown(tmp_path: Path, monkeypatch, capsys):
+    """gmlx cvec preset/auto refuses overwriting input files, runs memory
+    preflight and config placement overlay, and always releases streaming
+    installs in finally even when capture fails."""
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"GGUF")
+    out_path = tmp_path / "out.gguf"
+
+    # Overwriting model file refused before any load.
+    rc = cvec_cmd.main(["preset", "concise", str(gguf), "--out", str(gguf)])
+    assert rc == 2
+    assert "cannot overwrite" in capsys.readouterr().err
+
+    # Missing --text with existing --out returns exit 2 cleanly (no FileNotFoundError).
+    from gmlx.commands import capture as cap_cmd
+
+    monkeypatch.setattr(cap_cmd, "gguf_facts", lambda _p: {"arch": "qwen3", "n_layer": 4})
+    out_path.write_bytes(b"existing")
+    rc_missing = cvec_cmd.main([
+        "preset", "concise", str(gguf), "--text", str(tmp_path / "nope.txt"),
+        "--out", str(out_path),
+    ])
+    assert rc_missing == 2
+    assert "cannot read --text" in capsys.readouterr().err
+    out_path.unlink()
+
+    # Preflight hooks + config stream placement + no_speculative + finally teardown on error.
+    calls: list[str] = []
+    from gmlx.commands import cli as cli_mod
+    from gmlx.commands import tool_preflight
+    from gmlx.memory import ceiling as ceiling_mod
+    from gmlx.stream import budget as budget_mod
+    from gmlx.stream import installs as installs_mod
+    from gmlx.stream import pagecache as pagecache_mod
+
+    fake_rm = SimpleNamespace(
+        path=str(gguf),
+        sampling={},
+        chat_template_kwargs={},
+        load={},
+        system=None,
+        chat_template="TMPL",
+        thinking=None,
+        reasoning_effort=None,
+        mmproj=None,
+        adapter_list=(),
+        cvec_list=(),
+        draft_gguf=None,
+        typical_accept=None,
+        asr=None,
+        no_asr=False,
+        rope_scaling=None,
+        speculative=False,
+        speculative_auto=False,
+        stream="experts",
+        prefill_feeder=False,
+        tables=None,
+    )
+    monkeypatch.setattr(cvec_cmd, "_resolve_recipe_model", lambda _raw, _cfg: (str(gguf), fake_rm))
+    monkeypatch.setattr(cli_mod, "_decide_table_cap", lambda ns: calls.append(f"table_cap:{ns.stream_experts}:{ns.no_speculative}"))
+    monkeypatch.setattr(cli_mod, "preload_wire_check", lambda ns, depth: calls.append(f"wire:{depth}:{ns.chat_template}:{ns.prefill_feeder}"))
+    monkeypatch.setattr(tool_preflight, "check_or_exit", lambda p, ctx_tokens, streaming: calls.append(f"check:{streaming}"))
+    monkeypatch.setattr(cli_mod, "_ensure_stream_cb_caps", lambda ns: calls.append("cb_caps"))
+    monkeypatch.setattr(
+        ceiling_mod,
+        "apply_local_cache_limit",
+        lambda *a, **kw: (print("[cache] noisy stdout"), calls.append("cache_limit")),
+    )
+    monkeypatch.setattr(cap_cmd, "install_render_fixes", lambda: None)
+
+    sentinel_model = object()
+    monkeypatch.setattr(cap_cmd, "load", lambda ns: (sentinel_model, SimpleNamespace(), {}))
+    monkeypatch.setattr(
+        "gmlx.tune.cvec_presets.capture_contrast_rows",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    monkeypatch.setattr(installs_mod, "release", lambda m: calls.append(f"release:{m is sentinel_model}"))
+    monkeypatch.setattr(pagecache_mod, "release_streaming_for", lambda p: calls.append(f"pagecache:{p == str(gguf)}"))
+    monkeypatch.setattr(budget_mod, "set_wire_room_depth", lambda d: calls.append(f"wire_depth:{d}"))
+
+    rc2 = cvec_cmd.main([
+        "preset", "concise", "my-model", "--out", str(out_path),
+        "--limit", "2", "--json", "--verbose",
+    ])
+    assert rc2 == 1
+    io_cap = capsys.readouterr()
+    assert io_cap.out == ""  # --json stdout stayed clean even with verbose cache message
+    assert "[cache] noisy stdout" in io_cap.err
+    assert "table_cap:True:True" in calls
+    assert any(c.startswith("wire:") and ":TMPL:False" in c for c in calls)
+    assert "check:True" in calls
+    assert "cb_caps" in calls
+    assert "wire_depth:None" in calls
+    assert "release:True" in calls
+    assert "pagecache:True" in calls
 

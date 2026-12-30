@@ -301,13 +301,25 @@ def request_lora(spec, request, *, model_dirs=None) -> RowLora:
                 if mode_ov is not None:
                     any_mode_override = True
                 cv_by_index[i] = (st, mode_ov if mode_ov is not None else default_mode)
+        effective_modes = getattr(spec, "effective_control_vector_modes", None)
+        slot_default_modes = (
+            tuple(effective_modes())
+            if callable(effective_modes)
+            else ("add",) * len(cvec_union)
+        )
         offset = len(union)
         for i, (st, amode) in cv_by_index.items():
-            slot_idx = offset + cvec_slots[i]
+            c_slot = cvec_slots[i]
+            slot_idx = offset + c_slot
             vals[slot_idx] = float(st)
             code = CVEC_MODE_TO_CODE.get(amode, 0)
             mode_vals[slot_idx] = code
-            if code != 0:
+            slot_def = (
+                slot_default_modes[c_slot]
+                if c_slot < len(slot_default_modes)
+                else "add"
+            )
+            if code != 0 or amode != slot_def:
                 any_mode_override = True
 
     scales = tuple(vals)

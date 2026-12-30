@@ -262,6 +262,7 @@ class LayerStat:
     auroc: float
     score: float
     selected: bool
+    fisher: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -283,14 +284,31 @@ def _auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
     return float(np.mean((diff > 0.0) + 0.5 * (diff == 0.0)))
 
 
+def _fisher_d(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
+    """Scale-invariant standardized separation (Cohen's d, clipped to [0, 20])
+    between positive and negative held-out projections."""
+    if pos_scores.size == 0 or neg_scores.size == 0:
+        return 0.0
+    mean_diff = float(pos_scores.mean() - neg_scores.mean())
+    if mean_diff <= 0.0 or not math.isfinite(mean_diff):
+        return 0.0
+    var_p = float(np.var(pos_scores)) if pos_scores.size > 1 else 0.0
+    var_g = float(np.var(neg_scores)) if neg_scores.size > 1 else 0.0
+    pooled = math.sqrt(0.5 * (var_p + var_g))
+    if pooled <= 1e-12:
+        return 10.0
+    return min(20.0, mean_diff / pooled)
+
+
 def layer_probe_stats(
     pos_rows: np.ndarray, neg_rows: np.ndarray
-) -> list[tuple[int, float, float]]:
-    """Compute ``(layer, raw_l2, held_out_auroc)`` for every steerable block
-    ``1 .. n_layer - 1``.
+) -> list[tuple[int, float, float, float]]:
+    """Compute ``(layer, raw_l2, held_out_auroc, held_out_fisher)`` for every
+    steerable block ``1 .. n_layer - 1``.
 
     Uses a 75/25 train/validation split when ``n_prompts >= 8`` (or
-    leave-one-out for smaller sets) so AUROC measures out-of-sample separation.
+    leave-one-out for smaller sets) so both AUROC and Fisher separation
+    measure out-of-sample separability rather than raw residual-norm growth.
     """
     pos = np.asarray(pos_rows, dtype=np.float64)
     neg = np.asarray(neg_rows, dtype=np.float64)
@@ -305,14 +323,14 @@ def layer_probe_stats(
     if n_layer < 2:
         raise ValueError(f"need at least 2 layers, got {n_layer}")
 
-    out: list[tuple[int, float, float]] = []
+    out: list[tuple[int, float, float, float]] = []
     for k in range(1, n_layer):
         p = pos[k]
         g = neg[k]
         full_diff = p.mean(axis=0) - g.mean(axis=0)
         raw_l2 = float(np.linalg.norm(full_diff))
         if raw_l2 == 0.0 or not math.isfinite(raw_l2):
-            out.append((k, 0.0, 0.5))
+            out.append((k, 0.0, 0.5, 0.0))
             continue
 
         if min(n_pos, n_neg) >= 8:
@@ -324,9 +342,13 @@ def layer_probe_stats(
             dn = float(np.linalg.norm(d))
             if dn == 0.0:
                 auroc = 0.5
+                fisher = 0.0
             else:
                 d = d / dn
-                auroc = _auroc(p[p_tr:] @ d, g[g_tr:] @ d)
+                p_sc = p[p_tr:] @ d
+                g_sc = g[g_tr:] @ d
+                auroc = _auroc(p_sc, g_sc)
+                fisher = _fisher_d(p_sc, g_sc)
         elif min(n_pos, n_neg) >= 2:
             # Leave-one-out estimate for small prompt sets.
             p_sum = p.sum(axis=0)
@@ -344,15 +366,19 @@ def layer_probe_stats(
                 dn = float(np.linalg.norm(d))
                 g_scores[j] = float(g[j] @ (d / dn)) if dn > 0.0 else 0.0
             auroc = _auroc(p_scores, g_scores)
+            fisher = _fisher_d(p_scores, g_scores)
         else:
             d = full_diff / raw_l2
-            auroc = _auroc(p @ d, g @ d)
-        out.append((k, raw_l2, auroc))
+            p_sc = p @ d
+            g_sc = g @ d
+            auroc = _auroc(p_sc, g_sc)
+            fisher = _fisher_d(p_sc, g_sc)
+        out.append((k, raw_l2, auroc, fisher))
     return out
 
 
 def select_layer_band(
-    raw_stats: list[tuple[int, float, float]],
+    raw_stats: list[tuple[int, float, float]] | list[tuple[int, float, float, float]],
     n_layer: int,
     *,
     min_auroc: float = 0.65,
@@ -360,14 +386,27 @@ def select_layer_band(
     """Choose a contiguous high-separation layer band from per-layer stats.
 
     Avoids the noisier early (first ~15%) and final (~10%) layers on deep
-    models, scores each candidate layer by held-out AUROC and relative
-    difference norm, and selects the strongest contiguous band spanning roughly
-    30-45% of the model's depth.
+    models, scores each candidate layer by held-out AUROC, scale-invariant
+    Fisher separation (Cohen's d, which keeps discriminating layers even when
+    AUROC saturates at 1.0), and relative difference norm, and selects the
+    strongest contiguous band spanning roughly 30-45% of the model's depth.
     """
     if not raw_stats:
         raise ValueError("no steerable layers available")
 
-    max_l2 = max((l2 for _k, l2, _a in raw_stats), default=0.0)
+    unpacked: list[tuple[int, float, float, float]] = []
+    has_fisher = False
+    for row in raw_stats:
+        if len(row) >= 4:
+            k, l2, auroc, fisher = int(row[0]), float(row[1]), float(row[2]), float(row[3])
+            has_fisher = True
+        else:
+            k, l2, auroc = int(row[0]), float(row[1]), float(row[2])
+            fisher = 0.0
+        unpacked.append((k, l2, auroc, fisher))
+
+    max_l2 = max((l2 for _k, l2, _a, _f in unpacked), default=0.0)
+    max_fisher = max((f for _k, _l2, _a, f in unpacked), default=0.0)
     # Exclude block 0 always; on deeper models avoid extreme early/late layers.
     if n_layer >= 8:
         lo_bound = max(1, int(round(0.15 * n_layer)))
@@ -376,13 +415,18 @@ def select_layer_band(
         lo_bound = 1
         hi_bound = n_layer - 1
 
-    scored: list[tuple[int, float, float, float]] = []
-    for k, l2, auroc in raw_stats:
+    scored: list[tuple[int, float, float, float, float]] = []
+    for k, l2, auroc, fisher in unpacked:
         norm_l2 = (l2 / max_l2) if max_l2 > 0.0 else 0.0
-        # Reward separation above chance (0.5) weighted with difference magnitude.
         sep = max(0.0, auroc - 0.5) * 2.0
-        score = (0.7 * sep + 0.3 * norm_l2) if l2 > 0.0 else 0.0
-        scored.append((k, l2, auroc, score))
+        if l2 <= 0.0:
+            score = 0.0
+        elif has_fisher and max_fisher > 0.0:
+            norm_f = fisher / max_fisher
+            score = 0.35 * sep + 0.50 * norm_f + 0.15 * norm_l2
+        else:
+            score = 0.7 * sep + 0.3 * norm_l2
+        scored.append((k, l2, auroc, fisher, score))
 
     cands = [row for row in scored if lo_bound <= row[0] <= hi_bound and row[1] > 0.0]
     if not cands:
@@ -392,7 +436,7 @@ def select_layer_band(
 
     # Partition candidates into maximal contiguous runs in layer index so a
     # zero-difference gap never forces a non-contiguous fallback slice.
-    runs: list[list[tuple[int, float, float, float]]] = []
+    runs: list[list[tuple[int, float, float, float, float]]] = []
     for row in cands:
         if runs and row[0] == runs[-1][-1][0] + 1:
             runs[-1].append(row)
@@ -402,12 +446,12 @@ def select_layer_band(
     max_run = max(len(r) for r in runs)
     target_w = max(1, min(max_run, max(2, int(round(0.35 * n_layer)))))
     best_sum = -1.0
-    best_slice: list[tuple[int, float, float, float]] = []
+    best_slice: list[tuple[int, float, float, float, float]] = []
     for run in runs:
         w = min(len(run), target_w)
         for start in range(0, len(run) - w + 1):
             window = run[start : start + w]
-            s = sum(r[3] for r in window)
+            s = sum(r[4] for r in window)
             if s > best_sum:
                 best_sum = s
                 best_slice = window
@@ -426,8 +470,15 @@ def select_layer_band(
 
     chosen_set = set(chosen)
     layer_stats = [
-        LayerStat(layer=k, raw_l2=l2, auroc=auroc, score=sc, selected=(k in chosen_set))
-        for k, l2, auroc, sc in scored
+        LayerStat(
+            layer=k,
+            raw_l2=l2,
+            auroc=auroc,
+            score=sc,
+            selected=(k in chosen_set),
+            fisher=fisher,
+        )
+        for k, l2, auroc, fisher, sc in scored
     ]
     return chosen, layer_stats
 
@@ -493,8 +544,17 @@ def extract_directions(
 
 
 def default_strength_grid(apply_mode: str = "add") -> tuple[float, ...]:
-    """Candidate strengths swept during KLD calibration."""
-    if apply_mode in ("project", "clamp"):
+    """Candidate strengths swept during KLD calibration.
+
+    Vectors built by ``preset`` / ``auto`` are oriented as ``pos - neg`` (toward
+    the desired behavior). In ``clamp`` mode, negative strengths remove the
+    ``neg`` half-space (``h . u < 0``) and steer toward ``pos``, whereas
+    positive strengths suppress ``pos``. In ``project`` mode, positive
+    strengths remove the full axis symmetrically.
+    """
+    if apply_mode == "clamp":
+        return (-0.25, -0.5, -0.75, -1.0)
+    if apply_mode == "project":
         return (0.25, 0.5, 0.75, 1.0)
     return (0.5, 1.0, 1.5, 2.0, 2.5)
 
@@ -502,14 +562,39 @@ def default_strength_grid(apply_mode: str = "add") -> tuple[float, ...]:
 def pick_recommended_strength(
     points: list[CalibrationPoint], *, target_kld: float = 0.01
 ) -> float | None:
-    """Return the strongest calibrated strength with ``mean_kld <= target_kld``,
-    or the lowest-KLD point if every candidate exceeds ``target_kld``."""
+    """Return the largest-magnitude calibrated strength with
+    ``mean_kld <= target_kld``, or ``None`` if every candidate exceeds
+    ``target_kld``."""
     if not points:
         return None
     passing = [p for p in points if p.mean_kld <= target_kld]
     if passing:
-        return max(passing, key=lambda p: p.strength).strength
-    return min(points, key=lambda p: p.mean_kld).strength
+        return max(passing, key=lambda p: abs(p.strength)).strength
+    return None
+
+
+def _scorer_text_root(model: Any) -> Any:
+    """Unwrap ``TextOnlyModel`` / ``LanguageModel`` and multimodal
+    ``language_model`` containers down to the text model holding both the
+    decoder trunk and output head (matching ``capture._site_text_root``)."""
+    from gmlx.models.vlm_text_only import LanguageModel
+
+    cur = model
+    for _ in range(4):
+        if isinstance(cur, LanguageModel):
+            cur = cur._model
+            continue
+        if (
+            getattr(cur, "lm_head", None) is not None
+            and getattr(cur, "model", None) is not None
+        ):
+            break
+        nxt = getattr(cur, "language_model", None)
+        if nxt is not None and nxt is not cur:
+            cur = nxt
+            continue
+        break
+    return cur
 
 
 def calibrate_cvec_kld(
@@ -544,7 +629,8 @@ def calibrate_cvec_kld(
     )
     from gmlx.serve import cb_phase
 
-    grid = strengths or default_strength_grid(apply_mode)
+    auto_grid = not strengths
+    grid = list(strengths) if strengths else list(default_strength_grid(apply_mode))
     tokens, bos = kld_tokenize(tokenizer, text)
     n_chunk = min(max_chunks, len(tokens) // n_ctx)
     if n_chunk < 1:
@@ -555,7 +641,7 @@ def calibrate_cvec_kld(
             f"calibration text is too short ({len(tokens)} tokens) for KLD scoring"
         )
 
-    trunk_model = getattr(model, "language_model", model)
+    trunk_model = _scorer_text_root(model)
     scorer = Scorer(trunk_model, n_ctx)
     chunk_arr = np.stack([K.chunk_ids(tokens, c, n_ctx, bos) for c in range(n_chunk)])
 
@@ -598,8 +684,9 @@ def calibrate_cvec_kld(
                     mode="static",
                     apply_modes=[apply_mode],
                 )
-                for st in grid:
-                    state.set_static_strengths([float(st)])
+
+                def _measure(st_val: float) -> CalibrationPoint:
+                    state.set_static_strengths([float(st_val)])
                     sums = K.KldSums()
                     pos = 0
                     for z in scorer.slices(chunk_arr):
@@ -608,22 +695,35 @@ def calibrate_cvec_kld(
                         pos += take
                     mean_kld, stderr = sums.mean_kld()
                     same_top_p, _same_err = sums.same_top()
-                    points.append(
-                        CalibrationPoint(
-                            strength=float(st),
-                            mean_kld=float(mean_kld),
-                            stderr=float(stderr),
-                            same_top_p=float(same_top_p),
-                            within_target=(float(mean_kld) <= target_kld),
-                        )
-                    )
                     mx.clear_cache()
+                    return CalibrationPoint(
+                        strength=float(st_val),
+                        mean_kld=float(mean_kld),
+                        stderr=float(stderr),
+                        same_top_p=float(same_top_p),
+                        within_target=(float(mean_kld) <= target_kld),
+                    )
+
+                for st in grid:
+                    points.append(_measure(float(st)))
+
+                # When the auto grid's weakest magnitude still exceeds
+                # target_kld, halve down up to 3 steps to find a passing point.
+                if auto_grid and points and not any(p.within_target for p in points):
+                    cur = min(points, key=lambda p: abs(p.strength)).strength
+                    for _ in range(3):
+                        cur = cur * 0.5
+                        pt = _measure(cur)
+                        points.append(pt)
+                        if pt.within_target:
+                            break
             finally:
                 remove_control_vectors(trunk_model)
                 mx.clear_cache()
     finally:
         cb_phase.restore(before)
 
+    points.sort(key=lambda p: abs(p.strength))
     return points
 
 

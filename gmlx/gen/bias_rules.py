@@ -28,6 +28,7 @@ import math
 import re
 import threading
 import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -265,14 +266,16 @@ def normalize_bias_rules(
 
 
 def is_emoji_codepoint(cp: int) -> bool:
-    """True for Unicode emoji presentation, pictographs, dingbats, and joiners."""
+    """True for Unicode emoji presentation, pictographs, dingbats, and VS16/keycap."""
     if 0x1F000 <= cp <= 0x1FAFF:
         return True
     if 0x2600 <= cp <= 0x27BF:
         return True
     if 0x231A <= cp <= 0x231B or 0x23E9 <= cp <= 0x23F3 or 0x23F8 <= cp <= 0x23FA:
         return True
-    return cp in (0x200D, 0x20E3, 0x2B1B, 0x2B1C, 0x2B50, 0x2B55, 0xFE0F)
+    # Exclude U+200D (ZWJ) so Indic/Hindi conjuncts are not blocked; every ZWJ
+    # emoji sequence already contains an emoji base codepoint from the ranges above.
+    return cp in (0x20E3, 0x2B1B, 0x2B1C, 0x2B50, 0x2B55, 0xFE0F)
 
 
 def is_cjk_codepoint(cp: int) -> bool:
@@ -304,8 +307,6 @@ def _contains_emoji_bytes(raw: bytes) -> bool:
         if i + 2 < n:
             b2 = raw[i + 2]
             if b0 == 0xE2:
-                if b1 == 0x80 and b2 == 0x8D:  # U+200D ZWJ
-                    return True
                 if b1 == 0x83 and b2 == 0xA3:  # U+20E3 combining keycap
                     return True
                 if b1 == 0x8C and b2 in (0x9A, 0x9B):  # U+231A..U+231B
@@ -322,13 +323,14 @@ def _contains_emoji_bytes(raw: bytes) -> bool:
 
 
 def _contains_cjk_bytes(raw: bytes) -> bool:
-    """True if raw UTF-8 bytes contain a CJK multi-byte lead sequence."""
+    """True if raw UTF-8 bytes contain a CJK multi-byte lead sequence matching
+    :func:`is_cjk_codepoint`."""
     if not raw:
         return False
     n = len(raw)
     for i in range(n):
         b0 = raw[i]
-        if 0xE4 <= b0 <= 0xE9:
+        if 0xE5 <= b0 <= 0xE9:
             return True
         if b0 in (0xEB, 0xEC):
             return True
@@ -337,10 +339,19 @@ def _contains_cjk_bytes(raw: bytes) -> bool:
             # U+3000..U+30FF (E3 80..83) and U+3400..U+3FFF (E3 90..BF)
             if b0 == 0xE3 and (0x80 <= b1 <= 0x83 or 0x90 <= b1 <= 0xBF):
                 return True
+            # U+4000..U+4DBF (E4 80..B6) and U+4E00..U+4FFF (E4 B8..BF);
+            # excludes Yijing hexagrams U+4DC0..U+4DFF (E4 B7 80..BF).
+            if b0 == 0xE4 and (0x80 <= b1 <= 0xB6 or 0xB8 <= b1 <= 0xBF):
+                return True
             if b0 == 0xEA and 0xB0 <= b1 <= 0xBF:
                 return True
-            if b0 == 0xED and 0x80 <= b1 <= 0x9E:
-                return True
+            # U+D000..U+D7AF (ED 80..9D, plus ED 9E 80..AF); excludes
+            # Hangul Jamo Extended-B U+D7B0..U+D7BF (ED 9E B0..BF).
+            if b0 == 0xED:
+                if 0x80 <= b1 <= 0x9D:
+                    return True
+                if b1 == 0x9E and i + 2 < n and 0x80 <= raw[i + 2] <= 0xAF:
+                    return True
             # U+F900..U+FAFF (EF A4..AB), U+FF00..U+FFEF (EF BC..BE, EF BF 80..AF)
             if b0 == 0xEF:
                 if 0xA4 <= b1 <= 0xAB or 0xBC <= b1 <= 0xBE:
@@ -384,11 +395,26 @@ def _incomplete_utf8_tail(data: bytes) -> bytes:
 
 
 def _inner_tokenizer(tokenizer: Any) -> Any:
-    return getattr(tokenizer, "_tokenizer", tokenizer)
+    """Unwrap an mlx-lm TokenizerWrapper to its HF PreTrainedTokenizerFast
+    without stripping into the Rust tokenizers.Tokenizer (matching
+    ``gmlx.load.tokenizer.hf_inner``)."""
+    cand = getattr(tokenizer, "_tokenizer", None)
+    if cand is not None and hasattr(cand, "convert_ids_to_tokens"):
+        return cand
+    return tokenizer
+
+
+def _backend_tokenizer(inner: Any) -> Any:
+    bt = getattr(inner, "backend_tokenizer", None)
+    if bt is not None:
+        return bt
+    if hasattr(inner, "decoder") or hasattr(inner, "pre_tokenizer"):
+        return inner
+    return None
 
 
 def _detect_byte_level(inner: Any, vocab: Mapping[str, int]) -> bool:
-    bt = getattr(inner, "backend_tokenizer", None)
+    bt = _backend_tokenizer(inner)
     if bt is not None:
         try:
             dec = bt.decoder
@@ -405,7 +431,7 @@ def _detect_byte_level(inner: Any, vocab: Mapping[str, int]) -> bool:
 
 
 def _detect_spm(inner: Any, vocab: Mapping[str, int]) -> bool:
-    bt = getattr(inner, "backend_tokenizer", None)
+    bt = _backend_tokenizer(inner)
     if bt is not None:
         try:
             dec = bt.decoder
@@ -537,6 +563,33 @@ class VocabTable:
             b: tuple(sorted(ids)) for b, ids in by_first.items()
         }
         self._preset_cache: dict[str, tuple[tuple[int, ...], dict[bytes, tuple[int, ...]]]] = {}
+        self._word_index: dict[str, tuple[int, ...]] | None = None
+        self._text_rule_cache: OrderedDict[
+            tuple[str, str],
+            tuple[tuple[int, ...], tuple[tuple[tuple[int, ...], int], ...]],
+        ] = OrderedDict()
+        self._dry_breaker_cache: dict[tuple[str, ...], frozenset[int]] = {}
+        self._thinking_tables_cache: dict[int | None, Any] = {}
+
+    def word_index(self) -> dict[str, tuple[int, ...]]:
+        """Lazy index mapping whitespace-stripped token text -> sorted non-special
+        token ids, avoiding repeated full-vocab scans on text_bias rules."""
+        with _VOCAB_LOCK:
+            if self._word_index is not None:
+                return self._word_index
+        buckets: dict[str, list[int]] = {}
+        specials = self.special_ids
+        for tid, piece in self.texts.items():
+            if tid in specials or not piece:
+                continue
+            stripped = piece[1:] if piece[0] in (" ", "\n", "\t") else piece
+            if stripped:
+                buckets.setdefault(stripped, []).append(tid)
+        built = {k: tuple(sorted(v)) for k, v in buckets.items()}
+        with _VOCAB_LOCK:
+            if self._word_index is None:
+                self._word_index = built
+            return self._word_index
 
     def preset_matches(
         self, preset: str
@@ -564,7 +617,6 @@ class VocabTable:
                 {
                     b"\xf0": (0x9F,),
                     b"\xe2": tuple(range(0x98, 0x9F)),
-                    b"\xe2\x80": (0x8D,),
                     b"\xe2\x83": (0xA3,),
                     b"\xe2\x8c": (0x9A, 0x9B),
                     b"\xe2\x8f": tuple(range(0xA9, 0xB4)) + (0xB8, 0xB9, 0xBA),
@@ -574,7 +626,7 @@ class VocabTable:
                 },
                 pair_checks={
                     b"\xe2": (
-                        (0x80, 0x83, 0x8C, 0x8F, 0xAC, 0xAD),
+                        (0x83, 0x8C, 0x8F, 0xAC, 0xAD),
                         _contains_emoji_bytes,
                     ),
                     b"\xef": ((0xB8,), _contains_emoji_bytes),
@@ -598,7 +650,7 @@ class VocabTable:
             guard = self._build_guard(
                 {
                     b"\xe3": tuple(range(0x80, 0x84)) + tuple(range(0x90, 0xC0)),
-                    b"\xe4": cont_all,
+                    b"\xe4": tuple(range(0x80, 0xB7)) + tuple(range(0xB8, 0xC0)),
                     b"\xe5": cont_all,
                     b"\xe6": cont_all,
                     b"\xe7": cont_all,
@@ -607,12 +659,14 @@ class VocabTable:
                     b"\xea": tuple(range(0xB0, 0xC0)),
                     b"\xeb": cont_all,
                     b"\xec": cont_all,
-                    b"\xed": tuple(range(0x80, 0x9F)),
+                    b"\xed": tuple(range(0x80, 0x9E)),
+                    b"\xed\x9e": tuple(range(0x80, 0xB0)),
                     b"\xef": tuple(range(0xA4, 0xAC)) + tuple(range(0xBC, 0xBF)),
                     b"\xef\xbf": tuple(range(0x80, 0xB0)),
                     b"\xf0": tuple(range(0xA0, 0xB0)),
                 },
                 pair_checks={
+                    b"\xed": ((0x9E,), _contains_cjk_bytes),
                     b"\xef": ((0xBF,), _contains_cjk_bytes),
                 },
             )
@@ -653,7 +707,9 @@ class VocabTable:
 
 _VOCAB_LOCK = threading.RLock()
 _VOCAB_CACHE: weakref.WeakKeyDictionary[Any, VocabTable] = weakref.WeakKeyDictionary()
-_VOCAB_FALLBACK_CACHE: dict[int, VocabTable] = {}
+# Bounded strong-ref fallback only for non-weakrefable tokenizer stubs so
+# GC + address reuse cannot cause id() ABA collisions.
+_VOCAB_FALLBACK_CACHE: list[tuple[Any, VocabTable]] = []
 
 
 def vocab_table(tokenizer: Any) -> VocabTable:
@@ -668,13 +724,15 @@ def vocab_table(tokenizer: Any) -> VocabTable:
             _VOCAB_CACHE[inner] = table
             return table
         except TypeError:
-            key = id(inner)
-            table = _VOCAB_FALLBACK_CACHE.get(key)
-            if table is None:
-                table = VocabTable(tokenizer)
-                if len(_VOCAB_FALLBACK_CACHE) > 16:
-                    _VOCAB_FALLBACK_CACHE.clear()
-                _VOCAB_FALLBACK_CACHE[key] = table
+            for idx, (obj, tbl) in enumerate(_VOCAB_FALLBACK_CACHE):
+                if obj is inner:
+                    if idx != len(_VOCAB_FALLBACK_CACHE) - 1:
+                        _VOCAB_FALLBACK_CACHE.append(_VOCAB_FALLBACK_CACHE.pop(idx))
+                    return tbl
+            table = VocabTable(tokenizer)
+            if len(_VOCAB_FALLBACK_CACHE) >= 16:
+                _VOCAB_FALLBACK_CACHE.pop(0)
+            _VOCAB_FALLBACK_CACHE.append((inner, table))
             return table
 
 
@@ -702,6 +760,7 @@ def expand_text_variants(text: str, *, match: str = "auto") -> list[str]:
         for cand in (
             stripped.lower(),
             stripped.upper(),
+            stripped[:1].lower() + stripped[1:],
             stripped[:1].upper() + stripped[1:].lower(),
             stripped[:1].upper() + stripped[1:],
         ):
@@ -721,6 +780,9 @@ def expand_text_variants(text: str, *, match: str = "auto") -> list[str]:
     return out
 
 
+_TEXT_RULE_CACHE_MAX = 512
+
+
 def compile_text_rule(
     tokenizer: Any,
     text: str,
@@ -733,11 +795,23 @@ def compile_text_rule(
 
     Single-token variants become static biases; multi-token variants become
     ``(prefix_ids, final_id, bias)`` entries for :class:`PrefixTrieBiasProcessor`.
+    Results are cached (bias-independent) on the tokenizer's :class:`VocabTable`.
     """
     tbl = table or vocab_table(tokenizer)
+    cache_key = (text, match)
+    with _VOCAB_LOCK:
+        cached = tbl._text_rule_cache.get(cache_key)
+        if cached is not None:
+            tbl._text_rule_cache.move_to_end(cache_key)
+            s_ids, p_keys = cached
+            return (
+                {tid: bias for tid in s_ids},
+                [(pref, final, bias) for pref, final in p_keys],
+            )
+
     variants = expand_text_variants(text, match=match)
-    static: dict[int, float] = {}
-    phrases: dict[tuple[tuple[int, ...], int], float] = {}
+    static_set: set[int] = set()
+    phrase_keys_raw: dict[tuple[tuple[int, ...], int], None] = {}
 
     for v in variants:
         ids = _encode_no_special(tokenizer, v)
@@ -750,37 +824,41 @@ def compile_text_rule(
                 # Guard against tokenizers that drop unknown characters and
                 # return a bare whitespace or partial fragment as a single id.
                 if not v.strip() or piece.strip().lower() == v.strip().lower():
-                    static[tid] = bias
+                    static_set.add(tid)
         else:
-            key = (tuple(ids[:-1]), ids[-1])
-            phrases[key] = bias
+            phrase_keys_raw[(tuple(ids[:-1]), ids[-1])] = None
 
-    # For single-word auto rules, also scan decoded vocab pieces so alternate
-    # BPE forms (e.g. tab/newline prefix or capitalization that encode() splits)
-    # are caught without matching inside unrelated words.
+    # For single-word auto rules, also look up alternate BPE forms (e.g. tab or
+    # newline prefix) via the O(1) lazy word index without rescanning the vocab.
     if match == "auto" and text.strip() and not any(ch.isspace() for ch in text.strip()):
-        target_words = {v.lstrip(" \n") for v in variants}
-        for tid, piece in tbl.texts.items():
-            if tid in tbl.special_ids or not piece:
-                continue
-            stripped = piece[1:] if piece[0] in (" ", "\n", "\t") else piece
-            if stripped in target_words:
-                static[tid] = bias
+        widx = tbl.word_index()
+        for word in {v.lstrip(" \n") for v in variants}:
+            static_set.update(widx.get(word, ()))
 
     # Drop multi-token variants whose final token is already statically biased
     # by the same rule (for example SPM adding a bare space token ahead of a
     # single-token word), and drop longer prefixes when a strict suffix already
     # targets the same final token (for example ("\n", "As", " an") -> " AI"
     # alongside ("As", " an") -> " AI"), so a token is never double-counted.
-    phrase_keys = set(phrases)
-    phrase_list = []
-    for (pref, final), b in phrases.items():
-        if final in static:
-            continue
-        if any((pref[i:], final) in phrase_keys for i in range(1, len(pref))):
-            continue
-        phrase_list.append((pref, final, b))
-    return static, phrase_list
+    phrase_key_set = set(phrase_keys_raw)
+    filtered_phrases = tuple(
+        (pref, final)
+        for pref, final in phrase_keys_raw
+        if final not in static_set
+        and not any((pref[i:], final) in phrase_key_set for i in range(1, len(pref)))
+    )
+    static_tuple = tuple(sorted(static_set))
+
+    with _VOCAB_LOCK:
+        tbl._text_rule_cache[cache_key] = (static_tuple, filtered_phrases)
+        tbl._text_rule_cache.move_to_end(cache_key)
+        while len(tbl._text_rule_cache) > _TEXT_RULE_CACHE_MAX:
+            tbl._text_rule_cache.popitem(last=False)
+
+    return (
+        {tid: bias for tid in static_tuple},
+        [(pref, final, bias) for pref, final in filtered_phrases],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -974,41 +1052,66 @@ def _tail_ids(tokens: Any, k: int) -> list[int]:
     return [int(t) for t in seq[-k:]]
 
 
-def _all_ids(tokens: Any) -> list[int]:
+def _is_mx_array(tokens: Any) -> bool:
+    import mlx.core as mx
+
+    return isinstance(tokens, mx.array)
+
+
+def _seq_len(tokens: Any) -> int:
     if tokens is None:
+        return 0
+    if hasattr(tokens, "reshape") and hasattr(tokens, "shape"):
+        return int(tokens.reshape(-1).shape[0])
+    return len(tokens)
+
+
+def _slice_range(tokens: Any, start: int, end: int) -> list[int]:
+    """Extract ``tokens[start:end]`` as ``list[int]`` without materializing
+    outside ``[start, end)``."""
+    if tokens is None or end <= start:
         return []
-    if hasattr(tokens, "reshape") and hasattr(tokens, "tolist"):
-        return [int(t) for t in tokens.reshape(-1).tolist()]
-    return [int(t) for t in tokens]
-
-
-def _seq_len_and_slice(tokens: Any, start: int) -> tuple[int, list[int]]:
-    """Return ``(total_len, tokens[start:])`` without materializing the prompt
-    prefix from MLX into Python."""
-    if tokens is None:
-        return 0, []
+    lo = max(0, start)
     if hasattr(tokens, "reshape") and hasattr(tokens, "tolist"):
         flat = tokens.reshape(-1)
         n = int(flat.shape[0])
-        if start >= n:
-            return n, []
-        raw = flat[max(0, start) :].tolist()
+        hi = min(n, end)
+        if lo >= hi:
+            return []
+        raw = flat[lo:hi].tolist()
         if isinstance(raw, list):
-            return n, [int(t) for t in raw]
-        return n, [int(raw)]
+            return [int(t) for t in raw]
+        return [int(raw)]
     seq = list(tokens)
-    n = len(seq)
-    if start >= n:
-        return n, []
-    return n, [int(t) for t in seq[max(0, start) :]]
+    hi = min(len(seq), end)
+    if lo >= hi:
+        return []
+    return [int(t) for t in seq[lo:hi]]
+
+
+def _coerce_id_tail(prompt_ids: Any, keep: int) -> list[int]:
+    if prompt_ids is None:
+        return []
+    n = _seq_len(prompt_ids)
+    if n <= 0:
+        return []
+    return _slice_range(prompt_ids, max(0, n - keep), n)
+
+
+_TRACKER_SNAP_STRIDE = 64
+_TRACKER_RECENT_SNAPS = 32
 
 
 class ThinkingStateTracker:
-    """History-based thinking-block tracker safe under rollbacks and MTP rounds.
+    """History-based thinking-block tracker with O(1) incremental forward and
+    O(1) MTP rollback snapshots.
 
     Tracks whether the current decode position is inside a thinking block and
-    how many tokens have been generated inside the current block. On the first
-    call, records the prompt length baseline (matching ``OutputPenalty`` and
+    how many tokens have been generated inside the current block. Assumes a
+    single-branch append or tail-rollback token stream (plain decode, serve,
+    and MTP verify rounds); callers switching between unrelated histories
+    should ``clone()`` a fresh instance. On the first call, records the prompt
+    length baseline (matching ``OutputPenalty`` and
     ``ThinkingBudgetProcessor``) so prompt tokens are skipped while
     ``start_in_thinking`` and partial prompt-tail start markers are honored.
     """
@@ -1022,6 +1125,7 @@ class ThinkingStateTracker:
         alt_end_seqs: Sequence[Sequence[int]] = (),
         soft_end_seqs: Sequence[Sequence[int]] = (),
         count_seed: int = 0,
+        prompt_ids: Any = None,
     ):
         self.start_seq = tuple(int(t) for t in start_seq) if start_seq else None
         self.end_seq = tuple(int(t) for t in end_seq)
@@ -1036,15 +1140,23 @@ class ThinkingStateTracker:
             *(len(s) for s in self.alt_end_seqs),
             *(len(s) for s in self.soft_end_seqs),
         )
+        self._init_prompt_tail: list[int] = _coerce_id_tail(
+            prompt_ids, max(self._tail_max, 16)
+        )
         self._baseline: int | None = None
         self._seed_tail_ids: list[int] = []
         self._prompt_tail_ids: list[int] = []
-        # Incremental cache for forward decode; invalidated on rollback/branch.
+        # Incremental cache and rollback checkpoints:
+        # (pos, in_thinking, count, tail_tuple, block_id)
         self._cached_gen: list[int] = []
         self._cached_in_thinking: bool = self.start_in_thinking
         self._cached_count: int = self.count_seed
         self._cached_tail: list[int] = []
+        self._block_id: int = 0
         self._block_epoch: int = 0
+        self._last_common_gen: int = 0
+        self._snaps: list[tuple[int, bool, int, tuple[int, ...], int]] = []
+        self._recent_snaps: list[tuple[int, bool, int, tuple[int, ...], int]] = []
         self._last_tokens_obj: Any = None
 
     def clone(self) -> ThinkingStateTracker:
@@ -1055,21 +1167,31 @@ class ThinkingStateTracker:
             alt_end_seqs=self.alt_end_seqs,
             soft_end_seqs=self.soft_end_seqs,
             count_seed=self.count_seed,
+            prompt_ids=self._init_prompt_tail or None,
         )
 
     def _init_from_first(self, tokens: Any) -> None:
         keep = max(self._tail_max, 16)
-        n, tail_seen = _seq_len_and_slice(tokens, 0 if not hasattr(tokens, "shape") else max(0, int(tokens.reshape(-1).shape[0]) - keep))
-        if not hasattr(tokens, "shape"):
-            tail_seen = tail_seen[-keep:]
+        n = _seq_len(tokens)
+        tail_seen = _slice_range(tokens, max(0, n - keep), n)
         self._baseline = n
+        # Chunked-prefill callers (mlx_lm.generate_step, single-stream VLM)
+        # pass only [prompt_ids[-1]] on step 0. Restore the real prompt tail
+        # when prompt_ids was supplied so partial multi-token start markers and
+        # boundary checks match full-history serve/MTP.
+        if (
+            n == 1
+            and len(self._init_prompt_tail) >= 2
+            and tail_seen
+            and self._init_prompt_tail[-1] == tail_seen[-1]
+        ):
+            tail_seen = list(self._init_prompt_tail[-keep:])
         self._prompt_tail_ids = list(tail_seen)
         seen = tail_seen[-self._tail_max :]
         seq = self.start_seq or ()
         seed = seen
         for j in range(len(seq) - 1, 0, -1):
-            m = min(len(seen), j)
-            if m and seen[-m:] == list(seq[j - m : j]):
+            if len(seen) >= j and seen[-j:] == list(seq[:j]):
                 seed = list(seq[:j])
                 break
         self._seed_tail_ids = list(seed)
@@ -1080,15 +1202,24 @@ class ThinkingStateTracker:
         self._cached_in_thinking = self.start_in_thinking
         self._cached_count = self.count_seed
         self._cached_tail = list(self._seed_tail_ids)
+        self._block_id = 0
         self._block_epoch += 1
+        self._last_common_gen = 0
+        self._snaps = []
+        self._recent_snaps = []
 
     def _tail_matches(self, tail: list[int], seq: tuple[int, ...]) -> bool:
         k = len(seq)
         return k > 0 and len(tail) >= k and tail[-k:] == list(seq)
 
     def _step_one(
-        self, tid: int, in_thinking: bool, count: int, tail: list[int]
-    ) -> tuple[bool, int]:
+        self,
+        tid: int,
+        in_thinking: bool,
+        count: int,
+        tail: list[int],
+        block_id: int,
+    ) -> tuple[bool, int, int]:
         tail.append(tid)
         if len(tail) > self._tail_max:
             del tail[: -self._tail_max]
@@ -1100,46 +1231,128 @@ class ThinkingStateTracker:
             )
             if closed:
                 self._block_epoch += 1
-                return False, count
-            return True, count + 1
+                return False, count, block_id + 1
+            return True, count + 1, block_id
         if self.start_seq and self._tail_matches(tail, self.start_seq):
             self._block_epoch += 1
-            return True, 0
-        return False, count
+            return True, 0, block_id + 1
+        return False, count, block_id
+
+    def _restore_to(self, common: int) -> None:
+        """Roll cached state back to ``common`` using snapshots (O(1) on MTP
+        draft rejections, bounded by ``_TRACKER_SNAP_STRIDE`` otherwise)."""
+        del self._cached_gen[common:]
+        while self._recent_snaps and self._recent_snaps[-1][0] > common:
+            self._recent_snaps.pop()
+        while self._snaps and self._snaps[-1][0] > common:
+            self._snaps.pop()
+        snap = None
+        if self._recent_snaps and self._recent_snaps[-1][0] <= common:
+            snap = self._recent_snaps[-1]
+        if self._snaps and (snap is None or self._snaps[-1][0] > snap[0]):
+            snap = self._snaps[-1]
+        if snap is not None:
+            pos, in_t, cnt, tail_t, bid = snap
+            tail = list(tail_t)
+        else:
+            pos = 0
+            in_t = self.start_in_thinking
+            cnt = self.count_seed
+            tail = list(self._seed_tail_ids)
+            bid = 0
+        for tid in self._cached_gen[pos:common]:
+            in_t, cnt, bid = self._step_one(tid, in_t, cnt, tail, bid)
+        self._cached_in_thinking = in_t
+        self._cached_count = cnt
+        self._cached_tail = tail
+        self._block_id = bid
+
+    def _find_common_and_added(
+        self, tokens: Any, baseline: int, gen_len: int
+    ) -> tuple[int, list[int]]:
+        cached_n = len(self._cached_gen)
+        # Small sequences: check directly in full so synthetic unit tests that
+        # replace interior tokens are always caught with negligible cost.
+        if gen_len <= 128 and cached_n <= 128:
+            gen = _slice_range(tokens, baseline, baseline + gen_len)
+            lim = min(cached_n, len(gen))
+            common = 0
+            while common < lim and self._cached_gen[common] == gen[common]:
+                common += 1
+            return common, gen[common:]
+
+        # Fast forward-append probe: slice only the trailing 8 tokens + delta.
+        if gen_len >= cached_n and cached_n > 0:
+            w = min(8, cached_n)
+            probe = _slice_range(
+                tokens, baseline + cached_n - w, baseline + gen_len
+            )
+            if probe[:w] == self._cached_gen[cached_n - w :]:
+                return cached_n, probe[w:]
+
+        # Rollback / divergence: walk backwards in doubling windows from the
+        # overlap boundary so MTP rejections (<= 16 tokens) resolve in 1 slice.
+        k = min(cached_n, gen_len)
+        hi = k
+        step = 16
+        common = 0
+        while hi > 0:
+            lo = max(0, hi - step)
+            seg = _slice_range(tokens, baseline + lo, baseline + hi)
+            ref = self._cached_gen[lo:hi]
+            if seg == ref:
+                common = hi
+                break
+            first_bad = next(
+                (idx for idx, (a, b) in enumerate(zip(seg, ref)) if a != b),
+                len(seg),
+            )
+            if lo == 0 or first_bad >= 8:
+                common = lo + first_bad
+                break
+            hi = lo + first_bad
+            step = min(step * 2, 4096)
+
+        added = _slice_range(tokens, baseline + common, baseline + gen_len)
+        return common, added
 
     def _advance(self, tokens: Any) -> None:
         # Fast O(1) reuse when multiple processors inspect the exact same
-        # immutable MLX token array during the same decode step.
-        is_immutable_arr = hasattr(tokens, "reshape") and hasattr(tokens, "tolist")
-        if is_immutable_arr and tokens is self._last_tokens_obj and self._baseline is not None:
+        # immutable MLX token array during the same decode step. Never match
+        # mutable np.ndarray or list objects by identity.
+        is_mx = _is_mx_array(tokens)
+        if is_mx and tokens is self._last_tokens_obj and self._baseline is not None:
             return
         if self._baseline is None:
             self._init_from_first(tokens)
         assert self._baseline is not None
-        _n, gen = _seq_len_and_slice(tokens, self._baseline)
+        n = _seq_len(tokens)
+        gen_len = max(0, n - self._baseline)
         cached_n = len(self._cached_gen)
-        # Fast incremental step when gen extends _cached_gen.
-        if len(gen) >= cached_n and gen[:cached_n] == self._cached_gen:
+        common, added = self._find_common_and_added(tokens, self._baseline, gen_len)
+        self._last_common_gen = common
+        if common < cached_n:
+            self._restore_to(common)
+        if added:
             in_t = self._cached_in_thinking
             cnt = self._cached_count
             tail = self._cached_tail
-            for tid in gen[cached_n:]:
-                in_t, cnt = self._step_one(tid, in_t, cnt, tail)
-            self._cached_gen = gen
+            bid = self._block_id
+            pos = len(self._cached_gen)
+            for tid in added:
+                in_t, cnt, bid = self._step_one(tid, in_t, cnt, tail, bid)
+                pos += 1
+                self._cached_gen.append(tid)
+                snap = (pos, in_t, cnt, tuple(tail), bid)
+                self._recent_snaps.append(snap)
+                if len(self._recent_snaps) > _TRACKER_RECENT_SNAPS:
+                    del self._recent_snaps[: -_TRACKER_RECENT_SNAPS]
+                if pos % _TRACKER_SNAP_STRIDE == 0:
+                    self._snaps.append(snap)
             self._cached_in_thinking = in_t
             self._cached_count = cnt
-        else:
-            # Rollback or draft verify branch: recompute cleanly from baseline.
-            self._reset_cache()
-            in_t = self._cached_in_thinking
-            cnt = self._cached_count
-            tail = self._cached_tail
-            for tid in gen:
-                in_t, cnt = self._step_one(tid, in_t, cnt, tail)
-            self._cached_gen = gen
-            self._cached_in_thinking = in_t
-            self._cached_count = cnt
-        self._last_tokens_obj = tokens if is_immutable_arr else None
+            self._block_id = bid
+        self._last_tokens_obj = tokens if is_mx else None
 
     def state(self, tokens: Any) -> tuple[bool, int, int]:
         """Return ``(in_thinking, block_count, baseline)`` for ``tokens``."""
@@ -1271,6 +1484,7 @@ def _resolve_tracker(
         start_in_thinking=start_in_thinking,
         alt_end_seqs=alias_end_seqs(tokenizer, end_seq),
         soft_end_seqs=soft_end_seqs(tokenizer, start_seq),
+        prompt_ids=prompt_ids,
     )
 
 
@@ -1301,6 +1515,8 @@ def make_bias_rule_processors(
     by_scope_guards: dict[tuple[str, float], dict[bytes, set[int]]] = {}
 
     for spec in specs:
+        if spec.bias == 0.0:
+            continue
         scope = spec.scope
         if spec.preset is not None:
             static_ids, guard = tbl.preset_matches(spec.preset)
@@ -1356,7 +1572,8 @@ def make_bias_rule_processors(
 
     procs: list[Callable[[Any, mx.array], mx.array]] = []
     for scope in BIAS_SCOPES:
-        s_map = by_scope_static.get(scope)
+        s_raw = by_scope_static.get(scope)
+        s_map = {k: v for k, v in s_raw.items() if v != 0.0} if s_raw else None
         if s_map:
             wrapped = _wrap(StaticBiasProcessor(s_map), scope)
             if wrapped is not None:
