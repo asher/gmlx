@@ -48,6 +48,7 @@ _NON_ADAPTABLE_KEY_SUFFIXES = (
     ".token_embd",
     ".token_embd.weight",
 )
+_ROUTER_ONLY_KEYS = frozenset({"mlp.gate", "mlp.shared_expert_gate"})
 
 
 def validate_keys_arg(
@@ -109,24 +110,35 @@ def _canonical_dense_key_order(keys: Iterable[str]) -> tuple[str, ...]:
 
 
 def discover_adaptable_dense_keys(
-    model: Any, *, num_layers: int | None = None
+    model: Any,
+    *,
+    num_layers: int | None = None,
+    base_arch: str | None = None,
+    base_names: Any = None,
 ) -> tuple[str, ...]:
     """Discover all adaptable dense linear layer-relative paths on ``model``.
 
     Inspects decoder layers under ``model`` (or ``model.language_model``),
     excluding ``lm_head``, embeddings, norms, MoE switch/expert projections,
-    private fused child slots, and MTP ``nextn_predict_layers``. Returns paths
-    in deterministic canonical order.
+    sparse-attention indexers, private fused child slots, and MTP
+    ``nextn_predict_layers``. Refuses Planar INT8 (``KQuantInt8Linear``) bases
+    when no non-router adaptable projections exist. When ``base_arch`` and
+    ``base_names`` are provided, excludes loader-fused dense paths that
+    :func:`adapter_tensor_names` cannot map to a single base GGUF tensor.
+    Returns paths in deterministic canonical order.
     """
     import mlx.nn as nn
     from mlx_kquant.nn import KQuantEmbedding, KQuantLinear
 
     from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
+    from gmlx.load.modules import LoRAKQuantLinear
+    from gmlx.load.planar_int8 import KQuantInt8Linear
     from gmlx.tune.kquant_lora import (
         KQuantLoRASwitchLinear,
         StackedLoRALinear,
         StackedLoRASwitchLinear,
     )
+    from gmlx.tune.tiny_lora import TinyLoRALinear, VeRALinear
 
     layers = _layer_list(model)
     target_layers = (
@@ -138,9 +150,17 @@ def discover_adaptable_dense_keys(
     )
     emb_types = (nn.Embedding, nn.QuantizedEmbedding, KQuantEmbedding)
     linear_types = (nn.Linear, nn.QuantizedLinear, KQuantLinear)
-    lora_dense_types = (LoRALinear, StackedLoRALinear)
+    lora_dense_types = (
+        LoRALinear,
+        StackedLoRALinear,
+        VeRALinear,
+        TinyLoRALinear,
+        LoRAKQuantLinear,
+    )
 
     found: set[str] = set()
+    mods_by_key: dict[str, list[Any]] = {}
+    saw_planar_int8 = False
     for layer in target_layers:
         skip_prefixes: list[str] = []
         for k, m in layer.named_modules():
@@ -152,23 +172,65 @@ def discover_adaptable_dense_keys(
             if any(s.startswith("_") for s in segs):
                 skip_prefixes.append(k + ".")
                 continue
-            if "nextn_predict_layers" in segs:
+            if "nextn_predict_layers" in segs or "indexer" in segs:
                 skip_prefixes.append(k + ".")
                 continue
             if k in _NON_ADAPTABLE_KEY_EXACT or k.endswith(_NON_ADAPTABLE_KEY_SUFFIXES):
+                skip_prefixes.append(k + ".")
+                continue
+            if isinstance(m, KQuantInt8Linear):
+                saw_planar_int8 = True
                 skip_prefixes.append(k + ".")
                 continue
             if isinstance(m, switch_types) or isinstance(m, emb_types):
                 skip_prefixes.append(k + ".")
                 continue
             if isinstance(m, lora_dense_types):
-                if isinstance(getattr(m, "linear", None), linear_types):
+                inner = getattr(m, "linear", None)
+                if inner is None:
+                    inner = getattr(m, "base", None)
+                if isinstance(inner, linear_types):
                     found.add(k)
+                    mods_by_key.setdefault(k, []).append(m)
+                elif isinstance(inner, KQuantInt8Linear):
+                    saw_planar_int8 = True
                 skip_prefixes.append(k + ".")
                 continue
             if isinstance(m, linear_types):
                 found.add(k)
+                mods_by_key.setdefault(k, []).append(m)
                 skip_prefixes.append(k + ".")
+
+    if saw_planar_int8 and not (found - _ROUTER_ONLY_KEYS):
+        raise ValueError(
+            "target layers contain Planar INT8 (KQuantInt8Linear) projections, "
+            "which are not LoRA-adaptable; use a K-quant or float GGUF base "
+            "with --keys all"
+        )
+
+    if found and base_arch is not None and base_names is not None:
+        root = getattr(model, "language_model", model)
+        id_to_path = {id(mod): p for p, mod in root.named_modules()}
+        paths_by_key: dict[str, list[str]] = {}
+        all_paths: list[str] = []
+        for k, mods in mods_by_key.items():
+            k_paths = [
+                id_to_path[id(mod)] for mod in mods if id(mod) in id_to_path
+            ]
+            if k_paths:
+                paths_by_key[k] = k_paths
+                all_paths.extend(k_paths)
+        if all_paths:
+            _mapped, refused = adapter_tensor_names(
+                all_paths, base_arch=base_arch, base_names=base_names
+            )
+            if refused:
+                found = {
+                    k
+                    for k in found
+                    if not any(p in refused for p in paths_by_key.get(k, ()))
+                }
+
     return _canonical_dense_key_order(found)
 
 
@@ -178,13 +240,20 @@ def resolve_dense_keys(
     *,
     num_layers: int | None = None,
     allow_empty: bool = False,
+    base_arch: str | None = None,
+    base_names: Any = None,
 ) -> tuple[str, ...] | None:
     """Resolve ``('all',)`` against ``model``; pass other key lists through."""
     if keys is None:
         return None
     norm = validate_keys_arg(keys, allow_empty=allow_empty)
     if is_all_keys(norm):
-        discovered = discover_adaptable_dense_keys(model, num_layers=num_layers)
+        discovered = discover_adaptable_dense_keys(
+            model,
+            num_layers=num_layers,
+            base_arch=base_arch,
+            base_names=base_names,
+        )
         if not discovered:
             raise ValueError(
                 "no adaptable dense linear modules found in the target layers "
@@ -417,7 +486,7 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
     )
     from mlx.utils import tree_unflatten
 
-    from gmlx.load.modules import drop_fused_children
+    from gmlx.load.modules import clear_lora_lut_caches
     from gmlx.tune.kquant_lora import (
         KQuantLoRASwitchLinear,
         is_kquant,
@@ -425,7 +494,7 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
     )
 
     multiplier = lora_scale(rank, scale, alpha, rslora=rslora)
-    drop_fused_children(model)
+    clear_lora_lut_caches(model)
     layers = _layer_list(model)
     switch_types = _all_switch_types()
     dense_types = (
@@ -519,6 +588,7 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
             count += 1
 
     model.apply_to_modules(unfreeze)
+    clear_lora_lut_caches(model)
     return count
 
 

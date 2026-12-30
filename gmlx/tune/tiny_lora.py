@@ -293,7 +293,7 @@ def prepare_vera_student(
     seed: int = 0,
 ) -> int:
     """Adapt ``model`` in place with VeRA over frozen shared random bases."""
-    from gmlx.load.modules import drop_fused_children
+    from gmlx.load.modules import clear_lora_lut_caches
 
     if int(rank) < 1:
         raise ValueError(f"VeRA rank must be >= 1, got {rank}")
@@ -302,7 +302,7 @@ def prepare_vera_student(
     if not (math.isfinite(float(scale)) and float(scale) > 0.0):
         raise ValueError(f"VeRA scale must be finite and > 0, got {scale}")
 
-    drop_fused_children(model)
+    clear_lora_lut_caches(model)
     targets = _collect_dense_targets(model, num_layers=num_layers, keys=keys)
     if not targets:
         raise ValueError("no module matched requested keys for VeRA; nothing would train")
@@ -357,6 +357,7 @@ def prepare_vera_student(
             count += 1
 
     model.apply_to_modules(_unfreeze)
+    clear_lora_lut_caches(model)
     return count
 
 
@@ -377,7 +378,7 @@ def prepare_tinylora_student(
     its own ``v``; ``tie == 0`` ties all adapted modules into one group of
     ``u_dim`` effective parameters; ``tie > 1`` groups every ``tie`` modules.
     """
-    from gmlx.load.modules import drop_fused_children
+    from gmlx.load.modules import clear_lora_lut_caches
 
     if int(rank) < 1:
         raise ValueError(f"TinyLoRA rank must be >= 1, got {rank}")
@@ -388,7 +389,7 @@ def prepare_tinylora_student(
     if not (math.isfinite(float(scale)) and float(scale) > 0.0):
         raise ValueError(f"TinyLoRA scale must be finite and > 0, got {scale}")
 
-    drop_fused_children(model)
+    clear_lora_lut_caches(model)
     targets = _collect_dense_targets(model, num_layers=num_layers, keys=keys)
     if not targets:
         raise ValueError(
@@ -454,6 +455,7 @@ def prepare_tinylora_student(
             count += 1
 
     model.apply_to_modules(_unfreeze)
+    clear_lora_lut_caches(model)
     n_groups = len(groups_used) if groups_used else count
     return count, n_groups * u
 

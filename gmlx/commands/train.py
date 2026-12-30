@@ -169,7 +169,11 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
     if is_all_keys(norm_keys):
         try:
             resolved_keys = resolve_dense_keys(
-                model, norm_keys, num_layers=num_layers
+                model,
+                norm_keys,
+                num_layers=num_layers,
+                base_arch=base_arch,
+                base_names=base_names,
             )
         except ValueError as e:
             raise TrainRefused(str(e)) from None
@@ -360,26 +364,27 @@ def _parse_keys(text: str) -> tuple[str, ...]:
 def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
     p = argparse.ArgumentParser(
         prog=prog,
-        description="Train a LoRA adapter on a K-quant GGUF base and write it as a "
-        "GGUF adapter (round-trips into `gmlx serve --adapter`). LoRA only.")
+        description="Train a LoRA adapter on a quantized or float GGUF base and "
+        "write it as a GGUF adapter for gmlx serve --adapter. LoRA only.")
     p.add_argument("model", help="Path to the base GGUF (sharded ok), or a "
-                   "server-config model id/alias when --config is set (or a "
-                   "default config exists).")
+                   "server-config model id/alias when --config is set or a "
+                   "default config exists.")
     p.add_argument("--config", default=None, metavar="FILE",
                    help="Server config to resolve the base model name against when "
-                        "it isn't a file on disk (default: the first existing "
-                        "default config).")
+                        "it is not a file on disk (default: first existing default "
+                        "config).")
     p.add_argument("--data", required=True, metavar="DIR|ID",
-                   help="Dataset directory (train.jsonl/valid.jsonl) or an HF "
-                        "dataset id (needs `pip install datasets`).")
+                   help="Dataset directory (train.jsonl and optional valid.jsonl, "
+                        "required) or a Hugging Face dataset id (needs pip install "
+                        "datasets).")
     p.add_argument("--adapter-out", required=True, metavar="PATH",
-                   help="Output path for the trained .gguf adapter.")
+                   help="Output path for the trained .gguf adapter (required).")
     p.add_argument("--iters", type=int, default=150,
-                   help="Training iterations (default 150).")
+                   help="Training iterations (default: 150).")
     p.add_argument("--batch-size", type=int, default=4,
-                   help="Examples per training step (default 4).")
+                   help="Examples per training step (default: 4).")
     p.add_argument("--num-layers", type=int, default=8, metavar="N",
-                   help="Number of top transformer layers to adapt (default 8).")
+                   help="Number of top transformer layers to adapt (default: 8).")
     p.add_argument("--keys", type=_parse_keys, default=None, metavar="LIST",
                    help="Comma-separated layer-relative module paths to adapt "
                         "(such as self_attn.q_proj,mlp.down_proj), or 'all' to "
@@ -388,32 +393,33 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
                         "'all', and unmatched keys are refused (default: all "
                         "dense projections in the target layers).")
     p.add_argument("--rank", type=_rank, default=8,
-                   help="LoRA rank (default 8).")
+                   help="LoRA rank (default: 8).")
     p.add_argument("--scale", type=float, default=20.0,
-                   help="LoRA scale, alpha = scale x rank, recovered on load (default 20.0).")
+                   help="LoRA scale, alpha = scale x rank, recovered on load "
+                        "(default: 20.0).")
     p.add_argument("--dropout", type=_dropout, default=0.0,
-                   help="LoRA dropout, below 1 (default 0.0).")
+                   help="LoRA dropout in [0, 1) (default: 0.0).")
     p.add_argument("--learning-rate", type=float, default=1e-4,
-                   help="Adam learning rate (default 1e-4).")
+                   help="AdamW learning rate (default: 1e-4).")
     p.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant",
                    help="Learning-rate schedule over --iters: constant or cosine "
-                        "(default constant).")
+                        "(default: constant).")
     p.add_argument("--warmup-steps", type=int, default=0, metavar="N",
                    help="Non-negative linear warmup steps before the main schedule, "
-                        "must be below --iters (default 0).")
+                        "must be below --iters (default: 0).")
     p.add_argument("--min-lr-ratio", type=float, default=None, metavar="F",
                    help="Final learning-rate floor as a fraction of --learning-rate "
                         "in [0, 1] for --lr-schedule cosine, refused with constant "
-                        "(default 0.1 with cosine).")
+                        "(default: 0.1 with cosine).")
     p.add_argument("--grad-clip", type=float, default=0.0, metavar="F",
-                   help="Global L2 gradient-norm clip threshold, 0 disables clipping "
-                        "(default 0.0).")
+                   help="Global L2 gradient-norm clip threshold >= 0, 0 disables "
+                        "clipping (default: 0.0).")
     p.add_argument("--max-seq-length", type=int, default=2048,
-                   help="Max training sequence length in tokens (default 2048).")
+                   help="Max training sequence length in tokens (default: 2048).")
     p.add_argument("--mask-prompt", action="store_true",
                    help="Compute loss only on the completion or final assistant "
                         "turn, masking prompt and prior turns. Refused on plain "
-                        "'text' datasets (default off).")
+                        "'text' datasets (default: off).")
     p.add_argument("--thinking", choices=("on", "off", "adaptive"), default=None,
                    help="Thinking template control for chat and prompt/completion "
                         "datasets: on, off, or adaptive. Refused on plain 'text', "
@@ -426,21 +432,21 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
                         "model template default).")
     p.add_argument("--val-batches", type=int, default=25,
                    help="Validation batches per eval, -1 = full set, 0 = skip "
-                        "(default 25).")
+                        "(default: 25).")
     p.add_argument("--steps-per-report", type=int, default=10,
-                   help="Train-loss report interval in steps (default 10).")
+                   help="Train-loss report interval in steps (default: 10).")
     p.add_argument("--steps-per-eval", type=int, default=200,
-                   help="Validation-loss interval in steps (default 200).")
+                   help="Validation-loss interval in steps (default: 200).")
     p.add_argument("--seed", type=int, default=0,
-                   help="PRNG seed (default 0).")
+                   help="PRNG seed (default: 0).")
     p.add_argument("--hf-source", default=None, metavar="ID|DIR",
                    help="HF repo id for tokenizer/config fallback, rarely needed "
-                        "(default None).")
+                        "(default: none).")
     p.add_argument("--grad-checkpoint", action="store_true",
                    help="Recompute each layer's activations in the backward "
                         "pass instead of keeping them, trading time for memory. "
                         "Requires --dropout 0. Refused on Kimi K3, DeepSeek-V4.1, "
-                        "Inkling 2, Hy4, Hy4-flash, and NemoChonk (default off).")
+                        "Inkling 2, Hy4, Hy4-flash, and NemoChonk (default: off).")
     a = p.parse_args(argv)
 
     try:

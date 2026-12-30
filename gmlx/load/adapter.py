@@ -372,6 +372,14 @@ def replace_gguf_adapter_slot(raw_model, config, plan: LoraAdapter, *,
     return apply_prepared_lora_slot(prepared, invalidate=True)
 
 
+def remove_gguf_adapter_slot(raw_model, *, slot: int = 0) -> int:
+    """Detach an installed GGUF LoRA ``slot`` from ``raw_model``. Returns the
+    number of modules unwrapped or updated."""
+    from .modules import remove_lora_slot
+
+    return remove_lora_slot(_unwrap_text_model(raw_model), slot=slot)
+
+
 _LAYER_RE = re.compile(r"^(.*?\blayers\.)(\d+)(\..*)$")
 
 

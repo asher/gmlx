@@ -282,7 +282,7 @@ def prepare_lora_student_from_init(
     projections and 3D ``SwitchGLU.down_proj`` expert stacks.
     """
     from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
-    from gmlx.load.modules import LoRAKQuantEmbedding, drop_fused_children
+    from gmlx.load.modules import LoRAKQuantEmbedding, clear_lora_lut_caches
 
     if lora_alpha is not None and scale is not None:
         raise ValueError("specify at most one of lora_alpha and scale")
@@ -346,7 +346,7 @@ def prepare_lora_student_from_init(
                 merged_pairs.append(pair)
                 merged_paths.update(pair)
 
-    drop_fused_children(model)
+    clear_lora_lut_caches(model)
     plan = _split_merged(root, plan)
 
     by_root = dict(root.named_modules())
@@ -614,6 +614,7 @@ def prepare_lora_student_from_init(
                 count += 1
 
         model.apply_to_modules(_unfreeze_stacked)
+        clear_lora_lut_caches(model)
         return ResolvedInitAdapter(
             ref_factors=None,
             n_modules=count,
@@ -766,6 +767,7 @@ def prepare_lora_student_from_init(
             count += 1
 
     model.apply_to_modules(_unfreeze_cont)
+    clear_lora_lut_caches(model)
     return ResolvedInitAdapter(
         ref_factors=ref_factors,
         n_modules=count,
