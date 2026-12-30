@@ -530,8 +530,11 @@ def add_sampling_args(parser: argparse.ArgumentParser) -> None:
         dest="bias_rules",
         default=None,
         metavar="RULE",
-        help="Tokenizer-agnostic bias preset: no_emoji, ascii_only, no_cjk, "
-        "or PRESET:SCOPE (scope: all, thinking, answer). Repeatable.",
+        help="Tokenizer-agnostic bias preset (no_emoji, ascii_only, no_cjk, "
+        "or PRESET:SCOPE with scope all, thinking, or answer) or an inline "
+        "JSON rule object such as '{\"preset\":\"no_emoji\",\"bias\":0}' or "
+        "'{\"text\":\"As an AI\",\"bias\":-100,\"scope\":\"answer\","
+        "\"match\":\"exact\"}'. Repeatable.",
     )
     ap.add_argument(
         "--text-bias",
