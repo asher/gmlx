@@ -905,6 +905,21 @@ gmlx validate https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/main/Qwen3.8-
 | `--max-mb N` | `128` | Cap the header range read. |
 | `--json` | Off | Emit the verdict as JSON, including `template_controls` (supported thinking modes and reasoning effort controls) for text models. |
 
+Plain text output omits template control details. With `--json`, text
+models include a `template_controls` object (companion, image, and speech
+GGUFs set `template_controls` to `null`):
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `has_template` | boolean | True when the GGUF or bundled template provides a chat template. |
+| `thinking_var` | string or `null` | Template variable for `--thinking` (`enable_thinking`, `thinking`, `thinking_mode`, `reasoning_effort`, or `null`). |
+| `thinking_modes` | list of strings | Supported `--thinking` values (`on`, `off`, `adaptive`). |
+| `off_by_budget` | boolean | True when `--thinking off` uses a zero thinking budget instead of a template flag. |
+| `reasoning_effort_var` | string or `null` | Template variable for `--reasoning-effort` (such as `reasoning_effort` or `reasoning_strength`). |
+| `reasoning_effort_levels` | list of strings | Allowed effort level names when the template constrains them, or empty if unconstrained. |
+| `reasoning_effort_constrained` | boolean | True when the template restricts effort to specific level names or branches. |
+| `supports_numeric_effort` | boolean | True when the template accepts numeric effort budgets (such as `1..100`). |
+
 ## gmlx rm
 
 `gmlx rm` deletes a model's GGUF files, partial downloads, the old copy an
@@ -1106,7 +1121,7 @@ gmlx run base-Q8_0.gguf --adapter my-lora.gguf --prompt "..."
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `model`, positional | Required | Train on this base GGUF or config id. |
-| `--data PATH_OR_ID` | Required | Train on a directory with `train.jsonl` and `valid.jsonl`, or on a Hugging Face dataset id. |
+| `--data PATH_OR_ID` | Required | Train on a directory with `train.jsonl` and optional `valid.jsonl`, or on a Hugging Face dataset id. |
 | `--adapter-out PATH` | Required | Write the adapter here. |
 | `--config FILE` | The first default location | Resolve an id against this config. |
 | `--iters N` | `150` | Train for this many iterations. |
@@ -1116,7 +1131,7 @@ gmlx run base-Q8_0.gguf --adapter my-lora.gguf --prompt "..."
 | `--rank N` | `8` | Set the LoRA rank. |
 | `--scale F` | `20.0` | Set the LoRA scale. Alpha is scale times rank. |
 | `--dropout F` | `0.0` | Set the LoRA dropout, below 1. |
-| `--learning-rate F` | `1e-4` | Set the Adam learning rate. |
+| `--learning-rate F` | `1e-4` | Set the AdamW learning rate. |
 | `--lr-schedule NAME` | `constant` | Choose `constant` or `cosine` learning-rate schedule over `--iters`. |
 | `--warmup-steps N` | `0` | Ramp the learning rate linearly over this many steps, at least 0 and below `--iters`. |
 | `--min-lr-ratio F` | `0.1` with cosine | Set the cosine learning-rate floor as a fraction of `--learning-rate` in `[0, 1]`, refused with `constant`. |
@@ -1186,11 +1201,11 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--save-adapter-every N` | None | Export a periodic snapshot adapter `<stem>.step<step:04d>.gguf` beside `--adapter-out` every N steps before completion (refused with `--eval-only`). |
 | `--eval-only` | Off | Run rollouts and scoring without modifying weights or exporting an adapter (omits `--adapter-out`, defaults `--group-size` to `1`). |
 | `--rollouts-out PATH` | None | Write one JSONL row per evaluated trajectory with prompt, completion, turns, reward, validity, truncation, and meta (requires `--eval-only`). |
-| `--rft-out PATH` | None | Write valid trajectories with reward at least `--rft-min-reward` as `messages` JSONL ready for `gmlx train --mask-prompt` (requires `--eval-only`). |
+| `--rft-out PATH` | None | Write complete, valid trajectories with reward at least `--rft-min-reward` as `messages` JSONL for `gmlx train --mask-prompt` (`--eval-only`, needs template). |
 | `--rft-min-reward F` | `1.0` | Minimum reward threshold for trajectories written to `--rft-out` (requires `--eval-only`). |
 | `--metrics-out PATH` | None | Stream flushed JSONL step and eval metrics to this file (truncates on fresh runs, appends on `--resume`). |
 | `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`, or `es`. |
-| `--stream-experts` | Off | Stream MoE routed experts and lookup tables from SSD during `--algo es` or `--eval-only` rollouts (refused on backprop training, dense models, `--expert-lora`). |
+| `--stream-experts` | Off | Stream MoE routed experts and lookup tables from SSD during `--algo es` or `--eval-only` (refused on backprop, dense models, `--expert-lora`). |
 | `--es-sigma F` | `1e-3` | Noise scale (perturbation standard deviation above `0`) for `--algo es` (non-default refused on other algos). |
 | `--es-pop N` | `8` | Even number of candidate arms of at least `2` evaluated in `+/-` pairs for `--algo es` (non-default refused on other algos). |
 | `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps (mutually exclusive with `--epochs`). |
@@ -1211,7 +1226,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--dpo-beta F` | `0.1` for `dpo`, `2.0` for `simpo` | Set inverse temperature beta for DPO and SimPO. |
 | `--simpo-gamma F` | `0.5` | Set target reward margin gamma for SimPO. |
 | `--temperature F` | `1.0` | Rollout sampling temperature (`> 0` during training, `>= 0` with `0` for greedy in `--eval-only`, offline DPO/SimPO requires `1.0`). |
-| `--top-p F` | `1.0` | Nucleus sampling probability mass in `(0, 1]` (must be `1.0` during RL training to preserve exact TIS logprobs, allowed in `(0, 1]` under `--eval-only`). |
+| `--top-p F` | `1.0` | Nucleus sampling mass in `(0, 1]` (must be `1.0` during RL training so rollout logprobs stay exact across the full vocab, allowed under `--eval-only`). |
 | `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables, non-default refused on `es`). |
 | `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)` (non-default refused on `es`). |
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0` (non-default refused on `es`). |
@@ -1231,7 +1246,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--export-delta-only` | Off | With `--stack-init-adapter`, export only the trainable RL delta (required when `--init-adapter` has `token_embd` pairs). |
 | `--expert-lora` | Off | Also adapt supported MoE routed expert down-projection stacks (`ffn_down_exps`) with 3D LoRA. |
 | `--expert-rank N` | Match `--rank` | Set the 3D LoRA rank for `--expert-lora` expert stacks. |
-| `--learning-rate F` | Backprop: `lora` `3e-5`/`1e-5`, `vera` `1e-2`/`1e-3`, `tinylora` `3e-3`, `cvec` `1e-5`; `es`: `tinylora` `1e-2`, `vera` `1e-2`, `cvec` `5e-3`, `lora` `1e-3` | Set the base learning rate (RLVR / `dpo` and `simpo` for backprop, or update step size for `es`). |
+| `--learning-rate F` | Backprop: `lora` `3e-5`/`1e-5`, `vera` `1e-2`/`1e-3`, `tinylora` `3e-3`, `cvec` `1e-5`. ES: `tinylora`/`vera` `1e-2`, `cvec` `5e-3`, `lora` `1e-3` | Set the base learning rate (RLVR / `dpo` and `simpo` for backprop, or update step size for `es`). |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+, refused on `es`). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
 | `--weight-decay F` | `0.0` | Set AdamW weight decay (refused above `0` on `es`). |

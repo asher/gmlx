@@ -110,7 +110,7 @@ These pages are the starting points:
   base model and mixing them per request.
 - [Reinforcement learning](rl.md): Training a LoRA adapter or control
   vector from a checker, interactive environment or streamed MoE model,
-  with a smoke run and troubleshooting guide.
+  plus standalone evaluation and RFT collection.
 - [Preference optimization and SFT continuation](rl-preference.md):
   Training from chosen and rejected reply pairs (DPO and SimPO), and
   continuing from a `gmlx train` adapter with `--init-adapter`.
