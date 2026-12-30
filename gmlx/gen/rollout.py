@@ -1185,7 +1185,7 @@ def rollout_multiturn_batch(
                         "finish_reason": treason,
                         "completion_tokens": len(asst_ids),
                         "reward": 0.0,
-                        "done": True,
+                        "done": False,
                         "observation": None,
                         "observation_role": None,
                     }
