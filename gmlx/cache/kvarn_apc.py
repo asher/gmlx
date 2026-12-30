@@ -230,8 +230,10 @@ def install_kvarn_apc() -> None:
                 # instead of crashing at finalize.
                 return None
             e0 = entries[0]
-            if isinstance(e0, PagedKVarNKVCache) and not e0._dense_fallback:
-                return PagedBatchKVarNKVCache.merge([e0])
+            if isinstance(e0, PagedKVarNKVCache):
+                if not e0._dense_fallback:
+                    return PagedBatchKVarNKVCache.merge([e0])
+                return BatchKVarNKVCache.merge([e0._detached_dense_copy()])
             return BatchKVarNKVCache.merge(list(entries))
         return stock_merge(entries, prefix_lens)
 

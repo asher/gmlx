@@ -195,7 +195,13 @@ def _cache_claims_fa_verify_pre(
         return False
     ks = getattr(cache, "keys", None)
     vs = getattr(cache, "values", None)
-    if ks is not None and (ks.dtype != dtype or vs is None or vs.dtype != dtype):
+    if ks is not None and (
+        isinstance(ks, tuple)
+        or isinstance(vs, tuple)
+        or ks.dtype != dtype
+        or vs is None
+        or vs.dtype != dtype
+    ):
         return False
     tc = type(cache)
     if is_plain_kv_cache(cache):

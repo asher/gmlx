@@ -4891,22 +4891,25 @@ def make_warm_batch_kv_cache_multi(
             c = warm_cache[layer_idx]
             prefix_len = pick["prefix_len"]
             # gmlx: dequantize packed 3-tuple keys/values when an affine warm
-            # cache routes through make_warm_batch_kv_cache_multi.
-            if isinstance(c.keys, tuple) and isinstance(c.values, tuple):
+            # cache routes through make_warm_batch_kv_cache_multi. Read each
+            # property once so paged layers only gather once per side.
+            ck = c.keys
+            cv = c.values
+            if isinstance(ck, tuple) and isinstance(cv, tuple):
                 gs = int(getattr(c, "group_size", 64))
                 bits = int(getattr(c, "bits", 8))
                 k_f = mx.dequantize(
-                    *(t[..., :prefix_len, :] for t in c.keys),
+                    *(t[..., :prefix_len, :] for t in ck),
                     group_size=gs,
                     bits=bits,
                 )
                 v_f = mx.dequantize(
-                    *(t[..., :prefix_len, :] for t in c.values),
+                    *(t[..., :prefix_len, :] for t in cv),
                     group_size=gs,
                     bits=bits,
                 )
                 return k_f, v_f
-            return c.keys[..., :prefix_len, :], c.values[..., :prefix_len, :]
+            return ck[..., :prefix_len, :], cv[..., :prefix_len, :]
         if id(pick) not in joined:
             joined[id(pick)] = join_blocks(pick["matched_blocks"])
         return joined[id(pick)][layer_idx]
@@ -5153,6 +5156,12 @@ def extract_prompt_cache_from_batch(
                     rc, "_dense_fallback", False
                 ):
                     out.append(rc)
+                    continue
+                # gmlx: reuse detached dense KVarN extraction instead of calling
+                # extract(batch_idx) a second time on shifted rows.
+                if getattr(c, "is_paged_kvarn", False) and rc is not None:
+                    out.append(rc)
+                    _collect_mx_arrays(rc.state, eval_targets)
                     continue
         extract = getattr(c, "extract", None)
         if not callable(extract):

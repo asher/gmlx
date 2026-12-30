@@ -335,29 +335,56 @@ def _decode_stage_only(q, cache, scale, n: int, n_body: int, t: int):
     import mlx_kquant as kq
 
     qL = int(q.shape[2])
+    kvh = int(cache.stage_k.shape[1])
+    gqa = int(q.shape[1]) // kvh
+    chunks = _vector_chunks(gqa, 1, int(q.shape[-1])) if qL == 1 else 1
+    if qL == 1 and chunks is None:
+        return _prefill(q, cache, scale, "causal")
+
+    def _run_decode_q(q_part, k_part, v_part, return_lse=False):
+        return kq.sdpa_decode_gqa(q_part, k_part, v_part, scale, return_lse=return_lse)
+
     if n_body == 0:
         tk, tv = cache.tail_slices(t)
         tk, tv = tk.astype(q.dtype), tv.astype(q.dtype)
         if qL == 1:
-            return kq.sdpa_decode_gqa(q, tk, tv, scale)
+            if chunks == 1:
+                return _run_decode_q(q, tk, tv)
+            return _join_heads(
+                [_run_decode_q(qc, tk, tv) for qc in _split_heads(q, kvh, chunks)],
+                kvh,
+                int(q.shape[1]),
+            )
         return mx.fast.scaled_dot_product_attention(q, tk, tv, scale=scale, mask="causal")
     sk = cache.stage_k[:, :, :n_body].astype(q.dtype)
     sv = cache.stage_v[:, :, :n_body].astype(q.dtype)
     q_rot = kq.kvarn_rotate(q)
     if t == 0:
         if qL == 1:
-            return kq.kvarn_rotate(kq.sdpa_decode_gqa(q_rot, sk, sv, scale))
+            if chunks == 1:
+                return kq.kvarn_rotate(_run_decode_q(q_rot, sk, sv))
+            outs = [
+                kq.kvarn_rotate(_run_decode_q(qr, sk, sv))
+                for qr in _split_heads(q_rot, kvh, chunks)
+            ]
+            return _join_heads(outs, kvh, int(q.shape[1]))
         out = mx.fast.scaled_dot_product_attention(
             q_rot, sk, sv, scale=scale, mask="causal"
         )
         return kq.kvarn_rotate(out)
     if qL == 1:
-        body, lse_b = kq.sdpa_decode_gqa(q_rot, sk, sv, scale, return_lse=True)
         tk, tv = cache.tail_slices(t)
-        tail, lse_t = kq.sdpa_decode_gqa(
-            q, tk.astype(q.dtype), tv.astype(q.dtype), scale, return_lse=True
-        )
-        return _lse_merge(kq.kvarn_rotate(body), lse_b, tail, lse_t).astype(q.dtype)
+        tk, tv = tk.astype(q.dtype), tv.astype(q.dtype)
+        if chunks == 1:
+            body, lse_b = _run_decode_q(q_rot, sk, sv, return_lse=True)
+            tail, lse_t = _run_decode_q(q, tk, tv, return_lse=True)
+            return _lse_merge(kq.kvarn_rotate(body), lse_b, tail, lse_t).astype(q.dtype)
+        outs = []
+        for qr, qc in zip(_split_heads(q_rot, kvh, chunks), _split_heads(q, kvh, chunks)):
+            body, lse_b = _run_decode_q(qr, sk, sv, return_lse=True)
+            tail, lse_t = _run_decode_q(qc, tk, tv, return_lse=True)
+            outs.append(_lse_merge(kq.kvarn_rotate(body), lse_b, tail, lse_t).astype(q.dtype))
+        return _join_heads(outs, kvh, int(q.shape[1]))
     return _prefill(q, cache, scale, "causal")
 
 
@@ -378,7 +405,12 @@ def _decode_paged_single(q, cache, scale):
     # Split-row paged KVarN: use sdpa_fa_verify_kvarn_pool / sdpa_decode_gqa_kvarn_pool.
     if _fa_route(q, cache) and _kvarn_pool_fa_available():
         return _decode_fa_pool_single(q, cache, scale)
-    if qL <= 4 and _kvarn_pool_decode_available():
+    gqa = int(q.shape[1]) // int(cache.stage_k.shape[1])
+    if (
+        qL <= 4
+        and _kvarn_pool_decode_available()
+        and _vector_chunks(gqa, qL, int(q.shape[-1])) is not None
+    ):
         return _decode_vector_pool_single(q, cache, scale)
     return _prefill(q, cache, scale, "causal")
 

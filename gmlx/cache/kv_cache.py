@@ -211,11 +211,35 @@ def release_prompt_cache(
             if cid not in seen:
                 seen.add(cid)
                 for ls in list(leases):
-                    if ls is not None and id(ls) not in seen:
-                        seen.add(id(ls))
-                        ls.release()
+                    if ls is not None:
+                        ls.unregister_batch_owner(caches)
+                        if id(ls) not in seen:
+                            seen.add(id(ls))
+                            ls.release()
                 if isinstance(leases, list):
                     leases.clear()
+                inv = getattr(caches, "_invalidate_run_view", None)
+                if callable(inv):
+                    inv()
+            return
+        rows = getattr(caches, "rows", None)
+        if isinstance(rows, (list, tuple)) and seen is not None:
+            if cid not in seen:
+                seen.add(cid)
+                for r in rows:
+                    if r is None:
+                        continue
+                    r_rel = getattr(r, "release", None)
+                    if not callable(r_rel):
+                        continue
+                    rid = id(r)
+                    r_lease = getattr(r, "_lease", None)
+                    rlid = id(r_lease) if r_lease is not None else None
+                    if rid not in seen and (rlid is None or rlid not in seen):
+                        seen.add(rid)
+                        if rlid is not None:
+                            seen.add(rlid)
+                        r_rel()
             return
         if seen is None or (cid not in seen and (lid is None or lid not in seen)):
             if seen is not None:
@@ -258,15 +282,38 @@ def release_prompt_cache(
             lease = getattr(c, "_lease", None)
             lid = id(lease) if lease is not None else None
             leases = getattr(c, "leases", None)
+            rows = getattr(c, "rows", None)
             if isinstance(leases, (list, tuple)):
                 if cid not in seen:
                     seen.add(cid)
                     for ls in list(leases):
-                        if ls is not None and id(ls) not in seen:
-                            seen.add(id(ls))
-                            ls.release()
+                        if ls is not None:
+                            ls.unregister_batch_owner(c)
+                            if id(ls) not in seen:
+                                seen.add(id(ls))
+                                ls.release()
                     if isinstance(leases, list):
                         leases.clear()
+                    inv = getattr(c, "_invalidate_run_view", None)
+                    if callable(inv):
+                        inv()
+            elif isinstance(rows, (list, tuple)):
+                if cid not in seen:
+                    seen.add(cid)
+                    for r in rows:
+                        if r is None:
+                            continue
+                        r_rel = getattr(r, "release", None)
+                        if not callable(r_rel):
+                            continue
+                        rid = id(r)
+                        r_lease = getattr(r, "_lease", None)
+                        rlid = id(r_lease) if r_lease is not None else None
+                        if rid not in seen and (rlid is None or rlid not in seen):
+                            seen.add(rid)
+                            if rlid is not None:
+                                seen.add(rlid)
+                            r_rel()
             elif cid not in seen and (lid is None or lid not in seen):
                 seen.add(cid)
                 if lid is not None:
@@ -804,16 +851,17 @@ class QuantizedKVCache(_BaseCache):
             batch = BatchQuantizedKVCache(
                 [0], group_size=self.group_size, bits=self.bits
             )
-            if isinstance(row, QuantizedKVCache) and row.keys is not None:
+            if isinstance(row, QuantizedKVCache):
                 if getattr(row, "is_paged", False) and not getattr(
                     row, "_dense_fallback", False
                 ):
-                    dc = row._detached_dense_copy()
-                    batch.keys = dc.keys
-                    batch.values = dc.values
-                    batch._idx = int(dc.offset)
-                    batch.offset = mx.array([dc.offset])
-                else:
+                    if row.offset > 0:
+                        dc = row._detached_dense_copy()
+                        batch.keys = dc.keys
+                        batch.values = dc.values
+                        batch._idx = int(dc.offset)
+                        batch.offset = mx.array([dc.offset])
+                elif row.keys is not None:
                     batch.keys = row.keys
                     batch.values = row.values
                     batch._idx = int(row.offset)

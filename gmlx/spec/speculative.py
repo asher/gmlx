@@ -5063,24 +5063,41 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
     done_idx = 0
     ok = False
     ingested_inj: list[Any] | None = None
+    quant_lift_leases = {
+        id(ca._lease)
+        for ca in prompt_cache
+        if getattr(ca, "is_paged_quant", False)
+        and not getattr(ca, "is_paged_batch", False)
+        and not getattr(ca, "_dense_fallback", False)
+        and getattr(ca, "_lease", None) is not None
+    }
+    ingest_targets = [
+        None if id(getattr(ca, "_lease", None)) in quant_lift_leases else ca
+        for ca in prompt_cache
+    ]
     if any(
-        (
-            getattr(ca, "is_paged_batch", False)
-            or (
-                getattr(ca, "is_paged", False)
-                and not getattr(ca, "_dense_fallback", False)
+        ca is not None
+        and (
+            (
+                getattr(ca, "is_paged_batch", False)
+                or getattr(ca, "is_paged", False)
             )
+            and not getattr(ca, "_dense_fallback", False)
         )
-        and not getattr(cb, "is_paged_batch", False)
         and not (
-            getattr(cb, "is_paged", False)
+            (
+                getattr(cb, "is_paged_batch", False)
+                or getattr(cb, "is_paged", False)
+            )
             and not getattr(cb, "_dense_fallback", False)
         )
-        for ca, cb in zip(prompt_cache, inj_cache)
+        for ca, cb in zip(ingest_targets, inj_cache)
     ):
         from gmlx.cache.paged_kv import ingest_dense_stack_for_paged_batch
 
-        ingested_inj = ingest_dense_stack_for_paged_batch(prompt_cache, inj_cache)
+        ingested_inj = ingest_dense_stack_for_paged_batch(
+            ingest_targets, inj_cache
+        )
     src_inj = ingested_inj if ingested_inj is not None else inj_cache
     from gmlx.cache.paged_kv import mark_explicit_commit
 
@@ -5090,7 +5107,21 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
             done_idx = i
             orig_live = cache
             orig_live_members = getattr(cache, "caches", None)
-            lifted = _lift_live_cache(cache)
+            if (
+                quant_lift_leases
+                and getattr(cache, "is_paged", False)
+                and not getattr(cache, "is_paged_batch", False)
+                and not getattr(cache, "_dense_fallback", False)
+                and not getattr(cache, "is_paged_quant", False)
+                and id(getattr(cache, "_lease", None)) in quant_lift_leases
+                and hasattr(cache, "_detached_dense_copy")
+            ):
+                from gmlx.cache.kv_cache import BatchKVCache
+
+                dc_live = cache._detached_dense_copy()
+                lifted = BatchKVCache.merge([dc_live])
+            else:
+                lifted = _lift_live_cache(cache)
             if lifted is not orig_live:
                 prompt_cache[i] = cache = lifted
                 replaced.append(orig_live)
@@ -5653,7 +5684,12 @@ def _shared_kv_has_paged_view(shared_kv: dict | None) -> bool:
         return False
     for pair in shared_kv.values():
         if isinstance(pair, (tuple, list)) and len(pair) >= 2:
-            if hasattr(pair[0], "materialize") or hasattr(pair[1], "materialize"):
+            if (
+                hasattr(pair[0], "materialize")
+                or hasattr(pair[1], "materialize")
+                or (hasattr(pair[0], "cache") and hasattr(pair[0], "side"))
+                or (hasattr(pair[1], "cache") and hasattr(pair[1], "side"))
+            ):
                 return True
     return False
 

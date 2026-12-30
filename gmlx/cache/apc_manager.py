@@ -470,6 +470,13 @@ class GmlxAPCManager(_apc.APCManager):
             total = 0
             seen = set()
             for c in _leaf_caches(e.prompt_cache):
+                if getattr(c, "is_kvarn_span", False):
+                    total += int(getattr(c, "side_nbytes", 0) or 0)
+                    if not has_pool:
+                        sp_k = getattr(c, "span", None)
+                        if sp_k is not None and not getattr(sp_k, "is_released", False):
+                            total += int(sp_k.layer_nbytes(int(c.layer_idx)))
+                    continue
                 if getattr(c, "span", None) is not None and hasattr(c, "layer_idx"):
                     if not has_pool:
                         total += int(getattr(c, "nbytes", 0) or 0)
@@ -1199,7 +1206,17 @@ class GmlxAPCManager(_apc.APCManager):
                 seen_s: set[int] = set()
                 pin_ok = True
                 for item in best_entry.prompt_cache:
-                    if isinstance(item, (LayerPageSpan, KVarNPageSpan)):
+                    if isinstance(item, KVarNPageSpan):
+                        if id(item) not in seen_s:
+                            seen_s.add(id(item))
+                            if not item.pin():
+                                for prev in pinned_spans:
+                                    prev.unpin()
+                                pinned_spans.clear()
+                                pin_ok = False
+                                break
+                            pinned_spans.append(item)
+                    elif isinstance(item, LayerPageSpan):
                         sp_i = item.span
                         if sp_i is not None and id(sp_i) not in seen_s:
                             seen_s.add(id(sp_i))
@@ -1454,6 +1471,7 @@ class GmlxAPCManager(_apc.APCManager):
         retire_undos: list[tuple[Any, Any]] = []
         stored_items: list = []
         pending_clones: list = []
+        disk_pinned_spans: list[Any] = []
         stored_mem = False
         stored_disk = False
         key = _apc._sequence_hash(token_tuple, salt, self.block_size)
@@ -1649,6 +1667,7 @@ class GmlxAPCManager(_apc.APCManager):
                 import mlx.core as mx
 
                 mx.eval(*pending_clones)
+            disk_pins_ok = True
             if self._exact_cache_max > 0:
                 with self.lock:
                     if any(
@@ -1676,7 +1695,28 @@ class GmlxAPCManager(_apc.APCManager):
                     self.stats.exact_stores += 1
                     self.kq_record("exact", key)
                     stored_mem = True
-            if can_disk and self.disk is not None:
+                    if can_disk and self.disk is not None:
+                        seen_dp: set[int] = set()
+                        for item in stored_items:
+                            if isinstance(item, KVarNPageSpan) and id(item) not in seen_dp:
+                                seen_dp.add(id(item))
+                                if item.pin():
+                                    disk_pinned_spans.append(item)
+                                else:
+                                    disk_pins_ok = False
+                                    break
+                            elif (
+                                isinstance(item, LayerPageSpan)
+                                and item.span is not None
+                                and id(item.span) not in seen_dp
+                            ):
+                                seen_dp.add(id(item.span))
+                                if item.span.pin():
+                                    disk_pinned_spans.append(item.span)
+                                else:
+                                    disk_pins_ok = False
+                                    break
+            if can_disk and self.disk is not None and disk_pins_ok:
                 try:
                     from gmlx.eval_guard import guard
 
@@ -1737,6 +1777,11 @@ class GmlxAPCManager(_apc.APCManager):
                 except Exception as e:
                     _apc.logger.warning("APC paged exact disk save failed: %s", e)
         finally:
+            for sp_dp in disk_pinned_spans:
+                try:
+                    sp_dp.unpin()
+                except Exception:  # noqa: S110 - best-effort unpin on cleanup
+                    pass
             if not stored_mem:
                 for item in stored_items:
                     if isinstance(item, (LayerPageSpan, KVarNPageSpan)):

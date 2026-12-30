@@ -2453,29 +2453,41 @@ def project_admission(gen, candidates):
                     if isinstance(w, (bool, FixedRows, StepTokens)):
                         continue
                     is_win_rate = type(w) is int and w > 0
-                    if p_kind == "window":
-                        matched = is_win_rate
-                    elif p_kind == "kvarn":
-                        matched = w is None and (
-                            "KVarN" in name
-                            or (name == "_boot:None" and not has_dense_peer)
+                    rate_val = _priced_rate(k)
+                    if name == "_boot:None":
+                        if p_kind not in ("dense", "kvarn"):
+                            continue
+                        boot_bpt = float(
+                            getattr(p, "boot_per_token_bytes", 0.0) or 0.0
                         )
+                        if boot_bpt > 0.0:
+                            rate_val = min(rate_val, boot_bpt)
+                        elif p_kind == "kvarn" and has_dense_peer:
+                            continue
+                    elif p_kind == "window":
+                        if not (is_win_rate and "Paged" in name):
+                            continue
+                    elif p_kind == "kvarn":
+                        if not (
+                            w is None and "Paged" in name and "KVarN" in name
+                        ):
+                            continue
                     else:
-                        matched = (
+                        if not (
                             w is None
+                            and "Paged" in name
                             and "Window" not in name
                             and "KVarN" not in name
-                        )
-                    if not matched:
-                        continue
-                    tier_total += _priced_rate(k) * width * _span(k, tokens)
+                        ):
+                            continue
+                    tier_total += rate_val * width * _span(k, tokens)
                     if rows > 0 and live_depth > 0:
                         capped_now = (
                             live_depth
                             if w is None
                             else min(live_depth, _round_block(w))
                         )
-                        tier_live += k["rate"] * rows * capped_now
+                        tier_live += min(k["rate"], rate_val) * rows * capped_now
                 tier_new = max(
                     0.0, tier_total * scale - min(live_bytes, tier_live * scale)
                 )

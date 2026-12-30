@@ -79,10 +79,21 @@ class PagedQuantizedKVCache(QuantizedKVCache):
     layer_idx: int
 
     def __new__(cls, *args: Any, **kwargs: Any):
-        # Generic ``type(c)()`` returns a dense QuantizedKVCache.
-        if not args and not kwargs:
-            return QuantizedKVCache()
+        # Generic ``type(c)(...)`` without a pool returns a dense QuantizedKVCache.
+        if not args and "pool" not in kwargs:
+            return QuantizedKVCache(*args, **kwargs)
         return super().__new__(cls)
+
+    @classmethod
+    def from_state(cls, state, meta_state):
+        obj = QuantizedKVCache()
+        keys, values = state
+        if keys is not None and values is not None:
+            obj.keys = tuple(owned_copy(a) for a in keys)
+            obj.values = tuple(owned_copy(a) for a in values)
+            mx.async_eval(*obj.keys, *obj.values)
+        obj.meta_state = meta_state
+        return obj
 
     def __init__(
         self,
@@ -173,10 +184,39 @@ class PagedQuantizedKVCache(QuantizedKVCache):
 
     def _fall_back_dense(self) -> QuantizedKVCache:
         if not self._dense_fallback:
-            dense = QuantizedKVCache(group_size=self.group_size, bits=self.bits)
+            lease: RowLease = self._lease
+            streams = self._pool.layer_streams(self.layer_idx)
+            streams_ok = streams is not None and len(streams) == 6
+            if streams_ok and lease.admitted and int(self._offset) > 0:
+                dense = self._detached_dense_copy()
+            elif (
+                streams_ok
+                and (
+                    lease.pending_span is not None
+                    or lease.pending_blocks is not None
+                )
+                and int(lease.pending_len) > 0
+            ):
+                dense = self._materialize_pending_dense(
+                    lease.pending_span,
+                    lease.pending_blocks,
+                    int(lease.pending_len),
+                )
+            else:
+                dense = QuantizedKVCache(
+                    group_size=self.group_size, bits=self.bits
+                )
             object.__setattr__(self, "_dense", dense)
             object.__setattr__(self, "_dense_fallback", True)
             self._pool.refuse_layer(self.layer_idx)
+            if (
+                not lease.live_batch_owners()
+                and all(
+                    (sib := ref()) is None or sib._dense_fallback
+                    for ref in list(lease._layers)
+                )
+            ):
+                lease.release()
         return self._dense
 
     def _materialize_pending_dense(
@@ -627,14 +667,18 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             step=1,
         )
 
+    def set_admission_hint(self, prompt_tokens: int, max_tokens: int) -> None:
+        if not self._dense_fallback:
+            self._lease.set_admission_hint(prompt_tokens, max_tokens)
+
     def admit_bytes(self) -> tuple[float, int, float]:
         if self._dense_fallback:
             d = self._dense
             off = int(d.offset)
             if off <= 0:
                 return 0.0, 0, 0.0
-            nb = int(d.nbytes)
-            return (nb / off if nb > 0 else 0.0), off, 0.0
+            bpt = float(d.memory_profile(0).bytes_per_token)
+            return (bpt, off, 0.0) if bpt > 0.0 else (0.0, 0, 0.0)
         off = self.offset
         if off <= 0:
             return 0.0, 0, 0.0
@@ -714,6 +758,13 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
+        if lease.admitted:
+            p = pool.page_size
+            for i, pid in enumerate(lease.pages):
+                ext, slot = pool._ext_slot(pid)
+                if ext.owner_of(slot) is lease:
+                    rows_here = max(0, min(p, lease.offset - i * p))
+                    ext.fill_mark[slot] = max(ext.shared_bound[slot], rows_here)
 
     # ---- APC / L0 / Disk restore & detached dense conversions ---------------
 
@@ -763,11 +814,31 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         """Restore packed 6-stream quantized K/V directly into PagePool."""
         off = int(offset)
         if self._dense_fallback:
+            from gmlx.cache.kv_append import release as _release_kv
+
             d = self._dense
-            d.keys = tuple(mx.contiguous(a[..., :off, :]) for a in keys) if off > 0 else None
-            d.values = tuple(mx.contiguous(a[..., :off, :]) for a in values) if off > 0 else None
+            _release_kv(d)
+            if off > 0:
+                d.keys = tuple(owned_copy(a[..., :off, :]) for a in keys)
+                d.values = tuple(owned_copy(a[..., :off, :]) for a in values)
+                mx.async_eval(*d.keys, *d.values)
+            else:
+                d.keys = None
+                d.values = None
             d.offset = off
             return
+        pool: PagePool = self._pool
+        lease: RowLease = self._lease
+        if (
+            self.offset > 0
+            or lease.pending_span is not None
+            or lease.pending_blocks is not None
+        ):
+            for ref in list(lease._layers):
+                sib = ref()
+                if sib is not None:
+                    object.__setattr__(sib, "_offset", 0)
+            pool._release_lease_now(lease)
         if off <= 0:
             object.__setattr__(self, "_offset", 0)
             return
@@ -776,8 +847,6 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         if not self._bind_if_needed(k_q, v_q):
             self.restore_quantized_kv(k_q, v_q, off)
             return
-        pool: PagePool = self._pool
-        lease: RowLease = self._lease
         cur_stream = mx.default_stream(mx.default_device())
         try:
             if not lease.admitted:
@@ -814,6 +883,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             mx.async_eval(*res)
         object.__setattr__(self, "_offset", off)
         pool.note_layer_appended(lease, off, prev_offset=0, stream=cur_stream)
+        lease.committed = max(lease.committed, off)
 
     def restore_dense_kv(
         self, keys: mx.array, values: mx.array, offset: int
@@ -822,12 +892,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         this paged quantized layer by quantizing once and writing into PagePool."""
         off = int(offset)
         if off <= 0:
-            if self._dense_fallback:
-                self._dense.keys = None
-                self._dense.values = None
-                self._dense.offset = 0
-            else:
-                object.__setattr__(self, "_offset", 0)
+            self.restore_quantized_kv((), (), 0)
             return
         k_q = tuple(
             mx.quantize(
@@ -844,13 +909,34 @@ class PagedQuantizedKVCache(QuantizedKVCache):
     def capture_l0_span(self) -> LayerPageSpan | None:
         if self._dense_fallback:
             return None
-        off = self.offset
-        if off <= 0:
-            return None
         lease: RowLease = self._lease
-        span = self._pool.capture_span(lease, off, retire=False)
+        off = self.offset
+        if (
+            not lease.admitted
+            and lease.pending_span is None
+            and lease.pending_blocks is None
+        ) or off <= 0:
+            return None
+        group = getattr(lease, "_l0_capture_group", None)
+        if (
+            group is not None
+            and group[0] == off
+            and not group[1].is_released
+            and self.layer_idx not in group[2]
+        ):
+            span = group[1]
+            span.add_holder_ref()
+            group[2].add(self.layer_idx)
+            return LayerPageSpan(
+                span,
+                self.layer_idx,
+                bits=self.bits,
+                group_size=self.group_size,
+            )
+        span = self._pool.capture_span(lease, off, retire=False, holder_refs=1)
         if span is None:
             return None
+        lease._l0_capture_group = (off, span, {self.layer_idx})
         return LayerPageSpan(
             span,
             self.layer_idx,
@@ -902,7 +988,17 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         state = snapshot.get("state")
         meta = snapshot.get("meta_state")
         if state is None or state[0] is None or meta is None:
+            self.restore_quantized_kv((), (), 0)
             return
+        if len(meta) >= 3:
+            snap_gs = int(meta[1])
+            snap_bits = int(meta[2])
+            if snap_gs != self.group_size or snap_bits != self.bits:
+                raise ValueError(
+                    f"PagedQuantizedKVCache.prefix_cache_restore geometry mismatch: "
+                    f"snapshot has (bits={snap_bits}, group_size={snap_gs}), "
+                    f"expected (bits={self.bits}, group_size={self.group_size})"
+                )
         off = int(meta[0])
         self.restore_quantized_kv(state[0], state[1], off)
 
@@ -936,8 +1032,9 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             )
         )
         if can_paged:
-            for r in rows:
-                r.lease.set_hit_route("batch")
+            if len(rows) > 1:
+                for r in rows:
+                    r.lease.set_hit_route("batch")
             return PagedBatchQuantizedKVCache(
                 pool,
                 self.layer_idx,
@@ -1010,8 +1107,9 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                 for c in caches
             )
         ):
-            for c in caches:
-                c.lease.set_hit_route("batch")
+            if len(caches) > 1:
+                for c in caches:
+                    c.lease.set_hit_route("batch")
             return PagedBatchQuantizedKVCache.merge(caches)
         dense_rows = [
             c._detached_dense_copy() if isinstance(c, PagedQuantizedKVCache) else c
@@ -1065,10 +1163,15 @@ class PagedBatchQuantizedKVCache(_BaseCache):
     is_paged = True
     is_paged_batch = True
     is_paged_quant = True
+    holds_row_caches = True
     is_pooled = True
     kv_quant_scheme = "uniform"
     _kv_routed = True
     _kv_grid = False
+
+    @property
+    def is_active_paged(self) -> bool:
+        return any(not r._dense_fallback for r in self.rows)
 
     def __init__(
         self,
@@ -1129,14 +1232,14 @@ class PagedBatchQuantizedKVCache(_BaseCache):
                 raise ValueError(
                     f"left_padding length {len(pads)} != rows ({len(row_list)})"
                 )
-            max_end = max(
-                (p + int(r.offset) for p, r in zip(pads, row_list)), default=0
+            has_content = any(int(r.offset) > 0 for r in row_list)
+            q_pads = [0] * len(row_list) if has_content else [max(0, p) for p in pads]
+            idx = (
+                max((p + int(r.offset) for p, r in zip(pads, row_list)), default=0)
+                if has_content
+                else 0
             )
-            q_pads = [
-                max(0, p) if int(r.offset) == 0 else 0
-                for p, r in zip(pads, row_list)
-            ]
-            object.__setattr__(self, "_idx", int(max_end))
+            object.__setattr__(self, "_idx", int(idx))
             object.__setattr__(self, "_query_left_pad", q_pads)
             self._set_pads(pads)
         else:
@@ -1155,12 +1258,29 @@ class PagedBatchQuantizedKVCache(_BaseCache):
 
     def _set_row_ends(self, ends: Sequence[int]) -> None:
         end_list = [int(e) for e in ends]
-        object.__setattr__(self, "_row_ends", end_list)
-        object.__setattr__(self, "_row_ends_mx", mx.array(end_list, dtype=mx.int32))
+        if end_list:
+            object.__setattr__(self, "_idx", max(end_list))
+        if not end_list or min(end_list) == self._idx:
+            self._clear_row_ends()
+        else:
+            object.__setattr__(self, "_row_ends", end_list)
+            object.__setattr__(
+                self, "_row_ends_mx", mx.array(end_list, dtype=mx.int32)
+            )
 
     def _clear_row_ends(self) -> None:
         object.__setattr__(self, "_row_ends", None)
         object.__setattr__(self, "_row_ends_mx", None)
+
+    def justify_rows(self) -> None:
+        """Align shadow pads to physical row lengths and clear _row_ends
+        without copying or moving any slab data."""
+        if self._row_ends is None:
+            return
+        new_pads = [max(0, int(self._idx) - int(r.offset)) for r in self.rows]
+        self._set_pads(new_pads)
+        self._clear_row_ends()
+        self._rebind_offset()
 
     def _rebind_offset(self) -> None:
         if self._row_ends is not None:
@@ -1293,6 +1413,18 @@ class PagedBatchQuantizedKVCache(_BaseCache):
             object.__setattr__(self, "_last_step_query_pads", None)
             object.__setattr__(self, "_last_step_query_right_pads", None)
             object.__setattr__(self, "_last_step_len", 0)
+            force_dense_empty = (
+                not self.pool.supports_paged_view
+                or (
+                    bool(self.rows)
+                    and all(r._dense_fallback for r in self.rows)
+                    and self.pool.layer_streams(self.layer_idx) is None
+                )
+            )
+            if force_dense_empty:
+                kt, vt = self._materialize_padded_kv()
+                if kt is not None and vt is not None:
+                    return kt, vt
             from gmlx.cache.paged_sdpa import PagedKVView
 
             return PagedKVView(self, "k"), PagedKVView(self, "v")
@@ -1597,11 +1729,13 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         return mask
 
     def filter(self, batch_indices: Any) -> None:
-        kept = (
+        raw_kept = (
             [int(i) for i in batch_indices.tolist()]
             if isinstance(batch_indices, mx.array)
             else [int(i) for i in batch_indices]
         )
+        n_rows = len(self.rows)
+        kept = [i if i >= 0 else n_rows + i for i in raw_kept]
         keep_set = set(kept)
         for idx, row_c in enumerate(self.rows):
             if idx not in keep_set:
@@ -1690,6 +1824,15 @@ class PagedBatchQuantizedKVCache(_BaseCache):
                     "PagedBatchQuantizedKVCache.extend cannot ingest a dense "
                     "BatchQuantizedKVCache layer-by-layer on a multi-layer PagePool"
                 )
+            if hasattr(other, "bits") and hasattr(other, "group_size") and (
+                int(other.bits) != self.bits
+                or int(other.group_size) != self.group_size
+            ):
+                raise ValueError(
+                    f"PagedBatchQuantizedKVCache.extend geometry mismatch: "
+                    f"expected (bits={self.bits}, group_size={self.group_size}), "
+                    f"got (bits={int(other.bits)}, group_size={int(other.group_size)})"
+                )
             b_other = int(other.batch_size) if hasattr(other, "batch_size") else 0
             in_rows: list[PagedQuantizedKVCache] = []
             for bi in range(b_other):
@@ -1706,12 +1849,22 @@ class PagedBatchQuantizedKVCache(_BaseCache):
                 if ex.keys is not None and ex.offset > 0:
                     rc.restore_quantized_kv(ex.keys, ex.values, int(ex.offset))
                 in_rows.append(rc)
+            o_lp_raw = getattr(other, "left_padding", None)
+            o_lp = (
+                [max(0, int(x)) for x in o_lp_raw.tolist()]
+                if (
+                    isinstance(o_lp_raw, mx.array)
+                    and all(int(r.offset) == 0 for r in in_rows)
+                )
+                else None
+            )
             other_wrapped = PagedBatchQuantizedKVCache(
                 self.pool,
                 self.layer_idx,
                 in_rows,
                 group_size=self.group_size,
                 bits=self.bits,
+                left_padding=o_lp,
             )
             stamp = getattr(other, "_gmlx_cascade", None)
             if stamp is not None:
@@ -1730,6 +1883,12 @@ class PagedBatchQuantizedKVCache(_BaseCache):
                 "_query_left_pad",
                 self._query_left_pad + other._query_left_pad,
             )
+            other._set_pads([])
+            object.__setattr__(other, "_query_left_pad", [])
+            object.__setattr__(other, "_idx", 0)
+            object.__setattr__(other, "_right_padding", None)
+            other._clear_row_ends()
+            other._rebind_offset()
             self._rebind_offset()
             return
 

@@ -232,6 +232,16 @@ def _ppb_kvarn_policy(batch, kwargs):
 _CKPT_NOTED = [False]
 
 
+def _kvarn_kv_pool_eligible(batch, kwargs) -> bool:
+    draft_model = kwargs.get("draft_model", getattr(batch, "draft_model", None))
+    draft_kind = kwargs.get("draft_kind", getattr(batch, "draft_kind", None))
+    if draft_model is not None and draft_kind is not None and draft_kind != "mtp":
+        return False
+    if kwargs.get("kv_key_bits") is not None or kwargs.get("kv_value_bits") is not None:
+        return False
+    return True
+
+
 def ensure_ppb_kvarn(batch, kwargs, *, ckpt_active: bool) -> bool:
     """Convert a ckpt-active hybrid's B=1 prompt cache to kvarn in place.
 
@@ -259,8 +269,12 @@ def ensure_ppb_kvarn(batch, kwargs, *, ckpt_active: bool) -> bool:
     _, n = quantize_stack(batch.prompt_cache, policy)
     if not n:
         return False
-    kv_pool = getattr(batch, "_kv_pool", None)
-    if kv_pool is None:
+    kv_pool = (
+        getattr(batch, "_kv_pool", None)
+        if _kvarn_kv_pool_eligible(batch, kwargs)
+        else None
+    )
+    if kv_pool is None and _kvarn_kv_pool_eligible(batch, kwargs):
         kv_pool = kwargs.get("kv_pool")
     if kv_pool is not None:
         wrap = getattr(kv_pool, "wrap_prompt_cache", None)
@@ -339,6 +353,13 @@ def _install_make_cache(_ar, _gen):
                     type(model).__name__,
                     policy.reason,
                 )
+            if kv_pool is not None:
+                from gmlx.cache.page_pool import pool_for_kind
+
+                if pool_for_kind(kv_pool, "kvarn") is None:
+                    return _orig(
+                        model, left_padding, kv_bits=None, kv_pool=kv_pool, **kwargs
+                    )
             return caches
         n = kvarn_convert_batch_stack(
             caches,
@@ -380,8 +401,12 @@ def _install_ppb_fastpath(_ar):
         reason, policy = _ppb_kvarn_policy(self, kwargs)
         if reason is not None:
             return
-        kv_pool = getattr(self, "_kv_pool", None)
-        if kv_pool is None:
+        kv_pool = (
+            getattr(self, "_kv_pool", None)
+            if _kvarn_kv_pool_eligible(self, kwargs)
+            else None
+        )
+        if kv_pool is None and _kvarn_kv_pool_eligible(self, kwargs):
             kv_pool = kwargs.get("kv_pool")
         if kv_pool is not None and policy is not None:
             from gmlx.cache.page_pool import pool_for_kind

@@ -658,6 +658,9 @@ class LayerPageSpan:
         )
 
 
+_KVARN_SPAN_LOCK = threading.Lock()
+
+
 class KVarNPageSpan:
     """Per-layer handle for paged KVarN prompt-cache entries (exact, ckpt, L0).
 
@@ -681,6 +684,8 @@ class KVarNPageSpan:
         "meta_state",
         "pool",
         "_released",
+        "_pins",
+        "_pending_release",
     )
 
     def __init__(
@@ -708,6 +713,8 @@ class KVarNPageSpan:
         self.tail_v = tail_v
         self.meta_state = tuple(str(x) for x in meta_state)
         self._released = False
+        self._pins = 0
+        self._pending_release = False
 
     @property
     def side_nbytes(self) -> int:
@@ -738,29 +745,67 @@ class KVarNPageSpan:
         return pool_b + self.side_nbytes
 
     def pin(self) -> bool:
-        if self._released:
+        with _KVARN_SPAN_LOCK:
+            if self._released or self._pending_release:
+                return False
+            self._pins += 1
+            sp = self.span
+        if sp is not None and not sp.pin():
+            sp_rel: PageSpan | None = None
+            with _KVARN_SPAN_LOCK:
+                self._pins = max(0, self._pins - 1)
+                if self._pins == 0 and self._pending_release and not self._released:
+                    self._released = True
+                    sp_rel = self.span
+                    self.stage_k = None
+                    self.stage_v = None
+                    self.horizon_k = None
+                    self.horizon_v = None
+                    self.tail_k = None
+                    self.tail_v = None
+            if sp_rel is not None:
+                sp_rel.release()
             return False
-        if self.span is not None:
-            return self.span.pin()
         return True
 
     def unpin(self) -> None:
-        if self.span is not None:
-            self.span.unpin()
+        sp_un: PageSpan | None = None
+        sp_rel: PageSpan | None = None
+        with _KVARN_SPAN_LOCK:
+            if self._pins > 0:
+                self._pins -= 1
+                sp_un = self.span
+            if self._pins == 0 and self._pending_release and not self._released:
+                self._released = True
+                sp_rel = self.span
+                self.stage_k = None
+                self.stage_v = None
+                self.horizon_k = None
+                self.horizon_v = None
+                self.tail_k = None
+                self.tail_v = None
+        if sp_un is not None:
+            sp_un.unpin()
+        if sp_rel is not None:
+            sp_rel.release()
 
     def release(self, *, _direct: bool = False) -> None:
-        if self._released:
-            return
-        self._released = True
-        sp = self.span
+        with _KVARN_SPAN_LOCK:
+            if self._released:
+                return
+            if self._pins > 0:
+                self._pending_release = True
+                return
+            self._released = True
+            sp = self.span
+            self.stage_k = None
+            self.stage_v = None
+            self.horizon_k = None
+            self.horizon_v = None
+            self.tail_k = None
+            self.tail_v = None
         if sp is not None:
             sp.release(_direct=_direct)
-        self.stage_k = None
-        self.stage_v = None
-        self.horizon_k = None
-        self.horizon_v = None
-        self.tail_k = None
-        self.tail_v = None
 
     def to_dense_kvarn(self) -> Any:
         """Materialize a standalone dense KVarNKVCache (wire-compatible with
@@ -810,13 +855,14 @@ class KVarNPageSpan:
             ak,
             cv,
             av,
-            mx.contiguous(self.stage_k),
-            mx.contiguous(self.stage_v),
-            mx.contiguous(self.horizon_k),
-            mx.contiguous(self.horizon_v),
-            mx.contiguous(self.tail_k),
-            mx.contiguous(self.tail_v),
+            owned_copy(self.stage_k),
+            owned_copy(self.stage_v),
+            owned_copy(self.horizon_k),
+            owned_copy(self.horizon_v),
+            owned_copy(self.tail_k),
+            owned_copy(self.tail_v),
         )
+        mx.async_eval(*state)
         return KVarNKVCache.from_state(state, meta)
 
 
@@ -1508,6 +1554,15 @@ class PagePool:
                         f"got {[(b.heads, b.width, b.dtype) for b in streams]}"
                     )
                 return
+            # Validate existing extents against REGION_MAX_ELEMS before binding.
+            for s in streams:
+                max_p = _stream_max_pages(s, self.page_size)
+                for ext in self._extents:
+                    if ext is not None and int(ext.num_pages) > max_p:
+                        raise ValueError(
+                            f"layer {li} extent num_pages={ext.num_pages} exceeds "
+                            f"stream element ceiling max_pages={max_p}"
+                        )
             self._layer_streams[li] = list(streams)
             self._refresh_bound_flag()
             # Materialize slab for this layer on any already-created extents,
@@ -1596,7 +1651,7 @@ class PagePool:
         q_uniform_held_fp16 = (
             qcfg is not None
             and qcfg.get("scheme") == "uniform"
-            and self.num_layers > 2
+            and self.num_layers >= 2
             and not self._all_layers_bound
         )
         q_bits = int(qcfg.get("bits", 8)) if q_uniform_held_fp16 else 0
@@ -1608,10 +1663,12 @@ class PagePool:
             if q_uniform_held_fp16 and len(streams) == 6 and q_bits > 0:
                 # Account for the unbound held-fp16 sibling layer whose element
                 # width is full head_dim rather than packed uint32 words.
-                s0 = streams[0]
-                full_d = max(1, int(s0.width) * 32 // q_bits)
-                elems_per_page = max(1, int(s0.heads) * full_d * self.page_size)
-                limit = min(limit, ((1 << 31) - 1) // elems_per_page)
+                s_k, s_v = streams[0], streams[3]
+                full_d_k = max(1, int(s_k.width) * 32 // q_bits)
+                full_d_v = max(1, int(s_v.width) * 32 // q_bits)
+                elems_k = max(1, int(s_k.heads) * full_d_k * self.page_size)
+                elems_v = max(1, int(s_v.heads) * full_d_v * self.page_size)
+                limit = min(limit, ((1 << 31) - 1) // max(elems_k, elems_v))
         return max(1, limit)
 
     def attach_budget_peer(self, other: "PagePool") -> None:
@@ -4169,6 +4226,8 @@ class PagePool:
                     w_srcs.add(s)
                     w_dsts.add(d)
             if not wave:
+                if all(s == d or r <= 0 for s, d, r in remaining):
+                    break
                 # Cycle in remaining moves: break via staging isn't needed for
                 # fresh dst pages, which are never in src.
                 raise RuntimeError("cyclic page move wave")
@@ -4695,6 +4754,7 @@ class PagePool:
             )
             self.note_writer_stream(cur_stream)
             no = int(new_offset)
+            lease._l0_capture_group = None
             if no > lease.offset:
                 lease.offset = no
             if no > lease.max_written:
@@ -4719,6 +4779,7 @@ class PagePool:
     def note_layer_trimmed(self, lease: RowLease, target_offset: int) -> None:
         """Idempotently record a layer trim to ``target_offset`` across sibling layers."""
         with self._lock:
+            lease._l0_capture_group = None
             new_off = max(lease.start_pos, int(target_offset))
             if not lease.admitted:
                 if lease.pending_len > new_off:
@@ -4746,6 +4807,7 @@ class PagePool:
     def trim_lease(self, lease: RowLease, n: int) -> int:
         """Trim ``n`` tokens off ``lease`` (unadmitted pending hit or admitted row)."""
         with self._lock:
+            lease._l0_capture_group = None
             drop = max(0, int(n))
             if not lease.admitted:
                 if lease.pending_len > 0:
@@ -4863,6 +4925,7 @@ class PagePool:
 
     def _release_lease_now(self, lease: RowLease) -> None:
         with self._lock:
+            lease._l0_capture_group = None
             lease._clear_pending_hit()
             if not lease.admitted:
                 lease.retired = False
@@ -5900,6 +5963,8 @@ class PagePool:
                     f"with batch size {b_size}, n_tokens={n_tokens}, tpr={tpr}"
                 )
         po_ints = [int(o) for o in prev_offsets]
+        if allow_noop_rows and all(po < 0 for po in po_ints):
+            return []
         trows: list[int] = []
         for b_i, (lease, po) in enumerate(zip(leases, po_ints)):
             if po < 0:
@@ -6103,8 +6168,10 @@ class PagePool:
             if eligible_kv:
                 self.ensure_num_layers(len(eligible_kv))
                 lease = self.create_lease()
+                wrapped_any_k = False
                 for paged_li, list_idx in enumerate(eligible_kv):
                     if self.is_layer_refused(paged_li):
+                        object.__setattr__(out[list_idx], "_kvarn_refused", True)
                         continue
                     orig = out[list_idx]
                     kb = int(getattr(orig, "k_bits", k_bits))
@@ -6119,7 +6186,11 @@ class PagePool:
                         v_bits=vb,
                         tail_tokens=tc,
                         sink_tokens=sc,
+                        template=orig,
                     )
+                    wrapped_any_k = True
+                if not wrapped_any_k:
+                    lease.release()
             if self.window_pool is not None:
                 out = self.window_pool.wrap_prompt_cache(out, model=model)
             return out
@@ -6159,12 +6230,22 @@ class PagePool:
                         )
                     )
                     if want_q:
+                        orig_bits = int(getattr(orig, "bits", q_bits))
+                        orig_group = int(getattr(orig, "group_size", q_group))
+                        if type(orig) is QuantizedKVCache and (
+                            orig_bits != q_bits or orig_group != q_group
+                        ):
+                            raise ValueError(
+                                f"layer {list_idx} QuantizedKVCache geometry "
+                                f"(bits={orig_bits}, group_size={orig_group}) "
+                                f"does not match pool config (bits={q_bits}, group_size={q_group})"
+                            )
                         out[list_idx] = PagedQuantizedKVCache.create(
                             self,
                             lease,
                             paged_li,
-                            group_size=int(getattr(orig, "group_size", q_group)),
-                            bits=int(getattr(orig, "bits", q_bits)),
+                            group_size=orig_group,
+                            bits=orig_bits,
                             template=orig,
                         )
                     else:
@@ -6182,7 +6263,15 @@ class PagePool:
         # delegate rotating layers to an attached window_pool if present.
         eligible_indices: list[int] = []
         for idx, c in enumerate(out):
-            if type(c) is KVCache and c.empty():
+            if (
+                type(c) is KVCache
+                and c.empty()
+                and not (
+                    self.kvarn_pool is not None
+                    and getattr(c, "kv_quant_scheme", None) == "kvarn"
+                )
+                and not getattr(c, "_kvarn_refused", False)
+            ):
                 eligible_indices.append(idx)
         if eligible_indices:
             self.ensure_num_layers(len(eligible_indices))

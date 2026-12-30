@@ -426,6 +426,25 @@ def _unwrap_shared_kv_pair(kv: tuple) -> tuple[mx.array, mx.array]:
     return K, V
 
 
+def _is_kv_view(x: Any) -> bool:
+    return hasattr(x, "materialize") or (
+        hasattr(x, "cache") and hasattr(x, "side")
+    )
+
+
+def _dequant_if_packed_pair(
+    km: Any, vm: Any, cache_obj: Any
+) -> tuple[Any, Any]:
+    if isinstance(km, tuple) and isinstance(vm, tuple) and cache_obj is not None:
+        gs = int(getattr(cache_obj, "group_size", 64) or 64)
+        bits = int(getattr(cache_obj, "bits", 8) or 8)
+        return (
+            mx.dequantize(*km, group_size=gs, bits=bits),
+            mx.dequantize(*vm, group_size=gs, bits=bits),
+        )
+    return km, vm
+
+
 def _align_shared_kv_states(
     shared_kv: dict,
     *,
@@ -452,14 +471,15 @@ def _align_shared_kv_states(
         was_paged = False
         if (
             left_align
-            and hasattr(K, "materialize")
+            and _is_kv_view(K)
             and getattr(getattr(K, "cache", None), "is_paged_batch", False)
+            and hasattr(K.cache, "_materialize_padded_kv")
         ):
             km, vm = K.cache._materialize_padded_kv(left_align=True)
             if km is not None and vm is not None:
-                out[k] = (km, vm)
+                out[k] = _dequant_if_packed_pair(km, vm, K.cache)
                 continue
-        if hasattr(K, "materialize") or hasattr(V, "materialize"):
+        if _is_kv_view(K) or _is_kv_view(V):
             is_batch_view = getattr(
                 getattr(K, "cache", None), "is_paged_batch", False
             )
@@ -551,14 +571,16 @@ def _slice_shared_kv_batch(
     )
     for k, kv in shared_kv_states.items():
         K, V = kv
-        k_cache = getattr(K, "cache", None) if hasattr(K, "materialize") else None
-        v_cache = getattr(V, "cache", None) if hasattr(V, "materialize") else None
+        k_cache = getattr(K, "cache", None) if _is_kv_view(K) else None
+        v_cache = getattr(V, "cache", None) if _is_kv_view(V) else None
         is_live_view = k_cache is not None or v_cache is not None
         if is_live_view and prefix_align and view_is_current:
-            if getattr(k_cache, "is_paged_batch", False):
+            if getattr(k_cache, "is_paged_batch", False) and hasattr(
+                k_cache, "_materialize_padded_kv"
+            ):
                 km, vm = k_cache._materialize_padded_kv(left_align=True)
                 if km is not None and vm is not None:
-                    next_shared_kv[k] = (km, vm)
+                    next_shared_kv[k] = _dequant_if_packed_pair(km, vm, k_cache)
                     continue
             next_shared_kv[k] = _unwrap_shared_kv_pair(kv)
             continue
@@ -625,7 +647,7 @@ def _slice_shared_kv_after_reject(
     already_rolled_back: bool = False,
 ) -> dict:
     if rejected <= 0:
-        if any(hasattr(kv[0], "materialize") for kv in shared_kv_states.values()):
+        if any(_is_kv_view(kv[0]) or _is_kv_view(kv[1]) for kv in shared_kv_states.values()):
             return {
                 k: _unwrap_shared_kv_pair(kv)
                 for k, kv in shared_kv_states.items()
@@ -634,7 +656,7 @@ def _slice_shared_kv_after_reject(
 
     next_shared_kv = {}
     for k, kv in shared_kv_states.items():
-        is_live_view = hasattr(kv[0], "materialize")
+        is_live_view = _is_kv_view(kv[0]) or _is_kv_view(kv[1])
         K, V = _unwrap_shared_kv_pair(kv)
         if is_live_view and already_rolled_back:
             next_shared_kv[k] = (K, V)
@@ -915,9 +937,9 @@ def _mtp_verify_without_logits(
         shared_kv_sink=shared_kv_sink,
         skip_final_norm=True,
     )
-    if not shared_kv_sink:
-        return None
-    if any(hasattr(kv[0], "materialize") for kv in shared_kv_sink.values()):
+    if shared_kv_sink and any(
+        _is_kv_view(kv[0]) or _is_kv_view(kv[1]) for kv in shared_kv_sink.values()
+    ):
         shared_kv_sink = {
             k: _unwrap_shared_kv_pair(kv) for k, kv in shared_kv_sink.items()
         }

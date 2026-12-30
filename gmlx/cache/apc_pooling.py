@@ -672,15 +672,17 @@ def install_batched_cachelist_admission() -> None:
         ingested_b = None
         if any(
             (
-                getattr(ca, "is_paged_batch", False)
-                or (
-                    getattr(ca, "is_paged", False)
-                    and not getattr(ca, "_dense_fallback", False)
+                (
+                    getattr(ca, "is_paged_batch", False)
+                    or getattr(ca, "is_paged", False)
                 )
+                and not getattr(ca, "_dense_fallback", False)
             )
-            and not getattr(cb, "is_paged_batch", False)
             and not (
-                getattr(cb, "is_paged", False)
+                (
+                    getattr(cb, "is_paged_batch", False)
+                    or getattr(cb, "is_paged", False)
+                )
                 and not getattr(cb, "_dense_fallback", False)
             )
             for ca, cb in zip(cache_a, cache_b)
@@ -696,14 +698,18 @@ def install_batched_cachelist_admission() -> None:
                 ca_orig = ca_in
                 ca: Any = _promote(ca_in)
                 cb: Any = _promote(cb_in)
-                if getattr(ca, "is_paged_batch", False) != getattr(
-                    cb, "is_paged_batch", False
-                ):
-                    if getattr(ca, "is_paged_batch", False):
+                ca_paged = getattr(ca, "is_paged_batch", False) and not getattr(
+                    ca, "_dense_fallback", False
+                )
+                cb_paged = getattr(cb, "is_paged_batch", False) and not getattr(
+                    cb, "_dense_fallback", False
+                )
+                if ca_paged != cb_paged:
+                    if ca_paged:
                         to_dense = getattr(ca, "to_dense_batch", None)
                         if callable(to_dense):
                             ca = to_dense()
-                    if getattr(cb, "is_paged_batch", False):
+                    if cb_paged:
                         to_dense = getattr(cb, "to_dense_batch", None)
                         if callable(to_dense):
                             cb = to_dense()
@@ -714,6 +720,8 @@ def install_batched_cachelist_admission() -> None:
                     replaced.append(ca_orig)
                 if cb_orig is not ca:
                     replaced.append(cb_orig)
+                if cb_in is not cb_orig and cb_in is not cb and cb_in is not ca:
+                    replaced.append(cb_in)
                 if cb is not cb_orig and cb is not ca:
                     replaced.append(cb)
                 extended.append(ca)

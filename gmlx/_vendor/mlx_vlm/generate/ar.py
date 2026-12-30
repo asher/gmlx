@@ -1130,15 +1130,17 @@ def _extend_cache(cache_a, cache_b):
     ingested_b = None
     if any(
         (
-            getattr(ca, "is_paged_batch", False)
-            or (
-                getattr(ca, "is_paged", False)
-                and not getattr(ca, "_dense_fallback", False)
+            (
+                getattr(ca, "is_paged_batch", False)
+                or getattr(ca, "is_paged", False)
             )
+            and not getattr(ca, "_dense_fallback", False)
         )
-        and not getattr(cb, "is_paged_batch", False)
         and not (
-            getattr(cb, "is_paged", False)
+            (
+                getattr(cb, "is_paged_batch", False)
+                or getattr(cb, "is_paged", False)
+            )
             and not getattr(cb, "_dense_fallback", False)
         )
         for ca, cb in zip(cache_a, cache_b)
@@ -1150,6 +1152,7 @@ def _extend_cache(cache_a, cache_b):
     try:
         for ca, cb, cb_orig in zip(cache_a, src_b, cache_b):
             ca_orig = ca
+            cb_in = cb
             if not _is_batch_cache_entry(ca) and hasattr(ca.__class__, "merge"):
                 ca = ca.__class__.merge([ca])
             if not _is_batch_cache_entry(cb) and hasattr(cb.__class__, "merge"):
@@ -1159,10 +1162,16 @@ def _extend_cache(cache_a, cache_b):
                     raise ValueError(f"{type(entry)} does not yet support batching")
             # gmlx: mixed paged-batch + dense-batch join demotes the paged side to a
             # submitted dense BatchKVCache before extend() so source leases release cleanly.
-            if getattr(ca, "is_paged_batch", False) != getattr(cb, "is_paged_batch", False):
-                if getattr(ca, "is_paged_batch", False):
+            ca_paged = getattr(ca, "is_paged_batch", False) and not getattr(
+                ca, "_dense_fallback", False
+            )
+            cb_paged = getattr(cb, "is_paged_batch", False) and not getattr(
+                cb, "_dense_fallback", False
+            )
+            if ca_paged != cb_paged:
+                if ca_paged:
                     ca = ca.to_dense_batch()
-                if getattr(cb, "is_paged_batch", False):
+                if cb_paged:
                     cb = cb.to_dense_batch()
             ca.extend(cb)
             if not _collect_no_copy_eval(ca, pooled_eval):
@@ -1173,6 +1182,8 @@ def _extend_cache(cache_a, cache_b):
                 replaced.append(ca_orig)
             if cb_orig is not ca:
                 replaced.append(cb_orig)
+            if cb_in is not cb_orig and cb_in is not cb and cb_in is not ca:
+                replaced.append(cb_in)
             if cb is not cb_orig and cb is not ca:
                 replaced.append(cb)
             extended.append(ca)

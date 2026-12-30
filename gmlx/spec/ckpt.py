@@ -1933,6 +1933,9 @@ def _install_plain_ckpt_decode() -> None:
                                     ):
                                         paged_rows.append(rc)
                                         continue
+                                    if getattr(c, "is_paged_kvarn", False) and rc is not None:
+                                        paged_rows.append(rc)
+                                        continue
                                 one = _row_snapshot([c], i, lazy=True)
                                 if one is None or len(one) != 1:
                                     paged_rows = None

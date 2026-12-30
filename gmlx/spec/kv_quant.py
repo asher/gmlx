@@ -86,6 +86,14 @@ def dequantize_exact_row(row):
         QuantizedKVCache,
     )
 
+    quant_lease_ids = {
+        id(c._lease)
+        for c in row
+        if getattr(c, "is_paged_quant", False)
+        and not getattr(c, "_dense_fallback", False)
+        and getattr(c, "_lease", None) is not None
+    }
+
     def recover(c):
         if isinstance(c, QuantizedKVCache):
             out = KVCache()
@@ -96,6 +104,15 @@ def dequantize_exact_row(row):
                 ):
                     mx.async_eval(out.keys, out.values)
             return out
+        if (
+            quant_lease_ids
+            and getattr(c, "is_paged", False)
+            and not getattr(c, "is_paged_batch", False)
+            and not getattr(c, "_dense_fallback", False)
+            and id(getattr(c, "_lease", None)) in quant_lease_ids
+            and hasattr(c, "_detached_dense_copy")
+        ):
+            return c._detached_dense_copy()
         if getattr(c, "is_paged_quant", False) and getattr(
             c, "is_paged_batch", False
         ):
@@ -129,6 +146,8 @@ def kvarn_lift_cache(c):
     if c.offset:
         keys, values = c._raw_single()
         lifted.update_and_fetch(keys, values)
+        if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+            mx.async_eval(lifted.keys, lifted.values)
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
@@ -173,12 +192,15 @@ def lift_single_cache(c):
 
         if not kvarn_row_ends_ok():
             return kvarn_lift_cache(c)
-        if getattr(c, "is_paged_kvarn", False) and not getattr(
-            c, "_dense_fallback", False
-        ):
-            from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache
+        if getattr(c, "is_paged_kvarn", False):
+            if not getattr(c, "_dense_fallback", False):
+                from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache
 
-            lifted = PagedBatchKVarNKVCache.merge([c])
+                lifted = PagedBatchKVarNKVCache.merge([c])
+            else:
+                from gmlx.cache.kvarn_cache import BatchKVarNKVCache
+
+                lifted = BatchKVarNKVCache.merge([c._detached_dense_copy()])
         else:
             from gmlx.cache.kvarn_cache import BatchKVarNKVCache
 

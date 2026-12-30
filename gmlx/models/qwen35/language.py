@@ -810,8 +810,9 @@ def _pad_row_time(x: mx.array, pad: int, target_length: int) -> mx.array:
 def _restore_batch_padding_metadata(cache_entry, offsets, steps: int):
     if offsets is None:
         return cache_entry
-    if getattr(cache_entry, "is_paged_batch", False):
-        return cache_entry.restore_shadow_padding(offsets, steps)
+    restore_fn = getattr(cache_entry, "restore_shadow_padding", None)
+    if callable(restore_fn):
+        return restore_fn(offsets, steps)
     if not (
         hasattr(cache_entry, "offset")
         and hasattr(cache_entry, "left_padding")

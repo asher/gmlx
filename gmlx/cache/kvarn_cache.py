@@ -1029,6 +1029,23 @@ class BatchKVarNKVCache(_KVarNStorage):
         self.left_padding = mx.array(self._pads, dtype=mx.int32)
         self._touch()
 
+    def restore_shadow_padding(self, original_offsets, step_len: int):
+        """Sync shadow offset/left_padding after a per-row padded prefill loop."""
+        if original_offsets is None:
+            return self
+        orig = [int(x) for x in original_offsets.tolist()]
+        new_offs = [o + int(step_len) for o in orig]
+        max_end = max(self.ends, default=0)
+        new_idx = max(max_end, max((max(0, o) for o in new_offs), default=0))
+        new_pads = [new_idx - o for o in new_offs]
+        self.starts = [
+            s if e > 0 else max(0, -o)
+            for s, e, o in zip(self.starts, self.ends, new_offs)
+        ]
+        self._idx = int(new_idx)
+        self._set_pads(new_pads)
+        return self
+
     # -- geometry -----------------------------------------------------------
 
     @property
@@ -2011,40 +2028,45 @@ def kvarn_batch_row(batch, cache, *, lease=None):
         if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
             cache = cache.extract(0)
         params = (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
-        row_lease = lease if lease is not None else batch.pool.create_lease()
-        row_lease.set_hit_route("batch")
-        row = PagedKVarNKVCache.create(
-            batch.pool,
-            row_lease,
-            batch.layer_idx,
-            k_bits=batch.k_bits,
-            v_bits=batch.v_bits,
-            tail_tokens=batch.tail_cap,
-            sink_tokens=batch.sink_cap,
-        )
-        if (
-            isinstance(cache, KVarNKVCache)
-            and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap) == params
-        ):
-            row.restore_dense_kvarn(
-                cache._detached_dense_copy()
-                if isinstance(cache, PagedKVarNKVCache)
-                else cache
+        if lease is not None or batch.pool.num_layers <= 1:
+            row_lease = lease if lease is not None else batch.pool.create_lease()
+            row_lease.set_hit_route("batch")
+            row = PagedKVarNKVCache.create(
+                batch.pool,
+                row_lease,
+                batch.layer_idx,
+                k_bits=batch.k_bits,
+                v_bits=batch.v_bits,
+                tail_tokens=batch.tail_cap,
+                sink_tokens=batch.sink_cap,
             )
+            if (
+                isinstance(cache, KVarNKVCache)
+                and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
+                == params
+            ):
+                row.restore_dense_kvarn(
+                    cache._detached_dense_copy()
+                    if isinstance(cache, PagedKVarNKVCache)
+                    else cache
+                )
+                if row._dense_fallback:
+                    return BatchKVarNKVCache.merge([row._detached_dense_copy()])
+                return PagedBatchKVarNKVCache.merge([row])
+            if isinstance(cache, KVarNKVCache):
+                keys, values = cache._raw_single()
+            else:
+                off = int(getattr(cache, "offset", 0) or 0)
+                if off > 0:
+                    keys, values = cache.state[:2]
+                    keys, values = keys[:, :, :off], values[:, :, :off]
+                else:
+                    keys = values = None
+            if keys is not None and keys.shape[2]:
+                row.update_and_fetch(keys, values)
             if row._dense_fallback:
                 return BatchKVarNKVCache.merge([row._detached_dense_copy()])
             return PagedBatchKVarNKVCache.merge([row])
-        if isinstance(cache, KVarNKVCache):
-            keys, values = cache._raw_single()
-        else:
-            off = int(getattr(cache, "offset", 0) or 0)
-            keys, values = cache.state
-            keys, values = keys[:, :, :off], values[:, :, :off]
-        if keys.shape[2]:
-            row.update_and_fetch(keys, values)
-        if row._dense_fallback:
-            return BatchKVarNKVCache.merge([row._detached_dense_copy()])
-        return PagedBatchKVarNKVCache.merge([row])
 
     if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
         cache = cache.extract(0)
@@ -2057,15 +2079,18 @@ def kvarn_batch_row(batch, cache, *, lease=None):
         keys, values = cache._raw_single()
     else:
         off = int(getattr(cache, "offset", 0) or 0)
-        keys, values = cache.state
-        keys, values = keys[:, :, :off], values[:, :, :off]
+        if off > 0:
+            keys, values = cache.state[:2]
+            keys, values = keys[:, :, :off], values[:, :, :off]
+        else:
+            keys = values = None
     row = KVarNKVCache(
         k_bits=batch.k_bits,
         v_bits=batch.v_bits,
         tail_tokens=batch.tail_cap,
         sink_tokens=batch.sink_cap,
     )
-    if keys.shape[2]:
+    if keys is not None and keys.shape[2]:
         row.update_and_fetch(keys, values)
     return BatchKVarNKVCache.merge([row])
 

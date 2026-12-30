@@ -3964,8 +3964,25 @@ def commit_prompt_cache(
 ) -> None:
     """Idempotently commit all paged leases in ``caches`` (no-op on dense)."""
     for lease in _walk_paged_leases(caches):
+        eff_off = committed_offset
+        if (
+            eff_off is not None
+            and getattr(lease.pool, "pool_kind", "dense") == "kvarn"
+        ):
+            sink_cap = 128
+            for ref in list(lease._layers):
+                sib = ref()
+                if sib is not None and hasattr(sib, "sink_cap"):
+                    sink_cap = int(sib.sink_cap)
+                    break
+            else:
+                for owner in lease.live_batch_owners():
+                    if hasattr(owner, "sink_cap"):
+                        sink_cap = int(owner.sink_cap)
+                        break
+            eff_off = max(0, (int(eff_off) - sink_cap) // 128) * 128
         lease.pool.commit_lease(
-            lease, stream=stream, committed_offset=committed_offset
+            lease, stream=stream, committed_offset=eff_off
         )
 
 
@@ -4049,6 +4066,43 @@ def prepare_paged_capacity(
                 target_rec = kvarn_targets.get(id(lease), 0)
                 if target_rec <= 0 and not lease.admitted:
                     continue
+                if not lease.admitted and target_rec > 0:
+                    # Bind allocated KVarN layers before admitting so the new
+                    # extent allocates its slabs outside paged_no_grow.
+                    bind_failed = False
+                    bound_any = any(
+                        lease.pool.layer_streams(li) is not None
+                        for li in range(lease.pool.num_layers)
+                    )
+                    cand_layers: list[Any] = []
+                    for owner in kvarn_batch_owners.get(id(lease), ()):
+                        if not getattr(owner, "_dense_fallback", False):
+                            cand_layers.append(owner)
+                    for ref in list(lease._layers):
+                        sib = ref()
+                        if sib is not None and not getattr(
+                            sib, "_dense_fallback", False
+                        ):
+                            cand_layers.append(sib)
+                    for layer_obj in cand_layers:
+                        if (
+                            getattr(layer_obj, "stage_k", None) is not None
+                            and hasattr(layer_obj, "_bind_records_if_needed")
+                        ):
+                            ok_b = layer_obj._bind_records_if_needed(
+                                int(layer_obj.stage_k.shape[1]),
+                                layer_obj.head_dim,
+                            )
+                            if not ok_b:
+                                bind_failed = True
+                                break
+                            bound_any = True
+                    if bind_failed:
+                        raise PagePoolOutOfMemoryError(
+                            "kvarn layer refused during prepare_paged_capacity"
+                        )
+                    if not bound_any:
+                        continue
                 if not lease.admitted:
                     lease.pool.admit_lease(
                         lease, max(int(lease.pending_len), target_rec), stream=stream
@@ -4152,6 +4206,7 @@ def restore_disk_layers_to_paged(
     *,
     chunk_tokens: int = 1024,
     kv_quant_config: dict[str, Any] | None = None,
+    unsupported_mask: Sequence[bool] | None = None,
 ) -> list[Any]:
     """Scatter disk-restored per-layer K/V into a fresh PagedKVCache /
     PagedQuantizedKVCache stack in chunks (one-chunk transient) and commit."""
@@ -4168,6 +4223,14 @@ def restore_disk_layers_to_paged(
                 f"disk restore layer {li} length mismatch: expected >= {plen}, "
                 f"got K={int(layer_keys[li].shape[2])} V={int(layer_values[li].shape[2])}"
             )
+    if kv_quant_config is None:
+        pool_qcfg = getattr(pool, "kv_quant_config", None)
+        if (
+            isinstance(pool_qcfg, dict)
+            and pool_qcfg.get("scheme") == "uniform"
+            and pool_qcfg.get("bits") is not None
+        ):
+            kv_quant_config = pool_qcfg
     pool.ensure_num_layers(n_layers)
     lease = pool.create_lease()
     lease.set_admission_hint(plen, 0)
@@ -4175,45 +4238,63 @@ def restore_disk_layers_to_paged(
         isinstance(kv_quant_config, dict)
         and kv_quant_config.get("bits") is not None
     )
-    if use_q:
-        from gmlx.cache.kv_cache import should_quantize_kv_layer
-        from gmlx.cache.paged_quant import PagedQuantizedKVCache
+    try:
+        if use_q:
+            from gmlx.cache.kv_cache import should_quantize_kv_layer
+            from gmlx.cache.paged_quant import PagedQuantizedKVCache
 
-        q_bits = int(kv_quant_config["bits"])
-        q_group = int(kv_quant_config.get("group_size", 64))
-        out: list[Any] = []
-        for i in range(n_layers):
-            if pool.is_layer_refused(i):
-                raise ValueError(
-                    f"disk restore layer {i} is refused on paged pool"
-                )
-            st_l = pool.layer_streams(i)
-            if st_l is not None:
-                if len(st_l) == 6:
-                    is_q_layer = True
-                elif len(st_l) == 2:
-                    is_q_layer = False
+            q_bits = int(kv_quant_config["bits"])
+            q_group = int(kv_quant_config.get("group_size", 64))
+            out: list[Any] = []
+            for i in range(n_layers):
+                if pool.is_layer_refused(i):
+                    raise ValueError(
+                        f"disk restore layer {i} is refused on paged pool"
+                    )
+                st_l = pool.layer_streams(i)
+                if st_l is not None:
+                    if len(st_l) == 6:
+                        is_q_layer = True
+                    elif len(st_l) == 2:
+                        is_q_layer = False
+                    else:
+                        raise ValueError(
+                            f"disk restore layer {i} has unexpected stream count {len(st_l)}"
+                        )
+                elif unsupported_mask is not None and i < len(unsupported_mask):
+                    is_q_layer = (
+                        not bool(unsupported_mask[i])
+                    ) and should_quantize_kv_layer(i, n_layers)
+                elif i == n_layers - 1:
+                    is_q_layer = should_quantize_kv_layer(i, n_layers)
                 else:
+                    raise ValueError(
+                        f"disk restore layer {i} is unbound on uniform paged pool "
+                        "without unsupported_mask"
+                    )
+                if is_q_layer:
+                    out.append(
+                        PagedQuantizedKVCache.create(
+                            pool, lease, i, group_size=q_group, bits=q_bits
+                        )
+                    )
+                else:
+                    out.append(PagedKVCache.create(pool, lease, i))
+        else:
+            for i in range(n_layers):
+                if pool.is_layer_refused(i):
+                    raise ValueError(
+                        f"disk restore layer {i} is refused on paged pool"
+                    )
+                st_l = pool.layer_streams(i)
+                if st_l is not None and len(st_l) != 2:
                     raise ValueError(
                         f"disk restore layer {i} has unexpected stream count {len(st_l)}"
                     )
-            else:
-                is_q_layer = should_quantize_kv_layer(i, n_layers)
-            if is_q_layer:
-                out.append(
-                    PagedQuantizedKVCache.create(
-                        pool, lease, i, group_size=q_group, bits=q_bits
-                    )
-                )
-            else:
-                out.append(PagedKVCache.create(pool, lease, i))
-    else:
-        for i in range(n_layers):
-            if pool.is_layer_refused(i):
-                raise ValueError(
-                    f"disk restore layer {i} is refused on paged pool"
-                )
-        out = [PagedKVCache.create(pool, lease, i) for i in range(n_layers)]
+            out = [PagedKVCache.create(pool, lease, i) for i in range(n_layers)]
+    except BaseException:
+        lease.release()
+        raise
     step = max(1, int(chunk_tokens))
     from gmlx.eval_guard import guard
 
@@ -4444,15 +4525,18 @@ def ingest_dense_stack_for_paged_batch(
     b_in: int | None = None
     for i, (ca, cb) in enumerate(zip(paged_stack, dense_stack)):
         ca_is_paged = (
-            getattr(ca, "is_paged_batch", False)
-            or (
-                getattr(ca, "is_paged", False)
-                and not getattr(ca, "_dense_fallback", False)
+            (
+                getattr(ca, "is_paged_batch", False)
+                or getattr(ca, "is_paged", False)
             )
+            and not getattr(ca, "_dense_fallback", False)
         ) and not getattr(ca, "kv_quant_unsupported", False)
-        if not ca_is_paged or getattr(cb, "is_paged_batch", False):
+        if not ca_is_paged:
             continue
-        if getattr(cb, "is_paged", False) and not getattr(cb, "_dense_fallback", False):
+        if (
+            getattr(cb, "is_paged_batch", False)
+            or getattr(cb, "is_paged", False)
+        ) and not getattr(cb, "_dense_fallback", False):
             continue
         pool: PagePool = ca.pool
         if not pool.supports_paged_view or not kq_has_paged_batch_ops(pool._kq):
@@ -4784,6 +4868,45 @@ def ingest_dense_stack_for_paged_batch(
                             raise PagePoolOutOfMemoryError(
                                 "kvarn batch merge fell back to dense during ingest"
                             )
+                        cb_off_raw = getattr(cb, "offset", None)
+                        cb_lp_raw = getattr(cb, "left_padding", None)
+                        if isinstance(cb_off_raw, mx.array):
+                            cb_offs = [int(x) for x in cb_off_raw.tolist()]
+                            if len(cb_offs) == len(wrapped.ends):
+                                max_end = max(wrapped.ends, default=0)
+                                new_idx = max(
+                                    max_end,
+                                    max((max(0, o) for o in cb_offs), default=0),
+                                )
+                                if new_idx > int(wrapped._idx) or any(
+                                    o < 0 for o in cb_offs
+                                ):
+                                    wrapped.starts = [
+                                        s if e > 0 else max(0, -o)
+                                        for s, e, o in zip(
+                                            wrapped.starts, wrapped.ends, cb_offs
+                                        )
+                                    ]
+                                    wrapped._idx = int(new_idx)
+                                    wrapped._set_pads(
+                                        [new_idx - o for o in cb_offs]
+                                    )
+                        elif isinstance(cb_lp_raw, mx.array):
+                            lp_list = [int(x) for x in cb_lp_raw.tolist()]
+                            if len(lp_list) == len(wrapped.ends):
+                                cb_idx = int(getattr(cb, "_idx", wrapped._idx))
+                                max_end = max(wrapped.ends, default=0)
+                                new_idx = max(max_end, cb_idx)
+                                wrapped.starts = [
+                                    s if e > 0 else max(0, p - cb_idx)
+                                    for s, e, p in zip(
+                                        wrapped.starts, wrapped.ends, lp_list
+                                    )
+                                ]
+                                wrapped._idx = int(new_idx)
+                                wrapped._set_pads(
+                                    [p + (new_idx - cb_idx) for p in lp_list]
+                                )
                         rp_k = getattr(cb, "_right_padding", None)
                         if rp_k is not None:
                             wrapped._right_padding = (

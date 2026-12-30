@@ -129,8 +129,8 @@ class PagedKVView:
             t = min(t, w + last_n - 1)
         return (b, heads, t, width)
 
-    def materialize(self) -> mx.array:
-        """Materialize a dense [B, H, T, D] array for callers that require one."""
+    def materialize(self) -> Any:
+        """Materialize dense [B, H, T, D] arrays (or packed 3-tuples) for callers that require them."""
         return self.cache.keys if self.side == "k" else self.cache.values
 
     def _bypass(self, what: str) -> None:
@@ -463,6 +463,82 @@ def _per_row_fallback_attention(
     return mx.concatenate(outs, axis=0)
 
 
+_pool_tg_limits: dict[tuple[Any, int, bool, bool], int] = {}
+
+
+def _pool_tg_threads(gqa: int, q_len: int) -> int:
+    return 32 * gqa * ((q_len + 1) // 2)
+
+
+def _pool_tg_ok(
+    kq: Any, dtype: Any, d: int, gqa: int, q_len: int, *, is_kv8: bool
+) -> bool:
+    """Probe the sdpa_decode_gqa_pool threadgroup cap once per kernel variant
+    when a dispatch exceeds 256 threads (M1-M4 cap high-register variants)."""
+    need = _pool_tg_threads(gqa, q_len)
+    if need <= 256:
+        return True
+    key = (dtype, int(d), q_len > 1, bool(is_kv8))
+    if key not in _pool_tg_limits:
+        _pool_tg_limits[key] = _probe_pool_tg_limit(
+            kq, dtype, int(d), 4 if q_len > 1 else 1, is_kv8=bool(is_kv8)
+        )
+    return need <= _pool_tg_limits[key]
+
+
+def _probe_pool_tg_limit(
+    kq: Any, dtype: Any, d: int, ql: int, *, is_kv8: bool
+) -> int:
+    from gmlx.cache.page_pool import (
+        REGION_ALIGN_BYTES,
+        _align_up,
+        _stream_region_bytes,
+    )
+    from gmlx.eval_guard import guard
+
+    if not hasattr(kq, "sdpa_decode_gqa_pool"):
+        return 0
+    if is_kv8:
+        gs = 64
+        packed_w = d * 8 // 32
+        sc_w = d // gs
+        streams = [
+            kq.KVStream(1, packed_w, 1, mx.uint32),
+            kq.KVStream(1, sc_w, 1, dtype),
+            kq.KVStream(1, sc_w, 1, dtype),
+            kq.KVStream(1, packed_w, 1, mx.uint32),
+            kq.KVStream(1, sc_w, 1, dtype),
+            kq.KVStream(1, sc_w, 1, dtype),
+        ]
+    else:
+        streams = [kq.KVStream(1, d, 1, dtype), kq.KVStream(1, d, 1, dtype)]
+    page_rows = 32
+    offs: list[int] = []
+    cur = 0
+    for s in streams:
+        offs.append(cur)
+        cur += _stream_region_bytes(s, 1, page_rows)
+    tot = _align_up(cur, REGION_ALIGN_BYTES)
+    slabs = [mx.zeros((tot // 8,), dtype=mx.uint64)]
+    table = mx.zeros((1, 1), dtype=mx.int32)
+    params = mx.array([0, 8], dtype=mx.int32)
+    ref = kq.KVPoolRef(slabs, [1], offs, table, page_rows, streams, params, 0, 1)
+    for gqa in (16, 8, 4, 2, 1):
+        if gqa * ((ql + 1) // 2) > 32:
+            continue
+        q = mx.zeros((1, gqa, ql, d), dtype=dtype)
+        try:
+            guard.eval(
+                kq.sdpa_decode_gqa_pool(q, ref, 1.0, max_kv_len=8),
+                site="paged-sdpa-tg-probe",
+                owner="scratch",
+            )
+        except Exception:
+            continue
+        return _pool_tg_threads(gqa, ql)
+    return 0
+
+
 def paged_attention(
     queries: mx.array,
     cache: Any,
@@ -572,6 +648,7 @@ def paged_attention(
                 and gqa <= 16
                 and (q_len == 1 or gqa * ((q_len + 1) // 2) <= 32)
                 and hasattr(kq, "sdpa_decode_gqa_pool")
+                and _pool_tg_ok(kq, queries.dtype, d, gqa, q_len, is_kv8=True)
             ):
                 ref, max_kv_len = pool.make_sdpa_pool_ref(leases, li, lengths)
                 return kq.sdpa_decode_gqa_pool(
@@ -618,6 +695,7 @@ def paged_attention(
         and gqa <= 16
         and (q_len == 1 or gqa * ((q_len + 1) // 2) <= 32)
         and hasattr(kq, "sdpa_decode_gqa_pool")
+        and _pool_tg_ok(kq, queries.dtype, d, gqa, q_len, is_kv8=False)
     )
     fa_chunks = (
         _fa_pool_chunks(gqa, q_len, max_fa_rows)

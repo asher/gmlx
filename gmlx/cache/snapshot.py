@@ -2887,7 +2887,11 @@ def ckpt_store(
                     tuple(
                         h
                         for _, h in block_chain(
-                            ids[sink_cap:], orig_extra_hash, n_full_k, page_sz_k
+                            ids,
+                            orig_extra_hash,
+                            n_full_k,
+                            page_sz_k,
+                            start_offset=sink_cap,
                         )
                     )
                     if n_full_k > 0
@@ -3014,52 +3018,71 @@ def ckpt_store(
             )
         )
         stored_rec_key = (rec.ids, rec.extra_hash)
-        inserted = _record_insert(manager, rec, keep, materialize, gen)
-        # Ownership moved to the record; the except path must not release.
-        main_blocks = bounded_blocks = []
-        kv_span = None
-        rot_span = None
-        kvarn_span = None
-        kvarn_state_spans = []
-        if not inserted:
-            # A clear() ran since the chains were taken: the reset dropped
-            # what was cached and left the chains to this store, whose
-            # release frees the blocks taken before it.
-            _release_record(manager, rec)
-            if retire_undo_lease is not None:
-                retire_undo_lease[0].unretire_lease(retire_undo_lease[1])
-                retire_undo_lease = None
-            if retire_undo_rot_lease is not None:
-                retire_undo_rot_lease[0].unretire_lease(retire_undo_rot_lease[1])
-                retire_undo_rot_lease = None
-            if retire_undo_kvarn_lease is not None:
-                retire_undo_kvarn_lease[0].unretire_lease(
-                    retire_undo_kvarn_lease[1]
+        disk_pin_spans: list[Any] = []
+        disk_pins_ok = True
+        if skeleton_disk and kvarn_state_spans:
+            for ksp_p in kvarn_state_spans:
+                if ksp_p.pin():
+                    disk_pin_spans.append(ksp_p)
+                else:
+                    disk_pins_ok = False
+                    break
+        try:
+            inserted = _record_insert(manager, rec, keep, materialize, gen)
+            # Ownership moved to the record; the except path must not release.
+            main_blocks = bounded_blocks = []
+            kv_span = None
+            rot_span = None
+            kvarn_span = None
+            kvarn_state_spans = []
+            if not inserted:
+                # A clear() ran since the chains were taken: the reset dropped
+                # what was cached and left the chains to this store, whose
+                # release frees the blocks taken before it.
+                _release_record(manager, rec)
+                if retire_undo_lease is not None:
+                    retire_undo_lease[0].unretire_lease(retire_undo_lease[1])
+                    retire_undo_lease = None
+                if retire_undo_rot_lease is not None:
+                    retire_undo_rot_lease[0].unretire_lease(
+                        retire_undo_rot_lease[1]
+                    )
+                    retire_undo_rot_lease = None
+                if retire_undo_kvarn_lease is not None:
+                    retire_undo_kvarn_lease[0].unretire_lease(
+                        retire_undo_kvarn_lease[1]
+                    )
+                    retire_undo_kvarn_lease = None
+                _ckpt_decline(manager, "reset")
+                _log.info("APC ckpt store dropped: the cache was reset during "
+                          "the store (p=%d)", p)
+                return 0
+            retire_undo_lease = None
+            retire_undo_rot_lease = None
+            retire_undo_kvarn_lease = None
+
+            if budget_pool is not None and hasattr(manager, "kq_record"):
+                manager.kq_record("ckpt", stored_rec_key, rec)
+
+            if skeleton_disk and disk_pins_ok:
+                _ckpt_disk_write(
+                    manager, ids, prompt_cache, layout, p,
+                    orig_b_full if all_paged_kv else b_full,
+                    orig_tail_len if all_paged_kv else tail_len,
+                    states,
+                    disk_paged_tails if all_paged_kv else tails,
+                    salted,
+                    qsa_streams=qsa_streams,
                 )
-                retire_undo_kvarn_lease = None
-            _ckpt_decline(manager, "reset")
-            _log.info("APC ckpt store dropped: the cache was reset during "
-                      "the store (p=%d)", p)
-            return 0
-        retire_undo_lease = None
-        retire_undo_rot_lease = None
-        retire_undo_kvarn_lease = None
+        finally:
+            for ksp_p in disk_pin_spans:
+                try:
+                    ksp_p.unpin()
+                except Exception:  # noqa: S110 - best-effort unpin on cleanup
+                    pass
 
         if budget_pool is not None:
-            if hasattr(manager, "kq_record"):
-                manager.kq_record("ckpt", stored_rec_key, rec)
             budget_pool.enforce_idle_budget()
-
-        if skeleton_disk:
-            _ckpt_disk_write(
-                manager, ids, prompt_cache, layout, p,
-                orig_b_full if all_paged_kv else b_full,
-                orig_tail_len if all_paged_kv else tail_len,
-                states,
-                disk_paged_tails if all_paged_kv else tails,
-                salted,
-                qsa_streams=qsa_streams,
-            )
         _ckpt_bump(manager, "ckpt_stores")
         _log.info(
             "APC ckpt store: tokens=%d main=%d window=%d tail=%d states=%d "
@@ -3575,9 +3598,30 @@ def ckpt_lookup(
                         pinned_span.unpin()
                     manager.release(held)
                     continue
+                pinned_kvarn_states: list[Any] = []
+                kstate_pin_ok = True
+                for st_p in snap.states or ():
+                    if getattr(st_p, "is_kvarn_span", False):
+                        if not st_p.pin():
+                            kstate_pin_ok = False
+                            break
+                        pinned_kvarn_states.append(st_p)
+                if not kstate_pin_ok:
+                    for st_p in pinned_kvarn_states:
+                        st_p.unpin()
+                    if pinned_kvarn_span is not None:
+                        pinned_kvarn_span.unpin()
+                    if pinned_rot_span is not None:
+                        pinned_rot_span.unpin()
+                    if pinned_span is not None:
+                        pinned_span.unpin()
+                    manager.release(held)
+                    continue
             try:
                 warm = _assemble_from_record(manager, snap)
             finally:
+                for st_p in pinned_kvarn_states:
+                    st_p.unpin()
                 if pinned_kvarn_span is not None:
                     pinned_kvarn_span.unpin()
                 if pinned_span is not None:
@@ -3946,9 +3990,11 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                             )
                         commit_prompt_cache(built_k)
                         paged_kv_k = built_k
-                    except (PagePoolOutOfMemoryError, ValueError):
+                    except BaseException as exc:
                         if klease_d is not None:
                             klease_d.release()
+                        if not isinstance(exc, (PagePoolOutOfMemoryError, ValueError)):
+                            raise
                         paged_kv_k = None
                 if paged_kv_k is not None:
                     for (slot_i, _), pkv in zip(kvarn_disk_slots, paged_kv_k):
@@ -4798,6 +4844,14 @@ def _ckpt_retirement(manager, ids, prompt_cache, *, extra_hash,
                     seen_sp: set[int] = set()
                     ok_pin = True
                     for st in states_s or ():
+                        if getattr(st, "is_kvarn_span", False):
+                            if id(st) not in seen_sp:
+                                seen_sp.add(id(st))
+                                if not st.pin():
+                                    ok_pin = False
+                                    break
+                                pinned_here.append(st)
+                            continue
                         sp = getattr(st, "span", None)
                         if sp is not None and id(sp) not in seen_sp:
                             seen_sp.add(id(sp))
