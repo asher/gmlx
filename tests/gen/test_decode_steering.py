@@ -1512,16 +1512,18 @@ def test_chat_assistant_rejects_cvec_mode_and_forwards_explicit_disable(monkeypa
 
 
 def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
-    """Soft thinking budget does not cut off after a decimal point (single token
-    or split digit + '.'), and does not force-complete a multi-token close
-    marker prefix emitted mid-sentence before progress reaches 1.0."""
+    """Soft thinking budget keeps strict close boundaries (skipping decimals,
+    times/ratios, and factorials) while loop damping keeps loose boundaries
+    (counting pivots after digits and '!' as well), and partial multi-token
+    close prefixes mid-sentence are not forced before progress reaches 1.0."""
     from gmlx.gen.thinking_budget import make_thinking_steering_processor
 
     pieces = [
         "<think>", "</", "think", ">",
         "37.", "3", "7", ".", ". ", ".)", ".\n",
         "6:", "6: ", "6", ":", ": ", ":)", ":\n",
-        " ", "foo", "done", "Note", "div", "Wait", "\n",
+        "8!", "8", "n!", "(n-k)!", "!", "!\n",
+        " ", "foo", "done", "Note", "div", "Wait", "?", "\n",
     ]
     id_of = {p: i for i, p in enumerate(pieces)}
 
@@ -1560,8 +1562,8 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
     base = mx.zeros((1, vocab), dtype=mx.float32)
     base = base.at[0, id_of["div"]].add(12.0)
 
-    # Decimal point or colon after a digit (single token or split tokens, or
-    # followed by space/closing paren) must not boost "</".
+    # Decimal points, colons after digits, and factorials ("8!", "n!",
+    # "(n-k)!", split "!") must not boost "</".
     for seq in (
         [id_of["foo"], id_of["37."]],
         [id_of["3"], id_of["7"], id_of["."]],
@@ -1574,6 +1576,12 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
         [id_of["6"], id_of[":)"]],
         [id_of["6"], id_of[": "]],
         [id_of["6"], id_of[":"], id_of[" "]],
+        [id_of["foo"], id_of["8!"]],
+        [id_of["foo"], id_of["8"], id_of["!"]],
+        [id_of["foo"], id_of["n!"]],
+        [id_of["foo"], id_of["(n-k)!"]],
+        [id_of["foo"], id_of["!"]],
+        [id_of["foo"], id_of["!"], id_of[" "]],
     ):
         p = proc.clone()
         # Seed baseline with empty prompt ([<think>]) then feed seq as generated tokens.
@@ -1581,23 +1589,26 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
         out = p(mx.array([[id_of["<think>"]] + seq], dtype=mx.int32), base)
         assert float(out[0, id_of["</"]].item()) == 0.0
 
-    # Non-digit sentence ends ("done.", "Note:") and newlines after digits
-    # remain valid soft-budget boundaries.
+    # Non-digit sentence ends ("done.", "Note:", "done?") and newlines after
+    # digits or "!" remain valid strict close boundaries.
     for seq in (
         [id_of["done"], id_of["."]],
         [id_of["3"], id_of["7"], id_of[".\n"]],
         [id_of["Note"], id_of[":"]],
         [id_of["6"], id_of[":\n"]],
+        [id_of["done"], id_of["?"]],
+        [id_of["foo"], id_of["!\n"]],
     ):
         p = proc.clone()
         p(mx.array([[id_of["<think>"]]], dtype=mx.int32), base)
         out = p(mx.array([[id_of["<think>"]] + seq], dtype=mx.int32), base)
         assert float(out[0, id_of["</"]].item()) > 0.0
 
-    # Partial multi-token close prefix "</" mid-sentence at progress == 0.0 or 0.5
-    # must NOT force "think".
+    # Partial multi-token close prefix "</" after "foo" or factorial "!" at
+    # progress == 0.0 or 0.5 must NOT force "think".
     for seq in (
         [id_of["foo"], id_of["</"]],
+        [id_of["foo"], id_of["8!"], id_of[" "], id_of["</"]],
         [id_of["foo"]] * 6 + [id_of["</"]],
     ):
         p = proc.clone()
@@ -1633,8 +1644,8 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
     )
     assert float(out_blk[0, id_of["think"]].item()) > 12.0
 
-    # prompt_tail ending in a digit suppresses split "." and ":" in both
-    # _at_boundary and _block_pivot_hits when thinking_loop_damping > 0.
+    # prompt_tail ending in a digit suppresses "</" under the strict close rule
+    # while keeping _hits_prev_boundary True under the loose damping rule.
     for tail_toks, sep in (
         ([id_of["<think>"], id_of["3"], id_of["7"]], id_of["."]),
         ([id_of["<think>"], id_of["6"]], id_of[":"]),
@@ -1653,7 +1664,34 @@ def test_soft_budget_skips_decimal_and_mid_sentence_partial_close():
         p_seed(mx.array([tail_toks], dtype=mx.int32), base)
         out_seed = p_seed(mx.array([tail_toks + [sep]], dtype=mx.int32), base)
         assert float(out_seed[0, id_of["</"]].item()) == 0.0
-        assert p_seed._hits_prev_boundary is False
+        assert p_seed._hits_prev_boundary is True
+
+    # Loop damping counts and penalizes "Wait" after both digit+"." and "!".
+    for sep_seq in (
+        [id_of["3"], id_of["7"], id_of["."], id_of[" "]],
+        [id_of["done"], id_of["!"], id_of[" "]],
+    ):
+        p_damp = make_thinking_steering_processor(
+            tok,
+            thinking_loop_damping=1.0,
+            thinking_soft_budget=2,
+            thinking_budget=50,
+            start_in_thinking=True,
+            start_token="<think>",
+            end_token="</think>",
+        )
+        assert p_damp is not None
+        p_damp(mx.array([[id_of["<think>"]]], dtype=mx.int32), base)
+        stream = [id_of["<think>"]]
+        for _ in range(6):
+            stream.extend(sep_seq)
+            stream.append(id_of["Wait"])
+        stream.extend(sep_seq)
+        out_damp = p_damp(mx.array([stream], dtype=mx.int32), base)
+        assert p_damp._hits_count == 6
+        # With hits=6, grace=2, damping=1.0, damping applies -4.0 (past soft_pivot max -2.0).
+        assert float(out_damp[0, id_of["Wait"]].item()) == pytest.approx(-4.0)
+        assert float(out_damp[0, id_of["</"]].item()) == 0.0
 
 
 def test_dry_prompt_ids_separates_dry_history_from_thinking_prompt():
