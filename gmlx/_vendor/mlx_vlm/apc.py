@@ -4687,14 +4687,32 @@ def make_warm_kv_cache(
             q_bits = int(kv_quant_config["bits"])
             q_gs = int(kv_quant_config.get("group_size", 64))
             n_h_layers = len(first_h.layer_indices)
+            # gmlx: honor pool unsupported_mask / quant_mask for unbound layers.
+            pool_qcfg_h = getattr(pool, "kv_quant_config", None)
+            unsup_h = (
+                pool_qcfg_h.get("unsupported_mask")
+                if isinstance(pool_qcfg_h, dict)
+                else None
+            )
+            qmask_h = (
+                pool_qcfg_h.get("quant_mask")
+                if isinstance(pool_qcfg_h, dict)
+                else None
+            )
             out = []
             for idx_l, li in enumerate(first_h.layer_indices):
                 st_l = pool.layer_streams(li)
-                is_q_layer = (
-                    len(st_l) == 6
-                    if st_l is not None
-                    else should_quantize_kv_layer(idx_l, n_h_layers)
+                is_unsup_h = bool(
+                    unsup_h is not None and li < len(unsup_h) and unsup_h[li]
                 )
+                if st_l is not None:
+                    is_q_layer = len(st_l) == 6
+                elif qmask_h is not None and li < len(qmask_h):
+                    is_q_layer = (not is_unsup_h) and bool(qmask_h[li])
+                else:
+                    is_q_layer = (not is_unsup_h) and should_quantize_kv_layer(
+                        idx_l, n_h_layers
+                    )
                 if is_q_layer:
                     out.append(
                         PagedQuantizedKVCache.create(
@@ -4702,7 +4720,10 @@ def make_warm_kv_cache(
                         )
                     )
                 else:
-                    out.append(PagedKVCache.create(pool, lease, li))
+                    pk_h = PagedKVCache.create(pool, lease, li)
+                    if is_unsup_h:
+                        object.__setattr__(pk_h, "kv_quant_unsupported", True)
+                    out.append(pk_h)
         else:
             out = [
                 PagedKVCache.create(pool, lease, li) for li in first_h.layer_indices
@@ -4760,8 +4781,14 @@ def make_warm_kv_cache_from_layers(
     ``should_quantize_kv_layer`` (last layer float when n > 2).
     """
     # gmlx: scatter disk-restored float K/V directly into PagePool (fp16 or
-    # uniform affine quantized) when pool config matches kv_quant_config.
-    if kv_pool is not None:
+    # uniform affine quantized) when pool config matches kv_quant_config and
+    # the pool is a full dense pool (never a window or held-fp16 KVarN pool).
+    if (
+        kv_pool is not None
+        and getattr(kv_pool, "pool_kind", "dense") == "dense"
+        and not getattr(kv_pool, "_kvarn_held_fp16_only", False)
+        and getattr(kv_pool, "kvarn_pool", None) is None
+    ):
         pool_qcfg = getattr(kv_pool, "kv_quant_config", None)
         disk_q_ok = (kv_quant_config is None and pool_qcfg is None) or (
             isinstance(kv_quant_config, dict)
@@ -5357,29 +5384,54 @@ def harvest_blocks_from_batch_cache(
     ):
         return []
     # gmlx: zero-copy paged block harvest directly into PagedBlockHandles
-    # (BatchGenerator passes batch_idx=0 even for lone paged stacks).
-    if (
-        batch_idx in (None, 0)
-        and batch_caches
-        and all(
-            getattr(c, "is_paged", False)
-            and not getattr(c, "is_paged_window", False)
-            and not getattr(c, "is_paged_kvarn", False)
-            and not getattr(c, "_dense_fallback", False)
-            and hasattr(c, "pool")
-            and hasattr(c, "lease")
-            for c in batch_caches
-        )
-        and len({id(c.pool) for c in batch_caches}) == 1
-        and len({id(c.lease) for c in batch_caches}) == 1
-        and hasattr(apc_manager, "store_paged_kv_blocks")
-    ):
-        return apc_manager.store_paged_kv_blocks(
-            full_token_ids,
-            batch_caches,
-            extra_hash=extra_hash,
-            skip_first_n_tokens=skip_first_n_tokens,
-        )
+    # (for lone paged stacks or PagedBatch* row views via c.row_cache(row)).
+    if batch_caches and hasattr(apc_manager, "store_paged_kv_blocks"):
+        paged_row_caches = None
+        if (
+            batch_idx in (None, 0)
+            and all(
+                getattr(c, "is_paged", False)
+                and not getattr(c, "is_paged_batch", False)
+                and not getattr(c, "is_paged_window", False)
+                and not getattr(c, "is_paged_kvarn", False)
+                and not getattr(c, "_dense_fallback", False)
+                and hasattr(c, "pool")
+                and hasattr(c, "lease")
+                for c in batch_caches
+            )
+            and len({id(c.pool) for c in batch_caches}) == 1
+            and len({id(c.lease) for c in batch_caches}) == 1
+        ):
+            paged_row_caches = batch_caches
+        else:
+            row = 0 if batch_idx is None else int(batch_idx)
+            if all(
+                getattr(c, "is_paged_batch", False)
+                and not getattr(c, "is_paged_window", False)
+                and not getattr(c, "is_paged_kvarn", False)
+                and 0 <= row < len(getattr(c, "rows", ()))
+                for c in batch_caches
+            ):
+                rc = [c.row_cache(row) for c in batch_caches]
+                if (
+                    all(
+                        getattr(r, "is_paged", False)
+                        and not getattr(r, "is_paged_window", False)
+                        and not getattr(r, "is_paged_kvarn", False)
+                        and not getattr(r, "_dense_fallback", False)
+                        for r in rc
+                    )
+                    and len({id(r.pool) for r in rc}) == 1
+                    and len({id(r.lease) for r in rc}) == 1
+                ):
+                    paged_row_caches = rc
+        if paged_row_caches is not None:
+            return apc_manager.store_paged_kv_blocks(
+                full_token_ids,
+                paged_row_caches,
+                extra_hash=extra_hash,
+                skip_first_n_tokens=skip_first_n_tokens,
+            )
     layer_keys: List[mx.array] = []
     layer_values: List[mx.array] = []
     for c in batch_caches:

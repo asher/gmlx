@@ -4017,6 +4017,14 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                     if (
                         kv_pool_mgr is not None
                         and getattr(kv_pool_mgr, "pool_kind", "dense") == "dense"
+                        and not (
+                            (
+                                getattr(kv_pool_mgr, "_kvarn_held_fp16_only", False)
+                                or getattr(kv_pool_mgr, "kvarn_pool", None) is not None
+                            )
+                            and len(plain_kv_slots)
+                            > int(getattr(kv_pool_mgr, "num_layers", 0) or 0)
+                        )
                     )
                     else None
                 )

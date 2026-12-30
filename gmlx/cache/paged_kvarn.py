@@ -212,16 +212,34 @@ class PagedKVarNKVCache(KVarNKVCache):
 
     def _bind_records_if_needed(self, h: int, d: int) -> bool:
         pool = self._pool
-        existing = pool.layer_streams(self.layer_idx)
-        if existing is not None:
-            if len(existing) != 4:
-                self._fall_back_dense()
-                return False
-            return True
         slices = d // GROUP
         k_words = slices * 512 * self.k_bits
         v_words = slices * 512 * self.v_bits
         ax_w = 3 * d
+        existing = pool.layer_streams(self.layer_idx)
+        if existing is not None:
+            if (
+                len(existing) != 4
+                or int(existing[0].heads) != h
+                or int(existing[1].heads) != h
+                or int(existing[2].heads) != h
+                or int(existing[3].heads) != h
+                or int(existing[0].width) != k_words
+                or int(existing[1].width) != ax_w
+                or int(existing[2].width) != v_words
+                or int(existing[3].width) != ax_w
+                or int(existing[0].tokens_per_row) != GROUP
+                or int(existing[1].tokens_per_row) != GROUP
+                or int(existing[2].tokens_per_row) != GROUP
+                or int(existing[3].tokens_per_row) != GROUP
+                or existing[0].dtype != mx.uint32
+                or existing[1].dtype != mx.float16
+                or existing[2].dtype != mx.uint32
+                or existing[3].dtype != mx.float16
+            ):
+                self._fall_back_dense()
+                return False
+            return True
         kq_m = pool._kq
         streams = [
             kq_m.KVStream(h, k_words, GROUP, mx.uint32),
@@ -233,6 +251,9 @@ class PagedKVarNKVCache(KVarNKVCache):
             pool.bind_layer(self.layer_idx, streams)
         except ValueError:
             self._fall_back_dense()
+            return False
+        except (RuntimeError, MemoryError):
+            self._switch_lease_to_dense()
             return False
         return True
 
@@ -417,6 +438,10 @@ class PagedKVarNKVCache(KVarNKVCache):
         d = self._dense
         if d is None:
             return
+        self.k_bits = int(d.k_bits)
+        self.v_bits = int(d.v_bits)
+        self.sink_cap = int(d.sink_cap)
+        self.tail_cap = int(d.tail_cap)
         self.offset = int(d.offset)
         self.n_sealed = int(d.n_sealed)
         self.tail_start = int(d.tail_start)
@@ -841,6 +866,7 @@ class PagedKVarNKVCache(KVarNKVCache):
             return None
         cur_stream = mx.default_stream(mx.default_device())
         rec_span: PageSpan | None = None
+        was_retired = bool(self._lease.retired)
         if self.n_sealed > 0:
             if shared_records_span is not None:
                 shared_records_span.add_holder_ref()
@@ -867,7 +893,13 @@ class PagedKVarNKVCache(KVarNKVCache):
             )
         except BaseException:
             if rec_span is not None:
-                rec_span.release()
+                if shared_records_span is None:
+                    for _ in range(max(1, int(holder_refs))):
+                        rec_span.release()
+                    if retire and not was_retired:
+                        self._pool.unretire_lease(self._lease)
+                else:
+                    rec_span.release()
             raise
         return KVarNPageSpan(
             rec_span,
@@ -935,25 +967,25 @@ class PagedKVarNKVCache(KVarNKVCache):
             raise ValueError(
                 "cannot restore KVarNPageSpan with n_sealed > 0 and missing records span"
             )
+        other_sib_pop = any(
+            (sib := ref()) is not None
+            and sib is not self
+            and not getattr(sib, "_dense_fallback", False)
+            and (
+                int(getattr(sib, "offset", 0)) > 0
+                or int(getattr(sib, "n_sealed", 0)) > 0
+            )
+            for ref in list(lease._layers)
+        ) or lease.has_other_populated_batch_owner(self)
         if (
             self.offset == 0
             and self.n_sealed == 0
             and (sp is None or lease.pending_span is not sp)
-            and any(
-                (sib := ref()) is not None
-                and sib is not self
-                and not getattr(sib, "_dense_fallback", False)
-                and (
-                    int(getattr(sib, "offset", 0)) > 0
-                    or int(getattr(sib, "n_sealed", 0)) > 0
-                )
-                for ref in list(lease._layers)
-            )
-            and lease.admitted
+            and other_sib_pop
         ):
-            # Reverse-order mixed L0 restore: an earlier sibling already wrote
-            # dense KVarN records onto this admitted lease; scatter into this
-            # layer rather than resetting the shared lease.
+            # Reverse-order mixed L0 restore: an earlier sibling already
+            # populated this lease. Scatter into this layer instead of
+            # resetting the shared lease.
             self.restore_dense_kvarn(kspan.to_dense_kvarn())
             return
         pinned_now = False
@@ -972,7 +1004,11 @@ class PagedKVarNKVCache(KVarNKVCache):
             if need_reset and (sp is None or lease.pending_span is not sp):
                 for ref in list(lease._layers):
                     sib = ref()
-                    if sib is not None and hasattr(sib, "n_sealed"):
+                    if (
+                        sib is not None
+                        and not getattr(sib, "_dense_fallback", False)
+                        and hasattr(sib, "n_sealed")
+                    ):
                         sib.n_sealed = 0
                         sib.offset = 0
                 self._pool._release_lease_now(lease)
@@ -1055,7 +1091,7 @@ class PagedKVarNKVCache(KVarNKVCache):
                 or int(getattr(sib, "n_sealed", 0)) > 0
             )
             for ref in list(lease._layers)
-        )
+        ) or lease.has_other_populated_batch_owner(self)
         need_reset = (self.n_sealed > 0 or self.offset > 0) or (
             not other_sib_populated
             and (
@@ -1090,12 +1126,13 @@ class PagedKVarNKVCache(KVarNKVCache):
         if g > 0:
             h = int(dense.stage_k.shape[1])
             d = int(dense.stage_k.shape[3])
-            if not self._bind_records_if_needed(h, d):
-                self._switch_lease_to_dense()
-                self._dense = _clone_dense(dense)
-                self._sync_from_dense()
-                return
             try:
+                if not self._bind_records_if_needed(h, d):
+                    if not self._dense_fallback:
+                        self._switch_lease_to_dense()
+                    self._dense = _clone_dense(dense)
+                    self._sync_from_dense()
+                    return
                 if not lease.admitted:
                     pool.admit_lease(
                         lease,
@@ -1114,8 +1151,9 @@ class PagedKVarNKVCache(KVarNKVCache):
                     )
                 elif need_rows > lease.capacity_rows:
                     pool.ensure_capacity(lease, need_rows, stream=cur_stream)
-            except (PagePoolOutOfMemoryError, ValueError):
-                self._switch_lease_to_dense()
+            except (PagePoolOutOfMemoryError, ValueError, RuntimeError, MemoryError):
+                if not self._dense_fallback:
+                    self._switch_lease_to_dense()
                 self._dense = _clone_dense(dense)
                 self._sync_from_dense()
                 return
@@ -1313,6 +1351,21 @@ class PagedKVarNKVCache(KVarNKVCache):
             "direct meta_state assignment is forbidden on PagedKVarNKVCache"
         )
 
+    def prefix_cache_restore(self, snapshot: dict[str, Any]) -> None:
+        state = snapshot.get("state")
+        meta = snapshot.get("meta_state")
+        if state is None or meta is None:
+            empty = KVarNKVCache(
+                k_bits=self.k_bits,
+                v_bits=self.v_bits,
+                tail_tokens=self.tail_cap,
+                sink_tokens=self.sink_cap,
+            )
+            self.restore_dense_kvarn(empty)
+            return
+        dense = KVarNKVCache.from_state(state, meta)
+        self.restore_dense_kvarn(dense)
+
     def __deepcopy__(self, memo: dict[int, Any]) -> KVarNKVCache:
         return self._detached_dense_copy()
 
@@ -1401,13 +1454,31 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
 
     def _bind_records_if_needed(self, h: int, d: int) -> bool:
         pool = self.pool
-        existing = pool.layer_streams(self.layer_idx)
-        if existing is not None:
-            return len(existing) == 4
         slices = d // GROUP
         k_words = slices * 512 * self.k_bits
         v_words = slices * 512 * self.v_bits
         ax_w = 3 * d
+        existing = pool.layer_streams(self.layer_idx)
+        if existing is not None:
+            return (
+                len(existing) == 4
+                and int(existing[0].heads) == h
+                and int(existing[1].heads) == h
+                and int(existing[2].heads) == h
+                and int(existing[3].heads) == h
+                and int(existing[0].width) == k_words
+                and int(existing[1].width) == ax_w
+                and int(existing[2].width) == v_words
+                and int(existing[3].width) == ax_w
+                and int(existing[0].tokens_per_row) == GROUP
+                and int(existing[1].tokens_per_row) == GROUP
+                and int(existing[2].tokens_per_row) == GROUP
+                and int(existing[3].tokens_per_row) == GROUP
+                and existing[0].dtype == mx.uint32
+                and existing[1].dtype == mx.float16
+                and existing[2].dtype == mx.uint32
+                and existing[3].dtype == mx.float16
+            )
         kq_m = pool._kq
         streams = [
             kq_m.KVStream(h, k_words, GROUP, mx.uint32),
@@ -1420,6 +1491,8 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         except ValueError:
             if pool.layer_streams(self.layer_idx) is None:
                 pool.refuse_layer(self.layer_idx)
+            return False
+        except (RuntimeError, MemoryError):
             return False
         return True
 
@@ -1595,6 +1668,10 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         d = self._dense
         if d is None:
             return
+        self.k_bits = int(d.k_bits)
+        self.v_bits = int(d.v_bits)
+        self.sink_cap = int(d.sink_cap)
+        self.tail_cap = int(d.tail_cap)
         self._idx = int(d._idx)
         self.starts = list(d.starts)
         self.ends = list(d.ends)
@@ -2059,9 +2136,10 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             self._right_padding = [self._right_padding[i] for i in idx]
         pads = [self._pads[i] for i in idx]
         m = min(pads) if pads else 0
-        if m > 0:
-            self._idx -= m
-            pads = [p - m for p in pads]
+        shift = min(m, max(0, int(self._idx)))
+        if shift > 0:
+            self._idx -= shift
+            pads = [p - shift for p in pads]
         if self._idx == 0 and self._allocated():
             for f in _SIDE_FIELDS:
                 setattr(self, f, None)
@@ -2088,16 +2166,22 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         )
 
     def extend(self, other: Any) -> None:
-        if isinstance(other, PagedKVarNKVCache):
-            other = PagedBatchKVarNKVCache.merge([other])
         if self._dense_fallback:
-            other_is_paged = isinstance(other, PagedBatchKVarNKVCache)
-            other_d = other.to_dense_batch() if other_is_paged else other
+            if isinstance(other, PagedKVarNKVCache):
+                if not other._dense_fallback:
+                    other._switch_lease_to_dense()
+                other_d = BatchKVarNKVCache.merge([other._dense])
+            elif isinstance(other, PagedBatchKVarNKVCache):
+                if not other._dense_fallback:
+                    other._switch_batch_to_dense()
+                other_d = other._dense
+            else:
+                other_d = other
             self._dense.extend(other_d)
-            if other_is_paged and not other._dense_fallback:
-                other.release()
             self._sync_batch_from_dense()
             return
+        if isinstance(other, PagedKVarNKVCache):
+            other = PagedBatchKVarNKVCache.merge([other])
         if not self._compatible_paged(other):
             raise ValueError(
                 f"[kvarn] PagedBatchKVarNKVCache cannot extend with {type(other).__name__}"
@@ -2398,10 +2482,11 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                 c._detached_dense_copy() if isinstance(c, PagedKVarNKVCache) else c
                 for c in caches
             ]
+            merged = BatchKVarNKVCache.merge(dense_rows)
             for c in caches:
                 if isinstance(c, PagedKVarNKVCache) and not c._dense_fallback:
                     c._switch_lease_to_dense()
-            return BatchKVarNKVCache.merge(dense_rows)
+            return merged
         lengths = [int(c.offset) for c in caches]
         max_len = max(lengths)
         pads = [max_len - n for n in lengths]

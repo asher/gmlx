@@ -122,6 +122,12 @@ class PagedKVCache(KVCache):
         # Copy custom policy flags from template KVCache (e.g. inkling2's
         # kv_quant_unsupported) without leaking batch/row/cascade internals.
         _copy_template_flags(self, template)
+        if template is None and not getattr(self, "kv_quant_unsupported", False):
+            qcfg = getattr(pool, "kv_quant_config", None)
+            unsup = qcfg.get("unsupported_mask") if isinstance(qcfg, dict) else None
+            li_i = int(layer_idx)
+            if unsup is not None and 0 <= li_i < len(unsup) and unsup[li_i]:
+                object.__setattr__(self, "kv_quant_unsupported", True)
         lease.register_layer(self)
 
     @classmethod
@@ -210,6 +216,8 @@ class PagedKVCache(KVCache):
     ) -> KVCache:
         pool: PagePool = self._pool
         dense = KVCache()
+        if pool.layer_streams(self.layer_idx) is None:
+            return dense
         if pending_span is not None and pending_len > 0:
             dk, dv = pool.gather_pages_layer(
                 self.layer_idx, pending_span.pages, 0, pending_len
@@ -240,7 +248,11 @@ class PagedKVCache(KVCache):
         for sib in siblings:
             if sib is None or sib._dense_fallback:
                 continue
-            if lease.admitted and int(sib._offset) > 0:
+            if (
+                lease.admitted
+                and int(sib._offset) > 0
+                and self._pool.layer_streams(sib.layer_idx) is not None
+            ):
                 dense = sib._detached_dense_copy()
             else:
                 dense = sib._materialize_pending_dense(
@@ -585,6 +597,19 @@ class PagedKVCache(KVCache):
             return self._dense.prefix_cache_reserve(min_capacity_tokens)
         return ()
 
+    def prefix_cache_restore(self, snapshot: dict[str, Any]) -> None:
+        state = snapshot.get("state")
+        meta = snapshot.get("meta_state")
+        if state is None or state[0] is None or state[1] is None:
+            self.restore_dense_kv(None, None, 0)
+            return
+        k, v = state[0], state[1]
+        if meta is not None and str(meta) != "":
+            off = int(meta)
+        else:
+            off = int(k.shape[2])
+        self.restore_dense_kv(k, v, off)
+
     # ---- Droppable build cursor snapshot/restore ----------------------------
 
     def snapshot_cursor(self) -> dict[str, Any]:
@@ -707,17 +732,14 @@ class PagedKVCache(KVCache):
             self.restore_dense_kv(k, v, off)
             return
         lease: RowLease = self._lease
-        if (
-            self.offset == 0
-            and lease.pending_span is not span
-            and any(
-                (sib := ref()) is not None
-                and sib is not self
-                and not getattr(sib, "_dense_fallback", False)
-                and int(sib.offset) > 0
-                for ref in list(lease._layers)
-            )
-        ):
+        other_sib_pop = any(
+            (sib := ref()) is not None
+            and sib is not self
+            and not getattr(sib, "_dense_fallback", False)
+            and int(sib.offset) > 0
+            for ref in list(lease._layers)
+        ) or lease.has_other_populated_batch_owner(self)
+        if self.offset == 0 and lease.pending_span is not span and other_sib_pop:
             # Reverse-order mixed L0 restore: an earlier sibling already wrote
             # dense KV onto this lease, so materialize into this layer rather
             # than resetting the shared lease and wiping earlier siblings.
@@ -730,26 +752,59 @@ class PagedKVCache(KVCache):
         """Attach a zero-copy pending span hit to this unadmitted layer/lease."""
         lease: RowLease = self._lease
         if lease.pending_span is not span:
+            if not span.pin():
+                raise RuntimeError("cannot restore a released PageSpan")
+            need_sib_reset = (
+                lease.admitted
+                or lease.pending_span is not None
+                or lease.pending_blocks is not None
+                or self.offset > 0
+            )
+            if need_sib_reset:
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and sib is not self
+                        and not getattr(sib, "_dense_fallback", False)
+                    ):
+                        object.__setattr__(sib, "_offset", 0)
+                        sib._invalidate_run_view()
             if lease.admitted:
                 self._pool._release_lease_now(lease)
             lease._clear_pending_hit()
-            if not span.pin():
-                raise RuntimeError("cannot restore a released PageSpan")
             lease.pending_span = span
             lease.pending_len = int(match_len)
             lease._sync_leak_box()
         object.__setattr__(self, "_offset", int(match_len))
 
     def set_pending_blocks(
-        self, blocks: list[Any], match_len: int
+        self, blocks: Sequence[Any], match_len: int
     ) -> None:
         """Attach zero-copy pending PagedBlockHandles to this unadmitted layer/lease."""
         lease: RowLease = self._lease
-        if lease.pending_blocks is not blocks:
+        blks = list(blocks) if not isinstance(blocks, list) else blocks
+        if lease.pending_blocks is None or list(lease.pending_blocks) != blks:
+            need_sib_reset = (
+                lease.admitted
+                or lease.pending_span is not None
+                or lease.pending_blocks is not None
+                or self.offset > 0
+            )
+            if need_sib_reset:
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and sib is not self
+                        and not getattr(sib, "_dense_fallback", False)
+                    ):
+                        object.__setattr__(sib, "_offset", 0)
+                        sib._invalidate_run_view()
             if lease.admitted:
                 self._pool._release_lease_now(lease)
             lease._clear_pending_hit()
-            lease.pending_blocks = blocks
+            lease.pending_blocks = blks
             lease.pending_len = int(match_len)
             lease._sync_leak_box()
         object.__setattr__(self, "_offset", int(match_len))
@@ -790,7 +845,7 @@ class PagedKVCache(KVCache):
             and not getattr(sib, "_dense_fallback", False)
             and int(sib.offset) > 0
             for ref in list(lease._layers)
-        )
+        ) or lease.has_other_populated_batch_owner(self)
         need_reset = (self.offset > 0) or (
             not other_sib_populated
             and (
@@ -830,9 +885,14 @@ class PagedKVCache(KVCache):
                         lease, max(off, int(lease.pending_len)), stream=cur_stream
                     )
                 need_rows = max(off, int(lease.offset))
-                if pool.would_overwrite_shared(lease, 0, off):
+                is_rollback = bool(lease.trimmed and 0 < lease.max_written)
+                if is_rollback or pool.would_overwrite_shared(lease, 0, off):
                     pool.ensure_capacity(
-                        lease, need_rows, stream=cur_stream, force_move=True
+                        lease,
+                        need_rows,
+                        stream=cur_stream,
+                        for_rollback=is_rollback,
+                        force_move=True,
                     )
                 elif need_rows > lease.capacity_rows:
                     pool.ensure_capacity(lease, need_rows, stream=cur_stream)
@@ -840,6 +900,10 @@ class PagedKVCache(KVCache):
                 self._switch_lease_to_dense()
                 self.restore_dense_kv(k_in, v_in, off)
                 return
+            streams = pool.layer_streams(self.layer_idx)
+            assert streams is not None and len(streams) == 2
+            k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
+            v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
             if lease.single_run:
                 rk, rv = self._ensure_run_views()
                 kq = pool._kq
@@ -874,6 +938,7 @@ class PagedKVCache(KVCache):
 
     def _detached_dense_copy(self) -> KVCache:
         out = KVCache()
+        _copy_template_flags(out, self)
         if self._dense_fallback:
             d = self._dense
             if d.keys is not None and d.offset > 0:
@@ -963,6 +1028,8 @@ class PagedKVCache(KVCache):
             else:
                 dense_list.append(c)
         merged = KVCache.merge(dense_list)
+        if caches:
+            _copy_template_flags(merged, caches[0])
         if merged.keys is not None and merged.values is not None:
             mx.async_eval(merged.keys, merged.values)
         return merged
@@ -1011,6 +1078,7 @@ class PagedKVCache(KVCache):
         merged = KVCache().prefix_cache_merge(dense_rows, prefix_lens)
         if merged is None:
             return None
+        _copy_template_flags(merged, rows[0])
         if merged.keys is not None and merged.values is not None:
             mx.async_eval(merged.keys, merged.values)
         return merged
@@ -1611,6 +1679,8 @@ class PagedBatchKVCache(_BaseCache):
             self._clear_row_ends()
         elif min_pad > 0:
             shift = min(min_pad, max(0, int(self._idx)))
+            if ends is not None:
+                shift = min(shift, max(0, min(ends)))
             if shift > 0:
                 new_pads = [p - shift for p in new_pads]
                 object.__setattr__(self, "_idx", int(self._idx) - shift)
@@ -1635,16 +1705,58 @@ class PagedBatchKVCache(_BaseCache):
                     "to paged rows with a shared RowLease before extend()"
                 )
             b_other = int(other.batch_size) if hasattr(other, "batch_size") else 0
+            other_has_kv = getattr(other, "keys", None) is not None
             in_rows: list[PagedKVCache] = []
             for bi in range(b_other):
-                ex = other.extract(bi)
                 lease = self.pool.create_lease()
                 lease.set_hit_route("batch")
                 rc = PagedKVCache.create(self.pool, lease, self.layer_idx)
-                if ex.keys is not None and ex.offset > 0:
-                    rc.restore_dense_kv(ex.keys, ex.values, ex.offset)
+                if other_has_kv:
+                    ex = other.extract(bi)
+                    if ex.keys is not None and ex.offset > 0:
+                        rc.restore_dense_kv(ex.keys, ex.values, ex.offset)
                 in_rows.append(rc)
-            other_wrapped = PagedBatchKVCache(self.pool, self.layer_idx, in_rows)
+            o_off_raw = getattr(other, "offset", None)
+            o_lp_raw = getattr(other, "left_padding", None)
+            o_offs = (
+                [int(x) for x in o_off_raw.tolist()]
+                if isinstance(o_off_raw, mx.array)
+                and int(o_off_raw.size) == len(in_rows)
+                else None
+            )
+            o_lp = (
+                [max(0, int(x)) for x in o_lp_raw.tolist()]
+                if isinstance(o_lp_raw, mx.array)
+                and int(o_lp_raw.size) == len(in_rows)
+                else None
+            )
+            o_qpad = (
+                [max(0, -o) for o in o_offs]
+                if o_offs is not None
+                else [0] * len(in_rows)
+            )
+            has_warm = any(int(r.offset) > 0 for r in in_rows)
+            init_lp = (
+                [max(0, p - qp) for p, qp in zip(o_lp, o_qpad)]
+                if (o_lp is not None and has_warm)
+                else (o_qpad if (not has_warm and any(o_qpad)) else o_lp)
+            )
+            other_wrapped = PagedBatchKVCache(
+                self.pool, self.layer_idx, in_rows, left_padding=init_lp
+            )
+            if o_offs is not None and (has_warm or any(o < 0 for o in o_offs)):
+                o_idx = (
+                    max(
+                        max((int(r.offset) for r in in_rows), default=0),
+                        int(getattr(other, "_idx", 0) or 0),
+                    )
+                    if has_warm
+                    else 0
+                )
+                object.__setattr__(other_wrapped, "_idx", o_idx)
+                object.__setattr__(other_wrapped, "_query_left_pad", o_qpad)
+                other_wrapped._set_pads([max(0, o_idx - o) for o in o_offs])
+                other_wrapped._rebind_offset()
             stamp = getattr(other, "_gmlx_cascade", None)
             if stamp is not None:
                 other_wrapped._gmlx_cascade = stamp
@@ -1694,6 +1806,8 @@ class PagedBatchKVCache(_BaseCache):
         other._set_pads([])
         object.__setattr__(other, "_query_left_pad", [])
         object.__setattr__(other, "_idx", 0)
+        object.__setattr__(other, "_right_padding", None)
+        other._clear_row_ends()
         other._rebind_offset()
 
         object.__setattr__(self, "_idx", int(max_idx))
@@ -1747,11 +1861,13 @@ class PagedBatchKVCache(_BaseCache):
 
         if all(int(r.offset) == 0 for r in self.rows):
             dense = BatchKVCache(list(self._query_left_pad))
+            _copy_template_flags(dense, self)
             stamp = getattr(self, "_gmlx_cascade", None)
             if stamp is not None:
                 dense._gmlx_cascade = stamp
             return dense
         dense = BatchKVCache(list(self._pads))
+        _copy_template_flags(dense, self)
         k, v = self._materialize_padded_kv()
         dense.keys = k
         dense.values = v
@@ -2133,15 +2249,29 @@ class PagedWindowKVCache(RotatingKVCache):
                 and int(lease.pending_len) > 0
             ):
                 sp = lease.pending_span
-                dk, dv, off = sp.materialize_layer(
-                    self.layer_idx, max_size=self.max_size
+                plen = int(lease.pending_len)
+                sp_start = int(sp.window_start_pos)
+                match_loc = max(0, plen - sp_start)
+                valid_loc = max(
+                    0,
+                    max(
+                        int(sp.layer_valid_start_pos(self.layer_idx)),
+                        int(self.valid_start_pos),
+                    )
+                    - sp_start,
                 )
-                mx.async_eval(dk, dv)
+                take_start = max(valid_loc, match_loc - min(match_loc, self.max_size))
+                take = max(0, match_loc - take_start)
                 dense = RotatingKVCache(max_size=self.max_size, keep=0)
-                dense.keys = dk
-                dense.values = dv
-                dense.offset = int(off)
-                dense._idx = int(dk.shape[2])
+                if take > 0:
+                    dk, dv = self._pool.gather_pages_layer(
+                        self.layer_idx, sp.pages, take_start, take
+                    )
+                    mx.async_eval(dk, dv)
+                    dense.keys = dk
+                    dense.values = dv
+                    dense.offset = plen
+                    dense._idx = take
             else:
                 dense = RotatingKVCache(max_size=self.max_size, keep=0)
             object.__setattr__(self, "_dense", dense)
@@ -2177,7 +2307,8 @@ class PagedWindowKVCache(RotatingKVCache):
         for sib in siblings:
             if sib is None or sib._dense_fallback:
                 continue
-            if lease.admitted and int(sib._offset) > 0:
+            sib_bound = pool.layer_streams(sib.layer_idx) is not None
+            if sib_bound and lease.admitted and int(sib._offset) > 0:
                 sib_off = (
                     min(int(sib._offset), int(max_offset))
                     if max_offset is not None
@@ -2241,7 +2372,7 @@ class PagedWindowKVCache(RotatingKVCache):
                         dense = RotatingKVCache(max_size=sib.max_size, keep=0)
                 else:
                     dense = sib._detached_dense_copy()
-            elif pending_span is not None and pending_len > 0:
+            elif sib_bound and pending_span is not None and pending_len > 0:
                 sp_start = int(pending_span.window_start_pos)
                 eff_len = (
                     min(pending_len, int(max_offset))
@@ -2949,17 +3080,14 @@ class PagedWindowKVCache(RotatingKVCache):
             self.restore_dense_kv(k, v, off)
             return
         lease: RowLease = self._lease
-        if (
-            self.offset == 0
-            and lease.pending_span is not span
-            and any(
-                (sib := ref()) is not None
-                and sib is not self
-                and not getattr(sib, "_dense_fallback", False)
-                and int(sib.offset) > 0
-                for ref in list(lease._layers)
-            )
-        ):
+        other_sib_pop = any(
+            (sib := ref()) is not None
+            and sib is not self
+            and not getattr(sib, "_dense_fallback", False)
+            and int(sib.offset) > 0
+            for ref in list(lease._layers)
+        ) or lease.has_other_populated_batch_owner(self)
+        if self.offset == 0 and lease.pending_span is not span and other_sib_pop:
             k, v, off = span_ref.materialize()
             self.restore_dense_kv(k, v, off)
             return
@@ -2968,11 +3096,28 @@ class PagedWindowKVCache(RotatingKVCache):
     def set_pending_span(self, span: PageSpan, match_len: int) -> None:
         lease: RowLease = self._lease
         if lease.pending_span is not span:
+            if not span.pin():
+                raise RuntimeError("cannot restore a released PageSpan")
+            need_sib_reset = (
+                lease.admitted
+                or lease.pending_span is not None
+                or lease.pending_blocks is not None
+                or self.offset > 0
+            )
+            if need_sib_reset:
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and sib is not self
+                        and not getattr(sib, "_dense_fallback", False)
+                    ):
+                        object.__setattr__(sib, "_offset", 0)
+                        object.__setattr__(sib, "_valid_start_pos", 0)
+                        sib._invalidate_run_view()
             if lease.admitted:
                 self._pool._release_lease_now(lease)
             lease._clear_pending_hit()
-            if not span.pin():
-                raise RuntimeError("cannot restore a released PageSpan")
             lease.pending_span = span
             lease.pending_len = int(match_len)
             lease.dropped_pages = int(span.window_start_pos) // self._pool.page_size
@@ -2995,6 +3140,11 @@ class PagedWindowKVCache(RotatingKVCache):
         this window layer, aligning start_pos on a page boundary when offset > L."""
         off = int(offset)
         L = int(keys.shape[2]) if keys is not None else 0
+        if off > 0 and keys is not None and values is not None and L > off:
+            keys = keys[..., L - off :, :]
+            values = values[..., L - off :, :]
+            L = off
+        orig_keys, orig_values = keys, values
         if self._dense_fallback:
             from gmlx.cache.kv_append import release as _release_kv
 
@@ -3026,7 +3176,7 @@ class PagedWindowKVCache(RotatingKVCache):
             and not getattr(sib, "_dense_fallback", False)
             and int(sib.offset) > 0
             for ref in list(lease._layers)
-        )
+        ) or lease.has_other_populated_batch_owner(self)
         need_reset = (self.offset > 0) or (
             not other_sib_populated
             and (
@@ -3046,6 +3196,9 @@ class PagedWindowKVCache(RotatingKVCache):
             object.__setattr__(self, "_offset", 0)
             object.__setattr__(self, "_valid_start_pos", 0)
             return
+        if not self._bind_if_needed(keys, values):
+            self.restore_dense_kv(orig_keys, orig_values, off)
+            return
         if other_sib_populated and not lease.admitted and (
             lease.pending_span is not None or lease.pending_blocks is not None
         ):
@@ -3053,7 +3206,7 @@ class PagedWindowKVCache(RotatingKVCache):
                 pool.admit_lease(lease, max(off, int(lease.pending_len)))
             except (PagePoolOutOfMemoryError, ValueError):
                 self._switch_lease_to_dense()
-                self.restore_dense_kv(keys, values, off)
+                self.restore_dense_kv(orig_keys, orig_values, off)
                 return
         if L > off:
             keys = keys[..., L - off :, :]
@@ -3099,9 +3252,6 @@ class PagedWindowKVCache(RotatingKVCache):
             k_in = keys
             v_in = values
         total_in = int(k_in.shape[2])
-        if not self._bind_if_needed(k_in, v_in):
-            self.restore_dense_kv(keys, values, off)
-            return
         cur_stream = mx.default_stream(mx.default_device())
         try:
             if not lease.admitted:
@@ -3126,7 +3276,7 @@ class PagedWindowKVCache(RotatingKVCache):
                 pool.ensure_capacity(lease, need_end, stream=cur_stream)
         except (PagePoolOutOfMemoryError, ValueError):
             self._switch_lease_to_dense()
-            self.restore_dense_kv(keys, values, off)
+            self.restore_dense_kv(orig_keys, orig_values, off)
             return
         if lease_valid_start > lease.valid_start_pos:
             lease.valid_start_pos = lease_valid_start
@@ -3270,6 +3420,8 @@ class PagedWindowKVCache(RotatingKVCache):
                 k = k[..., :idx, :]
                 v = v[..., :idx, :]
             self.restore_dense_kv(k, v, off)
+        else:
+            self.restore_dense_kv(None, None, 0)
 
     @classmethod
     def merge(
@@ -3917,6 +4069,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             or other.layer_idx != self.layer_idx
             or other.max_size != self.max_size
         ):
+            if hasattr(other, "max_size") and int(other.max_size) != self.max_size:
+                raise ValueError(
+                    f"PagedBatchWindowKVCache.extend window mismatch: "
+                    f"expected max_size={self.max_size}, got {int(other.max_size)}"
+                )
             if self.pool.num_layers > 1:
                 raise TypeError(
                     "PagedBatchWindowKVCache.extend cannot ingest a dense "
@@ -3924,22 +4081,66 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     "PagePool; convert the stack to paged rows before extend()"
                 )
             b_other = int(other.batch_size) if hasattr(other, "batch_size") else 0
+            other_has_kv = getattr(other, "keys", None) is not None
             in_rows: list[PagedWindowKVCache] = []
             for bi in range(b_other):
-                ex = other.extract(bi)
                 lease = self.pool.create_lease(window_size=self.max_size)
                 lease.set_hit_route("batch")
                 rc = PagedWindowKVCache.create(
                     self.pool, lease, self.layer_idx, self.max_size
                 )
-                if ex.keys is not None and int(ex.offset) > 0:
-                    tk = ex._temporal_order(ex.keys) if hasattr(ex, "_temporal_order") else ex.keys
-                    tv = ex._temporal_order(ex.values) if hasattr(ex, "_temporal_order") else ex.values
-                    rc.restore_dense_kv(tk, tv, int(ex.offset))
+                if other_has_kv:
+                    ex = other.extract(bi)
+                    if ex.keys is not None and int(ex.offset) > 0:
+                        tk = ex._temporal_order(ex.keys) if hasattr(ex, "_temporal_order") else ex.keys
+                        tv = ex._temporal_order(ex.values) if hasattr(ex, "_temporal_order") else ex.values
+                        rc.restore_dense_kv(tk, tv, int(ex.offset))
                 in_rows.append(rc)
-            other_wrapped = PagedBatchWindowKVCache(
-                self.pool, self.layer_idx, in_rows, self.max_size
+            o_off_raw = getattr(other, "offset", None)
+            o_lp_raw = getattr(other, "left_padding", None)
+            o_offs = (
+                [int(x) for x in o_off_raw.tolist()]
+                if isinstance(o_off_raw, mx.array)
+                and int(o_off_raw.size) == len(in_rows)
+                else None
             )
+            o_lp = (
+                [max(0, int(x)) for x in o_lp_raw.tolist()]
+                if isinstance(o_lp_raw, mx.array)
+                and int(o_lp_raw.size) == len(in_rows)
+                else None
+            )
+            o_qpad = (
+                [max(0, -o) for o in o_offs]
+                if o_offs is not None
+                else [0] * len(in_rows)
+            )
+            has_warm = any(int(r.offset) > 0 for r in in_rows)
+            init_lp = (
+                [max(0, p - qp) for p, qp in zip(o_lp, o_qpad)]
+                if (o_lp is not None and has_warm)
+                else (o_qpad if (not has_warm and any(o_qpad)) else o_lp)
+            )
+            other_wrapped = PagedBatchWindowKVCache(
+                self.pool,
+                self.layer_idx,
+                in_rows,
+                self.max_size,
+                left_padding=init_lp,
+            )
+            if o_offs is not None and (has_warm or any(o < 0 for o in o_offs)):
+                o_idx = (
+                    max(
+                        max((int(r.offset) for r in in_rows), default=0),
+                        int(getattr(other, "_idx", 0) or 0),
+                    )
+                    if has_warm
+                    else 0
+                )
+                object.__setattr__(other_wrapped, "_idx", o_idx)
+                object.__setattr__(other_wrapped, "_query_left_pad", o_qpad)
+                other_wrapped._set_pads([max(0, o_idx - o) for o in o_offs])
+                other_wrapped._rebind_offset()
             stamp = getattr(other, "_gmlx_cascade", None)
             if stamp is not None:
                 other_wrapped._gmlx_cascade = stamp
@@ -4457,6 +4658,19 @@ def restore_disk_layers_to_paged(
                 f"disk restore layer {li} length mismatch: expected >= {plen}, "
                 f"got K={int(layer_keys[li].shape[2])} V={int(layer_values[li].shape[2])}"
             )
+    if getattr(pool, "pool_kind", "dense") != "dense":
+        raise ValueError(
+            f"restore_disk_layers_to_paged requires pool_kind='dense', "
+            f"got {getattr(pool, 'pool_kind', None)!r}"
+        )
+    if (
+        getattr(pool, "_kvarn_held_fp16_only", False)
+        and n_layers > int(pool.num_layers)
+    ):
+        raise ValueError(
+            f"restore_disk_layers_to_paged refused to expand held-fp16 pool "
+            f"from {int(pool.num_layers)} to {n_layers} layers"
+        )
     pool_qcfg = getattr(pool, "kv_quant_config", None)
     if kv_quant_config is None:
         if (
@@ -4475,55 +4689,84 @@ def restore_disk_layers_to_paged(
         quant_mask = kv_quant_config["quant_mask"]
     elif isinstance(pool_qcfg, dict) and "quant_mask" in pool_qcfg:
         quant_mask = pool_qcfg["quant_mask"]
-    pool.ensure_num_layers(n_layers)
-    lease = pool.create_lease()
-    lease.set_admission_hint(plen, 0)
     use_q = (
         isinstance(kv_quant_config, dict)
         and kv_quant_config.get("bits") is not None
     )
+    if use_q and (
+        not isinstance(pool_qcfg, dict)
+        or pool_qcfg.get("scheme") != "uniform"
+        or int(pool_qcfg.get("bits", 0)) != int(kv_quant_config["bits"])
+        or int(pool_qcfg.get("group_size", 64))
+        != int(kv_quant_config.get("group_size", 64))
+    ):
+        raise ValueError(
+            "restore_disk_layers_to_paged kv_quant_config does not match pool"
+        )
+    if not use_q and isinstance(pool_qcfg, dict) and pool_qcfg.get("scheme") is not None:
+        raise ValueError(
+            "restore_disk_layers_to_paged requires unquantized pool for fp16 restore"
+        )
+    # Validate per-layer eligibility and stream compatibility BEFORE calling
+    # pool.ensure_num_layers(n_layers) so a mismatch never mutates pool width.
+    layer_is_q: list[bool] = []
+    layer_is_unsup: list[bool] = []
+    from gmlx.cache.kv_cache import should_quantize_kv_layer
+
+    for i in range(n_layers):
+        if pool.is_layer_refused(i):
+            raise ValueError(f"disk restore layer {i} is refused on paged pool")
+        st_l = pool.layer_streams(i) if i < int(pool.num_layers) else None
+        if use_q:
+            is_unsup = bool(
+                unsupported_mask is not None
+                and i < len(unsupported_mask)
+                and unsupported_mask[i]
+            )
+            if st_l is not None:
+                if len(st_l) == 6:
+                    is_q_layer = True
+                elif len(st_l) == 2:
+                    is_q_layer = False
+                else:
+                    raise ValueError(
+                        f"disk restore layer {i} has unexpected stream count {len(st_l)}"
+                    )
+            elif quant_mask is not None and i < len(quant_mask):
+                is_q_layer = (not is_unsup) and bool(quant_mask[i])
+            elif unsupported_mask is not None and i < len(unsupported_mask):
+                is_q_layer = (not is_unsup) and should_quantize_kv_layer(
+                    i, n_layers
+                )
+            elif n_layers > 2 and i == n_layers - 1:
+                is_q_layer = False
+            else:
+                raise ValueError(
+                    f"disk restore layer {i} is unbound on uniform paged pool "
+                    "without unsupported_mask"
+                )
+            layer_is_q.append(is_q_layer)
+            layer_is_unsup.append(is_unsup)
+        else:
+            if st_l is not None and len(st_l) != 2:
+                raise ValueError(
+                    f"disk restore layer {i} has unexpected stream count {len(st_l)}"
+                )
+            layer_is_q.append(False)
+            layer_is_unsup.append(False)
+
+    pool.ensure_num_layers(n_layers)
+    lease = pool.create_lease()
+    lease.set_admission_hint(plen, 0)
     try:
         if use_q:
-            from gmlx.cache.kv_cache import should_quantize_kv_layer
             from gmlx.cache.paged_quant import PagedQuantizedKVCache
 
             q_bits = int(kv_quant_config["bits"])
             q_group = int(kv_quant_config.get("group_size", 64))
             out: list[Any] = []
             for i in range(n_layers):
-                if pool.is_layer_refused(i):
-                    raise ValueError(
-                        f"disk restore layer {i} is refused on paged pool"
-                    )
-                st_l = pool.layer_streams(i)
-                is_unsup = bool(
-                    unsupported_mask is not None
-                    and i < len(unsupported_mask)
-                    and unsupported_mask[i]
-                )
-                if st_l is not None:
-                    if len(st_l) == 6:
-                        is_q_layer = True
-                    elif len(st_l) == 2:
-                        is_q_layer = False
-                    else:
-                        raise ValueError(
-                            f"disk restore layer {i} has unexpected stream count {len(st_l)}"
-                        )
-                elif quant_mask is not None and i < len(quant_mask):
-                    is_q_layer = (not is_unsup) and bool(quant_mask[i])
-                elif unsupported_mask is not None and i < len(unsupported_mask):
-                    is_q_layer = (not is_unsup) and should_quantize_kv_layer(
-                        i, n_layers
-                    )
-                elif n_layers > 2 and i == n_layers - 1:
-                    is_q_layer = False
-                else:
-                    raise ValueError(
-                        f"disk restore layer {i} is unbound on uniform paged pool "
-                        "without unsupported_mask"
-                    )
-                if is_q_layer:
+                if layer_is_q[i]:
                     out.append(
                         PagedQuantizedKVCache.create(
                             pool, lease, i, group_size=q_group, bits=q_bits
@@ -4531,20 +4774,10 @@ def restore_disk_layers_to_paged(
                     )
                 else:
                     pk = PagedKVCache.create(pool, lease, i)
-                    if is_unsup:
+                    if layer_is_unsup[i]:
                         object.__setattr__(pk, "kv_quant_unsupported", True)
                     out.append(pk)
         else:
-            for i in range(n_layers):
-                if pool.is_layer_refused(i):
-                    raise ValueError(
-                        f"disk restore layer {i} is refused on paged pool"
-                    )
-                st_l = pool.layer_streams(i)
-                if st_l is not None and len(st_l) != 2:
-                    raise ValueError(
-                        f"disk restore layer {i} has unexpected stream count {len(st_l)}"
-                    )
             out = [PagedKVCache.create(pool, lease, i) for i in range(n_layers)]
     except BaseException:
         lease.release()
@@ -5127,8 +5360,12 @@ def ingest_dense_stack_for_paged_batch(
                         if isinstance(cb_off_raw, mx.array):
                             cb_offs = [int(x) for x in cb_off_raw.tolist()]
                             if len(cb_offs) == len(wrapped.ends):
-                                cb_idx = int(getattr(cb, "_idx", 0) or 0)
                                 max_end = max(wrapped.ends, default=0)
+                                cb_idx = (
+                                    int(getattr(cb, "_idx", 0) or 0)
+                                    if max_end > 0
+                                    else 0
+                                )
                                 new_idx = max(
                                     max_end,
                                     cb_idx,

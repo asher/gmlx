@@ -154,19 +154,44 @@ def _mtp_verify_without_logits(
             getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
             for c in prompt_cache
         )
-        if has_views:
-            shared_kv_sink = {
-                k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_sink.items()
-            }
         if has_views or has_paged:
             from gmlx.cache.page_pool import owned_copy
 
             detached_arrs_s: List[mx.array] = []
             detached_sink: dict = {}
             for k_lt, (sk, sv) in shared_kv_sink.items():
-                dk, dv = owned_copy(sk), owned_copy(sv)
-                detached_sink[k_lt] = (dk, dv)
-                detached_arrs_s.extend((dk, dv))
+                was_view = _is_kv_view(sk) or _is_kv_view(sv)
+                k_cache = getattr(sk, "cache", None) if was_view else None
+                already_fresh = bool(
+                    was_view
+                    and getattr(k_cache, "kv_quant_scheme", None) == "kvarn"
+                )
+                if was_view:
+                    sk, sv = _unwrap_shared_kv_pair((sk, sv))
+                if isinstance(sk, mx.array) and isinstance(sv, mx.array):
+                    dk = sk if already_fresh else owned_copy(sk)
+                    dv = sv if already_fresh else owned_copy(sv)
+                    detached_sink[k_lt] = (dk, dv)
+                    detached_arrs_s.extend((dk, dv))
+                elif isinstance(sk, tuple) and isinstance(sv, tuple):
+                    dk = tuple(
+                        (a if already_fresh else owned_copy(a))
+                        if isinstance(a, mx.array)
+                        else a
+                        for a in sk
+                    )
+                    dv = tuple(
+                        (a if already_fresh else owned_copy(a))
+                        if isinstance(a, mx.array)
+                        else a
+                        for a in sv
+                    )
+                    detached_sink[k_lt] = (dk, dv)
+                    detached_arrs_s.extend(
+                        a for a in (*dk, *dv) if isinstance(a, mx.array)
+                    )
+                else:
+                    detached_sink[k_lt] = (sk, sv)
             if detached_arrs_s:
                 mx.async_eval(*detached_arrs_s)
             shared_kv_sink = detached_sink

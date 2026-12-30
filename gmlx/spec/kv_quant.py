@@ -305,7 +305,7 @@ def lift_host_cache_stack(caches) -> list:
 
 
 def batch_liftable(c) -> bool:
-    """Whether _lift_host_cache can promote this cache to a batch class.
+    """Whether lift_host_cache_stack can promote this cache to a batch class.
 
     The preemption and pre-start-compaction gates must agree with it: a
     scheme it can lift but they refuse declines into the drain-wait, and

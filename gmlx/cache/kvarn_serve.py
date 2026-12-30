@@ -344,6 +344,11 @@ def _install_make_cache(_ar, _gen):
         # serves fp16, never the affine quantized batch cache. Hold kv_pool
         # until after kvarn conversion so dense_pool only wraps held-fp16
         # layers and kvarn_pool wraps converted BatchKVarNKVCache layers.
+        asym = (
+            kwargs.get("kv_key_bits") is not None
+            or kwargs.get("kv_value_bits") is not None
+        )
+        eff_pool = None if asym else kv_pool
         caches = _orig(model, left_padding, kv_bits=None, kv_pool=None, **kwargs)
         policy = kvarn_batch_policy(model, caches, k_bits, v_bits, tail)
         if policy.verdict not in ("full", "partial"):
@@ -353,8 +358,8 @@ def _install_make_cache(_ar, _gen):
                     type(model).__name__,
                     policy.reason,
                 )
-            if kv_pool is not None:
-                wrap_batch = getattr(kv_pool, "wrap_batch_prompt_cache", None)
+            if eff_pool is not None:
+                wrap_batch = getattr(eff_pool, "wrap_batch_prompt_cache", None)
                 if callable(wrap_batch):
                     try:
                         wrapped = wrap_batch(caches, left_padding, model=model)
@@ -370,7 +375,7 @@ def _install_make_cache(_ar, _gen):
             k_bits,
             v_bits,
             tail,
-            kv_pool=kv_pool,
+            kv_pool=eff_pool,
             model=model,
         )
         if n:

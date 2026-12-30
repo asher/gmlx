@@ -247,6 +247,7 @@ def _restore_entry(c: Any, snap: Any) -> None:
                 ):
                     c.keys = tuple(mx.contiguous(a) for a in keys)
                     c.values = tuple(mx.contiguous(a) for a in values)
+                    mx.async_eval(*c.keys, *c.values)
                     c.offset = int(offset)
                     return
                 keys = mx.dequantize(*keys, group_size=gs, bits=bits)
@@ -254,6 +255,10 @@ def _restore_entry(c: Any, snap: Any) -> None:
             _restore_dense_kv(
                 c, keys, values, int(offset), _idx=int(keys.shape[2])
             )
+            if isinstance(getattr(c, "keys", None), mx.array) and isinstance(
+                getattr(c, "values", None), mx.array
+            ):
+                mx.async_eval(c.keys, c.values)
             return
         raise TypeError(
             f"cannot restore L0 span {type(span).__name__} into "
@@ -477,19 +482,6 @@ def _release_snaps(snaps: list[Any], seen: set[int] | None = None) -> None:
                         rel()
             elif snap[0] == _CACHELIST_TAG:
                 _release_snaps(snap[1], seen)
-
-
-def _iter_snap_spans(snaps: list[Any], out: list[Any]) -> None:
-    """Collect underlying PageSpan objects from ``kv_snaps`` (including nested
-    ``_CACHELIST_TAG`` entries)."""
-    for snap in snaps:
-        if isinstance(snap, tuple) and len(snap) >= 2:
-            if snap[0] == _SPAN_TAG:
-                sp = getattr(snap[1], "span", None)
-                if sp is not None:
-                    out.append(sp)
-            elif snap[0] == _CACHELIST_TAG:
-                _iter_snap_spans(snap[1], out)
 
 
 def _entry_nbytes(kv_snaps: list[Any], hidden: mx.array,

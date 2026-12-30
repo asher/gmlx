@@ -161,17 +161,37 @@ def _tg_limit(
     k_bits: int = 6,
     v_bits: int = 6,
     n_extents: int = 1,
+    dtype: mx.Dtype = mx.float16,
+    is_batch: bool = False,
 ) -> int:
     """Largest fused-decode threadgroup this GPU runs for the kernel
-    variant (device, head_dim, qL > 1, dense vs pool, bit widths, extent class),
-    probed once per variant."""
+    variant (device, head_dim, qL > 1, dense vs pool, bit widths, extent class,
+    dtype, batch mode), probed once per variant."""
     dev_type = mx.default_device().type
     import mlx_kquant as kq
 
     ext_c = _kvarn_ext_class(int(n_extents)) if is_pool else 0
-    kb = int(k_bits) if is_pool else 0
-    vb = int(v_bits) if is_pool else 0
-    key = (dev_type, id(kq), int(d), bool(multi), bool(is_pool), kb, vb, ext_c)
+    kb = int(k_bits)
+    vb = int(v_bits)
+    is_default_scalar = (
+        not is_pool
+        and not is_batch
+        and dtype == mx.float16
+        and kb == 6
+        and vb == 6
+    )
+    key = (
+        dev_type,
+        id(kq),
+        int(d),
+        bool(multi),
+        bool(is_pool),
+        kb,
+        vb,
+        ext_c,
+        dtype,
+        bool(is_batch),
+    )
     legacy_key = (int(d), bool(multi))
     with _tg_lock:
         if not is_pool and legacy_key in _tg_limits:
@@ -181,9 +201,15 @@ def _tg_limit(
         return cached
     ql = 4 if multi else 1
     if is_pool:
-        probed = _probe_pool_tg_limit(int(d), ql, kb, vb, ext_c)
-    else:
+        probed = _probe_pool_tg_limit(
+            int(d), ql, kb, vb, ext_c, dtype=dtype, is_batch=bool(is_batch)
+        )
+    elif is_default_scalar:
         probed = _probe_tg_limit(int(d), ql)
+    else:
+        probed = _probe_tg_limit_variant(
+            int(d), ql, dtype, kb, vb, bool(is_batch)
+        )
     if probed is None:
         return 0
     with _tg_lock:
@@ -192,23 +218,75 @@ def _tg_limit(
 
 
 def _probe_tg_limit(d: int, ql: int) -> int | None:
-    if kvarn_ops_missing():
+    if mx.default_device().type != mx.DeviceType.gpu or kvarn_ops_missing():
+        return 0
+    return _probe_tg_limit_variant(d, ql, mx.float16, 6, 6, False)
+
+
+def _probe_tg_limit_variant(
+    d: int,
+    ql: int,
+    dtype: mx.Dtype,
+    k_bits: int,
+    v_bits: int,
+    is_batch: bool,
+) -> int | None:
+    if mx.default_device().type != mx.DeviceType.gpu or kvarn_ops_missing():
         return 0
     from .kvarn_cache import GROUP
+    from gmlx.eval_guard import guard
 
     import mlx_kquant as kq
 
-    c = KVarNKVCache(tail_tokens=0)
-    kv = mx.zeros((1, 1, GROUP + 2 * ql, d), mx.float16)
-    c.update_and_fetch(kv, kv)
+    b_sz = 2 if is_batch else 1
+    if is_batch:
+        c_b = BatchKVarNKVCache(
+            [0] * b_sz, k_bits=k_bits, v_bits=v_bits, tail_tokens=0
+        )
+        kv = mx.zeros((b_sz, 1, GROUP + 2 * ql, d), dtype)
+        c_b.update_and_fetch(kv, kv)
+        starts_b = c_b.starts_mx
+        ends_b = c_b.ends_mx
+        t_starts = mx.zeros((b_sz,), dtype=mx.int32)
+        t_ends = mx.full((b_sz,), kv.shape[2], dtype=mx.int32)
+
+        def body_fn(q):
+            return kq.sdpa_decode_gqa_kvarn(
+                q,
+                c_b.codes_k,
+                c_b.axes_k,
+                c_b.codes_v,
+                c_b.axes_v,
+                c_b.stage_k,
+                c_b.stage_v,
+                c_b._pos,
+                1.0,
+                k_bits,
+                v_bits,
+                starts=starts_b,
+                ends=ends_b,
+            )
+
+        def tail_fn(q):
+            return kq.sdpa_decode_gqa(
+                q, kv, kv, 1.0, starts=t_starts, ends=t_ends
+            )
+    else:
+        c = KVarNKVCache(k_bits=k_bits, v_bits=v_bits, tail_tokens=0)
+        kv = mx.zeros((1, 1, GROUP + 2 * ql, d), dtype)
+        c.update_and_fetch(kv, kv)
+
+        def body_fn(q):
+            return _decode_vector_one(q, c, 1.0)
+
+        def tail_fn(q):
+            return kq.sdpa_decode_gqa(q, kv, kv, 1.0)
 
     def _probe_one(fn) -> int | None:
-        from gmlx.eval_guard import guard
-
         for gqa in (16, 12, 8, 6, 4, 3, 2, 1):
             if gqa * ((ql + 1) // 2) > 32:
                 continue
-            q = mx.zeros((1, gqa, ql, d), mx.float16)
+            q = mx.zeros((b_sz, gqa, ql, d), dtype)
             try:
                 guard.eval(fn(q), site="kvarn-sdpa-tg-probe", owner="scratch")
             except Exception as exc:
@@ -222,21 +300,32 @@ def _probe_tg_limit(d: int, ql: int) -> int | None:
             return _tg_threads(gqa, ql)
         return 0
 
-    lim_body = _probe_one(lambda q: _decode_vector_one(q, c, 1.0))
+    lim_body = _probe_one(body_fn)
     if lim_body is None or lim_body <= 0:
         return lim_body
-    lim_tail = _probe_one(lambda q: kq.sdpa_decode_gqa(q, kv, kv, 1.0))
+    lim_tail = _probe_one(tail_fn)
     if lim_tail is None:
         return None
     return min(lim_body, lim_tail)
 
 
 def _probe_pool_tg_limit(
-    d: int, ql: int, k_bits: int, v_bits: int, ext_class: int
+    d: int,
+    ql: int,
+    k_bits: int,
+    v_bits: int,
+    ext_class: int,
+    *,
+    dtype: mx.Dtype = mx.float16,
+    is_batch: bool = False,
 ) -> int | None:
     import mlx_kquant as kq
 
-    if kvarn_ops_missing() or not hasattr(kq, "sdpa_decode_gqa_kvarn_pool"):
+    if (
+        mx.default_device().type != mx.DeviceType.gpu
+        or kvarn_ops_missing()
+        or not hasattr(kq, "sdpa_decode_gqa_kvarn_pool")
+    ):
         return 0
     from gmlx.cache.page_pool import (
         REGION_ALIGN_BYTES,
@@ -265,25 +354,28 @@ def _probe_pool_tg_limit(
         cur += _stream_region_bytes(s, 1, page_rows)
     tot = _align_up(cur, REGION_ALIGN_BYTES)
     n_ext = 1 if ext_class <= 1 else (4 if ext_class <= 4 else 5)
+    b_sz = 2 if is_batch else 1
     slabs = [mx.zeros((tot // 8,), dtype=mx.uint64) for _ in range(n_ext)]
     extent_pages = [1] * n_ext
     offs = offs_one * n_ext
-    table = mx.zeros((1, 1), dtype=mx.int32)
+    table = mx.zeros((b_sz, 1), dtype=mx.int32)
     n_tok = GROUP + GROUP + max(ql, 4)
-    params = mx.array([0, n_tok], dtype=mx.int32)
+    params = mx.array(list(range(b_sz)) + [n_tok] * b_sz, dtype=mx.int32)
     ref = kq.KVPoolRef(
-        slabs, extent_pages, offs, table, page_rows, streams, params, 0, 1
+        slabs, extent_pages, offs, table, page_rows, streams, params, 0, b_sz
     )
-    stage = mx.zeros((1, 1, 2 * GROUP, d), dtype=mx.float16)
-    starts = mx.array([0], dtype=mx.int32)
-    ends = mx.array([n_tok], dtype=mx.int32)
-    kv_tail = mx.zeros((1, 1, max(ql, 4), d), dtype=mx.float16)
+    stage = mx.zeros((b_sz, 1, 2 * GROUP, d), mx.float16)
+    starts = mx.zeros((b_sz,), dtype=mx.int32)
+    ends = mx.full((b_sz,), n_tok, dtype=mx.int32)
+    kv_tail = mx.zeros((b_sz, 1, max(ql, 4), d), dtype)
+    t_starts = mx.zeros((b_sz,), dtype=mx.int32)
+    t_ends = mx.full((b_sz,), max(ql, 4), dtype=mx.int32)
 
     def _probe_one(fn, site: str) -> int | None:
         for gqa in (16, 12, 8, 6, 4, 3, 2, 1):
             if gqa * ((ql + 1) // 2) > 32:
                 continue
-            q = mx.zeros((1, gqa, ql, d), dtype=mx.float16)
+            q = mx.zeros((b_sz, gqa, ql, d), dtype)
             try:
                 guard.eval(fn(q), site=site, owner="scratch")
             except Exception as exc:
@@ -314,10 +406,15 @@ def _probe_pool_tg_limit(
     )
     if lim_body is None or lim_body <= 0:
         return lim_body
-    lim_tail = _probe_one(
-        lambda q: kq.sdpa_decode_gqa(q, kv_tail, kv_tail, 1.0),
-        "kvarn-pool-tail-tg-probe",
-    )
+    if is_batch:
+        def tail_fn(q):
+            return kq.sdpa_decode_gqa(
+                q, kv_tail, kv_tail, 1.0, starts=t_starts, ends=t_ends
+            )
+    else:
+        def tail_fn(q):
+            return kq.sdpa_decode_gqa(q, kv_tail, kv_tail, 1.0)
+    lim_tail = _probe_one(tail_fn, "kvarn-pool-tail-tg-probe")
     if lim_tail is None:
         return None
     return min(lim_body, lim_tail)
@@ -328,10 +425,21 @@ def _tg_threads(gqa: int, qL: int) -> int:
     return 32 * gqa * ((qL + 1) // 2)
 
 
-def _vector_chunks(gqa: int, qL: int, d: int, *, cache=None, is_pool: bool = False):
+def _vector_chunks(
+    gqa: int,
+    qL: int,
+    d: int,
+    *,
+    cache=None,
+    is_pool: bool = False,
+    dtype: mx.Dtype = mx.float16,
+    is_batch: bool = False,
+):
     """Head chunks per kv head for the vector kernel: the smallest split of
     the GQA group whose threadgroup fits the probed cap, or None when a
     single head does not."""
+    kb = int(getattr(cache, "k_bits", 6)) if cache is not None else 6
+    vb = int(getattr(cache, "v_bits", 6)) if cache is not None else 6
     if is_pool and cache is not None:
         n_ext = max(
             (
@@ -347,12 +455,21 @@ def _vector_chunks(gqa: int, qL: int, d: int, *, cache=None, is_pool: bool = Fal
             d,
             qL > 1,
             is_pool=True,
-            k_bits=int(getattr(cache, "k_bits", 6)),
-            v_bits=int(getattr(cache, "v_bits", 6)),
+            k_bits=kb,
+            v_bits=vb,
             n_extents=n_ext,
+            dtype=dtype,
+            is_batch=is_batch,
         )
     else:
-        limit = _tg_limit(d, qL > 1)
+        limit = _tg_limit(
+            d,
+            qL > 1,
+            k_bits=kb,
+            v_bits=vb,
+            dtype=dtype,
+            is_batch=is_batch,
+        )
     for n in (1, 2, 4, 8, 16):
         if gqa % n == 0 and _tg_threads(gqa // n, qL) <= limit:
             return n
@@ -393,6 +510,7 @@ def _kvarn_pool_fa_available() -> bool:
 
 
 _fa_ok: dict[int, bool] = {}
+_fa_pool_ok: dict[tuple, bool] = {}
 
 
 def _fa_runs(d: int) -> bool:
@@ -402,6 +520,96 @@ def _fa_runs(d: int) -> bool:
     if d not in _fa_ok:
         _fa_ok[d] = _probe_fa(d)
     return _fa_ok[d]
+
+
+def _fa_pool_runs(
+    d: int, k_bits: int, v_bits: int, n_extents: int, dtype: mx.Dtype
+) -> bool:
+    dev_type = mx.default_device().type
+    if dev_type != mx.DeviceType.gpu or kvarn_ops_missing():
+        return False
+    import mlx_kquant as kq
+
+    if not hasattr(kq, "sdpa_fa_verify_kvarn_pool"):
+        return False
+    ext_c = _kvarn_ext_class(int(n_extents))
+    key = (dev_type, id(kq), int(d), int(k_bits), int(v_bits), ext_c, dtype)
+    with _tg_lock:
+        cached = _fa_pool_ok.get(key)
+    if cached is not None:
+        return cached
+    probed = _probe_fa_pool(int(d), int(k_bits), int(v_bits), ext_c, dtype)
+    if probed is None:
+        return False
+    with _tg_lock:
+        _fa_pool_ok[key] = probed
+    return probed
+
+
+def _probe_fa_pool(
+    d: int, k_bits: int, v_bits: int, ext_class: int, dtype: mx.Dtype
+) -> bool | None:
+    import mlx_kquant as kq
+    from gmlx.cache.page_pool import (
+        REGION_ALIGN_BYTES,
+        _align_up,
+        _stream_region_bytes,
+    )
+    from gmlx.eval_guard import guard
+
+    from .kvarn_cache import GROUP
+
+    slices = d // GROUP
+    k_words = slices * 512 * k_bits
+    v_words = slices * 512 * v_bits
+    ax_w = 3 * d
+    streams = [
+        kq.KVStream(1, k_words, GROUP, mx.uint32),
+        kq.KVStream(1, ax_w, GROUP, mx.float16),
+        kq.KVStream(1, v_words, GROUP, mx.uint32),
+        kq.KVStream(1, ax_w, GROUP, mx.float16),
+    ]
+    page_rows = GROUP
+    offs_one: list[int] = []
+    cur = 0
+    for s in streams:
+        offs_one.append(cur)
+        cur += _stream_region_bytes(s, 1, page_rows)
+    tot = _align_up(cur, REGION_ALIGN_BYTES)
+    n_ext = 1 if ext_class <= 1 else (4 if ext_class <= 4 else 5)
+    slabs = [mx.zeros((tot // 8,), dtype=mx.uint64) for _ in range(n_ext)]
+    extent_pages = [1] * n_ext
+    offs = offs_one * n_ext
+    table = mx.zeros((1, 1), dtype=mx.int32)
+    n_tok = GROUP + GROUP + 4
+    params = mx.array([0, n_tok], dtype=mx.int32)
+    ref = kq.KVPoolRef(
+        slabs, extent_pages, offs, table, page_rows, streams, params, 0, 1
+    )
+    stage = mx.zeros((1, 1, 2 * GROUP, d), mx.float16)
+    qf = mx.zeros((1, 1, 2, d), dtype)
+    try:
+        guard.eval(
+            kq.sdpa_fa_verify_kvarn_pool(
+                qf,
+                ref,
+                stage,
+                stage,
+                1.0,
+                2,
+                k_bits,
+                v_bits,
+                max_kv_len=n_tok,
+            ),
+            site="kvarn-pool-fa-probe",
+            owner="scratch",
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "threadgroup" in msg or "pipeline" in msg or "unsupported" in msg:
+            return False
+        return None
+    return True
 
 
 def _probe_fa(d: int) -> bool:
@@ -468,7 +676,13 @@ def _fused_ok(q, cache, *, is_batch: bool = False) -> bool:
     return (
         qL <= 4
         and _vector_chunks(
-            gqa, qL, q.shape[-1], cache=cache, is_pool=use_pool_probe
+            gqa,
+            qL,
+            q.shape[-1],
+            cache=cache,
+            is_pool=use_pool_probe,
+            dtype=q.dtype,
+            is_batch=bool(is_batch),
         )
         is not None
     )
@@ -517,7 +731,11 @@ def _decode_stage_only(q, cache, scale, n: int, n_body: int, t: int):
     qL = int(q.shape[2])
     kvh = int(cache.stage_k.shape[1])
     gqa = int(q.shape[1]) // kvh
-    chunks = _vector_chunks(gqa, 1, int(q.shape[-1])) if qL == 1 else 1
+    chunks = (
+        _vector_chunks(gqa, 1, int(q.shape[-1]), cache=cache, dtype=q.dtype)
+        if qL == 1
+        else 1
+    )
     if qL == 1 and chunks is None:
         return _prefill(q, cache, scale, "causal")
 
@@ -583,14 +801,39 @@ def _decode_paged_single(q, cache, scale):
             return _decode_fa_records(q, cache, ck, ak, cv, av, scale)
         return _decode_vector_records(q, cache, ck, ak, cv, av, scale)
     # Split-row paged KVarN: use sdpa_fa_verify_kvarn_pool / sdpa_decode_gqa_kvarn_pool.
-    if _fa_route(q, cache) and _kvarn_pool_fa_available():
+    n_ext = max(
+        (
+            i + 1
+            for i, ext in enumerate(
+                getattr(getattr(cache, "pool", None), "_extents", ())
+            )
+            if ext is not None
+        ),
+        default=1,
+    )
+    if (
+        _fa_route(q, cache)
+        and _kvarn_pool_fa_available()
+        and _fa_pool_runs(
+            int(q.shape[-1]),
+            int(cache.k_bits),
+            int(cache.v_bits),
+            n_ext,
+            q.dtype,
+        )
+    ):
         return _decode_fa_pool_single(q, cache, scale)
     gqa = int(q.shape[1]) // int(cache.stage_k.shape[1])
     if (
         qL <= 4
         and _kvarn_pool_decode_available()
         and _vector_chunks(
-            gqa, qL, int(q.shape[-1]), cache=cache, is_pool=True
+            gqa,
+            qL,
+            int(q.shape[-1]),
+            cache=cache,
+            is_pool=True,
+            dtype=q.dtype,
         )
         is not None
     ):
@@ -651,7 +894,11 @@ def _decode_fa_records(q, cache, ck, ak, cv, av, scale):
 
 def _decode_vector_records(q, cache, ck, ak, cv, av, scale):
     kvh = cache.stage_k.shape[1]
-    n_chunks = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
+    n_chunks = _vector_chunks(
+        q.shape[1] // kvh, q.shape[2], q.shape[-1], cache=cache, dtype=q.dtype
+    )
+    if n_chunks is None:
+        return _prefill(q, cache, scale, "causal")
     if n_chunks == 1:
         return _decode_vector_records_one(q, cache, ck, ak, cv, av, scale)
     outs = [
@@ -794,12 +1041,16 @@ def _decode_fa_pool_single(q, cache, scale):
 
 def _decode_vector_pool_single(q, cache, scale):
     kvh = cache.stage_k.shape[1]
-    n_chunks = (
-        _vector_chunks(
-            q.shape[1] // kvh, q.shape[2], q.shape[-1], cache=cache, is_pool=True
-        )
-        or 1
+    n_chunks = _vector_chunks(
+        q.shape[1] // kvh,
+        q.shape[2],
+        q.shape[-1],
+        cache=cache,
+        is_pool=True,
+        dtype=q.dtype,
     )
+    if n_chunks is None:
+        return _prefill(q, cache, scale, "causal")
     if n_chunks == 1:
         return _decode_vector_pool_single_one(q, cache, scale)
     outs = [
@@ -916,7 +1167,11 @@ def _decode_fa(q, cache, scale):
 
 def _decode_vector(q, cache, scale):
     kvh = cache.stage_k.shape[1]
-    n = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
+    n = _vector_chunks(
+        q.shape[1] // kvh, q.shape[2], q.shape[-1], cache=cache, dtype=q.dtype
+    )
+    if n is None:
+        return _prefill(q, cache, scale, "causal")
     if n == 1:
         return _decode_vector_one(q, cache, scale)
     outs = [_decode_vector_one(qc, cache, scale) for qc in _split_heads(q, kvh, n)]
@@ -964,7 +1219,16 @@ def _decode_batch(q, cache, scale, starts, ends):
     ):
         return _decode_batch_pool(q, cache, scale, starts, ends)
     kvh = cache.stage_k.shape[1]
-    n = _vector_chunks(q.shape[1] // kvh, q.shape[2], q.shape[-1]) or 1
+    n = _vector_chunks(
+        q.shape[1] // kvh,
+        q.shape[2],
+        q.shape[-1],
+        cache=cache,
+        dtype=q.dtype,
+        is_batch=True,
+    )
+    if n is None:
+        return _prefill(q, cache, scale, _ragged_mask(starts, ends, cache._pos, q.shape[2]))
     if n == 1:
         return _decode_batch_one(q, cache, scale, starts, ends)
     outs = [
@@ -976,16 +1240,17 @@ def _decode_batch(q, cache, scale, starts, ends):
 
 def _decode_batch_pool(q, cache, scale, starts, ends):
     kvh = cache.stage_k.shape[1]
-    n = (
-        _vector_chunks(
-            q.shape[1] // kvh,
-            q.shape[2],
-            q.shape[-1],
-            cache=cache,
-            is_pool=getattr(cache, "n_sealed", 0) > 0,
-        )
-        or 1
+    n = _vector_chunks(
+        q.shape[1] // kvh,
+        q.shape[2],
+        q.shape[-1],
+        cache=cache,
+        is_pool=getattr(cache, "n_sealed", 0) > 0,
+        dtype=q.dtype,
+        is_batch=True,
     )
+    if n is None:
+        return _prefill(q, cache, scale, _ragged_mask(starts, ends, cache._pos, q.shape[2]))
     if n == 1:
         return _decode_batch_pool_one(q, cache, scale, starts, ends)
     outs = [

@@ -672,8 +672,6 @@ def install_batched_cachelist_admission() -> None:
             return cache_a
         # Imported here: a function this one closes over counts as a
         # wrapper of the name it replaces (gmlx.upstream.claims).
-        import mlx.core as mx
-
         from gmlx._vendor.mlx_vlm.generate.ar import _collect_no_copy_eval
 
         from .kv_append import eval_cache
@@ -742,6 +740,7 @@ def install_batched_cachelist_admission() -> None:
                         to_dense = getattr(cb, "to_dense_batch", None)
                         if callable(to_dense):
                             cb = to_dense()
+                extended.append(ca)
                 ca.extend(cb)
                 if not _collect_no_copy_eval(ca, batched_eval):
                     eval_cache(ca)
@@ -753,15 +752,18 @@ def install_batched_cachelist_admission() -> None:
                     replaced.append(cb_in)
                 if cb is not cb_orig and cb is not ca:
                     replaced.append(cb)
-                extended.append(ca)
+            if batched_eval:
+                from gmlx.eval_guard import guard
+
+                guard.eval(
+                    batched_eval, site="extend-cache-batched", owner="owned"
+                )
         except BaseException:
             if extended:
                 release_prompt_cache(extended, exclude=cache_a)
             if ingested_b is not None:
                 release_prompt_cache(ingested_b, exclude=cache_a)
             raise
-        if batched_eval:
-            mx.eval(batched_eval)
         if replaced:
             release_prompt_cache(replaced, exclude=extended)
         return extended

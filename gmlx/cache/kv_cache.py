@@ -3042,17 +3042,33 @@ class BatchKVCache(_BaseCache):
             _cascade_filter(self, batch_indices)
             return
 
-        # Shift left to reduce padding
-        min_left_pad = self.left_padding.min().item()
-        if min_left_pad > 0:
-            if self.keys is not None:
-                self.keys = self.keys[..., min_left_pad:, :]
-                self.values = self.values[..., min_left_pad:, :]
-            self._idx -= min_left_pad
-            # gmlx: rebind, never subtract in place (see _rows_unpadded).
-            self.left_padding = self.left_padding - min_left_pad
+        # Shift left to reduce padding, clamped to _idx (and min(ends) when
+        # _row_ends is active) so cold/mid-prefill survivors keep _idx >= 0
+        # and non-negative _row_ends.
+        if all(int(x) <= 0 for x in self.offset.tolist()):
+            self.keys = self.values = None
+            self._idx = 0
+            self.left_padding = mx.maximum(0, -self.offset)
+            self._clear_row_ends()
+            ends = None
+        else:
+            min_left_pad = int(self.left_padding.min().item())
+            shift = min(min_left_pad, max(0, int(self._idx)))
             if ends is not None:
-                ends = [e - min_left_pad for e in ends]
+                shift = min(shift, max(0, min(ends)))
+            if shift > 0:
+                if self.keys is not None:
+                    self.keys = self.keys[..., shift:, :]
+                    self.values = self.values[..., shift:, :]
+                self._idx -= shift
+                # gmlx: rebind, never subtract in place (see _rows_unpadded).
+                self.left_padding = self.left_padding - shift
+                if ends is not None:
+                    ends = [e - shift for e in ends]
+            if self._idx == 0 and self.keys is not None:
+                self.keys = self.values = None
+                self._clear_row_ends()
+                ends = None
         if ends is not None:
             self._set_row_ends(ends)
         # gmlx: the cascade stamp keeps the surviving rows.
@@ -4252,14 +4268,23 @@ class BatchQuantizedKVCache(_BaseCache):
         self.left_padding = self.left_padding[batch_indices]
         if self._right_padding is not None:
             self._right_padding = self._right_padding[batch_indices]
+        if int(self.left_padding.size) == 0:
+            self.keys = self.values = None
+            self._idx = 0
+            self._right_padding = None
+            _cascade_filter(self, batch_indices)
+            return
 
-        min_lp = self.left_padding.min().item()
-        if min_lp > 0:
+        min_lp = int(self.left_padding.min().item())
+        shift = min(min_lp, max(0, int(self._idx)))
+        if shift > 0:
             if self.keys is not None:
-                self.keys = tuple(k[..., min_lp:, :] for k in self.keys)
-                self.values = tuple(v[..., min_lp:, :] for v in self.values)
-            self._idx -= min_lp
-            self.left_padding = self.left_padding - min_lp
+                self.keys = tuple(k[..., shift:, :] for k in self.keys)
+                self.values = tuple(v[..., shift:, :] for v in self.values)
+            self._idx -= shift
+            self.left_padding = self.left_padding - shift
+        if self._idx == 0 and self.keys is not None:
+            self.keys = self.values = None
         # gmlx: the cascade stamp keeps the surviving rows.
         _cascade_filter(self, batch_indices)
 

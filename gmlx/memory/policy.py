@@ -2437,7 +2437,11 @@ def project_admission(gen, candidates):
         )
         in_pool_credit = 0.0
         for p in ordered_pools:
+            p_kind = getattr(p, "pool_kind", "dense")
+            boot_bpt = float(getattr(p, "boot_per_token_bytes", 0.0) or 0.0)
             if not getattr(p, "supports_paged_view", False):
+                if p_kind in ("dense", "kvarn") and boot_bpt > 0.0:
+                    boot_none_rem = max(0.0, boot_none_rem - boot_bpt)
                 continue
             try:
                 room_p = (
@@ -2452,11 +2456,9 @@ def project_admission(gen, candidates):
                 )
                 free_in_live = max(0, room_p - os_rec_p)
                 if free_in_live <= 0:
+                    if p_kind in ("dense", "kvarn") and boot_bpt > 0.0:
+                        boot_none_rem = max(0.0, boot_none_rem - boot_bpt)
                     continue
-                p_kind = getattr(p, "pool_kind", "dense")
-                boot_bpt = float(
-                    getattr(p, "boot_per_token_bytes", 0.0) or 0.0
-                )
                 boot_win_rem = boot_bpt
                 # Cap credit by the pool's own layer tier share of kv_new
                 # (excluding FixedRows/StepTokens/Arrays/spec state and

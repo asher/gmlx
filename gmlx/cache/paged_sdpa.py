@@ -464,6 +464,7 @@ def _per_row_fallback_attention(
 
 
 _pool_tg_limits: dict[tuple[Any, ...], int] = {}
+_pool_fa_ok_cache: dict[tuple[Any, ...], bool] = {}
 _pool_tg_lock = __import__("threading").Lock()
 
 
@@ -491,6 +492,78 @@ def _parse_pipeline_limit(msg: str) -> int | None:
 
     m = re.search(r"pipeline limit\s*\((\d+)\)", msg)
     return int(m.group(1)) if m is not None else None
+
+
+def _fa_pool_ok(
+    kq: Any,
+    dtype: Any,
+    d: int,
+    *,
+    n_extents: int = 1,
+) -> bool:
+    """Probe sdpa_fa_verify_pool once per (device, kq, dtype, head_dim, ext_class)."""
+    dev_type = mx.default_device().type
+    if dev_type == mx.DeviceType.cpu:
+        return True
+    if not hasattr(kq, "sdpa_fa_verify_pool"):
+        return False
+    ext_class = _pool_extent_class(int(n_extents))
+    key = (dev_type, id(kq), dtype, int(d), ext_class)
+    with _pool_tg_lock:
+        cached = _pool_fa_ok_cache.get(key)
+    if cached is not None:
+        return cached
+    probed = _probe_fa_pool_ok(kq, dtype, int(d), ext_class)
+    if probed is None:
+        return False
+    with _pool_tg_lock:
+        _pool_fa_ok_cache[key] = probed
+    return probed
+
+
+def _probe_fa_pool_ok(
+    kq: Any,
+    dtype: Any,
+    d: int,
+    ext_class: int,
+) -> bool | None:
+    from gmlx.cache.page_pool import (
+        REGION_ALIGN_BYTES,
+        _align_up,
+        _stream_region_bytes,
+    )
+    from gmlx.eval_guard import guard
+
+    streams = [kq.KVStream(1, d, 1, dtype), kq.KVStream(1, d, 1, dtype)]
+    page_rows = 32
+    offs_one: list[int] = []
+    cur = 0
+    for s in streams:
+        offs_one.append(cur)
+        cur += _stream_region_bytes(s, 1, page_rows)
+    tot = _align_up(cur, REGION_ALIGN_BYTES)
+    n_ext = 1 if ext_class <= 1 else (4 if ext_class <= 4 else 5)
+    slabs = [mx.zeros((tot // 8,), dtype=mx.uint64) for _ in range(n_ext)]
+    extent_pages = [1] * n_ext
+    offs = offs_one * n_ext
+    table = mx.zeros((1, 1), dtype=mx.int32)
+    params = mx.array([0, 8], dtype=mx.int32)
+    ref = kq.KVPoolRef(
+        slabs, extent_pages, offs, table, page_rows, streams, params, 0, 1
+    )
+    qf = mx.zeros((1, 1, 2, d), dtype=dtype)
+    try:
+        guard.eval(
+            kq.sdpa_fa_verify_pool(qf, ref, 1.0, 2, window=0, max_kv_len=8),
+            site="paged-sdpa-fa-probe",
+            owner="scratch",
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "threadgroup" in msg or "pipeline" in msg or "unsupported" in msg:
+            return False
+        return None
+    return True
 
 
 def _pool_tg_ok(
@@ -803,12 +876,6 @@ def paged_attention(
             n_extents=n_ext_live,
         )
     )
-    fa_chunks = (
-        _fa_pool_chunks(gqa, q_len, max_fa_rows)
-        if (sinks is None and 1 <= q_len <= max_fa_rows and hasattr(kq, "sdpa_fa_verify_pool"))
-        else None
-    )
-
     if q_len == 1 and can_decode_pool:
         ref, max_kv_len = pool.make_sdpa_pool_ref(leases, li, lengths)
         return kq.sdpa_decode_gqa_pool(
@@ -818,6 +885,20 @@ def paged_attention(
             sinks=sinks,
             max_kv_len=max(1, max_kv_len),
         )
+
+    fa_cand = (
+        _fa_pool_chunks(gqa, q_len, max_fa_rows)
+        if (sinks is None and 1 <= q_len <= max_fa_rows)
+        else None
+    )
+    fa_chunks = (
+        fa_cand
+        if (
+            fa_cand is not None
+            and _fa_pool_ok(kq, queries.dtype, d, n_extents=n_ext_live)
+        )
+        else None
+    )
 
     # Narrow verify (qL 2..4, gqa*qL < 18, no window) or sinks present: decode_gqa_pool.
     if q_len >= 2 and can_decode_pool and (sinks is not None or (gqa * q_len < 18 and fa_chunks is not None) or fa_chunks is None):

@@ -1670,7 +1670,9 @@ class BatchKVarNKVCache(_KVarNStorage):
     # -- batch ops ----------------------------------------------------------
 
     def filter(self, batch_indices):
-        idx = _int_list(batch_indices)
+        raw_idx = _int_list(batch_indices)
+        n_rows = len(self._pads)
+        idx = [i if i >= 0 else n_rows + i for i in raw_idx]
         if not idx:
             # No survivors: the empty state at watermark 0, so the rows
             # extend() adopts next carry no shadow padding (the spec
@@ -1694,13 +1696,13 @@ class BatchKVarNKVCache(_KVarNStorage):
         if self._right_padding is not None:
             self._right_padding = [self._right_padding[i] for i in idx]
         pads = [self._pads[i] for i in idx]
-        # The shadow shifts left by the minimum padding, as
-        # BatchKVCache.filter does; the physical rows have nothing to
-        # compact.
+        # The shadow shifts left by the minimum padding clamped to _idx,
+        # never driving _idx negative on cold or mid-prefill left-padded rows.
         m = min(pads) if pads else 0
-        if m > 0:
-            self._idx -= m
-            pads = [p - m for p in pads]
+        shift = min(m, max(0, int(self._idx)))
+        if shift > 0:
+            self._idx -= shift
+            pads = [p - shift for p in pads]
         if self._idx == 0 and self._allocated():
             # Every surviving row is empty: back to the empty state.
             for f in self._ARRAY_FIELDS:

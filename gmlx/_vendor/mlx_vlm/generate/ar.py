@@ -1207,6 +1207,7 @@ def _extend_cache(cache_a, cache_b):
                     cb, "_dense_fallback", False
                 ):
                     cb = cb.to_dense_batch()
+            extended.append(ca)
             ca.extend(cb)
             if not _collect_no_copy_eval(ca, pooled_eval):
                 # gmlx: one layer's joined copy at a time, not every layer's at the
@@ -1220,15 +1221,17 @@ def _extend_cache(cache_a, cache_b):
                 replaced.append(cb_in)
             if cb is not cb_orig and cb is not ca:
                 replaced.append(cb)
-            extended.append(ca)
+        if pooled_eval:
+            # gmlx: route eval inside try/except through eval_guard.
+            from gmlx.eval_guard import guard
+
+            guard.eval(pooled_eval, site="extend-cache-pooled", owner="owned")
     except BaseException:
         if extended:
             cache.release_prompt_cache(extended, exclude=cache_a)
         if ingested_b is not None:
             cache.release_prompt_cache(ingested_b, exclude=cache_a)
         raise
-    if pooled_eval:
-        mx.eval(pooled_eval)
     if replaced:
         cache.release_prompt_cache(replaced, exclude=extended)
     return extended

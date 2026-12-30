@@ -1042,27 +1042,39 @@ class RowLease:
         self.hit_route = str(route or "single_run")
 
     def register_layer(self, layer_cache: Any) -> None:
-        self._layers.append(weakref.ref(layer_cache))
         li = int(layer_cache.layer_idx)
+        cid = id(layer_cache)
+        alive: list[Any] = []
+        for ref in self._layers:
+            c = ref()
+            if c is None:
+                continue
+            if id(c) == cid or int(getattr(c, "layer_idx", -1)) == li:
+                continue
+            alive.append(ref)
+        alive.append(weakref.ref(layer_cache))
+        self._layers = alive
         if li not in self.layer_indices:
             self.layer_indices.append(li)
 
     def register_batch_owner(self, owner: Any) -> None:
         oid = id(owner)
+        li = getattr(owner, "layer_idx", None)
+        li_i = int(li) if li is not None else None
         alive: list[Any] = []
-        found = False
         for ref in self._batch_owners:
             o = ref()
-            if o is not None:
-                alive.append(ref)
-                if id(o) == oid:
-                    found = True
-        if not found:
-            alive.append(weakref.ref(owner))
+            if o is None:
+                continue
+            if id(o) == oid:
+                continue
+            if li_i is not None and getattr(o, "layer_idx", None) == li_i:
+                continue
+            alive.append(ref)
+        alive.append(weakref.ref(owner))
         self._batch_owners = alive
-        li = getattr(owner, "layer_idx", None)
-        if li is not None and int(li) not in self.layer_indices:
-            self.layer_indices.append(int(li))
+        if li_i is not None and li_i not in self.layer_indices:
+            self.layer_indices.append(li_i)
 
     def unregister_batch_owner(self, owner: Any) -> None:
         oid = id(owner)
@@ -1082,6 +1094,41 @@ class RowLease:
                 out.append(o)
         self._batch_owners = alive
         return out
+
+    def has_other_populated_batch_owner(self, caller: Any) -> bool:
+        """True if another layer's active batch owner holds tokens/records on this lease."""
+        caller_li = getattr(caller, "layer_idx", None)
+        caller_li_i = int(caller_li) if caller_li is not None else None
+        for owner in self.live_batch_owners():
+            if owner is caller or getattr(owner, "_dense_fallback", False):
+                continue
+            owner_li = getattr(owner, "layer_idx", None)
+            if (
+                caller_li_i is not None
+                and owner_li is not None
+                and int(owner_li) == caller_li_i
+            ):
+                continue
+            leases = getattr(owner, "leases", None)
+            if isinstance(leases, (list, tuple)):
+                for bi, ls in enumerate(leases):
+                    if ls is self:
+                        ends = getattr(owner, "ends", None)
+                        if ends is not None and bi < len(ends) and int(ends[bi]) > 0:
+                            return True
+                        ns_fn = getattr(owner, "n_sealed_row", None)
+                        if callable(ns_fn) and int(ns_fn(bi)) > 0:
+                            return True
+                continue
+            rows = getattr(owner, "rows", None)
+            if isinstance(rows, (list, tuple)):
+                for r in rows:
+                    if (
+                        getattr(r, "_lease", None) is self
+                        and int(getattr(r, "offset", 0)) > 0
+                    ):
+                        return True
+        return False
 
     def _invalidate_layer_views(self) -> None:
         self.layout_version += 1
@@ -1786,8 +1833,10 @@ class PagePool:
             cursor += _stream_region_bytes(s, ext.num_pages, self.page_size)
         total = _align_up(cursor, REGION_ALIGN_BYTES)
         # Allocate as uint64 so slabs > 2 GiB still fit int32 shape dims.
+        from gmlx.eval_guard import guard
+
         slab = mx.zeros((total // 8,), dtype=mx.uint64)
-        mx.eval(slab)
+        guard.eval(slab, site="page-pool-alloc-slab", owner="scratch")
         ext.slabs[layer_idx] = slab
         ext.region_offsets[layer_idx] = offsets
         ext.slab_bytes[layer_idx] = total
@@ -6137,6 +6186,7 @@ class PagePool:
             max_w = max(int(out[idx].max_size) for idx in eligible_win)
             self.ensure_num_layers(len(eligible_win))
             lease = self.create_lease(window_size=max_w)
+            wrapped_any_w = False
             for paged_li, list_idx in enumerate(eligible_win):
                 if self.is_layer_refused(paged_li):
                     continue
@@ -6144,6 +6194,9 @@ class PagePool:
                 out[list_idx] = PagedWindowKVCache.create(
                     self, lease, paged_li, int(orig.max_size), template=orig
                 )
+                wrapped_any_w = True
+            if not wrapped_any_w:
+                lease.release()
             return out
 
         if self.pool_kind == "kvarn":
@@ -6292,6 +6345,7 @@ class PagePool:
         if eligible_indices:
             self.ensure_num_layers(len(eligible_indices))
             lease = self.create_lease()
+            wrapped_any_d = False
             for paged_li, list_idx in enumerate(eligible_indices):
                 if self.is_layer_refused(paged_li):
                     continue
@@ -6299,6 +6353,9 @@ class PagePool:
                 out[list_idx] = PagedKVCache.create(
                     self, lease, paged_li, template=orig
                 )
+                wrapped_any_d = True
+            if not wrapped_any_d:
+                lease.release()
         if self.window_pool is not None:
             out = self.window_pool.wrap_prompt_cache(out, model=model)
         return out
