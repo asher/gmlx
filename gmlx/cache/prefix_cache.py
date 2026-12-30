@@ -255,10 +255,14 @@ def _restore_entry(c: Any, snap: Any) -> None:
             _restore_dense_kv(
                 c, keys, values, int(offset), _idx=int(keys.shape[2])
             )
-            if isinstance(getattr(c, "keys", None), mx.array) and isinstance(
-                getattr(c, "values", None), mx.array
-            ):
-                mx.async_eval(c.keys, c.values)
+            eval_arrs = []
+            for side in (getattr(c, "keys", None), getattr(c, "values", None)):
+                if isinstance(side, mx.array):
+                    eval_arrs.append(side)
+                elif isinstance(side, tuple):
+                    eval_arrs.extend(a for a in side if isinstance(a, mx.array))
+            if eval_arrs:
+                mx.async_eval(*eval_arrs)
             return
         raise TypeError(
             f"cannot restore L0 span {type(span).__name__} into "

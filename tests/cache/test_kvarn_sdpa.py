@@ -57,13 +57,13 @@ def _ref_attention(q, cache, qL):
     return kq.kvarn_rotate(o.astype(mx.float16)).astype(mx.float32)
 
 
-def _fa_probed(d):
-    """Run the FA probe for head dim d now. The probe runs once per process
-    and calls _decode_fa and sdpa_fa_verify_kvarn, so a test that counts
-    those calls must not be the first to reach d."""
+def _fa_probed(d, n_rows=2):
+    """Run the FA probe for head dim d and tile bucket now. The probe runs once
+    per variant and calls sdpa_fa_verify_kvarn, so a test that counts those
+    calls must warm the variant first."""
     from gmlx.cache import kvarn_sdpa
 
-    assert kvarn_sdpa._fa_runs(d)
+    assert kvarn_sdpa._fa_runs(d, n_rows=n_rows)
 
 
 def _assert_close(out, ref, atol=5e-3):
@@ -406,7 +406,7 @@ def test_wide_folds_chunk_the_gqa_group(monkeypatch, d, hq, ql, chunks):
 
     cache = filled(700, d=d)
     assert kvarn_sdpa._fa_chunks(hq // H, ql, kvarn_sdpa._fa_row_cap(d)) == chunks
-    _fa_probed(d)
+    _fa_probed(d, n_rows=(hq // H // chunks) * ql)
     calls = []
     real = kq.sdpa_fa_verify_kvarn
     monkeypatch.setattr(

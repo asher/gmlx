@@ -983,6 +983,8 @@ class Gemma4TextModel(nn.Module):
                         shared_kv_sink.pop(lt, None)
             if detached_views:
                 mx.async_eval(*detached_views)
+            if hasattr(shared_kv_sink, "detached"):
+                shared_kv_sink.detached = True
 
         # Match HF's `_can_record_outputs={"hidden_states": Gemma4TextDecoderLayer}`
         # so the recorded value is the LAST decoder layer's output, captured

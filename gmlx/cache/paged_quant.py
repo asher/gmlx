@@ -292,6 +292,11 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         except ValueError:
             self._fall_back_dense()
             return False
+        except (RuntimeError, MemoryError):
+            if self._lease.no_grow > 0:
+                raise
+            self._switch_lease_to_dense()
+            return False
         return True
 
     def update_and_fetch(
@@ -625,7 +630,25 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             lease._clear_pending_hit()
             lease.pending_span = span
             lease.pending_len = int(match_len)
+            lease._pending_attached_layers = {self.layer_idx}
             lease._sync_leak_box()
+        else:
+            if self.offset > 0 or self.layer_idx in lease._pending_attached_layers:
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and sib is not self
+                        and not getattr(sib, "_dense_fallback", False)
+                    ):
+                        object.__setattr__(sib, "_offset", 0)
+                        sib._invalidate_run_view()
+                lease._pending_attached_layers = {self.layer_idx}
+            else:
+                lease._pending_attached_layers.add(self.layer_idx)
+            if int(lease.pending_len) != int(match_len):
+                lease.pending_len = int(match_len)
+                lease._sync_leak_box()
         object.__setattr__(self, "_offset", int(match_len))
 
     def set_pending_blocks(
@@ -656,7 +679,25 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             lease._clear_pending_hit()
             lease.pending_blocks = blks
             lease.pending_len = int(match_len)
+            lease._pending_attached_layers = {self.layer_idx}
             lease._sync_leak_box()
+        else:
+            if self.offset > 0 or self.layer_idx in lease._pending_attached_layers:
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and sib is not self
+                        and not getattr(sib, "_dense_fallback", False)
+                    ):
+                        object.__setattr__(sib, "_offset", 0)
+                        sib._invalidate_run_view()
+                lease._pending_attached_layers = {self.layer_idx}
+            else:
+                lease._pending_attached_layers.add(self.layer_idx)
+            if int(lease.pending_len) != int(match_len):
+                lease.pending_len = int(match_len)
+                lease._sync_leak_box()
         object.__setattr__(self, "_offset", int(match_len))
 
     # ---- Eval, accounting, and cursor snapshots -----------------------------
@@ -903,7 +944,9 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                 pool.admit_lease(
                     lease, max(off, int(lease.pending_len)), stream=cur_stream
                 )
-            need_rows = max(off, int(lease.offset))
+            need_rows = max(
+                off, int(lease.offset), lease.max_live_sibling_offset()
+            )
             is_rollback = bool(lease.trimmed and 0 < lease.max_written)
             if is_rollback or pool.would_overwrite_shared(lease, 0, off):
                 pool.ensure_capacity(
@@ -1974,7 +2017,7 @@ class PagedBatchQuantizedKVCache(_BaseCache):
             init_lp = (
                 [max(0, p - qp) for p, qp in zip(o_lp, o_qpad)]
                 if (o_lp is not None and has_warm)
-                else (o_qpad if (not has_warm and any(o_qpad)) else o_lp)
+                else (o_qpad if (not has_warm and o_offs is not None) else o_lp)
             )
             other_wrapped = PagedBatchQuantizedKVCache(
                 self.pool,
@@ -2219,6 +2262,13 @@ class PagedBatchQuantizedKVCache(_BaseCache):
 
     @property
     def state(self):
+        if self._row_ends is not None:
+            pads = [
+                max(0, int(self._idx) - int(r.offset)) + int(qp)
+                for r, qp in zip(self.rows, self._query_left_pad)
+            ]
+            kt, vt = self._materialize_padded_kv(custom_pads=pads)
+            return kt, vt, self.offset, mx.array(pads, dtype=mx.int32)
         kt, vt = self._materialize_padded_kv()
         return kt, vt, self.offset, self.left_padding
 

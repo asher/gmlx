@@ -494,26 +494,54 @@ def _parse_pipeline_limit(msg: str) -> int | None:
     return int(m.group(1)) if m is not None else None
 
 
+def _fa_pool_tile_rows(n_rows: int) -> int:
+    """Bucket query rows to the exact FA verify pool kernel tile (NAX wm in
+    1..4 and ALU bq in 32, 48, 64)."""
+    nr = int(n_rows)
+    if nr <= 16:
+        return 16
+    if nr <= 32:
+        return 32
+    if nr <= 48:
+        return 48
+    return 64
+
+
 def _fa_pool_ok(
     kq: Any,
     dtype: Any,
     d: int,
     *,
     n_extents: int = 1,
+    n_rows: int = 2,
+    has_window: bool = False,
+    q_chunks: int = 1,
 ) -> bool:
-    """Probe sdpa_fa_verify_pool once per (device, kq, dtype, head_dim, ext_class)."""
+    """Probe sdpa_fa_verify_pool once per (device, kq, dtype, head_dim,
+    ext_class, tile_rows, has_window, q_chunks)."""
+    if not hasattr(kq, "sdpa_fa_verify_pool"):
+        return False
     dev_type = mx.default_device().type
     if dev_type == mx.DeviceType.cpu:
         return True
-    if not hasattr(kq, "sdpa_fa_verify_pool"):
-        return False
     ext_class = _pool_extent_class(int(n_extents))
-    key = (dev_type, id(kq), dtype, int(d), ext_class)
+    tile_rows = _fa_pool_tile_rows(n_rows)
+    has_win = bool(has_window)
+    qc = max(1, int(q_chunks))
+    key = (dev_type, id(kq), dtype, int(d), ext_class, tile_rows, has_win, qc)
     with _pool_tg_lock:
         cached = _pool_fa_ok_cache.get(key)
     if cached is not None:
         return cached
-    probed = _probe_fa_pool_ok(kq, dtype, int(d), ext_class)
+    probed = _probe_fa_pool_ok(
+        kq,
+        dtype,
+        int(d),
+        ext_class,
+        tile_rows=tile_rows,
+        has_window=has_win,
+        q_chunks=qc,
+    )
     if probed is None:
         return False
     with _pool_tg_lock:
@@ -526,6 +554,10 @@ def _probe_fa_pool_ok(
     dtype: Any,
     d: int,
     ext_class: int,
+    *,
+    tile_rows: int = 16,
+    has_window: bool = False,
+    q_chunks: int = 1,
 ) -> bool | None:
     from gmlx.cache.page_pool import (
         REGION_ALIGN_BYTES,
@@ -551,10 +583,15 @@ def _probe_fa_pool_ok(
     ref = kq.KVPoolRef(
         slabs, extent_pages, offs, table, page_rows, streams, params, 0, 1
     )
-    qf = mx.zeros((1, 1, 2, d), dtype=dtype)
+    qc = max(1, int(q_chunks))
+    probe_rows = max(2, int(tile_rows))
+    qf = mx.zeros((1, qc, probe_rows, d), dtype=dtype)
+    win = 4 if has_window else 0
     try:
         guard.eval(
-            kq.sdpa_fa_verify_pool(qf, ref, 1.0, 2, window=0, max_kv_len=8),
+            kq.sdpa_fa_verify_pool(
+                qf, ref, 1.0, 2, window=win, max_kv_len=8
+            ),
             site="paged-sdpa-fa-probe",
             owner="scratch",
         )
@@ -886,22 +923,9 @@ def paged_attention(
             max_kv_len=max(1, max_kv_len),
         )
 
-    fa_cand = (
-        _fa_pool_chunks(gqa, q_len, max_fa_rows)
-        if (sinks is None and 1 <= q_len <= max_fa_rows)
-        else None
-    )
-    fa_chunks = (
-        fa_cand
-        if (
-            fa_cand is not None
-            and _fa_pool_ok(kq, queries.dtype, d, n_extents=n_ext_live)
-        )
-        else None
-    )
-
-    # Narrow verify (qL 2..4, gqa*qL < 18, no window) or sinks present: decode_gqa_pool.
-    if q_len >= 2 and can_decode_pool and (sinks is not None or (gqa * q_len < 18 and fa_chunks is not None) or fa_chunks is None):
+    # Narrow verify (qL 2..4, gqa*qL < 18, no window) or sinks present:
+    # dispatch decode_gqa_pool directly without probing sdpa_fa_verify_pool.
+    if q_len >= 2 and can_decode_pool and (sinks is not None or gqa * q_len < 18):
         ref, max_kv_len = pool.make_sdpa_pool_ref(leases, li, lengths)
         return kq.sdpa_decode_gqa_pool(
             queries,
@@ -910,6 +934,25 @@ def paged_attention(
             sinks=sinks,
             max_kv_len=max(1, max_kv_len),
         )
+
+    fa_cand = (
+        _fa_pool_chunks(gqa, q_len, max_fa_rows)
+        if (sinks is None and 1 <= q_len <= max_fa_rows)
+        else None
+    )
+    fa_chunks = None
+    if fa_cand is not None:
+        n_rows_cand = (gqa // fa_cand) * q_len
+        if _fa_pool_ok(
+            kq,
+            queries.dtype,
+            d,
+            n_extents=n_ext_live,
+            n_rows=n_rows_cand,
+            has_window=int(window) > 0,
+            q_chunks=fa_cand,
+        ):
+            fa_chunks = fa_cand
 
     # Wider speculative verify (or decode with gqa > 16 / window > 0): sdpa_fa_verify_pool.
     if fa_chunks is not None:
@@ -927,6 +970,18 @@ def paged_attention(
             max_kv_len=max(1, max_kv_len),
         )
         return out.reshape(b_size, hq, q_len, d)
+
+    # Fallback to decode_gqa_pool for qL >= 2 when FA verify is unavailable or
+    # declined by the pipeline probe.
+    if q_len >= 2 and can_decode_pool:
+        ref, max_kv_len = pool.make_sdpa_pool_ref(leases, li, lengths)
+        return kq.sdpa_decode_gqa_pool(
+            queries,
+            ref,
+            float(scale),
+            sinks=sinks,
+            max_kv_len=max(1, max_kv_len),
+        )
 
     return _per_row_fallback_attention(
         queries, rows, cache, scale, mask, sinks, query_pads, window

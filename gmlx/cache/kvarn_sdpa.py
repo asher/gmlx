@@ -36,6 +36,7 @@ width on the vector kernel (an A/B). Both read at call time.
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import mlx.core as mx
 
@@ -389,21 +390,34 @@ def _probe_pool_tg_limit(
             return _tg_threads(gqa, ql)
         return 0
 
-    lim_body = _probe_one(
-        lambda q: kq.sdpa_decode_gqa_kvarn_pool(
-            q,
-            ref,
-            stage,
-            stage,
-            1.0,
-            k_bits,
-            v_bits,
-            starts=starts,
-            ends=ends,
-            max_kv_len=n_tok,
-        ),
-        "kvarn-pool-sdpa-tg-probe",
-    )
+    if is_batch:
+        def body_fn(q):
+            return kq.sdpa_decode_gqa_kvarn_pool(
+                q,
+                ref,
+                stage,
+                stage,
+                1.0,
+                k_bits,
+                v_bits,
+                starts=starts,
+                ends=ends,
+                max_kv_len=n_tok,
+            )
+    else:
+        def body_fn(q):
+            return kq.sdpa_decode_gqa_kvarn_pool(
+                q,
+                ref,
+                stage,
+                stage,
+                1.0,
+                k_bits,
+                v_bits,
+                max_kv_len=n_tok,
+            )
+
+    lim_body = _probe_one(body_fn, "kvarn-pool-sdpa-tg-probe")
     if lim_body is None or lim_body <= 0:
         return lim_body
     if is_batch:
@@ -509,21 +523,65 @@ def _kvarn_pool_fa_available() -> bool:
     return hasattr(kq, "sdpa_fa_verify_kvarn_pool") and env_bool("GMLX_KVARN_FA", True)
 
 
-_fa_ok: dict[int, bool] = {}
+_fa_ok: dict[Any, bool] = {}
 _fa_pool_ok: dict[tuple, bool] = {}
 
 
-def _fa_runs(d: int) -> bool:
-    """Whether this GPU runs the verify kernels at head_dim d, probed once
-    per head_dim on a two-query fold; a pipeline that caps below the tile
-    raises at eval, and the verify width then takes the vector route."""
-    if d not in _fa_ok:
-        _fa_ok[d] = _probe_fa(d)
-    return _fa_ok[d]
+def _kvarn_fa_bq(n_rows: int) -> int:
+    nr = int(n_rows)
+    if nr <= 32:
+        return 32
+    if nr <= 48:
+        return 48
+    return 64
+
+
+def _fa_runs(
+    d: int,
+    *,
+    k_bits: int = 6,
+    v_bits: int = 6,
+    dtype: mx.Dtype = mx.float16,
+    n_rows: int = 2,
+) -> bool:
+    """Whether this GPU runs the verify kernels at (head_dim, bits, dtype, bq),
+    probed once per variant; a pipeline that caps below the tile raises at eval,
+    and the verify width then takes the vector route."""
+    d_i = int(d)
+    with _tg_lock:
+        if d_i in _fa_ok:
+            return _fa_ok[d_i]
+    dev_type = mx.default_device().type
+    if dev_type != mx.DeviceType.gpu or kvarn_ops_missing():
+        return False
+    import mlx_kquant as kq
+
+    kb, vb, bq = int(k_bits), int(v_bits), _kvarn_fa_bq(n_rows)
+    key = (dev_type, id(kq), d_i, kb, vb, dtype, bq)
+    with _tg_lock:
+        cached = _fa_ok.get(key)
+    if cached is not None:
+        return cached
+    if kb == 6 and vb == 6 and dtype == mx.float16 and bq == 32:
+        probed = _probe_fa(d_i)
+    else:
+        probed = _probe_fa_variant(d_i, kb, vb, dtype, bq)
+    if probed is None:
+        return False
+    with _tg_lock:
+        _fa_ok[key] = probed
+    return probed
 
 
 def _fa_pool_runs(
-    d: int, k_bits: int, v_bits: int, n_extents: int, dtype: mx.Dtype
+    d: int,
+    k_bits: int,
+    v_bits: int,
+    n_extents: int,
+    dtype: mx.Dtype,
+    *,
+    n_rows: int = 2,
+    q_chunks: int = 1,
 ) -> bool:
     dev_type = mx.default_device().type
     if dev_type != mx.DeviceType.gpu or kvarn_ops_missing():
@@ -533,12 +591,16 @@ def _fa_pool_runs(
     if not hasattr(kq, "sdpa_fa_verify_kvarn_pool"):
         return False
     ext_c = _kvarn_ext_class(int(n_extents))
-    key = (dev_type, id(kq), int(d), int(k_bits), int(v_bits), ext_c, dtype)
+    bq = _kvarn_fa_bq(n_rows)
+    qc = max(1, int(q_chunks))
+    key = (dev_type, id(kq), int(d), int(k_bits), int(v_bits), ext_c, dtype, bq, qc)
     with _tg_lock:
         cached = _fa_pool_ok.get(key)
     if cached is not None:
         return cached
-    probed = _probe_fa_pool(int(d), int(k_bits), int(v_bits), ext_c, dtype)
+    probed = _probe_fa_pool(
+        int(d), int(k_bits), int(v_bits), ext_c, dtype, bq=bq, q_chunks=qc
+    )
     if probed is None:
         return False
     with _tg_lock:
@@ -547,7 +609,14 @@ def _fa_pool_runs(
 
 
 def _probe_fa_pool(
-    d: int, k_bits: int, v_bits: int, ext_class: int, dtype: mx.Dtype
+    d: int,
+    k_bits: int,
+    v_bits: int,
+    ext_class: int,
+    dtype: mx.Dtype,
+    *,
+    bq: int = 32,
+    q_chunks: int = 1,
 ) -> bool | None:
     import mlx_kquant as kq
     from gmlx.cache.page_pool import (
@@ -587,7 +656,9 @@ def _probe_fa_pool(
         slabs, extent_pages, offs, table, page_rows, streams, params, 0, 1
     )
     stage = mx.zeros((1, 1, 2 * GROUP, d), mx.float16)
-    qf = mx.zeros((1, 1, 2, d), dtype)
+    qc = max(1, int(q_chunks))
+    probe_rows = max(2, int(bq))
+    qf = mx.zeros((1, qc, probe_rows, d), dtype)
     try:
         guard.eval(
             kq.sdpa_fa_verify_kvarn_pool(
@@ -612,18 +683,49 @@ def _probe_fa_pool(
     return True
 
 
-def _probe_fa(d: int) -> bool:
-    if kvarn_ops_missing():
+def _probe_fa(d: int) -> bool | None:
+    return _probe_fa_variant(int(d), 6, 6, mx.float16, 32)
+
+
+def _probe_fa_variant(
+    d: int, k_bits: int, v_bits: int, dtype: mx.Dtype, bq: int
+) -> bool | None:
+    if mx.default_device().type != mx.DeviceType.gpu or kvarn_ops_missing():
         return False
+    import mlx_kquant as kq
+    from gmlx.eval_guard import guard
+
     from .kvarn_cache import GROUP
 
-    c = KVarNKVCache(tail_tokens=0)
-    kv = mx.zeros((1, 1, GROUP + 4, d), mx.float16)
+    c = KVarNKVCache(k_bits=k_bits, v_bits=v_bits, tail_tokens=0)
+    kv = mx.zeros((1, 1, GROUP + 4, d), dtype)
     c.update_and_fetch(kv, kv)
+    probe_rows = max(2, int(bq))
+    qf = mx.zeros((1, 1, probe_rows, d), dtype)
     try:
-        mx.eval(_decode_fa(mx.zeros((1, 1, 2, d), mx.float16), c, 1.0))
-    except Exception:
-        return False
+        guard.eval(
+            kq.sdpa_fa_verify_kvarn(
+                qf,
+                c.codes_k,
+                c.axes_k,
+                c.codes_v,
+                c.axes_v,
+                c.stage_k,
+                c.stage_v,
+                c.visible,
+                1.0,
+                k_bits,
+                v_bits,
+                2,
+            ),
+            site="kvarn-sdpa-fa-probe",
+            owner="scratch",
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "threadgroup" in msg or "pipeline" in msg or "unsupported" in msg:
+            return False
+        return None
     return True
 
 
@@ -648,9 +750,49 @@ def _fa_route(q, cache) -> bool:
     if q.shape[2] < 2 or q.shape[0] != 1 or not _fa_available():
         return False
     gqa = q.shape[1] // cache.stage_k.shape[1]
-    return (
-        _fa_chunks(gqa, q.shape[2], _fa_row_cap(q.shape[-1])) is not None
-        and _fa_runs(q.shape[-1])
+    d = int(q.shape[-1])
+    chunks = _fa_chunks(gqa, int(q.shape[2]), _fa_row_cap(d))
+    if chunks is None:
+        return False
+    n_rows = (gqa // chunks) * int(q.shape[2])
+    return _fa_runs(
+        d,
+        k_bits=int(getattr(cache, "k_bits", 6)),
+        v_bits=int(getattr(cache, "v_bits", 6)),
+        dtype=q.dtype,
+        n_rows=n_rows,
+    )
+
+
+def _fa_route_pool(q, cache) -> bool:
+    """Verify width (qL >= 2) over split-row PagedKVarNKVCache via pool FA."""
+    if q.shape[2] < 2 or q.shape[0] != 1 or not _kvarn_pool_fa_available():
+        return False
+    gqa = int(q.shape[1]) // int(cache.stage_k.shape[1])
+    d = int(q.shape[-1])
+    qL = int(q.shape[2])
+    chunks = _fa_chunks(gqa, qL, _fa_row_cap(d))
+    if chunks is None:
+        return False
+    n_ext = max(
+        (
+            i + 1
+            for i, ext in enumerate(
+                getattr(getattr(cache, "pool", None), "_extents", ())
+            )
+            if ext is not None
+        ),
+        default=1,
+    )
+    n_rows = (gqa // chunks) * qL
+    return _fa_pool_runs(
+        d,
+        int(cache.k_bits),
+        int(cache.v_bits),
+        n_ext,
+        q.dtype,
+        n_rows=n_rows,
+        q_chunks=chunks,
     )
 
 
@@ -665,14 +807,24 @@ def _fused_ok(q, cache, *, is_batch: bool = False) -> bool:
         and _route_enabled()
     ):
         return False
-    if not is_batch and _fa_route(q, cache):
-        return True
-    use_pool_probe = bool(
-        is_batch
-        and getattr(cache, "is_paged_kvarn", False)
+    is_paged_active = bool(
+        getattr(cache, "is_paged_kvarn", False)
         and not getattr(cache, "_dense_fallback", False)
         and getattr(cache, "n_sealed", 0) > 0
     )
+    is_split_single_paged = bool(
+        not is_batch
+        and is_paged_active
+        and callable(getattr(cache, "single_run_record_views", None))
+        and cache.single_run_record_views() is None
+    )
+    if not is_batch:
+        if is_split_single_paged:
+            if _fa_route_pool(q, cache):
+                return True
+        elif _fa_route(q, cache):
+            return True
+    use_pool_probe = bool((is_batch and is_paged_active) or is_split_single_paged)
     return (
         qL <= 4
         and _vector_chunks(
@@ -801,27 +953,7 @@ def _decode_paged_single(q, cache, scale):
             return _decode_fa_records(q, cache, ck, ak, cv, av, scale)
         return _decode_vector_records(q, cache, ck, ak, cv, av, scale)
     # Split-row paged KVarN: use sdpa_fa_verify_kvarn_pool / sdpa_decode_gqa_kvarn_pool.
-    n_ext = max(
-        (
-            i + 1
-            for i, ext in enumerate(
-                getattr(getattr(cache, "pool", None), "_extents", ())
-            )
-            if ext is not None
-        ),
-        default=1,
-    )
-    if (
-        _fa_route(q, cache)
-        and _kvarn_pool_fa_available()
-        and _fa_pool_runs(
-            int(q.shape[-1]),
-            int(cache.k_bits),
-            int(cache.v_bits),
-            n_ext,
-            q.dtype,
-        )
-    ):
+    if _fa_route_pool(q, cache):
         return _decode_fa_pool_single(q, cache, scale)
     gqa = int(q.shape[1]) // int(cache.stage_k.shape[1])
     if (

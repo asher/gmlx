@@ -2690,7 +2690,7 @@ class TestPagedQuantAndKVarNRegressions:
             kp.close()
 
     def test_kvarn_exact_budget_trim_and_span_pin_during_disk_write(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch
     ):
         _need_kvarn_pool_ops()
         from gmlx._vendor.mlx_vlm import apc as _apc
@@ -2745,16 +2745,41 @@ class TestPagedQuantAndKVarNRegressions:
             arr.cache[0] = mx.array([[1.0]], dtype=mx.float16)
             mx.eval(arr.cache[0])
             ckpt_ids = list(range(10, 330))
-            assert ckpt_store(mgr, ckpt_ids, [cp, arr], skeleton_disk=True) > 0
+            ref_k2, ref_v2 = cp._raw_single()
+            mx.eval(ref_k2, ref_v2)
+            # Trigger mid-write eviction right before _ckpt_disk_write reads the
+            # pinned KVarNPageSpan so deleting disk_pin_spans fails this test.
+            from gmlx.cache import snapshot as _snap_mod
+
+            evict_fired = [False]
+            orig_disk_write = _snap_mod._ckpt_disk_write
+
+            def _evicting_disk_write(*a, **kw):
+                if not evict_fired[0]:
+                    evict_fired[0] = True
+                    mgr.evict_ckpt_bytes(1 << 40)
+                    kp.evict_bytes(kp.slab_bytes())
+                    kp.drain()
+                    kp.drop_empty_extents()
+                return orig_disk_write(*a, **kw)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(_snap_mod, "_ckpt_disk_write", _evicting_disk_write)
+                assert ckpt_store(mgr, ckpt_ids, [cp, arr], skeleton_disk=True) > 0
             disk.flush()
+            assert evict_fired[0] is True
             release_prompt_cache([cp])
             # Clear RAM records via mgr.clear() so all KVarNPageSpan + PageSpan
-            # refs drop cleanly to 0, then verify disk restore recovers the prompt.
+            # refs drop cleanly to 0, then verify disk restore recovers exact KV.
             mgr.clear()
             kp.drain()
             assert kp.live_page_count() == 0
             disk_hit, disk_len = ckpt_lookup(mgr, ckpt_ids + [999])
             assert disk_hit is not None and disk_len == len(ckpt_ids)
+            got_k2, got_v2 = disk_hit[0]._raw_single()
+            mx.eval(got_k2, got_v2)
+            assert _max_abs_diff(got_k2, ref_k2) < 1e-3
+            assert _max_abs_diff(got_v2, ref_v2) < 1e-3
             release_prompt_cache(disk_hit)
             mgr.clear()
             kp.drain()
@@ -4468,7 +4493,7 @@ class TestPagedQuantAndKVarNRegressions:
             monkeypatch.setattr(_ksdpa, "_probe_pool_tg_limit", lambda *a, **kw: None)
             assert _ksdpa._tg_limit(128, False, is_pool=True, n_extents=5) == 0
             assert iso_k == {}
-            seen_ext: list[int] = []
+            seen_ext: list[tuple[int, Any, bool]] = []
 
             def _fake_probe(d, ql, kb, vb, ext_c, *, dtype=mx.float16, is_batch=False):
                 seen_ext.append((ext_c, dtype, is_batch))
@@ -4596,6 +4621,12 @@ class TestPagedQuantAndKVarNRegressions:
             )
             assert all(type(c) is KVCache for c in warm_held)
             assert held_p.num_layers == 1
+            # 1-layer restore into 1-layer held-fp16 pool also stays dense
+            # (isolating apc.py's guard from restore_disk_layers_to_paged's width check).
+            warm_held_1 = _apc.make_warm_kv_cache_from_layers(
+                ks[:1], vs[:1], 16, kv_quant_config=None, kv_pool=held_p
+            )
+            assert len(warm_held_1) == 1 and type(warm_held_1[0]) is KVCache
 
             warm_win = _apc.make_warm_kv_cache_from_layers(
                 ks[:2], vs[:2], 16, kv_quant_config=None, kv_pool=win_p
@@ -4603,7 +4634,7 @@ class TestPagedQuantAndKVarNRegressions:
             assert all(type(c) is KVCache for c in warm_win)
 
             # _ckpt_disk_lookup with 4 plain fp16 layers falls back dense without
-            # expanding 1-layer held_p.
+            # expanding 1-layer held_p (clearing RAM via mgr.clear() so lookup reads disk).
             src_c = []
             for i in range(4):
                 kc = KVCache()
@@ -4616,11 +4647,25 @@ class TestPagedQuantAndKVarNRegressions:
             ids = list(range(1, 17))
             assert ckpt_store(mgr, ids, src_c, skeleton_disk=True) > 0
             disk.flush()
-            mgr._kq_ckpt_records.clear()
+            mgr.clear()
             hit, hlen = ckpt_lookup(mgr, ids + [99], extra_hash=0)
             assert hit is not None and hlen == 16
             assert all(type(c) is KVCache for c in hit[:4])
             assert held_p.num_layers == 1
+            mgr.clear()
+
+            # Non-kvarn 1-layer checkpoint on 1-layer held-fp16 pool must also
+            # stay dense (isolating snapshot.py's not-kvarn_disk_slots guard).
+            kc_one = KVCache()
+            kc_one.update_and_fetch(ks[0], vs[0])
+            ids_one = list(range(200, 216))
+            assert ckpt_store(mgr, ids_one, [kc_one, arr], skeleton_disk=True) > 0
+            disk.flush()
+            mgr.clear()
+            hit1, hlen1 = ckpt_lookup(mgr, ids_one + [99], extra_hash=0)
+            assert hit1 is not None and hlen1 == 16
+            assert type(hit1[0]) is KVCache
+            assert held_p.live_page_count() == 0
             mgr.clear()
         finally:
             disk.close()
@@ -4663,10 +4708,10 @@ class TestPagedQuantAndKVarNRegressions:
                             raise RuntimeError("simulated eval failure")
                         return orig_eg_eval(*args, **kwargs)
 
-                    monkeypatch.setattr(_eg, "eval", _boom)
-                    with pytest.raises(RuntimeError, match="simulated eval failure"):
-                        _ar._extend_cache(ca, cb)
-                    monkeypatch.undo()
+                    with monkeypatch.context() as mp:
+                        mp.setattr(_eg, "eval", _boom)
+                        with pytest.raises(RuntimeError, match="simulated eval failure"):
+                            _ar._extend_cache(ca, cb)
                     assert la.released is False
                     # Only la's pages remain live; ingested cb lease was released.
                     dp.drain()
@@ -4729,8 +4774,8 @@ class TestPagedQuantAndKVarNRegressions:
             b0.update_and_fetch(k_f16, v_f16)
             b1.update_and_fetch(k_f16, v_f16)
             mx.eval(*b0.pool_eval_arrays(), *b1.pool_eval_arrays())
-            sp_b_orig = b0.capture_l0_span()
-            assert sp_b_orig is not None
+            sp_b1_orig = b1.capture_l0_span()
+            assert sp_b1_orig is not None
             b0.trim(8)
             b1.trim(24)
             assert ls_b.trimmed is True and b0.offset == 16 and b1.offset == 0
@@ -4738,18 +4783,38 @@ class TestPagedQuantAndKVarNRegressions:
             mx.eval(*b1.pool_eval_arrays())
             assert b0.offset == 16 and b1.offset == 16
             assert b1.keys.dtype == mx.float16
-            # Captured span from before rollback must remain untouched (k_f16).
-            sp_bk, _, _ = sp_b_orig.materialize()
+            # Surviving sibling b0 MUST retain its exact k_f16[:16] values after CoW move.
+            assert _max_abs_diff(b0.keys, k_f16[..., :16, :]) < 1e-5
+            assert _max_abs_diff(b0.values, v_f16[..., :16, :]) < 1e-5
+            assert _max_abs_diff(b1.keys, k_bf16.astype(mx.float16)[..., :16, :]) < 1e-3
+            # Captured layer-1 span from before rollback must remain untouched (k_f16).
+            sp_bk, _, _ = sp_b1_orig.materialize()
             assert _max_abs_diff(sp_bk, k_f16) < 1e-5
-            sp_b_orig.release()
+            sp_b1_orig.release()
 
-            # Released span raises without wiping live b0/b1.
+            # Trimmed lease with NO live span still triggers is_rollback CoW move
+            # (incrementing pool_rollback_moves) and preserves surviving b0.keys.
+            b0.trim(4)
+            b1.trim(16)
+            assert ls_b.trimmed is True and b0.offset == 12 and b1.offset == 0
+            rb_before = dp.pool_rollback_moves
+            b1.restore_dense_kv(k_bf16, v_bf16, 12)
+            mx.eval(*b1.pool_eval_arrays())
+            assert dp.pool_rollback_moves == rb_before + 1
+            assert b0.offset == 12 and b1.offset == 12
+            assert _max_abs_diff(b0.keys, k_f16[..., :12, :]) < 1e-5
+            assert _max_abs_diff(b1.keys, k_bf16.astype(mx.float16)[..., :12, :]) < 1e-3
+
+            # Released span raises without wiping live b0/b1 or releasing ls_b.
             sp_dead = b0.capture_l0_span()
             assert sp_dead is not None
             sp_dead.release()
             with pytest.raises(RuntimeError):
-                b0.set_pending_span(sp_dead.span, 16)
-            assert b0.offset == 16 and b1.offset == 16
+                b0.set_pending_span(sp_dead.span, 12)
+            assert ls_b.admitted is True and len(ls_b.pages) > 0
+            assert b0.offset == 12 and b1.offset == 12
+            assert _max_abs_diff(b0.keys, k_f16[..., :12, :]) < 1e-5
+            assert _max_abs_diff(b1.keys, k_bf16.astype(mx.float16)[..., :12, :]) < 1e-3
 
             # Reused stack [b0, b1] restored with mixed [(_SPAN_TAG, sp_orig), dense_1]
             # preserves layer 0's span when layer 1 writes dense.
@@ -4786,10 +4851,25 @@ class TestPagedQuantAndKVarNRegressions:
             f1 = PagedKVCache.create(qp, ls_u, 1)
             q0.update_and_fetch(k_u, v_u)
             mx.eval(*q0.pool_eval_arrays())
-            # Layer 1 is intentionally unbound; forcing OOM during _switch_lease_to_dense
+            # Layer 1 is intentionally unbound; forcing _switch_lease_to_dense
+            # both when admitted AND when holding a pending_span with pending_len > 0
             # must NOT hit AssertionError in gather_pages_layer.
+            sp_u = q0.capture_l0_span()
+            assert sp_u is not None
             q0._switch_lease_to_dense()
             assert q0._dense_fallback is True and f1._dense_fallback is True
+            assert qp.layer_streams(1) is None
+
+            ls_pend = qp.create_lease()
+            pq0 = PagedQuantizedKVCache.create(qp, ls_pend, 0, group_size=64, bits=8)
+            pf1 = PagedKVCache.create(qp, ls_pend, 1)
+            pq0.set_pending_span(sp_u.span, 16)
+            pf1.set_pending_span(sp_u.span, 16)
+            assert ls_pend.admitted is False and ls_pend.pending_len == 16
+            pq0._switch_lease_to_dense()
+            assert pq0._dense_fallback is True and pf1._dense_fallback is True
+            assert pq0.offset == 16 and pf1.offset == 0
+            sp_u.release()
 
             # Tuple passed to PagedKVCache.set_pending_blocks after PagedQuantizedKVCache
             # must NOT clear/unpin pending_blocks.
@@ -5036,7 +5116,7 @@ class TestPagedQuantAndKVarNRegressions:
                 assert la_o.has_other_populated_batch_owner(rc_o0) is False
                 assert la_o.has_other_populated_batch_owner(rc_o1) is True
 
-                # B == 1 BatchKVarNKVCache probes with is_batch=True in kvarn_sdpa.
+                # B == 1 BatchKVarNKVCache routes through kvarn_attention with is_batch=True.
                 from gmlx.cache import kvarn_sdpa as _ksdpa
 
                 seen_b: list[bool] = []
@@ -5046,13 +5126,14 @@ class TestPagedQuantAndKVarNRegressions:
                     seen_b.append(bool(kw.get("is_batch", False)))
                     return orig_vc(*a, **kw)
 
-                monkeypatch.setattr(_ksdpa, "_vector_chunks", _spy_vc)
-                bkv_one = BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=128)
-                bkv_one.update_and_fetch(kk[:, :, :32, :], vk[:, :, :32, :])
-                q_one = mx.zeros((1, 4, 1, 128), dtype=mx.float16)
-                assert _ksdpa._fused_ok(q_one, bkv_one, is_batch=True) is True
-                assert seen_b == [True]
-                monkeypatch.setattr(_ksdpa, "_vector_chunks", orig_vc)
+                with monkeypatch.context() as mp:
+                    mp.setattr(_ksdpa, "_vector_chunks", _spy_vc)
+                    bkv_one = BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=128)
+                    bkv_one.update_and_fetch(kk[:, :, :32, :], vk[:, :, :32, :])
+                    q_one = mx.zeros((1, 4, 1, 128), dtype=mx.float16)
+                    out_one = _ksdpa.kvarn_attention(q_one, bkv_one, 128**-0.5, None)
+                    mx.eval(out_one)
+                    assert seen_b and all(seen_b)
 
                 release_prompt_cache([pk_c, pbk_c, pb_o0])
                 kp2.drain()
@@ -5086,6 +5167,38 @@ class TestPagedQuantAndKVarNRegressions:
         bk_mix.offset = mx.array([-12, 2, 12], dtype=mx.int32)
         bk_mix.filter(mx.array([0, 1], dtype=mx.int32))
         assert bk_mix._row_ends == [0, 4] and bk_mix._idx == 4
+
+        # Same _row_ends filter invariants on PagedBatchKVCache and PagedBatchQuantizedKVCache.
+        dp_re = _make_dense_pool(num_layers=1)
+        qp_re = _make_uniform_pool(num_layers=1, bits=8, group_size=64)
+        try:
+            p_rows = [PagedKVCache.create(dp_re, dp_re.create_lease(), 0) for _ in range(3)]
+            pb_re = PagedBatchKVCache(dp_re, 0, p_rows, left_padding=[20, 10, 0])
+            pb_re.update_and_fetch(k12_3, v12_3)
+            pb_re._row_ends_armed = True
+            pb_re._set_row_ends([8, 12, 12])
+            pb_re.filter(mx.array([0, 1], dtype=mx.int32))
+            assert pb_re._idx >= 0 and (pb_re._row_ends is None or min(pb_re._row_ends) >= 0)
+            release_prompt_cache([pb_re])
+            dp_re.drain()
+
+            q_rows = [
+                PagedQuantizedKVCache.create(qp_re, qp_re.create_lease(), 0, group_size=64, bits=8)
+                for _ in range(3)
+            ]
+            pqb_re = PagedBatchQuantizedKVCache(
+                qp_re, 0, q_rows, group_size=64, bits=8, left_padding=[20, 10, 0]
+            )
+            pqb_re.update_and_fetch(k12_3, v12_3)
+            pqb_re._row_ends_armed = True
+            pqb_re._set_row_ends([8, 12, 12])
+            pqb_re.filter(mx.array([0, 1], dtype=mx.int32))
+            assert pqb_re._idx >= 0 and (pqb_re._row_ends is None or min(pqb_re._row_ends) >= 0)
+            release_prompt_cache([pqb_re])
+            qp_re.drain()
+        finally:
+            dp_re.close()
+            qp_re.close()
 
         wp_fb = PagePool(
             num_layers=2,
@@ -5144,3 +5257,783 @@ class TestPagedQuantAndKVarNRegressions:
             dp_p.drain()
         finally:
             dp_p.close()
+
+    def test_already_batched_extend_unwind_and_kvarn_mtp_alignment(
+        self, monkeypatch
+    ):
+        from gmlx._vendor.mlx_vlm.generate import ar as _ar
+        from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+        from gmlx.eval_guard import guard as _eg
+        from gmlx.spec import helpers as _sh
+
+        # 1. Already-batched PagedBatchKVCache _extend_cache failure on later layer
+        # AND on guard.eval rolls back cache_a to original width and leaks 0 leases/pages.
+        dp = _make_dense_pool(num_layers=2)
+        try:
+            k0, v0 = _rand_kv(1, 2, 16, 64, seed=1300)
+            k1, v1 = _rand_kv(1, 2, 12, 64, seed=1301)
+            orig_ext = _ar._extend_cache
+            try:
+                for use_pooled in (False, True):
+                    if use_pooled:
+                        install_batched_cachelist_admission()
+                    la = dp.create_lease()
+                    r_a = [PagedKVCache.create(dp, la, i) for i in range(2)]
+                    for c in r_a:
+                        c.update_and_fetch(k0, v0)
+                    mx.eval(*(a for c in r_a for a in c.pool_eval_arrays()))
+                    pb_a = [PagedBatchKVCache(dp, i, [r_a[i]]) for i in range(2)]
+                    before_pages = dp.live_page_count()
+
+                    # Case A: failure on layer 1 (in-place layer 0 already extended).
+                    cb_bad_b = [BatchKVCache([0]), object()]
+                    cb_bad_b[0].update_and_fetch(k1, v1)
+                    with pytest.raises((ValueError, AttributeError)):
+                        _ar._extend_cache(pb_a, cb_bad_b)
+                    assert pb_a[0].batch_size == 1 and pb_a[1].batch_size == 1
+                    assert la.released is False
+                    dp.drain()
+                    assert dp.live_page_count() == before_pages
+                    assert dp.pool_unclosed_leases == 0
+
+                    # Case B: failure in guard.eval after both layers extended in place.
+                    cb_ok = [BatchKVCache([0]) for _ in range(2)]
+                    for c in cb_ok:
+                        c.update_and_fetch(k1, v1)
+                    orig_eg_eval = _eg.eval
+
+                    def _boom(*a, **kw):
+                        if kw.get("site") in (
+                            "extend-cache-pooled",
+                            "extend-cache-batched",
+                        ):
+                            raise RuntimeError("simulated batched eval failure")
+                        return orig_eg_eval(*a, **kw)
+
+                    with monkeypatch.context() as mp:
+                        mp.setattr(_eg, "eval", _boom)
+                        with pytest.raises(RuntimeError, match="simulated batched eval failure"):
+                            _ar._extend_cache(pb_a, cb_ok)
+                    assert pb_a[0].batch_size == 1 and pb_a[1].batch_size == 1
+                    assert la.released is False
+                    dp.drain()
+                    assert dp.live_page_count() == before_pages
+                    assert dp.pool_unclosed_leases == 0
+                    release_prompt_cache(pb_a)
+                    dp.drain()
+                    assert dp.live_page_count() == 0
+                    assert dp.pool_unclosed_leases == 0
+            finally:
+                _ar._extend_cache = orig_ext
+        finally:
+            dp.close()
+
+        # 2. _left_align_kvarn_pair tail-zeros when starts == [0, 0] and ends differ,
+        # and _mtp_shared_kv_from_prompt_cache(prefix_align_paged_batch=True) aligns
+        # batched KVarN layers directly after unequal rollback.
+        bkv = BatchKVarNKVCache([0, 0], k_bits=6, v_bits=6, tail_tokens=128)
+        k_200, v_200 = _rand_kv(2, 2, 200, 128, seed=1302)
+        bkv.update_and_fetch(k_200, v_200)
+        bkv._trim_row(1, 40)
+        assert bkv.starts == [0, 0] and bkv.ends == [200, 160]
+        ak, av = _sh._left_align_kvarn_pair(bkv)
+        mx.eval(ak, av)
+        assert ak.shape == (2, 2, 200, 128)
+        assert float(mx.max(mx.abs(ak[1, :, 160:, :])).item()) == 0.0
+        assert float(mx.max(mx.abs(av[1, :, 160:, :])).item()) == 0.0
+
+        class _StubLayer:
+            layer_type = "full_attention"
+
+        class _StubInner:
+            layers = [_StubLayer()]
+
+        class _StubLM:
+            model = _StubInner()
+
+        reread = _sh._mtp_shared_kv_from_prompt_cache(
+            _StubLM(), [bkv], prefix_align_paged_batch=True
+        )
+        assert "full_attention" in reread
+        rk, rv = reread["full_attention"]
+        mx.eval(rk, rv)
+        assert float(mx.max(mx.abs(rk[1, :, 160:, :])).item()) == 0.0
+        assert _max_abs_diff(rk, ak) < 1e-6
+
+        # 3. _mtp_verify_without_logits skips redundant owned_copy when model
+        # marks shared_kv_sink.detached = True (as Gemma4TextModel does).
+        from gmlx.cache import page_pool as _pp
+
+        copy_calls = [0]
+        orig_oc = _pp.owned_copy
+
+        def _spy_oc(a):
+            copy_calls[0] += 1
+            return orig_oc(a)
+
+        class _DetachingInner:
+            layers = [_StubLayer(), _StubLayer()]
+            first_kv_shared_layer_idx = 1
+
+            def __call__(self, x, cache=None, shared_kv_sink=None, skip_final_norm=False):
+                if shared_kv_sink is not None:
+                    shared_kv_sink["full_attention"] = (
+                        mx.zeros((1, 2, 4, 64), dtype=mx.float16),
+                        mx.zeros((1, 2, 4, 64), dtype=mx.float16),
+                    )
+                    if hasattr(shared_kv_sink, "detached"):
+                        shared_kv_sink.detached = True
+                return mx.zeros((1, 1, 64), dtype=mx.float16)
+
+        class _DetachingLM:
+            model = _DetachingInner()
+
+        dp_d = _make_dense_pool(num_layers=1)
+        try:
+            pc_d = [PagedKVCache.create(dp_d, dp_d.create_lease(), 0)]
+            with monkeypatch.context() as mp:
+                mp.setattr(_pp, "owned_copy", _spy_oc)
+                res_v = _sh._mtp_verify_without_logits(
+                    _DetachingLM(), mx.zeros((1, 1), dtype=mx.int32), pc_d
+                )
+            assert res_v is not None and "full_attention" in res_v.shared_kv_states
+            assert copy_calls[0] == 0
+            release_prompt_cache(pc_d)
+        finally:
+            dp_d.close()
+
+    def test_reattach_pending_from_state_bind_oom_and_kvarn_extend_safety(
+        self, monkeypatch
+    ):
+        from gmlx.cache.paged_kv import PagedBatchWindowKVCache
+
+        # 1. Re-attaching the same pending_span on a reused unadmitted stack
+        # resets siblings when self.offset > 0 and updates lease.pending_len after trim.
+        dp = _make_dense_pool(num_layers=2)
+        try:
+            k24, v24 = _rand_kv(1, 2, 24, 64, seed=1310)
+            k_alt, v_alt = _rand_kv(1, 2, 24, 64, seed=1311)
+            ls_src = dp.create_lease()
+            s0 = PagedKVCache.create(dp, ls_src, 0)
+            s1 = PagedKVCache.create(dp, ls_src, 1)
+            s0.update_and_fetch(k24, v24)
+            s1.update_and_fetch(k24, v24)
+            mx.eval(*s0.pool_eval_arrays(), *s1.pool_eval_arrays())
+            sp = s0.capture_l0_span()
+            assert sp is not None
+
+            ls_r = dp.create_lease()
+            r0 = PagedKVCache.create(dp, ls_r, 0)
+            r1 = PagedKVCache.create(dp, ls_r, 1)
+            r0.set_pending_span(sp.span, 24)
+            r1.set_pending_span(sp.span, 24)
+            # Re-attach same span on r0, then dense restore r1: r1 must be reset
+            # to 0 by r0.set_pending_span so r1.restore_dense_kv does not wipe r0.
+            r0.set_pending_span(sp.span, 24)
+            assert r1.offset == 0
+            r1.restore_dense_kv(k_alt, v_alt, 24)
+            mx.eval(*r0.pool_eval_arrays(), *r1.pool_eval_arrays())
+            assert r0.offset == 24 and r1.offset == 24
+            assert _max_abs_diff(r0.keys, k24) < 1e-5
+            assert _max_abs_diff(r1.keys, k_alt) < 1e-5
+
+            # Trim unadmitted pending hit then re-attach same span at full length:
+            # lease.pending_len must update back from 16 to 24.
+            ls_t = dp.create_lease()
+            t0 = PagedKVCache.create(dp, ls_t, 0)
+            t1 = PagedKVCache.create(dp, ls_t, 1)
+            t0.set_pending_span(sp.span, 24)
+            t1.set_pending_span(sp.span, 24)
+            t0.trim(8)
+            t1.trim(8)
+            assert ls_t.pending_len == 16
+            t0.set_pending_span(sp.span, 24)
+            assert ls_t.pending_len == 24 and t1.offset == 0
+            t1.set_pending_span(sp.span, 24)
+            assert t0.offset == 24 and t1.offset == 24
+            assert _max_abs_diff(t0.keys, k24) < 1e-5
+
+            # PagedKVCache.prefix_cache_snapshot detaches before release + audit.
+            monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+            snap = s0.prefix_cache_snapshot()
+            sp.release()
+            release_prompt_cache([s0, s1, r0, r1, t0, t1])
+            dp.drain()
+            assert dp.live_page_count() == 0
+            assert _max_abs_diff(snap["state"][0], k24) < 1e-5
+
+            # PagedBatchKVCache.from_state + 1-layer dense extend with consumed pad.
+            ls_f = dp.create_lease()
+            cf = PagedKVCache.create(dp, ls_f, 0)
+            cf.update_and_fetch(k24, v24)
+            mx.eval(*cf.pool_eval_arrays())
+            pbf = PagedBatchKVCache(dp, 0, [cf])
+            rest_bk = PagedBatchKVCache.from_state(pbf.state, pbf.meta_state)
+            assert type(rest_bk) is BatchKVCache
+            rest_bk.filter(mx.array([0], dtype=mx.int32))
+            rest_bk.finalize()
+            assert int(rest_bk._idx) == 24
+
+            # Consumed cold pad (left_padding=[12], offset=[0]) must NOT re-apply 12 pad.
+            dp1 = _make_dense_pool(num_layers=1)
+            try:
+                ls1 = dp1.create_lease()
+                r1a = PagedKVCache.create(dp1, ls1, 0)
+                r1a.update_and_fetch(k24, v24)
+                mx.eval(*r1a.pool_eval_arrays())
+                pb1 = PagedBatchKVCache(dp1, 0, [r1a])
+                dense_consumed = BatchKVCache([12])
+                dense_consumed.offset = mx.array([0], dtype=mx.int32)
+                pb1.extend(dense_consumed)
+                assert pb1._query_left_pad == [0, 0]
+                release_prompt_cache([pb1])
+                dp1.drain()
+            finally:
+                dp1.close()
+
+            # _bind_if_needed catches RuntimeError/MemoryError without refusing layer.
+            dp_oom = _make_dense_pool(num_layers=1)
+            try:
+                ls_o = dp_oom.create_lease()
+                co = PagedKVCache.create(dp_oom, ls_o, 0)
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        dp_oom,
+                        "bind_layer",
+                        lambda *a, **kw: (_ for _ in ()).throw(MemoryError("slab oom")),
+                    )
+                    co.update_and_fetch(k24, v24)
+                assert co._dense_fallback is True and co.offset == 24
+                assert dp_oom.is_layer_refused(0) is False
+                release_prompt_cache([co])
+                dp_oom.drain()
+            finally:
+                dp_oom.close()
+
+            release_prompt_cache([pbf])
+            dp.drain()
+        finally:
+            dp.close()
+
+        # 2. PagedBatchQuantizedKVCache.from_state + PagedBatchWindowKVCache.from_state/meta_state.
+        qp = _make_uniform_pool(num_layers=1, bits=8, group_size=64)
+        wp = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=16 * 1024 * 1024,
+            pool_kind="window",
+        )
+        try:
+            k16, v16 = _rand_kv(1, 2, 16, 64, seed=1312)
+            lq = qp.create_lease()
+            rq = PagedQuantizedKVCache.create(qp, lq, 0, group_size=64, bits=8)
+            rq.update_and_fetch(k16, v16)
+            mx.eval(*rq.pool_eval_arrays())
+            pbq = PagedBatchQuantizedKVCache(qp, 0, [rq], group_size=64, bits=8)
+            rest_q = PagedBatchQuantizedKVCache.from_state(pbq.state, pbq.meta_state)
+            assert type(rest_q) is BatchQuantizedKVCache
+            rest_q.filter(mx.array([0], dtype=mx.int32))
+            rest_q.finalize()
+            assert int(rest_q._idx) == 16
+            release_prompt_cache([pbq])
+            qp.drain()
+
+            lw = wp.create_lease(window_size=128)
+            rw = PagedWindowKVCache.create(wp, lw, 0, 128)
+            rw.update_and_fetch(k16, v16)
+            mx.eval(*rw.pool_eval_arrays())
+            pbw = PagedBatchWindowKVCache(wp, 0, [rw], 128)
+            assert len(pbw.meta_state) == 4
+            from gmlx.cache.kv_cache import BatchRotatingKVCache
+
+            rest_w = PagedBatchWindowKVCache.from_state(pbw.state, pbw.meta_state)
+            assert type(rest_w) is BatchRotatingKVCache
+            rest_w.filter(mx.array([0], dtype=mx.int32))
+            rest_w.finalize()
+            assert int(rest_w._idx) == 16
+            release_prompt_cache([pbw])
+            wp.drain()
+        finally:
+            qp.close()
+            wp.close()
+
+        # 3. PagedBatchKVarNKVCache(_dense_fallback=True).extend(active_other) and
+        # active extend(incompatible PagedKVarNKVCache) validate before mutating other.
+        kp = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
+        kp4 = _make_kvarn_pool(num_layers=1, k_bits=4, v_bits=4, tail_tokens=128)
+        try:
+            k_len_kv = 260 if mx.default_device().type == mx.DeviceType.gpu else 64
+            kk, vk = _rand_kv(1, 2, k_len_kv, 128, seed=1313)
+            la = kp.create_lease()
+            lb = kp4.create_lease()
+            pba = PagedBatchKVarNKVCache(kp, 0, [la], [0], k_bits=6, v_bits=6, tail_tokens=128)
+            pba.update_and_fetch(kk, vk)
+            pba._switch_batch_to_dense()
+            other_bad = PagedKVarNKVCache.create(kp4, lb, 0, k_bits=4, v_bits=4, tail_tokens=128)
+            other_bad.update_and_fetch(kk, vk)
+            mx.eval(*other_bad.pool_eval_arrays())
+            assert other_bad._dense_fallback is False and lb.released is False
+            with pytest.raises(ValueError):
+                pba.extend(other_bad)
+            assert other_bad._dense_fallback is False and lb.released is False
+
+            lc = kp.create_lease()
+            pbc = PagedBatchKVarNKVCache(kp, 0, [lc], [0], k_bits=6, v_bits=6, tail_tokens=128)
+            pbc.update_and_fetch(kk, vk)
+            with pytest.raises(ValueError):
+                pbc.extend(other_bad)
+            assert other_bad._dense_fallback is False and lb.released is False
+            assert lb.live_batch_owners() == []
+            release_prompt_cache([pba, pbc, other_bad])
+            kp.drain()
+            kp4.drain()
+            assert kp.live_page_count() == 0 and kp4.live_page_count() == 0
+        finally:
+            kp.close()
+            kp4.close()
+
+    def test_fa_probe_buckets_uniform_config_and_kv_quant_unsupported_paths(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from gmlx._vendor.mlx_vlm import apc as _apc
+        from gmlx.cache import kvarn_sdpa as _ksdpa, paged_sdpa as _psdpa
+        from gmlx.cache.apc_manager import GmlxAPCManager
+        from gmlx.cache.paged_kv import (
+            restore_disk_layers_to_paged,
+            uniform_kv_quant_matches_pool,
+        )
+        from gmlx.cache.prefix_cache import _SPAN_TAG, _restore_entry
+        from gmlx.cache.snapshot import ckpt_lookup, ckpt_store
+
+        # 1. _fa_pool_ok checks hasattr(kq, "sdpa_fa_verify_pool") before CPU fast-path,
+        # keys on (tile_rows, has_window, q_chunks), and narrow verify skips probing.
+        stub_no_fa = types.SimpleNamespace()
+        assert _psdpa._fa_pool_ok(stub_no_fa, mx.float16, 128) is False
+
+        seen_fa: list[tuple[int, bool, int]] = []
+
+        def _fake_fa_probe(kq, dtype, d, ext_c, *, tile_rows=16, has_window=False, q_chunks=1):
+            seen_fa.append((tile_rows, has_window, q_chunks))
+            return tile_rows <= 32
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_psdpa, "_pool_fa_ok_cache", {})
+            mp.setattr(_psdpa, "_probe_fa_pool_ok", _fake_fa_probe)
+            if mx.default_device().type == mx.DeviceType.gpu:
+                import mlx_kquant as _kq_m
+
+                if hasattr(_kq_m, "sdpa_fa_verify_pool"):
+                    assert _psdpa._fa_pool_ok(
+                        _kq_m, mx.float16, 128, n_rows=20, has_window=False, q_chunks=1
+                    ) is True
+                    assert _psdpa._fa_pool_ok(
+                        _kq_m, mx.float16, 128, n_rows=40, has_window=False, q_chunks=1
+                    ) is False
+                    assert _psdpa._fa_pool_ok(
+                        _kq_m, mx.float16, 128, n_rows=20, has_window=True, q_chunks=2
+                    ) is True
+                    assert seen_fa == [(32, False, 1), (48, False, 1), (32, True, 2)]
+
+        # Narrow verify (q_len=2, gqa=2 -> gqa*q_len=4 < 18) skips _fa_pool_ok.
+        dp_nv = _make_dense_pool(num_layers=1)
+        try:
+            ls_nv = dp_nv.create_lease()
+            c_nv = PagedKVCache.create(dp_nv, ls_nv, 0)
+            k16, v16 = _rand_kv(1, 2, 16, 128, seed=1320)
+            c_nv.update_and_fetch(k16, v16)
+            mx.eval(*c_nv.pool_eval_arrays())
+            pb_nv = PagedBatchKVCache(dp_nv, 0, [c_nv])
+            fa_called = [0]
+            with monkeypatch.context() as mp:
+                mp.setattr(_psdpa, "_pool_fa_ok_cache", {})
+                mp.setattr(
+                    _psdpa,
+                    "_probe_fa_pool_ok",
+                    lambda *a, **kw: fa_called.__setitem__(0, fa_called[0] + 1) or True,
+                )
+                q_nv = mx.zeros((1, 4, 2, 128), dtype=mx.float16)
+                out_nv = paged_attention(q_nv, pb_nv, 128**-0.5, "causal")
+                mx.eval(out_nv)
+                if kq_has_paged_batch_ops():
+                    assert fa_called[0] == 0
+            release_prompt_cache([pb_nv])
+            dp_nv.drain()
+        finally:
+            dp_nv.close()
+
+        # 2. uniform_kv_quant_matches_pool rejects TurboQuant, fractional bits,
+        # and asymmetric key_bits/value_bits.
+        pool_q8 = {"scheme": "uniform", "bits": 8, "group_size": 64}
+        assert uniform_kv_quant_matches_pool({"bits": 8, "group_size": 64}, pool_q8) is True
+        assert uniform_kv_quant_matches_pool({"scheme": "turboquant", "bits": 8, "group_size": 64}, pool_q8) is False
+        assert uniform_kv_quant_matches_pool({"scheme": "uniform", "bits": 4.5, "group_size": 64}, pool_q8) is False
+        assert uniform_kv_quant_matches_pool({"scheme": "uniform", "bits": 8, "key_bits": 4, "value_bits": 8, "group_size": 64}, pool_q8) is False
+        assert uniform_kv_quant_matches_pool({"scheme": "uniform", "bits": 8, "key_scheme": "turboquant", "group_size": 64}, pool_q8) is False
+        assert uniform_kv_quant_matches_pool({"bits": 8, "group_size": None}, pool_q8) is True
+        assert uniform_kv_quant_matches_pool({"bits": 8, "group_size": False}, pool_q8) is False
+        assert uniform_kv_quant_matches_pool({"bits": 8, "group_size": 0}, pool_q8) is False
+
+        qp_m = _make_uniform_pool(num_layers=2, bits=8, group_size=64)
+        try:
+            ks2 = [_rand_kv(1, 2, 16, 64, seed=1321 + i)[0] for i in range(2)]
+            vs2 = [_rand_kv(1, 2, 16, 64, seed=1323 + i)[1] for i in range(2)]
+            for bad_cfg in (
+                {"scheme": "turboquant", "bits": 8, "group_size": 64},
+                {"scheme": "uniform", "bits": 4.5, "group_size": 64},
+                {"scheme": "uniform", "bits": 8, "key_bits": 4, "value_bits": 8, "group_size": 64},
+            ):
+                with pytest.raises(ValueError, match="does not match pool"):
+                    restore_disk_layers_to_paged(qp_m, ks2, vs2, 16, kv_quant_config=bad_cfg)
+        finally:
+            qp_m.close()
+
+        # 3. kv_quant_unsupported survives BatchKVCache.merge/extract, PagedKVCache,
+        # _clone_cache_entry_for_apc, _dense_checkpoint_prefix, exact disk save/load,
+        # and make_warm_batch_kv_cache_multi / _align_exact_batch_caches_to_kv_policy.
+        kc_u = KVCache()
+        k8, v8 = _rand_kv(1, 2, 8, 64, seed=1325)
+        kc_u.update_and_fetch(k8, v8)
+        kc_u.kv_quant_unsupported = True
+        kc_ok = KVCache()
+        kc_ok.update_and_fetch(k8, v8)
+        bm = BatchKVCache.merge([kc_ok, kc_u])
+        assert getattr(bm, "kv_quant_unsupported", False) is True
+        assert getattr(bm.extract(0), "kv_quant_unsupported", False) is True
+        cl = _apc._clone_cache_entry_for_apc(
+            kc_u, min_capacity_tokens=None, eval_targets=[]
+        )
+        assert getattr(cl, "kv_quant_unsupported", False) is True
+        pf = _apc._dense_checkpoint_prefix([kc_u], 4)
+        assert getattr(pf[0], "kv_quant_unsupported", False) is True
+        aligned = _apc._align_exact_batch_caches_to_kv_policy(
+            [bm, BatchKVCache.merge([kc_ok, kc_ok]), BatchKVCache.merge([kc_ok, kc_ok])],
+            {"scheme": "uniform", "bits": 8, "group_size": 64},
+        )
+        assert isinstance(aligned[0], BatchKVCache) and not isinstance(
+            aligned[0], BatchQuantizedKVCache
+        )
+        assert isinstance(aligned[1], BatchQuantizedKVCache)
+        assert isinstance(aligned[2], BatchKVCache)
+
+        multi_out, _ = _apc.make_warm_batch_kv_cache_multi(
+            [{"warm_cache": [kc_u, kc_ok, kc_ok], "prefix_len": 8}],
+            3,
+            kv_quant_config={"scheme": "uniform", "bits": 8, "group_size": 64},
+        )
+        assert isinstance(multi_out[0], BatchKVCache) and getattr(
+            multi_out[0], "kv_quant_unsupported", False
+        )
+        assert isinstance(multi_out[1], BatchQuantizedKVCache)
+
+        disk_u = _apc.DiskBlockStore(
+            tmp_path / "unsup_disk", namespace="unsup", num_workers=1
+        )
+        try:
+            key_u = 987654321
+            assert disk_u.save_exact_cache(
+                key_u, list(range(8)), 0, [kc_u, kc_ok], synchronous=True
+            )
+            loaded_res = disk_u.load_exact_cache(key_u)
+            assert loaded_res is not None
+            _, _, loaded_u = loaded_res
+            assert getattr(loaded_u[0], "kv_quant_unsupported", False) is True
+            assert getattr(loaded_u[1], "kv_quant_unsupported", False) is False
+        finally:
+            disk_u.close()
+
+        # 4. _ckpt_disk_lookup pre-expansion validation on kvarn_pool prevents
+        # width mutation when a short mismatched disk entry is restored.
+        kp_val = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
+        disk_kv = _apc.DiskBlockStore(
+            tmp_path / "kvarn_val_disk", namespace="kv_val", num_workers=1
+        )
+        mgr_kv = GmlxAPCManager(num_blocks=32, block_size=16, disk=disk_kv)
+        mgr_kv._disk_min_free_ram_bytes = 0
+        mgr_kv.kv_pool = kp_val
+        try:
+            bad_k = [KVarNKVCache(k_bits=4, v_bits=4, tail_tokens=128) for _ in range(3)]
+            k32, v32 = _rand_kv(1, 2, 32, 128, seed=1326)
+            for c in bad_k:
+                c.update_and_fetch(k32, v32)
+            arr_k = ArraysCache(size=1)
+            arr_k.cache[0] = mx.array([[1.0]], dtype=mx.float16)
+            mx.eval(arr_k.cache[0])
+            ids_k = list(range(500, 532))
+            assert ckpt_store(mgr_kv, ids_k, [*bad_k, arr_k], skeleton_disk=True) > 0
+            disk_kv.flush()
+            mgr_kv.clear()
+            hit_k, hlen_k = ckpt_lookup(mgr_kv, ids_k + [999])
+            assert hit_k is not None and hlen_k == 32
+            assert all(type(c) is KVarNKVCache for c in hit_k[:3])
+            assert kp_val.num_layers == 1
+
+            # sink_cap mismatch (with n_sealed == 0) must also fail pre-expansion validation.
+            bad_sink = [
+                KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128, sink_tokens=256)
+                for _ in range(3)
+            ]
+            for c in bad_sink:
+                c.update_and_fetch(k32, v32)
+            ids_sink = list(range(600, 632))
+            assert ckpt_store(mgr_kv, ids_sink, [*bad_sink, arr_k], skeleton_disk=True) > 0
+            disk_kv.flush()
+            mgr_kv.clear()
+            hit_s, hlen_s = ckpt_lookup(mgr_kv, ids_sink + [999])
+            assert hit_s is not None and hlen_s == 32
+            assert all(type(c) is KVarNKVCache for c in hit_s[:3])
+            assert kp_val.num_layers == 1
+        finally:
+            disk_kv.close()
+            kp_val.close()
+
+        # 5. prefix_cache._restore_entry submits mx.async_eval on 3-tuple QuantizedKVCache.
+        dp_pc = _make_dense_pool(num_layers=1)
+        try:
+            ls_pc = dp_pc.create_lease()
+            c_pc = PagedKVCache.create(dp_pc, ls_pc, 0)
+            k_pc, v_pc = _rand_kv(1, 2, 16, 64, seed=1327)
+            c_pc.update_and_fetch(k_pc, v_pc)
+            mx.eval(*c_pc.pool_eval_arrays())
+            sp_pc = c_pc.capture_l0_span()
+            assert sp_pc is not None
+            dst_q = QuantizedKVCache(group_size=64, bits=8)
+            eval_count = [0]
+            orig_ae = mx.async_eval
+
+            def _spy_ae(*a, **kw):
+                eval_count[0] += 1
+                return orig_ae(*a, **kw)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(mx, "async_eval", _spy_ae)
+                _restore_entry(dst_q, (_SPAN_TAG, sp_pc))
+            assert dst_q.offset == 16 and isinstance(dst_q.keys, tuple)
+            assert eval_count[0] >= 1
+            sp_pc.release()
+            release_prompt_cache([c_pc])
+            dp_pc.drain()
+        finally:
+            dp_pc.close()
+
+        # 6. kvarn_sdpa._fa_runs never poisons _fa_ok on transient error or CPU.
+        with monkeypatch.context() as mp:
+            iso_fa: dict = {}
+            mp.setattr(_ksdpa, "_fa_ok", iso_fa)
+            mp.setattr(_ksdpa, "_probe_fa", lambda d: None)
+            assert _ksdpa._fa_runs(128) is False
+            assert iso_fa == {}
+
+    def test_kvarn_page256_rollback_trim0_reattach_from_state_and_mixed_extend_unwind(
+        self, monkeypatch
+    ):
+        from gmlx._vendor.mlx_vlm.generate import ar as _ar
+        from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+        from gmlx.cache.kv_cache import BatchRotatingKVCache, CacheList
+        from gmlx.cache.paged_kv import PagedBatchWindowKVCache, paged_no_grow
+
+        # 1. Production page_size=256 KVarN pool: max_live_sibling_offset scales
+        # by GROUP=128 (not page_size=256), partial single-layer trim arms
+        # lease.trimmed=True for CoW rollback, and _bind_records_if_needed re-raises
+        # under paged_no_grow.
+        if mx.default_device().type == mx.DeviceType.gpu:
+            kp256 = _make_kvarn_pool(
+                num_layers=2, page_size=256, k_bits=6, v_bits=6, tail_tokens=128
+            )
+            try:
+                ls_k = kp256.create_lease()
+                k0 = PagedKVarNKVCache.create(kp256, ls_k, 0, k_bits=6, v_bits=6, tail_tokens=128)
+                k1 = PagedKVarNKVCache.create(kp256, ls_k, 1, k_bits=6, v_bits=6, tail_tokens=128)
+                k_a, v_a = _rand_kv(1, 2, 400, 128, seed=1340)
+                k0.update_and_fetch(k_a, v_a)
+                k1.update_and_fetch(k_a, v_a)
+                mx.eval(*k0.pool_eval_arrays(), *k1.pool_eval_arrays())
+                assert k0.n_sealed == 2 and k1.n_sealed == 2
+                # With page_size=256 and 2 sealed groups (256 tokens = 1 page),
+                # max_live_sibling_offset must be 256, never 512.
+                assert ls_k.max_live_sibling_offset() == 256
+                ref_k1, ref_v1 = k1._raw_single()
+                mx.eval(ref_k1, ref_v1)
+
+                # Partial single-layer trim on k0 lowers k0.n_sealed from 2 to 1
+                # (400 -> 350 tokens = 128 sink + 128 sealed + 94 live) while
+                # k1 stays at 2: lease.offset stays 256, lease.trimmed becomes True.
+                k0.trim(50)
+                assert k0.n_sealed == 1 and k1.n_sealed == 2
+                assert ls_k.offset == 256 and ls_k.trimmed is True
+
+                # Re-sealing k0 must trigger rollback CoW move without IndexError
+                # and preserve k1's exact sealed records.
+                rb0 = kp256.pool_rollback_moves
+                k_b, v_b = _rand_kv(1, 2, 60, 128, seed=1341)
+                k0.update_and_fetch(k_b, v_b)
+                mx.eval(*k0.pool_eval_arrays())
+                assert kp256.pool_rollback_moves == rb0 + 1
+                assert ls_k.offset == 256
+                got_k1, got_v1 = k1._raw_single()
+                mx.eval(got_k1, got_v1)
+                assert _max_abs_diff(got_k1, ref_k1) < 1e-4
+                assert _max_abs_diff(got_v1, ref_v1) < 1e-4
+                release_prompt_cache([k0, k1])
+                kp256.drain()
+                assert kp256.live_page_count() == 0
+            finally:
+                kp256.close()
+
+            kp_ng = _make_kvarn_pool(num_layers=1, page_size=256, k_bits=6, v_bits=6, tail_tokens=128)
+            try:
+                ls_ng = kp_ng.create_lease()
+                pb_ng = PagedBatchKVarNKVCache(kp_ng, 0, [ls_ng], [0], k_bits=6, v_bits=6, tail_tokens=128)
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        kp_ng,
+                        "bind_layer",
+                        lambda *a, **kw: (_ for _ in ()).throw(MemoryError("oom")),
+                    )
+                    with paged_no_grow([pb_ng]):
+                        with pytest.raises(MemoryError, match="oom"):
+                            pb_ng._bind_records_if_needed(2, 128)
+                release_prompt_cache([pb_ng])
+                kp_ng.drain()
+            finally:
+                kp_ng.close()
+
+        # 2. Trim-to-0 on layer 0 while layer 1 stays populated on same pending_span:
+        # re-attaching layer 0 must reset layer 1 so layer 1 does not wipe layer 0.
+        dp = _make_dense_pool(num_layers=2)
+        try:
+            k24, v24 = _rand_kv(1, 2, 24, 64, seed=1342)
+            k_alt, v_alt = _rand_kv(1, 2, 24, 64, seed=1343)
+            ls_s = dp.create_lease()
+            s0 = PagedKVCache.create(dp, ls_s, 0)
+            s1 = PagedKVCache.create(dp, ls_s, 1)
+            s0.update_and_fetch(k24, v24)
+            s1.update_and_fetch(k24, v24)
+            mx.eval(*s0.pool_eval_arrays(), *s1.pool_eval_arrays())
+            sp = s0.capture_l0_span()
+            assert sp is not None
+
+            ls_r = dp.create_lease()
+            r0 = PagedKVCache.create(dp, ls_r, 0)
+            r1 = PagedKVCache.create(dp, ls_r, 1)
+            r0.set_pending_span(sp.span, 24)
+            r1.set_pending_span(sp.span, 24)
+            r0.trim(24)
+            assert r0.offset == 0 and r1.offset == 24
+            r0.set_pending_span(sp.span, 24)
+            assert r1.offset == 0
+            r1.set_pending_span(sp.span, 24)
+            assert r0.offset == 24 and r1.offset == 24
+
+            r0.trim(24)
+            r0.set_pending_span(sp.span, 24)
+            assert r1.offset == 0
+            r1.restore_dense_kv(k_alt, v_alt, 24)
+            mx.eval(*r0.pool_eval_arrays(), *r1.pool_eval_arrays())
+            assert r0.offset == 24 and r1.offset == 24
+            assert _max_abs_diff(r0.keys, k24) < 1e-5
+            assert _max_abs_diff(r1.keys, k_alt) < 1e-5
+
+            # PagedBatchKVCache.state with active _row_ends right-aligns shorter rows.
+            ls_b0, ls_b1 = dp.create_lease(), dp.create_lease()
+            rb0 = PagedKVCache.create(dp, ls_b0, 0)
+            rb1 = PagedKVCache.create(dp, ls_b1, 0)
+            rb0.update_and_fetch(k24, v24)
+            rb1.update_and_fetch(k_alt[:, :, :16, :], v_alt[:, :, :16, :])
+            mx.eval(*rb0.pool_eval_arrays(), *rb1.pool_eval_arrays())
+            pb_e = PagedBatchKVCache(dp, 0, [rb0, rb1])
+            pb_e._row_ends_armed = True
+            pb_e._set_pads([0, 0])
+            pb_e._set_row_ends([24, 16])
+            rest_e = PagedBatchKVCache.from_state(pb_e.state, pb_e.meta_state)
+            assert list(rest_e.left_padding.tolist()) == [0, 8]
+            assert _max_abs_diff(rest_e.keys[1:2, :, 8:24, :], k_alt[:, :, :16, :]) < 1e-5
+
+            sp.release()
+            release_prompt_cache([s0, s1, r0, r1, pb_e])
+            dp.drain()
+        finally:
+            dp.close()
+
+        # 3. PagedBatchWindowKVCache.state / meta_state on mixed warm+cold left-padded
+        # rows preserves cold query left-padding in win_lp and matches k.shape[2].
+        wp = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=16 * 1024 * 1024,
+            pool_kind="window",
+        )
+        try:
+            k16, v16 = _rand_kv(1, 2, 16, 64, seed=1344)
+            rw0 = PagedWindowKVCache.create(wp, wp.create_lease(window_size=64), 0, 64)
+            rw1 = PagedWindowKVCache.create(wp, wp.create_lease(window_size=64), 0, 64)
+            rw0.update_and_fetch(k16, v16)
+            mx.eval(*rw0.pool_eval_arrays())
+            pbw = PagedBatchWindowKVCache(wp, 0, [rw0, rw1], 64)
+            object.__setattr__(pbw, "_query_left_pad", [0, 10])
+            pbw._set_pads([0, 26])
+            pbw._rebind_offset()
+            st_w = pbw.state
+            ms_w = pbw.meta_state
+            assert list(st_w[3].tolist()) == [0, 26]
+            assert int(ms_w[2]) == int(st_w[0].shape[2])
+            rest_bw = PagedBatchWindowKVCache.from_state(st_w, ms_w)
+            assert type(rest_bw) is BatchRotatingKVCache
+            assert list(rest_bw.left_padding.tolist()) == [0, 26]
+            assert int(rest_bw._idx) == int(rest_bw.keys.shape[2])
+            release_prompt_cache([pbw])
+            wp.drain()
+        finally:
+            wp.close()
+
+        # 4. _extend_cache partial-failure unwind rolls back dense BatchKVarNKVCache
+        # and CacheList layers in cache_a without leaving mismatched widths.
+        dp_m = _make_dense_pool(num_layers=1)
+        try:
+            k16_128, v16_128 = _rand_kv(1, 2, 16, 128, seed=1345)
+            k12_128, v12_128 = _rand_kv(1, 2, 12, 128, seed=1346)
+            orig_ext = _ar._extend_cache
+            try:
+                for use_pooled in (False, True):
+                    if use_pooled:
+                        install_batched_cachelist_admission()
+                    bkv_a = BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=128)
+                    bkv_a.update_and_fetch(k16_128, v16_128)
+                    cl_sub_a = BatchKVCache([0])
+                    cl_sub_a.update_and_fetch(k16_128, v16_128)
+                    cl_a = CacheList(cl_sub_a)
+                    la_m = dp_m.create_lease()
+                    ra_m = PagedKVCache.create(dp_m, la_m, 0)
+                    ra_m.update_and_fetch(k16_128, v16_128)
+                    mx.eval(*ra_m.pool_eval_arrays())
+                    pb_m = PagedBatchKVCache(dp_m, 0, [ra_m])
+                    before_pg = dp_m.live_page_count()
+
+                    bkv_b = BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=128)
+                    bkv_b.update_and_fetch(k12_128, v12_128)
+                    cl_sub_b = BatchKVCache([0])
+                    cl_sub_b.update_and_fetch(k12_128, v12_128)
+                    cl_b = CacheList(cl_sub_b)
+                    # Layer 2 (pb_m) gets a valid dense BatchKVCache; Layer 3 raises.
+                    db_m = BatchKVCache([0])
+                    db_m.update_and_fetch(k12_128, v12_128)
+                    with pytest.raises((ValueError, AttributeError)):
+                        _ar._extend_cache(
+                            [bkv_a, cl_a, pb_m, object()],
+                            [bkv_b, cl_b, db_m, object()],
+                        )
+                    assert len(bkv_a.ends) == 1
+                    assert cl_a.caches[0].batch_size == 1
+                    assert pb_m.batch_size == 1
+                    assert la_m.released is False
+                    dp_m.drain()
+                    assert dp_m.live_page_count() == before_pg
+                    assert dp_m.pool_unclosed_leases == 0
+                    release_prompt_cache([pb_m])
+                    dp_m.drain()
+                    assert dp_m.live_page_count() == 0
+            finally:
+                _ar._extend_cache = orig_ext
+        finally:
+            dp_m.close()

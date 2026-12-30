@@ -95,8 +95,6 @@ def _bare_evals_under_except(path: Path) -> list[str]:
 # under an except-carrying try inside a subpackage; the list shrinks as
 # they are routed through the guard and never grows.
 PRE_EXISTING = {
-    "cache/kvarn_sdpa.py:_probe_tg_limit mx.eval",
-    "cache/kvarn_sdpa.py:_probe_fa mx.eval",
     "models/deepseek_v4/model.py:_sparse_kernel_wide mx.eval",
     "models/kda_fused.py:_launches mx.eval",
 }

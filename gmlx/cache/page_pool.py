@@ -984,6 +984,7 @@ class RowLease:
         self.pending_span: PageSpan | None = None
         self.pending_len: int = 0
         self.pending_blocks: list[PagedBlockHandle] | None = None
+        self._pending_attached_layers: set[int] = set()
         # Weakref to the prior turn's PageSpan this lease adopted/continued from
         # (used to dedup only the superseded turn of this conversation).
         self.adopted_from: Any = None
@@ -1125,10 +1126,58 @@ class RowLease:
                 for r in rows:
                     if (
                         getattr(r, "_lease", None) is self
+                        and not getattr(r, "_dense_fallback", False)
                         and int(getattr(r, "offset", 0)) > 0
                     ):
                         return True
         return False
+
+    def max_live_sibling_offset(self) -> int:
+        """Highest live offset (or sealed-record token count for KVarN) across
+        active non-fallback layers and batch owners sharing this lease."""
+        best = 0
+        kvarn_group = 128
+        batch_kvarn_layers: set[int] = set()
+        for owner in self.live_batch_owners():
+            if getattr(owner, "_dense_fallback", False):
+                continue
+            leases = getattr(owner, "leases", None)
+            if isinstance(leases, (list, tuple)):
+                ns_fn = getattr(owner, "n_sealed_row", None)
+                if callable(ns_fn):
+                    owner_li = getattr(owner, "layer_idx", None)
+                    if owner_li is not None:
+                        batch_kvarn_layers.add(int(owner_li))
+                    for bi, ls in enumerate(leases):
+                        if ls is self:
+                            best = max(best, int(ns_fn(bi)) * kvarn_group)
+                else:
+                    ends = getattr(owner, "ends", None)
+                    if ends is not None:
+                        for bi, ls in enumerate(leases):
+                            if ls is self and bi < len(ends):
+                                best = max(best, int(ends[bi]))
+                continue
+            rows = getattr(owner, "rows", None)
+            if isinstance(rows, (list, tuple)):
+                for r in rows:
+                    if (
+                        getattr(r, "_lease", None) is self
+                        and not getattr(r, "_dense_fallback", False)
+                    ):
+                        best = max(best, int(getattr(r, "_offset", 0)))
+        for ref in list(self._layers):
+            sib = ref()
+            if sib is None or getattr(sib, "_dense_fallback", False):
+                continue
+            if hasattr(sib, "n_sealed"):
+                sib_li = getattr(sib, "layer_idx", None)
+                if sib_li is not None and int(sib_li) in batch_kvarn_layers:
+                    continue
+                best = max(best, int(sib.n_sealed) * kvarn_group)
+            else:
+                best = max(best, int(getattr(sib, "_offset", 0)))
+        return best
 
     def _invalidate_layer_views(self) -> None:
         self.layout_version += 1
@@ -1173,6 +1222,7 @@ class RowLease:
             for b in blks:
                 b.release()
         self.pending_len = 0
+        self._pending_attached_layers.clear()
         if not self.admitted:
             self.valid_start_pos = 0
         self._sync_leak_box()
@@ -4405,6 +4455,9 @@ class PagePool:
         sp = lease.start_pos
         need_local = max(0, need - sp)
         must_move = bool(for_rollback or force_move)
+        if must_move:
+            sib_local = max(0, lease.max_live_sibling_offset() - sp)
+            need_local = max(need_local, lease.local_len, sib_local)
         if not must_move and need_local <= lease.capacity_rows:
             return
         if lease.no_grow > 0:
@@ -4530,7 +4583,8 @@ class PagePool:
             stream if stream is not None else mx.default_stream(mx.default_device())
         )
         with self._lock:
-            copy_rows = lease.local_len
+            sib_local = max(0, lease.max_live_sibling_offset() - lease.start_pos)
+            copy_rows = max(lease.local_len, sib_local)
             try:
                 if copy_rows > 0:
                     self._copy_pages_prefix(
@@ -4606,9 +4660,11 @@ class PagePool:
                 self.pool_rollback_move_bytes += (
                     math.ceil(max(0, copy_rows) / p) * self.bytes_per_page
                 )
+                live_off = max(lease.offset, lease.start_pos + copy_rows)
                 lease.trimmed = False
-                lease.committed = min(lease.committed, lease.offset)
-                lease.max_written = lease.offset
+                lease.offset = live_off
+                lease.committed = min(lease.committed, live_off)
+                lease.max_written = live_off
             lease._sync_leak_box()
             lease._invalidate_layer_views()
 
@@ -4832,12 +4888,16 @@ class PagePool:
         """Idempotently record a layer trim to ``target_offset`` across sibling layers."""
         with self._lock:
             lease._l0_capture_group = None
-            new_off = max(lease.start_pos, int(target_offset))
+            raw_target = max(lease.start_pos, int(target_offset))
+            sib_max = lease.max_live_sibling_offset()
+            new_off = max(raw_target, sib_max)
             if not lease.admitted:
                 if lease.pending_len > new_off:
                     lease.pending_len = new_off
                 return
             old_off = lease.offset
+            if raw_target < old_off:
+                lease.trimmed = True
             if new_off >= old_off:
                 return
             p = self.page_size

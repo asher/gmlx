@@ -3957,50 +3957,107 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                 )
                 paged_kv_k: list[Any] | None = None
                 if kvarn_pool is not None:
+                    from .kvarn_cache import GROUP as _KV_GROUP
                     from .paged_kvarn import PagedKVarNKVCache
 
-                    klease_d = None
-                    try:
-                        kvarn_pool.ensure_num_layers(len(kvarn_disk_slots))
-                        klease_d = kvarn_pool.create_lease()
-                        built_k: list[Any] = []
+                    k_pool_ok = (
+                        getattr(kvarn_pool, "pool_kind", "") == "kvarn"
+                    )
+                    pool_qcfg_k = getattr(kvarn_pool, "kv_quant_config", None)
+                    max_k_tok = (
+                        int(kvarn_pool.max_pages_per_row)
+                        * int(kvarn_pool.page_size)
+                    )
+                    if k_pool_ok:
                         for li_k, (_, ke) in enumerate(kvarn_disk_slots):
-                            pkv = PagedKVarNKVCache.create(
-                                kvarn_pool,
-                                klease_d,
-                                li_k,
-                                k_bits=int(ke.k_bits),
-                                v_bits=int(ke.v_bits),
-                                tail_tokens=int(ke.tail_cap),
-                                sink_tokens=int(ke.sink_cap),
-                            )
-                            pkv.restore_dense_kvarn(ke)
-                            if pkv._dense_fallback:
-                                raise PagePoolOutOfMemoryError(
-                                    "kvarn PagePool exhausted during disk restore"
+                            if li_k < int(kvarn_pool.num_layers) and kvarn_pool.is_layer_refused(li_k):
+                                k_pool_ok = False
+                                break
+                            if isinstance(pool_qcfg_k, dict):
+                                pk_bits = pool_qcfg_k.get(
+                                    "k_bits", pool_qcfg_k.get("bits")
                                 )
-                            built_k.append(pkv)
-                        eval_k = [
-                            a
-                            for pkv in built_k
-                            for a in pkv.pool_eval_arrays()
-                        ]
-                        if eval_k:
-                            from gmlx.eval_guard import guard
+                                pv_bits = pool_qcfg_k.get(
+                                    "v_bits", pool_qcfg_k.get("bits")
+                                )
+                                p_tail = pool_qcfg_k.get("tail_tokens")
+                                p_sink = pool_qcfg_k.get(
+                                    "sink_cap", pool_qcfg_k.get("sink_tokens")
+                                )
+                                if (
+                                    (pk_bits is not None and int(ke.k_bits) != int(pk_bits))
+                                    or (pv_bits is not None and int(ke.v_bits) != int(pv_bits))
+                                    or (p_tail is not None and int(ke.tail_cap) != int(p_tail))
+                                    or (p_sink is not None and int(ke.sink_cap) != int(p_sink))
+                                ):
+                                    k_pool_ok = False
+                                    break
+                            if int(ke.n_sealed) * _KV_GROUP > max_k_tok:
+                                k_pool_ok = False
+                                break
+                            if li_k < int(kvarn_pool.num_layers):
+                                st_k = kvarn_pool.layer_streams(li_k)
+                                if st_k is not None:
+                                    if len(st_k) != 4:
+                                        k_pool_ok = False
+                                        break
+                                    if ke._allocated():
+                                        h_k = int(ke.stage_k.shape[1])
+                                        d_k = int(ke.stage_k.shape[3])
+                                        sl_k = d_k // _KV_GROUP
+                                        if (
+                                            int(st_k[0].heads) != h_k
+                                            or int(st_k[0].width) != sl_k * 512 * int(ke.k_bits)
+                                            or int(st_k[1].width) != 3 * d_k
+                                            or int(st_k[2].width) != sl_k * 512 * int(ke.v_bits)
+                                            or int(st_k[3].width) != 3 * d_k
+                                            or int(st_k[0].tokens_per_row) != _KV_GROUP
+                                        ):
+                                            k_pool_ok = False
+                                            break
+                    klease_d = None
+                    if k_pool_ok:
+                        try:
+                            kvarn_pool.ensure_num_layers(len(kvarn_disk_slots))
+                            klease_d = kvarn_pool.create_lease()
+                            built_k: list[Any] = []
+                            for li_k, (_, ke) in enumerate(kvarn_disk_slots):
+                                pkv = PagedKVarNKVCache.create(
+                                    kvarn_pool,
+                                    klease_d,
+                                    li_k,
+                                    k_bits=int(ke.k_bits),
+                                    v_bits=int(ke.v_bits),
+                                    tail_tokens=int(ke.tail_cap),
+                                    sink_tokens=int(ke.sink_cap),
+                                )
+                                pkv.restore_dense_kvarn(ke)
+                                if pkv._dense_fallback:
+                                    raise PagePoolOutOfMemoryError(
+                                        "kvarn PagePool exhausted during disk restore"
+                                    )
+                                built_k.append(pkv)
+                            eval_k = [
+                                a
+                                for pkv in built_k
+                                for a in pkv.pool_eval_arrays()
+                            ]
+                            if eval_k:
+                                from gmlx.eval_guard import guard
 
-                            guard.eval(
-                                *eval_k,
-                                site="ckpt-disk-kvarn-paged",
-                                owner="scratch",
-                            )
-                        commit_prompt_cache(built_k)
-                        paged_kv_k = built_k
-                    except BaseException as exc:
-                        if klease_d is not None:
-                            klease_d.release()
-                        if not isinstance(exc, (PagePoolOutOfMemoryError, ValueError)):
-                            raise
-                        paged_kv_k = None
+                                guard.eval(
+                                    *eval_k,
+                                    site="ckpt-disk-kvarn-paged",
+                                    owner="scratch",
+                                )
+                            commit_prompt_cache(built_k)
+                            paged_kv_k = built_k
+                        except BaseException as exc:
+                            if klease_d is not None:
+                                klease_d.release()
+                            if not isinstance(exc, (PagePoolOutOfMemoryError, ValueError)):
+                                raise
+                            paged_kv_k = None
                 if paged_kv_k is not None:
                     for (slot_i, _), pkv in zip(kvarn_disk_slots, paged_kv_k):
                         warm[slot_i] = pkv
@@ -4012,18 +4069,25 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                         warm[slot_i] = clone
             if plain_kv_slots:
                 kv_pool_mgr = getattr(manager, "kv_pool", None)
+                is_held_fp16_pool = bool(
+                    kv_pool_mgr is not None
+                    and (
+                        getattr(kv_pool_mgr, "_kvarn_held_fp16_only", False)
+                        or getattr(kv_pool_mgr, "kvarn_pool", None) is not None
+                    )
+                )
                 dense_pool = (
                     kv_pool_mgr
                     if (
                         kv_pool_mgr is not None
                         and getattr(kv_pool_mgr, "pool_kind", "dense") == "dense"
                         and not (
-                            (
-                                getattr(kv_pool_mgr, "_kvarn_held_fp16_only", False)
-                                or getattr(kv_pool_mgr, "kvarn_pool", None) is not None
+                            is_held_fp16_pool
+                            and (
+                                not kvarn_disk_slots
+                                or len(plain_kv_slots)
+                                > int(getattr(kv_pool_mgr, "num_layers", 0) or 0)
                             )
-                            and len(plain_kv_slots)
-                            > int(getattr(kv_pool_mgr, "num_layers", 0) or 0)
                         )
                     )
                     else None

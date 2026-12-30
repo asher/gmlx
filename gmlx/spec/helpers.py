@@ -426,6 +426,17 @@ def _unwrap_shared_kv_pair(kv: tuple) -> tuple[mx.array, mx.array]:
     return K, V
 
 
+class _SharedKVSink(dict):
+    """Dict passed to ``lm.model(..., shared_kv_sink=...)`` carrying whether
+    the model already unwrapped and detached all paged/view entries."""
+
+    __slots__ = ("detached",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.detached = False
+
+
 def _is_kv_view(x: Any) -> bool:
     return hasattr(x, "materialize") or (
         hasattr(x, "cache") and hasattr(x, "side")
@@ -447,7 +458,7 @@ def _left_align_kvarn_pair(k_cache: Any) -> tuple[mx.array, mx.array]:
     t_tot = int(km.shape[2])
     lens = [max(0, min(int(e), t_tot) - max(0, int(s))) for s, e in zip(starts, ends)]
     max_v = max(1, max(lens, default=0))
-    if all(int(s) == 0 for s in starts) and max_v == t_tot:
+    if all(int(s) == 0 and int(e) >= t_tot for s, e in zip(starts, ends)):
         return km, vm
     h, d = int(km.shape[1]), int(km.shape[3])
     rows_k: list[mx.array] = []
@@ -822,7 +833,7 @@ def _mtp_shared_kv_from_prompt_cache(
         and n_cache == first_shared
     ):
         return {}
-    if any(
+    if not prefix_align_paged_batch and any(
         getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache
     ):
         # state[:2] on a kvarn cache is (codes, axes), not (K, V); the
@@ -839,7 +850,20 @@ def _mtp_shared_kv_from_prompt_cache(
         lt = getattr(layer, "layer_type", None)
         if lt is None or lt in shared_kv_states:
             continue
-        if getattr(layer_cache, "is_paged_kvarn", False):
+        if getattr(layer_cache, "kv_quant_scheme", None) == "kvarn":
+            alloc_fn = getattr(layer_cache, "_allocated", None)
+            if (
+                callable(getattr(layer_cache, "materialize", None))
+                and (not callable(alloc_fn) or alloc_fn())
+            ):
+                if hasattr(layer_cache, "starts"):
+                    keys, values = _left_align_kvarn_pair(layer_cache)
+                else:
+                    import mlx_kquant as kq
+
+                    km, vm = layer_cache.materialize()
+                    keys, values = kq.kvarn_rotate(km), kq.kvarn_rotate(vm)
+                shared_kv_states[lt] = (keys, values)
             continue
         if not _has_state_attr(layer_cache):
             continue
@@ -993,7 +1017,7 @@ def _mtp_verify_without_logits(
         # prompt_cache above; return whatever shared_kv_states were extracted.
         return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_states)
 
-    shared_kv_sink: dict = {}
+    shared_kv_sink: dict = _SharedKVSink()
     hidden = lm.model(
         verify_input,
         cache=prompt_cache,
@@ -1005,11 +1029,12 @@ def _mtp_verify_without_logits(
             _is_kv_view(kv[0]) or _is_kv_view(kv[1])
             for kv in shared_kv_sink.values()
         )
+        already_detached = bool(getattr(shared_kv_sink, "detached", False))
         has_paged = any(
             getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
             for c in prompt_cache
         )
-        if has_views or has_paged:
+        if has_views or (has_paged and not already_detached):
             from gmlx.cache.page_pool import owned_copy
 
             detached_arrs_s: list[mx.array] = []

@@ -6153,9 +6153,17 @@ def _owned_decode_rounds_batch_body(
             reread_init = None
         elif (
             shared_kv
-            and entry_lp is not None
+            and (
+                entry_lp is not None
+                or any(
+                    getattr(c, "kv_quant_scheme", None) == "kvarn"
+                    for c in _leaf_caches(prompt_cache)
+                )
+            )
             and any(
-                hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+                hasattr(c, "rotated")
+                or getattr(c, "is_paged_batch", False)
+                or getattr(c, "kv_quant_scheme", None) == "kvarn"
                 for c in _leaf_caches(prompt_cache)
             )
         ):
@@ -6634,6 +6642,7 @@ def _owned_decode_rounds_batch_body(
                     hasattr(c, "rotated")
                     or hasattr(c, "_temporal_order")
                     or getattr(c, "is_paged_batch", False)
+                    or getattr(c, "kv_quant_scheme", None) == "kvarn"
                     for c in _leaf_caches(inj_cache)
                 )
                 if _needs_shared_kv and not gated and inj_skv is not None:
@@ -7335,7 +7344,9 @@ def _owned_decode_rounds_batch_body(
 
         _has_paged_batch = has_paged_layers(prompt_cache)
         _has_dense_hybrid_batch = any(
-            hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+            hasattr(c, "rotated")
+            or getattr(c, "is_paged_batch", False)
+            or getattr(c, "kv_quant_scheme", None) == "kvarn"
             for c in _leaf_caches(prompt_cache)
         )
         _shared_kv_pre_aligned = False

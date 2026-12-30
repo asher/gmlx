@@ -135,26 +135,31 @@ def _mtp_verify_without_logits(
             shared_kv_states = detached_map
         return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_states)
 
-    shared_kv_sink: dict = {}
+    # gmlx: never re-run lm.model after mutating prompt_cache; unwrap and detach KV views.
+    from gmlx.spec.helpers import (
+        _SharedKVSink,
+        _is_kv_view,
+        _unwrap_shared_kv_pair,
+    )
+
+    shared_kv_sink: dict = _SharedKVSink()
     hidden = lm.model(
         verify_input,
         cache=prompt_cache,
         shared_kv_sink=shared_kv_sink,
         skip_final_norm=True,
     )
-    # gmlx: never re-run lm.model after mutating prompt_cache; unwrap and detach KV views.
-    from gmlx.spec.helpers import _is_kv_view, _unwrap_shared_kv_pair
-
     if shared_kv_sink:
         has_views = any(
             _is_kv_view(v[0]) or _is_kv_view(v[1])
             for v in shared_kv_sink.values()
         )
+        already_detached = bool(getattr(shared_kv_sink, "detached", False))
         has_paged = any(
             getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
             for c in prompt_cache
         )
-        if has_views or has_paged:
+        if has_views or (has_paged and not already_detached):
             from gmlx.cache.page_pool import owned_copy
 
             detached_arrs_s: List[mx.array] = []

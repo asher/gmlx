@@ -707,6 +707,44 @@ def install_batched_cachelist_admission() -> None:
                 list(cache_a), list(cache_b)
             )
         src_b = ingested_b if ingested_b is not None else cache_b
+        from gmlx.cache.kv_cache import _collect_cache_ids
+
+        orig_a_ids: set[int] = set()
+        _collect_cache_ids(cache_a, orig_a_ids)
+        mutated_a: list[tuple[Any, int]] = []
+
+        def _batch_width(c_obj: Any) -> int | None:
+            rows_c = getattr(c_obj, "rows", None)
+            if isinstance(rows_c, (list, tuple)):
+                return len(rows_c)
+            if not getattr(c_obj, "_dense_fallback", False):
+                leases_c = getattr(c_obj, "leases", None)
+                if isinstance(leases_c, (list, tuple)):
+                    return len(leases_c)
+            ends_c = getattr(c_obj, "ends", None)
+            if isinstance(ends_c, (list, tuple)):
+                return len(ends_c)
+            bs_c = getattr(c_obj, "batch_size", None)
+            if isinstance(bs_c, int):
+                return bs_c
+            caches_c = getattr(c_obj, "caches", None)
+            if isinstance(caches_c, (list, tuple)) and caches_c:
+                return _batch_width(caches_c[0])
+            return None
+
+        def _collect_added_objs(c_obj: Any, prev_b: int, out: list[Any]) -> None:
+            rows_m = getattr(c_obj, "rows", None)
+            if isinstance(rows_m, (list, tuple)):
+                out.extend(rows_m[prev_b:])
+            if not getattr(c_obj, "_dense_fallback", False):
+                leases_m = getattr(c_obj, "leases", None)
+                if isinstance(leases_m, (list, tuple)):
+                    out.extend(leases_m[prev_b:])
+            caches_m = getattr(c_obj, "caches", None)
+            if isinstance(caches_m, (list, tuple)):
+                for sub in caches_m:
+                    _collect_added_objs(sub, prev_b, out)
+
         try:
             for ca_in, cb_in, cb_orig in zip(cache_a, src_b, cache_b):
                 ca_orig = ca_in
@@ -740,7 +778,10 @@ def install_batched_cachelist_admission() -> None:
                         to_dense = getattr(cb, "to_dense_batch", None)
                         if callable(to_dense):
                             cb = to_dense()
+                prev_b = _batch_width(ca) if ca is ca_orig else None
                 extended.append(ca)
+                if ca is ca_orig and prev_b is not None:
+                    mutated_a.append((ca, prev_b))
                 ca.extend(cb)
                 if not _collect_no_copy_eval(ca, batched_eval):
                     eval_cache(ca)
@@ -759,10 +800,25 @@ def install_batched_cachelist_admission() -> None:
                     batched_eval, site="extend-cache-batched", owner="owned"
                 )
         except BaseException:
+            for ca_m, prev_b in mutated_a:
+                cur_b = _batch_width(ca_m)
+                if cur_b is not None and cur_b > prev_b:
+                    added_objs: list[Any] = []
+                    _collect_added_objs(ca_m, prev_b, added_objs)
+                    filt = getattr(ca_m, "filter", None)
+                    if callable(filt):
+                        import mlx.core as mx
+
+                        try:
+                            filt(mx.array(list(range(prev_b)), dtype=mx.int32))
+                        except Exception:  # noqa: S110 - best-effort rollback on extend unwind
+                            pass
+                    if added_objs:
+                        release_prompt_cache(added_objs, _seen=set(orig_a_ids))
             if extended:
-                release_prompt_cache(extended, exclude=cache_a)
+                release_prompt_cache(extended, _seen=set(orig_a_ids))
             if ingested_b is not None:
-                release_prompt_cache(ingested_b, exclude=cache_a)
+                release_prompt_cache(ingested_b, _seen=set(orig_a_ids))
             raise
         if replaced:
             release_prompt_cache(replaced, exclude=extended)

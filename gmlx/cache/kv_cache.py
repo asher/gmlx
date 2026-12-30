@@ -2814,6 +2814,7 @@ class BatchKVCache(_BaseCache):
     step = 256
     _kv_routed = True
     _kv_grid = True
+    _right_padding = None
 
     def __init__(self, left_padding: List[int]):
         """
@@ -3158,6 +3159,10 @@ class BatchKVCache(_BaseCache):
         """Row ``idx`` over views of this cache's buffers: what ``extract``
         copies, for a caller that makes its own copy of it."""
         cache = KVCache()
+        if getattr(self, "kv_quant_unsupported", False):
+            cache.kv_quant_unsupported = True
+        if getattr(self, "kv_policy_exempt", False):
+            cache.kv_policy_exempt = True
         if self.keys is None or self.values is None:
             return cache
         padding = self.left_padding[idx].item()
@@ -3171,10 +3176,17 @@ class BatchKVCache(_BaseCache):
     def merge(cls, caches):
         lengths = [c.size() for c in caches]
         max_length = max(lengths)
+        has_unsup = any(getattr(c, "kv_quant_unsupported", False) for c in caches)
+        has_exempt = any(getattr(c, "kv_policy_exempt", False) for c in caches)
 
         # No cache has content so make an empty one
         if max_length == 0:
-            return BatchKVCache([0] * len(caches))
+            out_empty = BatchKVCache([0] * len(caches))
+            if has_unsup:
+                out_empty.kv_quant_unsupported = True
+            if has_exempt:
+                out_empty.kv_policy_exempt = True
+            return out_empty
 
         padding = [max_length - length for length in lengths]
         B = len(caches)
@@ -3196,6 +3208,10 @@ class BatchKVCache(_BaseCache):
         cache.values = values
         cache.offset = cache.offset + keys.shape[2]
         cache._idx = keys.shape[2]
+        if has_unsup:
+            cache.kv_quant_unsupported = True
+        if has_exempt:
+            cache.kv_policy_exempt = True
 
         return cache
 
@@ -4149,6 +4165,7 @@ class BatchQuantizedKVCache(_BaseCache):
     step = 256
     _kv_routed = True
     _kv_grid = True
+    _right_padding = None
 
     def __init__(
         self,

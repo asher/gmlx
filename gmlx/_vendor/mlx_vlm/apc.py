@@ -340,10 +340,18 @@ def _clone_cache_entry_for_apc(
     try:
         clone = getattr(c, "prefix_cache_clone", None)
         if callable(clone):
-            return clone(min_capacity_tokens=min_capacity_tokens)
-        return clone_cache_entry(
-            c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
-        )
+            cloned = clone(min_capacity_tokens=min_capacity_tokens)
+        else:
+            cloned = clone_cache_entry(
+                c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
+            )
+        # gmlx: preserve kv policy markers across exact-cache clones.
+        if cloned is not None:
+            if getattr(c, "kv_quant_unsupported", False):
+                setattr(cloned, "kv_quant_unsupported", True)
+            if getattr(c, "kv_policy_exempt", False):
+                setattr(cloned, "kv_policy_exempt", True)
+        return cloned
     except ClusterCacheMiss as e:
         logger.info("APC: remote segment snapshot unavailable (%s)", e)
         if _remote_miss is not None:
@@ -477,6 +485,11 @@ def _dense_checkpoint_prefix(prompt_cache: Sequence[Any], prefix_len: int) -> Li
             c.keys = source.keys[..., :prefix_len, :]
             c.values = source.values[..., :prefix_len, :]
             c.offset = prefix_len
+        # gmlx: preserve kv policy markers on trimmed dense prefix views.
+        if getattr(source, "kv_quant_unsupported", False):
+            setattr(c, "kv_quant_unsupported", True)
+        if getattr(source, "kv_policy_exempt", False):
+            setattr(c, "kv_policy_exempt", True)
         out.append(c)
     return out
 
@@ -1868,6 +1881,11 @@ class DiskBlockStore:
                     c.offset = int(metadata.get(f"{prefix}_offset", "0"))
                 except (TypeError, ValueError):
                     c.offset = 0
+                # gmlx: restore kv policy markers saved on kind="kv".
+                if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+                    c.kv_quant_unsupported = True
+                if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+                    c.kv_policy_exempt = True
                 return c
             k_entry = tensor_entries.get(f"{prefix}_k")
             v_entry = tensor_entries.get(f"{prefix}_v")
@@ -1899,6 +1917,11 @@ class DiskBlockStore:
             c.values = v
             c.offset = off
             c.step = step
+            # gmlx: restore kv policy markers saved on kind="kv".
+            if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+                c.kv_quant_unsupported = True
+            if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+                c.kv_policy_exempt = True
             eval_targets.extend([k, v])
             return c
 
@@ -3079,6 +3102,10 @@ class DiskBlockStore:
             metadata[f"{prefix}_step"] = str(
                 int(getattr(c, "step", getattr(type(c), "step", 256)) or 0)
             )
+            if getattr(c, "kv_quant_unsupported", False):  # gmlx:
+                metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+            if getattr(c, "kv_policy_exempt", False):  # gmlx:
+                metadata[f"{prefix}_kv_policy_exempt"] = "1"
             if c.keys is None or c.values is None or off <= 0:
                 metadata[f"{prefix}_empty"] = "1"
                 return True
@@ -4652,19 +4679,13 @@ def make_warm_kv_cache(
     # gmlx: zero-copy paged block restore when every matched block holds a
     # PagedBlockHandle on the same pool and layer_indices (both fp16 and
     # uniform affine quantized pools); mixed matches fall through to join_blocks.
+    from gmlx.cache.paged_kv import uniform_kv_quant_matches_pool
+
     handles = [b.kv_handle() for b in matched_blocks]
     first_h = handles[0]
     first_pool = getattr(first_h, "pool", None)
     pool_qcfg = getattr(first_pool, "kv_quant_config", None)
-    qcfg_matches = (kv_quant_config is None and pool_qcfg is None) or (
-        isinstance(kv_quant_config, dict)
-        and isinstance(pool_qcfg, dict)
-        and pool_qcfg.get("scheme") == "uniform"
-        and kv_quant_config.get("bits") is not None
-        and int(pool_qcfg.get("bits", 0)) == int(kv_quant_config["bits"])
-        and int(pool_qcfg.get("group_size", 64))
-        == int(kv_quant_config.get("group_size", 64))
-    )
+    qcfg_matches = uniform_kv_quant_matches_pool(kv_quant_config, pool_qcfg)
     if (
         qcfg_matches
         and getattr(first_h, "is_paged", False)
@@ -4748,22 +4769,60 @@ def make_warm_kv_cache(
         if capacity > prefix_len and kv_step > 0:
             capacity = ((capacity + kv_step - 1) // kv_step) * kv_step
 
+    # gmlx: honor per-layer unsupported_mask and quant_mask on dense fallback.
+    pool_fb = kv_pool if kv_pool is not None else first_pool
+    pool_qcfg_fb = (
+        getattr(pool_fb, "kv_quant_config", None) if pool_fb is not None else None
+    )
+    unsup_fb = (
+        kv_quant_config.get("unsupported_mask")
+        if isinstance(kv_quant_config, dict)
+        else None
+    ) or (
+        pool_qcfg_fb.get("unsupported_mask")
+        if isinstance(pool_qcfg_fb, dict)
+        else None
+    )
+    qmask_fb = (
+        kv_quant_config.get("quant_mask")
+        if isinstance(kv_quant_config, dict)
+        else None
+    ) or (
+        pool_qcfg_fb.get("quant_mask")
+        if isinstance(pool_qcfg_fb, dict)
+        else None
+    )
     for layer_idx in range(num_layers):
         merged_k, merged_v = joined[layer_idx]
-        quantize = kv_quant_config is not None and should_quantize_kv_layer(
-            layer_idx, num_layers
+        is_unsup = bool(
+            unsup_fb is not None
+            and layer_idx < len(unsup_fb)
+            and unsup_fb[layer_idx]
         )
-        out.append(
-            _fill_stream_layer_cache(
-                merged_k,
-                merged_v,
-                prefix_len,
-                quantize=quantize,
-                kv_quant_config=kv_quant_config,
-                capacity=None if quantize else capacity,
-                reuse_cache=step_probe if layer_idx == 0 and not quantize else None,
+        if qmask_fb is not None and layer_idx < len(qmask_fb):
+            quantize = (
+                kv_quant_config is not None
+                and not is_unsup
+                and bool(qmask_fb[layer_idx])
             )
+        else:
+            quantize = (
+                kv_quant_config is not None
+                and not is_unsup
+                and should_quantize_kv_layer(layer_idx, num_layers)
+            )
+        c_rest = _fill_stream_layer_cache(
+            merged_k,
+            merged_v,
+            prefix_len,
+            quantize=quantize,
+            kv_quant_config=kv_quant_config,
+            capacity=None if quantize else capacity,
+            reuse_cache=step_probe if layer_idx == 0 and not quantize else None,
         )
+        if is_unsup and not quantize:
+            setattr(c_rest, "kv_quant_unsupported", True)
+        out.append(c_rest)
     return out
 
 
@@ -4789,16 +4848,10 @@ def make_warm_kv_cache_from_layers(
         and not getattr(kv_pool, "_kvarn_held_fp16_only", False)
         and getattr(kv_pool, "kvarn_pool", None) is None
     ):
+        from gmlx.cache.paged_kv import uniform_kv_quant_matches_pool
+
         pool_qcfg = getattr(kv_pool, "kv_quant_config", None)
-        disk_q_ok = (kv_quant_config is None and pool_qcfg is None) or (
-            isinstance(kv_quant_config, dict)
-            and isinstance(pool_qcfg, dict)
-            and pool_qcfg.get("scheme") == "uniform"
-            and kv_quant_config.get("bits") is not None
-            and int(pool_qcfg.get("bits", 0)) == int(kv_quant_config["bits"])
-            and int(pool_qcfg.get("group_size", 64))
-            == int(kv_quant_config.get("group_size", 64))
-        )
+        disk_q_ok = uniform_kv_quant_matches_pool(kv_quant_config, pool_qcfg)
         if disk_q_ok:
             from gmlx.cache.page_pool import PagePoolOutOfMemoryError
             from gmlx.cache.paged_kv import restore_disk_layers_to_paged
@@ -4824,17 +4877,25 @@ def make_warm_kv_cache_from_layers(
     from .models.cache import should_quantize_kv_layer
 
     num_layers = len(layer_keys)
-    # gmlx: honor per-layer unsupported_mask and quant_mask from the paged pool
-    # on dense fallback so restored layers match kv_policy_flags.
+    # gmlx: honor per-layer unsupported_mask and quant_mask from kv_quant_config
+    # or the paged pool on dense fallback so restored layers match kv_policy_flags.
     pool_qcfg_fb = (
         getattr(kv_pool, "kv_quant_config", None) if kv_pool is not None else None
     )
     unsup_fb = (
+        kv_quant_config.get("unsupported_mask")
+        if isinstance(kv_quant_config, dict)
+        else None
+    ) or (
         pool_qcfg_fb.get("unsupported_mask")
         if isinstance(pool_qcfg_fb, dict)
         else None
     )
     qmask_fb = (
+        kv_quant_config.get("quant_mask")
+        if isinstance(kv_quant_config, dict)
+        else None
+    ) or (
         pool_qcfg_fb.get("quant_mask")
         if isinstance(pool_qcfg_fb, dict)
         else None
@@ -4895,22 +4956,57 @@ def make_warm_batch_kv_cache(
     joined = join_blocks(matched_blocks)
     num_layers = len(joined)
     prefix_len = block_tokens(matched_blocks)
+    # gmlx: honor per-layer unsupported_mask / quant_mask from blocks or config.
+    first_blk_h = matched_blocks[0].kv_handle()
+    blk_pool = getattr(first_blk_h, "pool", None)
+    blk_qcfg = (
+        getattr(blk_pool, "kv_quant_config", None) if blk_pool is not None else None
+    )
+    unsup_b = (
+        kv_quant_config.get("unsupported_mask")
+        if isinstance(kv_quant_config, dict)
+        else None
+    ) or (
+        blk_qcfg.get("unsupported_mask") if isinstance(blk_qcfg, dict) else None
+    )
+    qmask_b = (
+        kv_quant_config.get("quant_mask")
+        if isinstance(kv_quant_config, dict)
+        else None
+    ) or (
+        blk_qcfg.get("quant_mask") if isinstance(blk_qcfg, dict) else None
+    )
     out: List[Any] = []
     for layer_idx in range(num_layers):
         merged_k, merged_v = joined[layer_idx]  # [1, H, prefix_len, D]
-        quantize = kv_quant_config is not None and should_quantize_kv_layer(
-            layer_idx, num_layers
+        is_unsup = bool(
+            unsup_b is not None
+            and layer_idx < len(unsup_b)
+            and unsup_b[layer_idx]
         )
-        out.append(
-            _fill_batch_layer_cache(
-                merged_k,
-                merged_v,
-                left_padding=[0],
-                offset=[prefix_len],
-                quantize=quantize,
-                kv_quant_config=kv_quant_config,
+        if qmask_b is not None and layer_idx < len(qmask_b):
+            quantize = (
+                kv_quant_config is not None
+                and not is_unsup
+                and bool(qmask_b[layer_idx])
             )
+        else:
+            quantize = (
+                kv_quant_config is not None
+                and not is_unsup
+                and should_quantize_kv_layer(layer_idx, num_layers)
+            )
+        layer_c = _fill_batch_layer_cache(
+            merged_k,
+            merged_v,
+            left_padding=[0],
+            offset=[prefix_len],
+            quantize=quantize,
+            kv_quant_config=kv_quant_config,
         )
+        if is_unsup and not quantize:
+            setattr(layer_c, "kv_quant_unsupported", True)
+        out.append(layer_c)
     return out
 
 
@@ -4983,6 +5079,48 @@ def make_warm_batch_kv_cache_multi(
     head_dim = sample_k.shape[-1]
     dtype = sample_k.dtype
 
+    # gmlx: discover unsupported_mask / quant_mask from kv_quant_config or pick pools.
+    multi_pool_qcfg = None
+    for pick in picks:
+        if pick is None:
+            continue
+        wc_q = pick.get("warm_cache")
+        if wc_q:
+            for c_q in wc_q:
+                p_q = getattr(c_q, "pool", None)
+                if p_q is not None and isinstance(
+                    getattr(p_q, "kv_quant_config", None), dict
+                ):
+                    multi_pool_qcfg = p_q.kv_quant_config
+                    break
+        if multi_pool_qcfg is None and pick.get("matched_blocks"):
+            h_q = pick["matched_blocks"][0].kv_handle()
+            p_q = getattr(h_q, "pool", None)
+            if p_q is not None and isinstance(
+                getattr(p_q, "kv_quant_config", None), dict
+            ):
+                multi_pool_qcfg = p_q.kv_quant_config
+        if multi_pool_qcfg is not None:
+            break
+    unsup_m = (
+        kv_quant_config.get("unsupported_mask")
+        if isinstance(kv_quant_config, dict)
+        else None
+    ) or (
+        multi_pool_qcfg.get("unsupported_mask")
+        if isinstance(multi_pool_qcfg, dict)
+        else None
+    )
+    qmask_m = (
+        kv_quant_config.get("quant_mask")
+        if isinstance(kv_quant_config, dict)
+        else None
+    ) or (
+        multi_pool_qcfg.get("quant_mask")
+        if isinstance(multi_pool_qcfg, dict)
+        else None
+    )
+
     out: List[Any] = []
     eval_targets: List[mx.array] = []  # gmlx: submit merged copies only when detaching paged warm caches.
     for layer_idx in range(num_layers):
@@ -4991,6 +5129,11 @@ def make_warm_batch_kv_cache_multi(
         row_keys: List[mx.array] = []
         row_values: List[mx.array] = []
         layer_has_paged_warm = False  # gmlx:
+        layer_has_unsup = bool(
+            unsup_m is not None
+            and layer_idx < len(unsup_m)
+            and unsup_m[layer_idx]
+        )  # gmlx:
         for pick in picks:
             if pick is None:
                 # Cold row: full pre-warm zone is left padding (zeros).
@@ -5004,6 +5147,8 @@ def make_warm_batch_kv_cache_multi(
             wc_p = pick.get("warm_cache")  # gmlx:
             if wc_p is not None:
                 c_p = wc_p[layer_idx]
+                if getattr(c_p, "kv_quant_unsupported", False):
+                    layer_has_unsup = True
                 if getattr(c_p, "is_paged", False) and not getattr(
                     c_p, "_dense_fallback", False
                 ):
@@ -5033,9 +5178,19 @@ def make_warm_batch_kv_cache_multi(
 
         left_padding = [max_prefix - pl for pl in prefix_lens]
         offset = [pl for pl in prefix_lens]
-        quantize = kv_quant_config is not None and should_quantize_kv_layer(
-            layer_idx, num_layers
-        )
+        # gmlx: honor quant_mask and layer_has_unsup when building batch layers.
+        if qmask_m is not None and layer_idx < len(qmask_m):
+            quantize = (
+                kv_quant_config is not None
+                and not layer_has_unsup
+                and bool(qmask_m[layer_idx])
+            )
+        else:
+            quantize = (
+                kv_quant_config is not None
+                and not layer_has_unsup
+                and should_quantize_kv_layer(layer_idx, num_layers)
+            )
         layer_cache = _fill_batch_layer_cache(
             merged_k,
             merged_v,
@@ -5044,6 +5199,8 @@ def make_warm_batch_kv_cache_multi(
             quantize=quantize,
             kv_quant_config=kv_quant_config,
         )
+        if layer_has_unsup and not quantize:  # gmlx:
+            setattr(layer_cache, "kv_quant_unsupported", True)
         out.append(layer_cache)
         if layer_has_paged_warm:
             _collect_mx_arrays(layer_cache.state, eval_targets)  # gmlx: submit before source release

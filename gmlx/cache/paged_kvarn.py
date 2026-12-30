@@ -67,30 +67,15 @@ def _unflatten_axes(axes_4d: mx.array, head_dim: int) -> mx.array:
     return axes_4d.reshape(b, h, g, 3 * slices, GROUP)
 
 
-def _min_safe_trim_target(lease: RowLease, local_target: int) -> int:
-    """Keep lease.offset and pending_len wide enough for sibling layers that
-    have not yet read the reopened seal group during multi-layer trim."""
-    target = int(local_target)
-    batch_layers: set[int] = set()
-    for owner in lease.live_batch_owners():
-        if getattr(owner, "_dense_fallback", False):
-            continue
-        if not hasattr(owner, "n_sealed_row") or not hasattr(owner, "leases"):
-            continue
-        batch_layers.add(int(owner.layer_idx))
-        for bi, ls in enumerate(owner.leases):
-            if ls is lease and bi < len(owner.ends):
-                target = max(target, int(owner.n_sealed_row(bi)) * GROUP)
-    for ref in list(lease._layers):
-        sib = ref()
-        if (
-            sib is not None
-            and not getattr(sib, "_dense_fallback", False)
-            and hasattr(sib, "n_sealed")
-            and int(getattr(sib, "layer_idx", -1)) not in batch_layers
-        ):
-            target = max(target, int(sib.n_sealed) * GROUP)
-    return target
+def _reset_kvarn_sibling(sib: Any) -> None:
+    sib.n_sealed = 0
+    sib.offset = 0
+    sib.tail_start = 0
+    sib.tail_end = 0
+    sib.horizon_valid = False
+    for f in _SIDE_FIELDS:
+        setattr(sib, f, None)
+    sib._invalidate_run_view()
 
 
 class PagedKVarNKVCache(KVarNKVCache):
@@ -253,6 +238,8 @@ class PagedKVarNKVCache(KVarNKVCache):
             self._fall_back_dense()
             return False
         except (RuntimeError, MemoryError):
+            if self._lease.no_grow > 0:
+                raise
             self._switch_lease_to_dense()
             return False
         return True
@@ -674,8 +661,7 @@ class PagedKVarNKVCache(KVarNKVCache):
         self.tail_end = max(self.tail_start, self.tail_end - n)
         self.offset = new_off
         if self.n_sealed < old_sealed:
-            target = _min_safe_trim_target(self._lease, self.n_sealed * GROUP)
-            self._pool.note_layer_trimmed(self._lease, target)
+            self._pool.note_layer_trimmed(self._lease, self.n_sealed * GROUP)
         return n
 
     def commit(self, *, stream: Any = None) -> None:
@@ -1001,6 +987,7 @@ class PagedKVarNKVCache(KVarNKVCache):
             or (lease.pending_span is not None and lease.pending_span is not sp)
         )
         try:
+            reset_sibs_now = False
             if need_reset and (sp is None or lease.pending_span is not sp):
                 for ref in list(lease._layers):
                     sib = ref()
@@ -1009,9 +996,28 @@ class PagedKVarNKVCache(KVarNKVCache):
                         and not getattr(sib, "_dense_fallback", False)
                         and hasattr(sib, "n_sealed")
                     ):
-                        sib.n_sealed = 0
-                        sib.offset = 0
+                        _reset_kvarn_sibling(sib)
                 self._pool._release_lease_now(lease)
+                reset_sibs_now = True
+            elif (
+                sp is not None
+                and lease.pending_span is sp
+                and (
+                    self.offset > 0
+                    or self.n_sealed > 0
+                    or self.layer_idx in lease._pending_attached_layers
+                )
+            ):
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and sib is not self
+                        and not getattr(sib, "_dense_fallback", False)
+                        and hasattr(sib, "n_sealed")
+                    ):
+                        _reset_kvarn_sibling(sib)
+                reset_sibs_now = True
             if allocated and kspan.stage_k is not None:
                 from gmlx.eval_guard import guard
 
@@ -1046,6 +1052,11 @@ class PagedKVarNKVCache(KVarNKVCache):
                 if pinned_now:
                     lease.pending_span = sp
                     pinned_now = False
+                    lease._pending_attached_layers = {self.layer_idx}
+                elif reset_sibs_now:
+                    lease._pending_attached_layers = {self.layer_idx}
+                else:
+                    lease._pending_attached_layers.add(self.layer_idx)
                 lease.pending_len = int(n_sealed * GROUP)
                 lease._sync_leak_box()
         except BaseException:
@@ -1108,8 +1119,7 @@ class PagedKVarNKVCache(KVarNKVCache):
                     and not getattr(sib, "_dense_fallback", False)
                     and hasattr(sib, "n_sealed")
                 ):
-                    sib.n_sealed = 0
-                    sib.offset = 0
+                    _reset_kvarn_sibling(sib)
             pool._release_lease_now(lease)
         if not dense._allocated():
             self.offset = 0
@@ -1139,7 +1149,9 @@ class PagedKVarNKVCache(KVarNKVCache):
                         max(rec_tok, int(lease.pending_len)),
                         stream=cur_stream,
                     )
-                need_rows = max(rec_tok, int(lease.offset))
+                need_rows = max(
+                    rec_tok, int(lease.offset), lease.max_live_sibling_offset()
+                )
                 is_rollback = bool(lease.trimmed and 0 < lease.max_written)
                 if is_rollback or pool.would_overwrite_shared(lease, 0, rec_tok):
                     pool.ensure_capacity(
@@ -1152,6 +1164,8 @@ class PagedKVarNKVCache(KVarNKVCache):
                 elif need_rows > lease.capacity_rows:
                     pool.ensure_capacity(lease, need_rows, stream=cur_stream)
             except (PagePoolOutOfMemoryError, ValueError, RuntimeError, MemoryError):
+                if lease.no_grow > 0:
+                    raise
                 if not self._dense_fallback:
                     self._switch_lease_to_dense()
                 self._dense = _clone_dense(dense)
@@ -1493,6 +1507,8 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                 pool.refuse_layer(self.layer_idx)
             return False
         except (RuntimeError, MemoryError):
+            if any(ls.no_grow > 0 for ls in self.leases):
+                raise
             return False
         return True
 
@@ -2050,8 +2066,7 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         self.ends[b] = new_end
         new_sealed = self.n_sealed_row(b)
         if new_sealed < old_sealed:
-            target = _min_safe_trim_target(self.leases[b], new_sealed * GROUP)
-            self.pool.note_layer_trimmed(self.leases[b], target)
+            self.pool.note_layer_trimmed(self.leases[b], new_sealed * GROUP)
         self._top_up_tail(b)
 
     def prepare(self, *, left_padding=None, lengths=None, right_padding=None):
@@ -2168,19 +2183,38 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
     def extend(self, other: Any) -> None:
         if self._dense_fallback:
             if isinstance(other, PagedKVarNKVCache):
-                if not other._dense_fallback:
+                was_active = not other._dense_fallback
+                other_d = BatchKVarNKVCache.merge(
+                    [other._detached_dense_copy() if was_active else other._dense]
+                )
+                self._dense.extend(other_d)
+                if was_active:
                     other._switch_lease_to_dense()
-                other_d = BatchKVarNKVCache.merge([other._dense])
-            elif isinstance(other, PagedBatchKVarNKVCache):
-                if not other._dense_fallback:
+                self._sync_batch_from_dense()
+                return
+            if isinstance(other, PagedBatchKVarNKVCache):
+                was_active = not other._dense_fallback
+                other_d = other.to_dense_batch() if was_active else other._dense
+                self._dense.extend(other_d)
+                if was_active:
                     other._switch_batch_to_dense()
-                other_d = other._dense
-            else:
-                other_d = other
-            self._dense.extend(other_d)
+                self._sync_batch_from_dense()
+                return
+            self._dense.extend(other)
             self._sync_batch_from_dense()
             return
         if isinstance(other, PagedKVarNKVCache):
+            if (
+                other._dense_fallback
+                or other.pool is not self.pool
+                or other.layer_idx != self.layer_idx
+                or (self.k_bits, self.v_bits, self.sink_cap, self.tail_cap)
+                != (other.k_bits, other.v_bits, other.sink_cap, other.tail_cap)
+            ):
+                raise ValueError(
+                    f"[kvarn] PagedBatchKVarNKVCache cannot extend with "
+                    f"{type(other).__name__}"
+                )
             other = PagedBatchKVarNKVCache.merge([other])
         if not self._compatible_paged(other):
             raise ValueError(
