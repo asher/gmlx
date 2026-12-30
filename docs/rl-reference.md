@@ -375,10 +375,14 @@ Key RLVR and LoRA options:
   `self_attn.v_proj`, `self_attn.o_proj`, `mlp.gate_proj`, `mlp.up_proj`,
   `mlp.down_proj`): layer-relative Python module paths to adapt, or `all`
   to auto-discover every adaptable dense linear projection in the target
-  layers in canonical order (including extra dense projections such as
-  `self_attn.gate_proj` on Muse Glimmer or `linear_attn.*` and shared
-  experts on hybrid GDN models, while excluding `lm_head`, norms,
-  embeddings, routed switch stacks, and MTP layers). Mixing `all` with
+  layers in canonical order. Discovery includes extra dense projections
+  such as `self_attn.gate_proj` on Muse Glimmer or `linear_attn.*` and
+  shared experts on hybrid GDN models. It excludes `lm_head`, norms,
+  embeddings, routed switch stacks, sparse-attention `indexer` modules,
+  MTP layers, and loader-fused projections that cannot map to a single
+  base GGUF tensor. Target layers containing Planar INT8
+  (`KQuantInt8Linear`) projections are refused with `--keys all` (pass
+  explicit float module paths with `--keys` instead). Mixing `all` with
   other keys, output head keys, and `--adapter-type cvec` are refused.
   The resolved key list is logged once at startup and recorded in the
   checkpoint fingerprint.
@@ -614,18 +618,26 @@ Additional export and metric outputs during training:
   count of completed steps) beside `--adapter-out` every `N` steps
   strictly before the final step (never duplicating the final export).
 - `--metrics-out PATH`: streams one flushed JSONL line per step and per
-  eval. Step records carry `event: "step"` plus the step metric fields
-  (`step`, `reward_mean`, `reward_std`, `mean_completion_len`,
-  `truncated_frac`, `zero_var_group_frac`, `reward_error_frac`,
-  `pg_loss`, `kl`, `entropy`, `clip_frac`, `tis_clip_frac`, `grad_norm`,
-  `rollout_learner_gap`, timings, and `eta_s`, or preference/ES step
-  fields for `dpo`, `simpo`, and `es`). Eval records carry
-  `event: "eval"` plus `step`, `eval_reward_mean`, `eval_mean_len`,
-  `eval_truncated_frac`, `eval_error_frac`, `eval_s`, and
-  `eval_mean_turns` (for multi-turn), or `eval_loss`, `eval_pref_acc`,
-  and `eval_margin_mean` (for offline preference runs). Fresh runs
-  truncate `PATH`; on `--resume`, `gmlx rl` atomically prunes any
-  uncheckpointed crash tail or truncated trailing line and appends.
+  eval. Step records carry `event: "step"` plus the step metric fields.
+  For RLVR (`dr_grpo`, `grpo`, `dapo`), step fields are `step`,
+  `reward_mean`, `reward_std`, `mean_completion_len`, `truncated_frac`,
+  `zero_var_group_frac`, `reward_error_frac`, `n_kept`,
+  `all_truncated_step`, `mean_turns` (for multi-turn), `prefill_s`,
+  `decode_s`, `verify_s`, `ref_s`, `train_s`, `pg_loss`, `kl`, `entropy`,
+  `clip_frac`, `tis_clip_frac`, `grad_norm`, `rollout_learner_gap`, and
+  `eta_s`. For `dpo` and `simpo`, step fields include `step`, `pg_loss`,
+  `pref_acc`, `pref_margin`, `grad_norm`, `ref_s`, `train_s`, `eta_s`,
+  and `n_pairs` (plus rollout fields for online preference). For `es`,
+  step fields include `step`, `reward_mean`, `reward_std`, `valid_pairs`,
+  `total_pairs`, `skipped_pairs`, `updated`, `update_norm`, `lr`,
+  `mean_completion_len`, `truncated_frac`, `reward_error_frac`,
+  `completion_tokens`, `mean_turns` (for multi-turn), and `eta_s`. Eval
+  records carry `event: "eval"` plus `step`, `eval_reward_mean`,
+  `eval_mean_len`, `eval_truncated_frac`, `eval_error_frac`, `eval_s`,
+  and `eval_mean_turns` (for multi-turn), or `eval_loss`,
+  `eval_pref_acc`, and `eval_margin_mean` (for offline preference runs).
+  Fresh runs truncate `PATH`. On `--resume`, `gmlx rl` atomically prunes
+  any uncheckpointed crash tail or truncated trailing line and appends.
 
 ## Standalone evaluation and RFT collection
 
@@ -676,10 +688,10 @@ gmlx rl Qwen3-0.6B-Q8_0.gguf --eval-only --prompts eval.jsonl \
   `observation_role`.
 - `--rft-out PATH`: writes complete, valid trajectories with
   `reward >= --rft-min-reward` (default `1.0`) as `{"messages": [...]}`
-  JSONL rows ready for `gmlx train --data ./rft-data --mask-prompt`
-  (write to `<dir>/train.jsonl` because `gmlx train --data` expects a
-  dataset folder). Refused with `--no-chat-template`. Trajectories that
-  stopped on `length`, `episode_length`, `env_error`, or `max_turns`,
+  JSONL rows (prepending `--system-prompt` when set) ready for
+  `gmlx train --data ./rft-data --mask-prompt` (write to `<dir>/train.jsonl`
+  because `gmlx train --data` expects a dataset folder). Refused with
+  `--no-chat-template`. Trajectories that stopped on `length`, `episode_length`, `env_error`, or `max_turns`,
   multi-turn episodes whose last turn has `done=False`, empty replies,
   and replies cut off inside thinking are excluded. Assistant messages
   adapt to the model's chat template: templates reading
@@ -919,9 +931,9 @@ for runnable Python API notebooks.
   NemoChonk, and Nemotron-H expert blocks are not supported.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
-- `--init-adapter` refuses output head LoRA pairs. `token_embd` LoRA
-  pairs require untied embeddings with `--stack-init-adapter
-  --export-delta-only`.
+- During training, `--init-adapter` refuses output head LoRA pairs
+  (allowed in `--eval-only`). `token_embd` LoRA pairs require untied
+  embeddings with `--stack-init-adapter --export-delta-only`.
 - `--adapter-type vera` and `--adapter-type tinylora` do not support
   `--init-adapter`, `--expert-lora`, `--lora-alpha`, `--rslora`, or
   `--lora-plus-ratio`.

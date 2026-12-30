@@ -342,6 +342,9 @@ describes.
 ## Limitations
 
 - Only LoRA adapters work. DoRA on a quantized model is not supported.
+- Planar INT8 (`GGML_TYPE_I8` + `.qscale`) projections are not
+  LoRA-adaptable in `gmlx train` or `gmlx rl` (use a K-quant or float
+  GGUF base for training).
 - An adapter can change the dense linear layers, the token embedding and
   the [expert down projections](#adapters-on-moe-models).
 - A token embedding pair needs a model with its own output head, so Gemma 4

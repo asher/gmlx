@@ -918,7 +918,7 @@ GGUFs set `template_controls` to `null`):
 | `reasoning_effort_var` | string or `null` | Template variable for `--reasoning-effort` (such as `reasoning_effort` or `reasoning_strength`). |
 | `reasoning_effort_levels` | list of strings | Allowed effort level names when the template constrains them, or empty if unconstrained. |
 | `reasoning_effort_constrained` | boolean | True when the template restricts effort to specific level names or branches. |
-| `supports_numeric_effort` | boolean | True when the template accepts numeric effort budgets (such as `1..100`). |
+| `supports_numeric_effort` | boolean | True when the template accepts numeric effort budgets (such as `0` to `0.99` on Inkling 2). |
 
 ## gmlx rm
 
@@ -1131,7 +1131,7 @@ gmlx run base-Q8_0.gguf --adapter my-lora.gguf --prompt "..."
 | `--rank N` | `8` | Set the LoRA rank. |
 | `--scale F` | `20.0` | Set the LoRA scale. Alpha is scale times rank. |
 | `--dropout F` | `0.0` | Set the LoRA dropout, below 1. |
-| `--learning-rate F` | `1e-4` | Set the AdamW learning rate. |
+| `--learning-rate F` | `1e-4` | Set the Adam learning rate. |
 | `--lr-schedule NAME` | `constant` | Choose `constant` or `cosine` learning-rate schedule over `--iters`. |
 | `--warmup-steps N` | `0` | Ramp the learning rate linearly over this many steps, at least 0 and below `--iters`. |
 | `--min-lr-ratio F` | `0.1` with cosine | Set the cosine learning-rate floor as a fraction of `--learning-rate` in `[0, 1]`, refused with `constant`. |
@@ -1201,7 +1201,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--save-adapter-every N` | None | Export a periodic snapshot adapter `<stem>.step<step:04d>.gguf` beside `--adapter-out` every N steps before completion (refused with `--eval-only`). |
 | `--eval-only` | Off | Run rollouts and scoring without modifying weights or exporting an adapter (omits `--adapter-out`, defaults `--group-size` to `1`). |
 | `--rollouts-out PATH` | None | Write one JSONL row per evaluated trajectory with prompt, completion, turns, reward, validity, truncation, and meta (requires `--eval-only`). |
-| `--rft-out PATH` | None | Write complete, valid trajectories with reward at least `--rft-min-reward` as `messages` JSONL for `gmlx train --mask-prompt` (`--eval-only`, needs template). |
+| `--rft-out PATH` | None | Write complete, valid trajectories scoring at least `--rft-min-reward` as `messages` JSONL for `gmlx train --mask-prompt` (`--eval-only`). |
 | `--rft-min-reward F` | `1.0` | Minimum reward threshold for trajectories written to `--rft-out` (requires `--eval-only`). |
 | `--metrics-out PATH` | None | Stream flushed JSONL step and eval metrics to this file (truncates on fresh runs, appends on `--resume`). |
 | `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`, or `es`. |

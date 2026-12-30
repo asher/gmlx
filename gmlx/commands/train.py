@@ -400,7 +400,7 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
     p.add_argument("--dropout", type=_dropout, default=0.0,
                    help="LoRA dropout in [0, 1) (default: 0.0).")
     p.add_argument("--learning-rate", type=float, default=1e-4,
-                   help="AdamW learning rate (default: 1e-4).")
+                   help="Adam learning rate (default: 1e-4).")
     p.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant",
                    help="Learning-rate schedule over --iters: constant or cosine "
                         "(default: constant).")

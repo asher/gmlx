@@ -242,8 +242,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         help=(
             "Output path to atomically export the adapter whenever held-out "
             "eval improves on the best score seen so far. Requires "
-            "--eval-prompts, --eval-dpo-data, or 'split': 'eval' rows "
-            "(default: None)."
+            "--eval-prompts, --eval-dpo-data, or 'split': 'eval' rows, "
+            "refused with --eval-only (default: None)."
         ),
     )
     p.add_argument(
@@ -490,8 +490,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="F",
         help=(
             "Schulman k3 KL penalty weight against the frozen reference policy. "
-            "0.0 skips the reference forward pass, refused on dpo and simpo "
-            "(default: 0.0)."
+            "0.0 skips the reference forward pass, refused on dpo, simpo, and "
+            "es (default: 0.0)."
         ),
     )
     p.add_argument(
@@ -565,8 +565,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=0.0,
         metavar="F",
         help=(
-            "Subtracted per-token entropy bonus weight >= 0, refused on dpo "
-            "and simpo (default: 0.0)."
+            "Subtracted per-token entropy bonus weight >= 0, refused on dpo, "
+            "simpo, and es (default: 0.0)."
         ),
     )
     p.add_argument(

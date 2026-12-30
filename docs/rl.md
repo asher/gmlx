@@ -258,7 +258,9 @@ gmlx rl model.gguf --prompts train.jsonl --eval-prompts eval.jsonl \
   order, `shuffle` runs a deterministic per-epoch permutation keyed by
   `(--seed, epoch)`, and `stratified` interleaves rows proportionally
   across `--stratify-key` (a dotted path such as `meta.family`) so every
-  batch sees a balanced mix of categories.
+  batch sees a balanced mix of categories. Leaving `sequential` on a
+  file grouped by topic or difficulty can put all easy or all hard
+  prompts into the same batch (`novar=1.00`), stalling updates.
 - Run length (`--epochs` vs `--steps`): `--epochs F` runs
   `max(1, ceil(F * n_train / prompts_per_step))` steps over the training
   rows and cannot be combined with `--steps`.
@@ -276,9 +278,9 @@ adapters across four output paths:
 
 | Flag | What it writes | When it writes | Use it for |
 |---|---|---|---|
-| `--ckpt-dir` | Resumable weights, optimizer state, and `state.json`. | Every `--save-every` steps, on early stop, and on finish. | Continuing an interrupted run with `--resume`. |
+| `--ckpt-dir` | Resumable weights, optimizer state, and `state.json` (not a GGUF). | Every `--save-every` steps, on early stop, and on finish. | Continuing an interrupted run with `--resume`. |
 | `--adapter-out` | Final GGUF adapter (or control vector). | Once at completion or Ctrl-C after at least one step. | The end-of-run artifact. |
-| `--best-adapter-out` | GGUF adapter at the highest held-out eval score. | At step 0 and whenever eval strictly beats the best score. | Serving the strongest checkpoint even if late steps overfit. |
+| `--best-adapter-out` | GGUF adapter at the highest held-out eval score. | At step 0 and whenever eval strictly beats the best score. | Serving the strongest adapter even if late steps overfit. |
 | `--save-adapter-every N` | `<stem>.step<step:04d>.gguf` beside `--adapter-out`. | Every `N` completed steps strictly before the final step. | Comparing adapters across training without stopping the run. |
 
 ### 4. Measure after training
