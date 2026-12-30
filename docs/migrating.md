@@ -22,6 +22,7 @@ Most flags have a direct equivalent:
 | `-m model.gguf` | Positional first argument | For a sharded model, pass the first shard. |
 | `-n N` | `--max-tokens N` | Both generate until end-of-sequence by default. |
 | `--temp`, `--top-k`, `--top-p`, `--min-p` | The same names | Defaults come from the model's [family defaults](family-defaults.md). |
+| `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`, `--dry-sequence-breaker` | The same names | On `run` and `chat`. In `gmlx.yaml`, use the [`dry_*`](config.md#samplingdry_multiplier) sampling keys. |
 | `-c N` | `--max-kv-size N` | Context length comes from the GGUF, and this flag caps it. On `run` and `chat`, the cache also becomes a rotating window. |
 | `--rope-scaling`, `--rope-scale`, `--rope-freq-base`, `--rope-freq-scale`, `--yarn-*` | The same [flags](cli.md#rope-scaling-flags) | On `run`, `chat` and positional `serve`. In `gmlx.yaml`, use the model's [`rope_scaling`](config.md#rope-scaling) block. |
 | `-ngl N` | None | Every layer runs on the GPU. A model larger than memory runs with `--stream-experts` or `--stream-cpu`. |
@@ -34,6 +35,9 @@ Most flags have a direct equivalent:
 | `--lora FILE` | `--adapter FILE` | Repeat the flag for each adapter. [LoRA adapters](lora.md) covers adapter files in both directions. |
 | `--lora-scaled FILE:SCALE` | `--adapter FILE:STRENGTH` | Same scale. A negative strength subtracts the adapter. |
 | `--lora-init-without-apply` | `--adapter FILE:0` | Loads the adapter at strength 0 so each request can set its own strength. |
+| `--control-vector FILE` | `--control-vector FILE` | Repeat for each vector. [Control vectors](capture.md#control-vectors) covers `add`, `project` and `clamp` modes. |
+| `--control-vector-scaled FILE:SCALE` | `--control-vector FILE:STRENGTH` | Same scale. Use `FILE:0` to load at strength 0 for per-request overrides. |
+| `--control-vector-layer-range START END` | `--control-vector-layer-range START END` | Same 0-based inclusive block range (`1..n_layer-1`). In `gmlx.yaml`, set `layer_range` under [`control_vectors`](config.md#modelscontrol_vectors). |
 | `--reasoning-budget N` | `--thinking-budget N` | `-1` disables the budget in both. In `gmlx.yaml`, use [`thinking_budget`](config.md#samplingthinking_budget). |
 | `--reasoning-budget-message MESSAGE` | [`thinking_budget_message`](config.md#samplingthinking_budget_message) | Sampling key in `gmlx.yaml`, with no CLI flag. |
 

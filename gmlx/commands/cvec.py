@@ -1,14 +1,21 @@
-"""``gmlx cvec``: build, merge, and inspect llama.cpp-compatible control-vector GGUFs.
+"""``gmlx cvec``: build, merge, inspect and calibrate control-vector GGUFs.
+
+``make``, ``merge`` and ``inspect`` run without loading a base model. ``preset``
+and ``auto`` load the base model to capture activations, select a layer band
+and run KLD strength calibration.
 
 Subcommands:
 
-- ``gmlx cvec make``: compute per-layer steering directions (mean difference or
-  paired PCA) from a ``gmlx capture`` safetensors file and write a
-  ``controlvector`` GGUF.
+- ``gmlx cvec make``: compute per-layer steering directions from a
+  ``gmlx capture`` safetensors file without loading a base model.
 - ``gmlx cvec merge``: combine two or more ``controlvector`` GGUFs linearly
-  with per-input weights and write a ``controlvector`` GGUF.
+  with per-input weights without loading a base model.
 - ``gmlx cvec inspect``: print metadata and per-layer L2 norms of a
   ``controlvector`` GGUF without loading a base model.
+- ``gmlx cvec preset``: load a base model, capture a built-in contrast pack
+  and calibrate a ``controlvector`` GGUF with KLD.
+- ``gmlx cvec auto``: load a base model, capture custom positive and negative
+  JSONL prompt files and calibrate a ``controlvector`` GGUF with KLD.
 """
 from __future__ import annotations
 

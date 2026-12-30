@@ -43,8 +43,9 @@ the gmlx server:
 
 With a server model, the server owns the model and its chat template, so
 `gmlx chat` refuses `--adapter`, `--control-vector`,
-`--control-vector-layer-range`, `--mmproj`, `--no-mmproj` and chat template
-flags. The model's served [profile](config.md#profiles) sets the sampling.
+`--control-vector-layer-range`, `--control-vector-mode`, `--mmproj`,
+`--no-mmproj` and chat template flags. The model's served
+[profile](config.md#profiles) sets the sampling.
 `/image`, `/audio`, `/speak`, `/adapter`, `/cvec`, `/thinking-budget` and
 Ctrl-T require a local model (pass `--local` for a configured model).
 
@@ -65,7 +66,7 @@ Ctrl-T require a local model (pass `--local` for a configured model).
 | `/theme NAME [cb]` | The color theme. `cb` adds colorblind-safe accents. |
 | `/model`, `/stats` | The model card and the session totals. With a server model, `/model <id>` switches models. |
 | `/adapter [on\|off\|STRENGTH]` | Prints the `--adapter` strength, sets it, or goes back to the command-line strength (`on`) or to 0 (`off`) |
-| `/cvec [on\|off\|STRENGTH]` | Prints the `--control-vector` strength, sets it, or goes back to the command-line strength (`on`) or to 0 (`off`) |
+| `/cvec [on\|off\|STRENGTH\|mode add\|project\|clamp]` | Prints `--control-vector` strengths (and mode when not solely `add`), sets strength or mode, or goes back to the command-line strength (`on`) or to 0 (`off`) |
 | `/history [on\|off\|clear]` | Prompt history saving |
 | `/save [name]`, `/sessions`, `/load-session <name\|N>` | Saves, lists and restores sessions |
 | `/export [file.md]` | Writes the conversation as markdown |
@@ -110,9 +111,11 @@ model id accepts a [profile](config.md#profiles) from your configuration
 file after the `@`. `/max-tokens 0` removes the reply length limit.
 
 Models with an MTP head turn on
-[speculative decoding](speculative-decoding.md) automatically. While it is
-active, only temperature, top-p, top-k and min-p apply, and `gmlx chat`
-warns at startup about any dropped settings.
+[speculative decoding](speculative-decoding.md) automatically. Temperature,
+top-p, top-k, min-p, penalties, logit bias, XTC (text-only) and the steering
+flags (`--bias-rule`, `--text-bias`, `--dry-*`, `--thinking-loop-damping` and
+`--thinking-soft-budget`) apply while it is active, and `gmlx chat` warns at
+startup about any dropped settings.
 
 ## Undo, retry and sessions
 

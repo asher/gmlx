@@ -566,7 +566,7 @@ def add_sampling_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=-1,
         metavar="N",
-        help="Recent tokens scanned by DRY (-1 = whole context, 0 = off; default -1).",
+        help="Recent tokens scanned by DRY (-1 = whole context, 0 = off, default -1).",
     )
     ap.add_argument(
         "--dry-sequence-breaker",

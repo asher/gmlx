@@ -69,8 +69,8 @@ Sampling:
 | `repetition_context_size` | `20` | How many recent tokens the repetition penalty looks at. |
 | `presence_penalty` / `frequency_penalty` | `0.0` | OpenAI-style penalties over every generated token, never the prompt. |
 | `logit_bias` | `None` | A `{token_id: bias}` dict added to the logits. |
-| `bias_rules` | `None` | List of symbolic presets (`no_emoji`, `ascii_only`, `no_cjk`) or scoped rule dicts compiled against `tokenizer`. |
-| `text_bias` | `None` | A `{text: bias}` dict of words or multi-token phrases compiled against `tokenizer`. |
+| `bias_rules` | `None` | List of presets (`no_emoji`, `ascii_only`, `no_cjk`, `PRESET:SCOPE`) or rule dicts (`{preset, bias, scope}` or `{text, bias, scope, match}`). |
+| `text_bias` | `None` | A `{text: bias}` or `{text: {bias, scope, match}}` dict of words or multi-token phrases compiled against `tokenizer`. |
 | `dry_multiplier` | `0.0` | DRY n-gram repetition penalty multiplier (`0.0` turns it off). |
 | `dry_base` | `1.75` | DRY exponential growth base (`>= 1.0`). |
 | `dry_allowed_length` | `2` | Minimum repeated token span before DRY penalizes continuations. |
@@ -79,6 +79,10 @@ Sampling:
 | `thinking_loop_damping` | `0.0` | Adaptive damping inside thinking blocks for repeated backtrack words (`0.0` turns it off). |
 | `thinking_soft_budget` | `None` | Reasoning token count where the soft close-marker nudge starts. |
 | `stop` | `None` | Strings that end generation. The match is trimmed. |
+
+In `bias_rules` and `text_bias`, `scope` is `"all"`, `"thinking"` or
+`"answer"`, and `match` on text entries is `"auto"` (whitespace and case
+variants) or `"exact"`.
 
 The KV cache:
 

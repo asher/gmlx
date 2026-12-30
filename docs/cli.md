@@ -42,7 +42,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter or control vector with RLVR, preference pairs (DPO, SimPO), or forward-only Evolution Strategies (ES). |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
-| Training | [`gmlx cvec`](#gmlx-cvec) | Build, merge and inspect llama.cpp-compatible control-vector GGUFs. |
+| Training | [`gmlx cvec`](#gmlx-cvec) | Build, merge, inspect and calibrate llama.cpp-compatible control-vector GGUFs. |
 | Training | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
 
 `gmlx ls` is an alias for `gmlx list`. Sampling flags you leave unset take
@@ -375,8 +375,8 @@ These flags control generation:
 | `--presence-penalty F`, `--frequency-penalty F` | `0` | Set the presence and frequency penalties. |
 | `--xtc-probability F`, `--xtc-threshold F` | `0` | Set XTC sampling, which works on the text path only. |
 | `--logit-bias JSON` | None | Add these biases to the logits, given as a map from token id to bias. |
-| `--bias-rule RULE` | None | Apply a tokenizer-agnostic preset (`no_emoji`, `ascii_only`, `no_cjk`, or `PRESET:SCOPE` with scope `all`, `thinking`, or `answer`). Repeat for more rules. |
-| `--text-bias JSON` | None | Compile a JSON map of text strings or phrases to logit biases against this model's tokenizer. |
+| `--bias-rule RULE` | None | Apply a preset (`no_emoji`, `ascii_only`, `no_cjk`, `PRESET:SCOPE`) or JSON rule (`{preset, bias, scope}` or `{text, bias, scope, match}`). Repeatable. |
+| `--text-bias JSON` | None | Compile a JSON map of words or phrases to biases or `{bias, scope, match}` objects against this model's tokenizer. |
 | `--dry-multiplier F` | `0` | Set the DRY n-gram repetition penalty multiplier. `0` disables it. |
 | `--dry-base F` | `1.75` | Set the DRY exponential base (must be at least 1.0). |
 | `--dry-allowed-length N` | `2` | Minimum repeated token span length before DRY penalizes continuations. |
@@ -396,6 +396,15 @@ These flags control generation:
 | `--no-family-defaults` | Off | Do not apply the family's sampling defaults on a bare path. |
 | `--config FILE` | The first default location | Resolve an id against this config. |
 | `-v`, `--verbose` | Off | Print full load diagnostics instead of the spinner. |
+
+In `--bias-rule` and `--text-bias`, `scope` is `all`, `thinking` or `answer`,
+and `match` on text rules is `auto` or `exact`. Pass an inline JSON object to
+set a custom bias or replace a profile's `bias_rules`, such as
+`--bias-rule '{"preset":"no_emoji","bias":0}'` to replace the list with a
+no-op or
+`--bias-rule '{"text":"As an AI","bias":-100,"scope":"answer","match":"exact"}'`.
+`--text-bias` accepts numbers or rule objects per key, such as
+`'{"Wait": {"bias": -1.5, "scope": "thinking"}, "As an AI": -100}'`.
 
 These flags control memory. [KV cache quantization](kv-quantization.md)
 covers kvarn and the models it declines, and
@@ -609,8 +618,8 @@ These [`gmlx run`](#gmlx-run) flags mean the same as they do there:
 | YaRN | `--yarn-orig-ctx`, `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-slow`, `--yarn-beta-fast` |
 
 A server client refuses `--adapter`, `--control-vector`,
-`--control-vector-layer-range`, `--mmproj`, `--no-mmproj`, `--asr`,
-`--no-asr`, `--chat-template`, `--no-chat-template`,
+`--control-vector-layer-range`, `--control-vector-mode`, `--mmproj`,
+`--no-mmproj`, `--asr`, `--no-asr`, `--chat-template`, `--no-chat-template`,
 `--chat-template-config` and the rope scaling flags, and ignores the other
 loading, memory, speculation and streaming flags. A base model with no
 chat template needs `--chat-template` or `--no-chat-template`.
@@ -1400,8 +1409,10 @@ prompts in each set:
 
 ## gmlx cvec
 
-`gmlx cvec` builds, merges and inspects llama.cpp-compatible control-vector
-GGUF files without loading a base model.
+`gmlx cvec` builds, merges, inspects and calibrates llama.cpp-compatible
+control-vector GGUF files. `make`, `merge` and `inspect` run without loading
+a base model, while `preset` and `auto` load the model to capture
+activations and run KLD calibration.
 [Control vectors](capture.md#control-vectors) explains how to choose layers
 and apply the output.
 
@@ -1471,19 +1482,24 @@ gmlx cvec auto model.gguf --pos pos.jsonl --neg neg.jsonl --mode clamp --out ste
 
 | Flag | Default | Meaning |
 |------|---------|---------|
+| `-o`, `--out FILE` | Required (except `preset --list`) | Output control-vector GGUF path. |
 | `--list` | Off | With `preset`, list built-in presets and exit without loading a model. |
+| `--pos FILE`, `--neg FILE` | Required on `auto` | With `auto`, positive and negative prompt JSONL files (one JSON string per line). |
 | `--pos-system TEXT`, `--neg-system TEXT` | None | With `auto`, optional contrasting system prompts for `--pos` and `--neg`. |
+| `--method {mean,pca}` | `mean` | Direction extraction method (`mean` or line-for-line paired `pca`). |
+| `--layers SPEC` | Automatic | Override automatic layer-band selection with explicit 0-based block indices or ranges (`1..n_layer-1`). |
 | `--mode {add,project,clamp}` | `add` | Application mode used during the KLD strength sweep. |
 | `--target-kld X` | `0.01` | Maximum held-out 10% trimmed mean KLD used to pick the recommended strength. |
 | `--no-calibrate` | Off | Skip the KLD strength-calibration sweep after writing the GGUF. |
 | `--text FILE` | Built-in passage | Optional UTF-8 text file scored during KLD calibration. |
 | `--limit N` | All | Cap the number of contrast prompts captured per side. |
-| `--think`, `--no-think` | Preset default | Render prompts with thinking on or off through the template switch. |
+| `--think`, `--no-think` | Preset setting or template default | Render prompts with thinking on or off through the template switch. |
 | `--chat-template STR_OR_PATH` | The GGUF's | Override the chat template for prompt rendering. |
 | `--config FILE` | First default location | Resolve a configured model id when MODEL is not a file path. |
 | `--stream-experts`, `--stream-cpu` | Resident | Stream MoE experts from disk or run streamed on CPU. |
 | `--dtype {auto,bfloat16,float16}` | `auto` | Set the activation width. |
 | `-v`, `--verbose` | Off | Print full load diagnostics. |
+| `--json` | Off | Print the build and calibration report (or `preset --list`) as JSON. |
 
 ## gmlx tokenize
 
@@ -1496,7 +1512,8 @@ gmlx tokenize model.gguf "Hello, world!"
 gmlx tokenize model.gguf --chat --no-think "Explain hash tables."
 gmlx tokenize model.gguf --decode 128000,9906,11,1917,0
 gmlx tokenize model.gguf --preview-rule no_emoji --limit 20
-gmlx tokenize model.gguf --text-bias '{"Wait": -1.5, "As an AI": -100}'
+gmlx tokenize model.gguf --preview-rule '{"text":"As an AI","bias":-100,"scope":"answer","match":"exact"}'
+gmlx tokenize model.gguf --text-bias '{"Wait": {"bias": -1.5, "scope": "thinking"}, "As an AI": -100}'
 ```
 
 | Flag | Default | Meaning |
@@ -1510,8 +1527,8 @@ gmlx tokenize model.gguf --text-bias '{"Wait": -1.5, "As an AI": -100}'
 | `--think`, `--no-think` | Template default | With `--chat`, toggle the template's thinking switch. |
 | `--chat-template STR_OR_PATH` | The GGUF's | Override the chat template used with `--chat`. |
 | `--special`, `--no-special` | `--no-special` | Include special tokens such as BOS when encoding plain text. |
-| `--preview-rule RULE` | None | Preview a symbolic preset (`no_emoji`, `ascii_only`, `no_cjk`, or `PRESET:SCOPE`) against the model's vocabulary. Repeatable. |
-| `--text-bias JSON` | None | Preview single-token and multi-token phrase matches for a text-bias JSON object. |
+| `--preview-rule RULE` | None | Preview a preset (`no_emoji`, `ascii_only`, `no_cjk`, `PRESET:SCOPE`) or JSON rule (`{preset, bias, scope}` or `{text, bias, scope, match}`). Repeatable. |
+| `--text-bias JSON` | None | Preview single-token and multi-token phrase matches for a `{text: bias}` or `{text: {bias, scope, match}}` JSON map. |
 | `--limit N` | `25` | Maximum matched static tokens printed per previewed rule (`0` shows all). |
 | `--export-logit-bias` | Off | Print the compiled static `{token_id: bias}` JSON map for `--logit-bias` (omits phrases, scopes, and byte guards). |
 | `--config FILE` | First default location | Resolve a configured model id when MODEL is not a file path. |

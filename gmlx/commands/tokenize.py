@@ -85,7 +85,7 @@ def _build_parser(prog: str = "gmlx tokenize") -> argparse.ArgumentParser:
         default=False,
         help=(
             "Include special tokens such as BOS when encoding plain text "
-            "(default: --no-special; ignored with --chat)."
+            "(default: --no-special, ignored with --chat)."
         ),
     )
     ap.add_argument(
@@ -114,7 +114,7 @@ def _build_parser(prog: str = "gmlx tokenize") -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Maximum matched tokens to display per previewed rule "
-            "(default: 25; 0 shows all)."
+            "(default: 25, 0 shows all)."
         ),
     )
     ap.add_argument(
@@ -265,8 +265,8 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
         if notes:
             print(
                 "note: --export-logit-bias writes a static token-id map only ("
-                + "; ".join(notes)
-                + "); pass --bias-rule or --text-bias at runtime to keep them",
+                + ", ".join(notes)
+                + "). Pass --bias-rule or --text-bias at runtime to keep them.",
                 file=sys.stderr,
             )
         print(json.dumps(merged, indent=2))
@@ -320,7 +320,7 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
             print(f"  {tid:>7d}  {bias:>10.2g}  {piece!r}")
         if args.limit and len(pv.static_tokens) > args.limit:
             rem = len(pv.static_tokens) - args.limit
-            print(f"  ... ({rem} more static tokens; pass --limit 0 to list all)")
+            print(f"  ... ({rem} more static tokens, pass --limit 0 to list all)")
         for pref, final, text, bias in pv.phrase_sequences:
             seq_str = ",".join(str(t) for t in (*pref, final))
             print(f"  phrase [{seq_str}]  {bias:>10.2g}  {text!r}")
