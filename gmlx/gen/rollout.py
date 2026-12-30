@@ -1216,6 +1216,7 @@ def rollout_multiturn_batch(
             for e_idx, out, ok in zip(active_eps, env_outputs, env_valid):
                 trec = ep_turns[e_idx][-1]
                 if not ok:
+                    trec["done"] = False
                     ep_valid[e_idx] = False
                     ep_finish[e_idx] = "env_error"
                     ep_active[e_idx] = False
@@ -1223,6 +1224,7 @@ def rollout_multiturn_batch(
                 if out.error is not None:
                     # on_env_error == "zero": terminate episode with 0 turn
                     # reward, preserving truncation status if the turn hit cap.
+                    trec["done"] = False
                     if turn_hit_length[e_idx]:
                         ep_finish[e_idx] = (
                             "episode_length"
@@ -1235,6 +1237,7 @@ def rollout_multiturn_batch(
                     continue
                 if turn_hit_length[e_idx]:
                     trec["reward"] = float(out.reward)
+                    trec["done"] = bool(out.done)
                     ep_rewards[e_idx] += float(out.reward)
                     ep_finish[e_idx] = (
                         "episode_length"

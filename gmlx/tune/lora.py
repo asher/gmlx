@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Iterable
 from typing import Any
 
-from gmlx.load.adapter import adapter_tensor_names, save_lora_adapter
+from gmlx.load.adapter import _gguf_py_names, adapter_tensor_names, save_lora_adapter
 
 _A, _B = ".lora_a", ".lora_b"
 
@@ -120,11 +120,11 @@ def discover_adaptable_dense_keys(
     Inspects decoder layers under ``model`` (or ``model.language_model``),
     excluding ``lm_head``, embeddings, norms, MoE switch/expert projections,
     sparse-attention indexers, private fused child slots, and MTP
-    ``nextn_predict_layers``. Refuses Planar INT8 (``KQuantInt8Linear``) bases
-    when no non-router adaptable projections exist. When ``base_arch`` and
-    ``base_names`` are provided, excludes loader-fused dense paths that
-    :func:`adapter_tensor_names` cannot map to a single base GGUF tensor.
-    Returns paths in deterministic canonical order.
+    ``nextn_predict_layers``. Refuses target layers containing Planar INT8
+    (``KQuantInt8Linear``) projections. When ``base_arch`` is provided,
+    excludes loader-fused dense paths that :func:`adapter_tensor_names` (or
+    gguf-py's map when ``base_names`` is ``None``) cannot map to a single
+    base GGUF tensor. Returns paths in deterministic canonical order.
     """
     import mlx.nn as nn
     from mlx_kquant.nn import KQuantEmbedding, KQuantLinear
@@ -207,7 +207,7 @@ def discover_adaptable_dense_keys(
             "with --keys all, or list explicit float module paths with --keys"
         )
 
-    if found and base_arch is not None and base_names is not None:
+    if found and base_arch is not None:
         root = getattr(model, "language_model", model)
         id_to_path = {id(mod): p for p, mod in root.named_modules()}
         paths_by_key: dict[str, list[str]] = {}
@@ -220,9 +220,18 @@ def discover_adaptable_dense_keys(
                 paths_by_key[k] = k_paths
                 all_paths.extend(k_paths)
         if all_paths:
-            _mapped, refused = adapter_tensor_names(
-                all_paths, base_arch=base_arch, base_names=base_names
-            )
+            refused: dict[str, str] = {}
+            if base_names is not None:
+                _mapped, refused = adapter_tensor_names(
+                    all_paths, base_arch=base_arch, base_names=base_names
+                )
+            else:
+                try:
+                    _mapped, refused = _gguf_py_names(
+                        all_paths, base_arch=base_arch, n_layers=len(layers)
+                    )
+                except ValueError:
+                    refused = {}
             if refused:
                 found = {
                     k
@@ -701,7 +710,7 @@ def lora_modules_to_gguf(
     ]
 
 
-def adapter_refusals(model, *, base_arch: str, base_names,
+def adapter_refusals(model, *, base_arch: str, base_names=None,
                      keys: Iterable[str] | None = None,
                      export_delta_only: bool = False) -> dict:
     """The adapted modules :func:`save_trained_adapter` could not write,
@@ -716,7 +725,11 @@ def adapter_refusals(model, *, base_arch: str, base_names,
             export_delta_only=export_delta_only,
         )
     ]
-    return adapter_tensor_names(paths, base_arch=base_arch, base_names=base_names)[1]
+    if base_names is not None:
+        return adapter_tensor_names(paths, base_arch=base_arch, base_names=base_names)[1]
+    return _gguf_py_names(
+        paths, base_arch=base_arch, n_layers=len(_layer_list(model))
+    )[1]
 
 
 def _pad_merged_siblings(

@@ -844,11 +844,11 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--ckpt-dir",
-        default="./rl-ckpt",
+        default=None,
         metavar="DIR",
         help=(
             "Checkpoint directory. Refuses existing checkpoints unless --resume "
-            "is passed (default: ./rl-ckpt)."
+            "is passed, refused with --eval-only (default: ./rl-ckpt)."
         ),
     )
     p.add_argument(
@@ -919,10 +919,15 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
     parser = _build_parser(prog)
     a = parser.parse_args(argv)
 
-    ckpt_dir = None if (a.no_ckpt or a.eval_only) else a.ckpt_dir
-    if a.resume and a.no_ckpt:
-        print("error: --resume cannot be combined with --no-ckpt", file=sys.stderr)
-        return 2
+    if a.eval_only:
+        ckpt_dir = a.ckpt_dir
+    else:
+        if a.resume and a.no_ckpt:
+            print("error: --resume cannot be combined with --no-ckpt", file=sys.stderr)
+            return 2
+        ckpt_dir = None if a.no_ckpt else (
+            a.ckpt_dir if a.ckpt_dir is not None else "./rl-ckpt"
+        )
 
     adapter_out = _normalize_out_path(a.adapter_out)
     best_adapter_out = _normalize_out_path(a.best_adapter_out)
@@ -934,6 +939,10 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         if a.eval_only:
             if adapter_out is not None:
                 raise ValueError("--adapter-out cannot be combined with --eval-only")
+            if a.ckpt_dir is not None:
+                raise ValueError("--ckpt-dir cannot be combined with --eval-only")
+            if a.no_ckpt:
+                raise ValueError("--no-ckpt cannot be combined with --eval-only")
             if a.keys is not None:
                 raise ValueError("--keys cannot be combined with --eval-only")
             if a.dpo_data is not None:

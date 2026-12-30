@@ -372,6 +372,13 @@ def replace_gguf_adapter_slot(raw_model, config, plan: LoraAdapter, *,
     return apply_prepared_lora_slot(prepared, invalidate=True)
 
 
+def next_free_lora_slot(raw_model) -> int:
+    """Return the lowest unused LoRA slot index on ``raw_model``."""
+    from .modules import next_free_lora_slot as _next_slot
+
+    return _next_slot(_unwrap_text_model(raw_model))
+
+
 def remove_gguf_adapter_slot(raw_model, *, slot: int = 0) -> int:
     """Detach an installed GGUF LoRA ``slot`` from ``raw_model``. Returns the
     number of modules unwrapped or updated."""

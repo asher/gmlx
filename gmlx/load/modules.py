@@ -4425,6 +4425,23 @@ def install_lora_adapter(model: nn.Module, plan,
     return len(wrapped)
 
 
+def next_free_lora_slot(model: nn.Module) -> int:
+    """Return the lowest non-negative LoRA slot index not installed on ``model``."""
+    used: set[int] = set()
+    for _path, mod in model.named_modules():
+        if isinstance(mod, (LoRAKQuantLinear, LoRAKQuantEmbedding)):
+            used.update(int(s) for s in mod.slots)
+        else:
+            first = getattr(mod, "_kq_lora", None)
+            if isinstance(first, ExpertLoRA):
+                used.add(int(first.slot))
+                for extra in getattr(mod, "_kq_lora_extra", None) or ():
+                    used.add(int(extra.slot))
+        if "_kq_lora_slots" in mod.__dict__:
+            used.update(int(s) for s in mod.__dict__["_kq_lora_slots"])
+    return (max(used) + 1) if used else 0
+
+
 def remove_lora_slot(model: nn.Module, *, slot: int = 0) -> int:
     """Detach LoRA adapter ``slot`` installed by :func:`install_lora_adapter`.
 

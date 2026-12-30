@@ -643,8 +643,8 @@ Additional export and metric outputs during training:
 
 Pass `--eval-only` to score `--prompts` with a verifier or multi-turn
 environment without modifying weights or writing a training adapter.
-`--adapter-out` is omitted (and refused if passed), `--ckpt-dir` is
-ignored, `--group-size` defaults to `1`, `--init-adapter` loads
+`--adapter-out` is omitted (and refused if passed), no checkpoints are
+written, `--group-size` defaults to `1`, `--init-adapter` loads
 read-only onto the base model (including adapters with `lm_head` pairs,
 and omitted for bare base-model evaluation), `--temperature 0` runs
 greedy decoding, `--top-p` accepts nucleus sampling values in `(0, 1]`,
@@ -655,13 +655,15 @@ rows in `--prompts` are evaluated regardless of `"split"`.
 
 `--eval-only` refuses training and adapter-shaping flags upfront:
 `--adapter-out`, `--dpo-data`, `--eval-prompts`, `--eval-dpo-data`,
-`--resume`, `--best-adapter-out`, `--save-adapter-every`,
+`--ckpt-dir`, `--no-ckpt`, `--resume`, `--eval-every`, `--save-every`,
+`--best-adapter-out`, `--save-adapter-every`,
 `--stack-init-adapter`, `--export-delta-only`, `--rescale-init-scale`,
 `--steps`, `--epochs`, `--prompt-order`, `--stratify-key`,
 `--expert-lora`, `--expert-rank`, `--cvec-layers`, `--algo dpo` and
 `simpo`, `--adapter-type` other than `lora`, `--rank`, `--lora-alpha`,
 `--scale`, `--rslora`, `--num-layers`, `--keys`, `--learning-rate`,
-`--grad-clip`, `--kl-beta`, `--entropy-coef`, `--mu-steps`,
+`--warmup`, `--grad-clip`, `--no-grad-checkpoint`, `--strict-gap-guard`,
+`--kl-beta`, `--entropy-coef`, `--mu-steps`,
 `--micro-batch`, `--prompts-per-step`, `--norm-adv`, `--lora-plus-ratio`,
 `--weight-decay`, `--overlong` / `--overlong-buffer` /
 `--overlong-max-penalty`, `--dpo-beta`, `--simpo-gamma`, `--tis-cap`,
@@ -710,8 +712,9 @@ gmlx rl Qwen3-0.6B-Q8_0.gguf --eval-only --prompts eval.jsonl \
 - Python API: call `eval_rl(model_path, prompts=..., reward_fn=..., config=RLConfig(eval_only=True, ...))`
   or `eval_rl_model(model, tokenizer, model_config, ...)`. When
   `eval_rl_model` attaches `init_adapter` on a caller-supplied `model`,
-  it detaches slot 0 in a `finally` block before returning so the
-  caller's model is left unchanged.
+  it installs into a fresh LoRA slot and detaches that slot in a
+  `finally` block before returning so the caller's model and any
+  pre-installed adapters are left unchanged.
 
 ## Memory preflight and tuning knobs
 

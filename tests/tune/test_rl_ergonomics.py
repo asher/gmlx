@@ -2652,3 +2652,364 @@ def test_eval_rl_auto_promotes_defaulted_config_but_refuses_explicit_training_fi
             reward_fn=lambda _meta, _t: 1.0,
             config=rl_mod.RLConfig(adapter_type="cvec", temperature=0.0),
         )
+
+
+def test_base_names_none_keys_all_filters_and_adapter_refusals_pre_step0(tmp_path):
+    tok = _SimpleTok(eos_id=99)
+
+    # 1. Under --keys all with base_names=None and base_arch='llama', an unexportable
+    # loader-fused projection (mlp.input_linear) is filtered out via gguf-py fallback
+    # so training and adapter export succeed cleanly.
+    m_all, a_all = _tiny_dense(seed=0, layers=1)
+    m_all.model.layers[0].mlp.input_linear = nn.Linear(32, 128, bias=False)
+    out_ok = tmp_path / "filtered_ok.gguf"
+    res = rl_mod.train_rl_model(
+        m_all,
+        tok,
+        _cfg_dict(a_all),
+        prompts=[{"prompt": "hi"}],
+        reward_fn=lambda _m, t: float(t.sample_idx),
+        out_path=str(out_ok),
+        base_arch="llama",
+        base_names=None,
+        config=rl_mod.RLConfig(
+            steps=1,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            keys=("all",),
+        ),
+    )
+    assert res["resolved_keys"] == lora_mod.LORA_KEYS
+    assert out_ok.is_file()
+
+    # 2. Explicit unexportable key with base_names=None must be refused pre-step-0
+    # before any reward_fn rollout runs.
+    m_bad, a_bad = _tiny_dense(seed=0, layers=1)
+    m_bad.model.layers[0].mlp.input_linear = nn.Linear(32, 128, bias=False)
+    reward_called = [0]
+
+    def fail_if_called(_m, _t):
+        reward_called[0] += 1
+        return 1.0
+
+    with pytest.raises(ValueError, match="a GGUF adapter cannot hold"):
+        rl_mod.train_rl_model(
+            m_bad,
+            tok,
+            _cfg_dict(a_bad),
+            prompts=[{"prompt": "hi"}],
+            reward_fn=fail_if_called,
+            out_path=str(tmp_path / "should_not_exist.gguf"),
+            base_arch="llama",
+            base_names=None,
+            config=rl_mod.RLConfig(
+                steps=1,
+                prompts_per_step=1,
+                group_size=2,
+                rollout_batch_size=2,
+                max_completion_tokens=2,
+                overlong_handling="keep",
+                grad_checkpoint=False,
+                rank=2,
+                keys=("self_attn.q_proj", "mlp.input_linear"),
+            ),
+        )
+    assert reward_called[0] == 0
+
+
+def test_eval_only_refuses_remaining_training_flags_and_ckpt_cli(tmp_path, capsys):
+    for kwargs in (
+        {"ckpt_dir": str(tmp_path / "ck")},
+        {"warmup": 0.1},
+        {"eval_every": 10},
+        {"save_every": 10},
+        {"grad_checkpoint": False},
+        {"strict_gap_guard": True},
+    ):
+        with pytest.raises(ValueError, match="--eval-only"):
+            rl_mod.validate_rl_config(rl_mod.RLConfig(eval_only=True, **kwargs))
+
+    pfile = tmp_path / "p.jsonl"
+    pfile.write_text(json.dumps({"prompt": "hi"}) + "\n", encoding="utf-8")
+    rfile = tmp_path / "r.py"
+    rfile.write_text("def score(m, t):\n    return 1.0\n", encoding="utf-8")
+
+    for bad_flag, extra in (
+        ("--ckpt-dir", ["--ckpt-dir", str(tmp_path / "ck")]),
+        ("--no-ckpt", ["--no-ckpt"]),
+        ("--warmup", ["--warmup", "0.1"]),
+        ("--eval-every", ["--eval-every", "5"]),
+        ("--save-every", ["--save-every", "5"]),
+        ("--no-grad-checkpoint", ["--no-grad-checkpoint"]),
+        ("--strict-gap-guard", ["--strict-gap-guard"]),
+    ):
+        capsys.readouterr()
+        rc = rl_cli.cmd_rl(
+            [
+                "dummy.gguf",
+                "--eval-only",
+                "--prompts",
+                str(pfile),
+                "--reward",
+                f"{rfile}:score",
+                *extra,
+            ]
+        )
+        assert rc == 2, f"expected rc=2 for {bad_flag}"
+        assert bad_flag in capsys.readouterr().err
+
+
+def test_eval_rl_model_preserves_preinstalled_slot0_and_cleans_partial_failure(
+    tmp_path, monkeypatch
+):
+    from gmlx.load import adapter as adapter_mod
+    from gmlx.load import modules as load_modules
+
+    tok = _WordTok(eos_id=2)
+    prompts = [{"id": "q1", "prompt": "alpha"}]
+
+    def _make_adapter(path, val: float) -> str:
+        m_a, a_a = _tiny_dense(seed=0, vocab=len(tok._tokens))
+        lora_mod.prepare_lora_student(m_a, rank=2, scale=4.0, keys=lora_mod.LORA_KEYS)
+        rng = np.random.default_rng(int(val * 100))
+        for _k, mod in m_a.named_modules():
+            if hasattr(mod, "lora_a") and hasattr(mod, "lora_b"):
+                mod.lora_a = mx.array(
+                    rng.normal(0.0, val, mod.lora_a.shape).astype(np.float32)
+                )
+                mod.lora_b = mx.array(
+                    rng.normal(0.0, val, mod.lora_b.shape).astype(np.float32)
+                )
+        mx.eval(m_a.trainable_parameters())
+        lora_mod.save_trained_adapter(
+            m_a, _cfg_dict(a_a), base_arch="llama", out_path=str(path), scale=4.0, rank=2
+        )
+        return str(path)
+
+    ad0 = _make_adapter(tmp_path / "slot0.gguf", 1.2)
+    ad1 = _make_adapter(tmp_path / "eval_slot.gguf", 2.5)
+
+    # Install caller's slot-0 adapter onto model beforehand.
+    m, args = _tiny_dense(seed=0, vocab=len(tok._tokens))
+    adapter_mod.apply_gguf_adapter(m, _cfg_dict(args), ad0, base_arch="llama", slot=0)
+    assert adapter_mod.next_free_lora_slot(m) == 1
+
+    probe_ids = mx.array([[1, 5, 9, 11]], dtype=mx.int32)
+    logits_slot0_before = np.array(m(probe_ids), copy=True)
+
+    # 1. Successful eval_rl_model with init_adapter installs into slot 1 and detaches only slot 1.
+    rl_mod.eval_rl_model(
+        m,
+        tok,
+        _cfg_dict(args),
+        prompts=prompts,
+        reward_fn=lambda _meta, _t: 1.0,
+        base_arch="llama",
+        config=rl_mod.RLConfig(
+            eval_only=True,
+            init_adapter=ad1,
+            temperature=0.0,
+            max_completion_tokens=2,
+            rollout_batch_size=1,
+            seed=0,
+        ),
+    )
+    assert adapter_mod.next_free_lora_slot(m) == 1
+    logits_slot0_after = np.array(m(probe_ids), copy=True)
+    np.testing.assert_allclose(logits_slot0_after, logits_slot0_before, atol=1e-6)
+
+    # 2. If apply_gguf_adapter stamps slot 1 partway and raises, finally cleans up slot 1
+    #    while leaving slot 0 intact.
+    orig_apply = adapter_mod.apply_gguf_adapter
+
+    def flaky_apply(raw_model, config, adapter_gguf, *, base_arch=None, slot=0, strength=1.0):
+        orig_apply(raw_model, config, adapter_gguf, base_arch=base_arch, slot=slot, strength=strength)
+        raise RuntimeError("simulated partial install failure")
+
+    monkeypatch.setattr(adapter_mod, "apply_gguf_adapter", flaky_apply)
+    with pytest.raises(RuntimeError, match="simulated partial install failure"):
+        rl_mod.eval_rl_model(
+            m,
+            tok,
+            _cfg_dict(args),
+            prompts=prompts,
+            reward_fn=lambda _meta, _t: 1.0,
+            base_arch="llama",
+            config=rl_mod.RLConfig(
+                eval_only=True,
+                init_adapter=ad1,
+                temperature=0.0,
+                max_completion_tokens=2,
+                rollout_batch_size=1,
+                seed=0,
+            ),
+        )
+    assert adapter_mod.next_free_lora_slot(m) == 1
+    for _p, mod in m.named_modules():
+        if isinstance(mod, load_modules.LoRAKQuantLinear):
+            assert mod.slots == (0,)
+    np.testing.assert_allclose(np.array(m(probe_ids)), logits_slot0_before, atol=1e-6)
+
+
+def test_review2_polish_edge_cases(tmp_path):
+    # 1. _dir_is_case_insensitive skips dangling symlinks instead of short-circuiting.
+    d = tmp_path / "sym_dir"
+    d.mkdir()
+    (d / "BrokenLink").symlink_to(tmp_path / "nonexistent_target")
+    (d / "RealFile.txt").write_text("ok", encoding="utf-8")
+    assert rl_mod._dir_is_case_insensitive(str(d)) == rl_mod._dir_is_case_insensitive(
+        str(tmp_path)
+    )
+
+    # 2. _prune_metrics_jsonl_tail does not mistake bool step values (True/False) for ints 1/0.
+    m_path = tmp_path / "bool_step.jsonl"
+    m_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "eval", "step": 0}),
+                json.dumps({"event": "step", "step": True}),
+                json.dumps({"event": "eval", "step": False}),
+                json.dumps({"event": "step", "step": 0}),
+                json.dumps({"event": "step", "step": 1}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rl_mod._prune_metrics_jsonl_tail(m_path, start_step=1, saved_eval_steps={0})
+    kept = [json.loads(ln) for ln in m_path.read_text(encoding="utf-8").splitlines()]
+    # Only the genuine int step=1 tail row was dropped; bool-step rows are not treated as ints.
+    assert any(r["step"] is True for r in kept)
+    assert any(r["step"] is False for r in kept)
+    assert not any(r["event"] == "step" and type(r["step"]) is int and r["step"] == 1 for r in kept)
+
+    # 3. _dispatch_eval checks should_stop() and pops interrupted eval even without
+    #    best_adapter_out or metrics_out.
+    tok = _SimpleTok(eos_id=99)
+    stop_flag = [False]
+
+    def stop_during_step0_eval(meta, _traj):
+        if meta.get("is_eval"):
+            stop_flag[0] = True
+        return 1.0
+
+    m0, a0 = _tiny_dense()
+    res0 = rl_mod.train_rl_model(
+        m0,
+        tok,
+        _cfg_dict(a0),
+        prompts=[{"prompt": "tr"}],
+        reward_fn=stop_during_step0_eval,
+        config=rl_mod.RLConfig(
+            steps=2,
+            prompts_per_step=1,
+            group_size=2,
+            rollout_batch_size=2,
+            max_completion_tokens=2,
+            overlong_handling="keep",
+            grad_checkpoint=False,
+            rank=2,
+            eval_prompts=[{"prompt": "ev", "meta": {"is_eval": True}}],
+            eval_every=1,
+        ),
+        should_stop=lambda: stop_flag[0],
+    )
+    assert res0["stopped_early"] is True
+    assert res0["steps_completed"] == 0
+    assert res0["eval_metrics"] == []
+
+    # 4. Multi-turn env_error sets turns[-1]["done"] = False in --rollouts-out.
+    mt_tok = _WordTok(eos_id=2)
+
+    class _TwoTokStop(nn.Module):
+        def __init__(self, vocab_size: int):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab_size, 8)
+            self.vocab_size = vocab_size
+            self.layers = []
+
+        def __call__(self, x, cache=None):
+            b, seq = x.shape
+            body = np.full((self.vocab_size,), -10.0, dtype=np.float32)
+            body[40] = 10.0
+            eos = np.full((self.vocab_size,), -10.0, dtype=np.float32)
+            eos[2] = 10.0
+            is_b = mx.equal(x[:, -1], 40)[:, None, None]
+            return mx.broadcast_to(
+                mx.where(is_b, mx.array(eos), mx.array(body)),
+                (b, seq, self.vocab_size),
+            )
+
+    def failing_env(_items):
+        raise RuntimeError("env exploded")
+
+    ro_err = tmp_path / "env_err_rollouts.jsonl"
+    m_mt = _TwoTokStop(len(mt_tok._tokens))
+    mt_cfg = {
+        "model_type": "llama",
+        "hidden_size": 8,
+        "num_hidden_layers": 0,
+        "vocab_size": len(mt_tok._tokens),
+    }
+    rl_mod.eval_rl_model(
+        m_mt,
+        mt_tok,
+        mt_cfg,
+        prompts=[{"id": "e0", "prompt": "go"}],
+        env_step_fn=failing_env,
+        config=rl_mod.RLConfig(
+            eval_only=True,
+            temperature=0.0,
+            max_turns=2,
+            max_completion_tokens=4,
+            on_env_error="mask",
+            rollouts_out=str(ro_err),
+        ),
+    )
+    err_rows = [json.loads(ln) for ln in ro_err.read_text(encoding="utf-8").splitlines()]
+    assert len(err_rows) == 1
+    assert err_rows[0]["finish_reason"] == "env_error"
+    assert err_rows[0]["turns"][-1]["done"] is False
+
+    # 5. _rft_template_policy generalizes across loop variables (msg.thinking, m['thinking']).
+    msg_tmpl = (
+        "{% for msg in messages %}"
+        "{% if msg.thinking %}<T>{{ msg.thinking }}</T>{% endif %}"
+        "{{ msg.content }}{% endfor %}"
+    )
+    m_tmpl = (
+        "{% for m in messages %}"
+        "{% if m['thinking'] %}<T>{{ m['thinking'] }}</T>{% endif %}"
+        "{{ m['content'] }}{% endfor %}"
+    )
+    assert rl_mod._rft_template_policy(msg_tmpl) == ("thinking", False)
+    assert rl_mod._rft_template_policy(m_tmpl) == ("thinking", False)
+    sample_traj = RolloutTrajectory(
+        prompt_idx=0,
+        sample_idx=0,
+        prompt_id="p0",
+        prompt_text="hi",
+        prompt_ids=[1, 3],
+        completion_ids=[4, 2],
+        rollout_logprobs=[-0.5, -0.5],
+        loss_mask=[True, True],
+        text="<T>reason</T>4",
+        thinking_text="reason",
+        answer_text="4",
+        finish_reason="stop",
+        meta={},
+    )
+    built = rl_mod._build_rft_messages(
+        {"prompt": "2+2"}, sample_traj, chat_template=msg_tmpl
+    )
+    assert built is not None
+    assert built["messages"][-1] == {
+        "role": "assistant",
+        "content": "4",
+        "thinking": "reason",
+    }

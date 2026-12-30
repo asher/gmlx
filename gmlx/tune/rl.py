@@ -469,17 +469,21 @@ def _rft_template_policy(chat_template: str | None) -> tuple[str, bool]:
 
     tags = _jinja_tags(chat_template)
     reads_rc = "reasoning_content" in tags
+    loop_vars = {"message"}
+    for match in re.finditer(
+        r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+[A-Za-z0-9_.]*messages\b",
+        tags,
+    ):
+        loop_vars.add(match.group(1))
     reads_msg_thinking = any(
-        needle in tags
-        for needle in (
-            "message.thinking",
-            "message['thinking']",
-            'message["thinking"]',
-            "'thinking' in message",
-            '"thinking" in message',
-            "message.get('thinking'",
-            'message.get("thinking"',
+        re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(v)}"
+            rf"(?:\.thinking\b|\[['\"]thinking['\"]\]|\.get\(\s*['\"]thinking['\"])"
+            rf"|['\"]thinking['\"]\s+in\s+{re.escape(v)}(?![A-Za-z0-9_])",
+            tags,
         )
+        is not None
+        for v in loop_vars
     )
     think_key = "thinking" if (reads_msg_thinking and not reads_rc) else "reasoning_content"
 
@@ -616,6 +620,8 @@ def _dir_is_case_insensitive(dirpath: str) -> bool:
         for entry in os.listdir(cur):
             if entry.swapcase() != entry:
                 p1 = os.path.join(cur, entry)
+                if os.path.islink(p1):
+                    continue
                 p2 = os.path.join(cur, entry.swapcase())
                 if os.path.exists(p2) and os.path.samefile(p1, p2):
                     return True
@@ -802,12 +808,13 @@ def _prune_metrics_jsonl_tail(
                 continue
             ev = rec.get("event")
             step_val = rec.get("step")
-            if ev == "step" and isinstance(step_val, int):
+            is_int_step = isinstance(step_val, int) and not isinstance(step_val, bool)
+            if ev == "step" and is_int_step:
                 if step_val < start_step:
                     kept_lines.append(line)
                 else:
                     dirty = True
-            elif ev == "eval" and isinstance(step_val, int):
+            elif ev == "eval" and is_int_step:
                 if step_val in saved_eval_steps:
                     kept_lines.append(line)
                 else:
@@ -1054,6 +1061,22 @@ def validate_rl_config(cfg: RLConfig) -> None:
                 "--rft-out cannot be combined with --no-chat-template; "
                 "raw pre-templated text cannot be converted to chat messages "
                 "for gmlx train without double-templating"
+            )
+        if cfg.ckpt_dir is not None:
+            raise ValueError("--ckpt-dir cannot be combined with --eval-only")
+        if float(cfg.warmup) != 0.05:
+            raise ValueError("--warmup cannot be combined with --eval-only")
+        if int(cfg.eval_every) != 25:
+            raise ValueError("--eval-every cannot be combined with --eval-only")
+        if int(cfg.save_every) != 25:
+            raise ValueError("--save-every cannot be combined with --eval-only")
+        if not cfg.grad_checkpoint:
+            raise ValueError(
+                "--no-grad-checkpoint cannot be combined with --eval-only"
+            )
+        if cfg.strict_gap_guard:
+            raise ValueError(
+                "--strict-gap-guard cannot be combined with --eval-only"
             )
     else:
         if cfg.rollouts_out is not None:
@@ -2406,7 +2429,16 @@ def train_rl_model(
     export_keys = (
         None if (cfg.init_adapter is not None or cfg.expert_lora) else resolved_keys
     )
-    if base_arch and base_names is not None and cfg.adapter_type != "cvec":
+    has_export_path = (
+        out_path is not None
+        or cfg.best_adapter_out is not None
+        or cfg.save_adapter_every is not None
+    )
+    if (
+        base_arch
+        and (base_names is not None or has_export_path)
+        and cfg.adapter_type != "cvec"
+    ):
         from gmlx.load.adapter import refusal_summary
 
         refused = adapter_refusals(
@@ -3025,11 +3057,7 @@ def train_rl_model(
         def _dispatch_eval(step_label: int) -> dict[str, Any]:
             nonlocal best_eval_score, best_eval_step, stopped_early
             erec = _run_dpo_eval(step_label) if offline_pref else _run_eval(step_label)
-            if (
-                (cfg.best_adapter_out is not None or cfg.metrics_out is not None)
-                and should_stop is not None
-                and should_stop()
-            ):
+            if should_stop is not None and should_stop():
                 if eval_metrics and eval_metrics[-1] is erec:
                     eval_metrics.pop()
                 stopped_early = True
@@ -4092,23 +4120,24 @@ def eval_rl_model(
     )
 
     log = log_fn or (lambda _msg: None)
-    installed_adapter = False
-    if cfg.init_adapter is not None:
-        from gmlx.load.adapter import apply_gguf_adapter
-
-        n_applied = apply_gguf_adapter(
-            model,
-            model_config,
-            os.path.expanduser(cfg.init_adapter),
-            base_arch=base_arch,
-        )
-        installed_adapter = True
-        log(
-            f"[rl] eval-only: loaded read-only adapter ({n_applied} modules) "
-            f"<- {cfg.init_adapter}"
-        )
-
+    eval_slot: int | None = None
     try:
+        if cfg.init_adapter is not None:
+            from gmlx.load.adapter import apply_gguf_adapter, next_free_lora_slot
+
+            eval_slot = next_free_lora_slot(model)
+            n_applied = apply_gguf_adapter(
+                model,
+                model_config,
+                os.path.expanduser(cfg.init_adapter),
+                base_arch=base_arch,
+                slot=eval_slot,
+            )
+            log(
+                f"[rl] eval-only: loaded read-only adapter ({n_applied} modules) "
+                f"<- {cfg.init_adapter}"
+            )
+
         max_total = _max_total_tokens(prompts, tokenizer, cfg, has_env=has_env)
         rollout_bs = (
             decode_batch()
@@ -4449,10 +4478,10 @@ def eval_rl_model(
             "stopped_early": False,
         }
     finally:
-        if installed_adapter:
+        if eval_slot is not None:
             from gmlx.load.adapter import remove_gguf_adapter_slot
 
-            remove_gguf_adapter_slot(model, slot=0)
+            remove_gguf_adapter_slot(model, slot=eval_slot)
 
 
 def eval_rl(
