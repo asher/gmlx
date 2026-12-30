@@ -548,13 +548,16 @@ required):
   `gmlx kld`. Targets `Qwen4-35B-A3B-Q8_0` or `Qwen3.5-9B-Q4_K_M` on
   smaller Macs.
 - [`examples/rl/metal-kernel-rlvr.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/metal-kernel-rlvr.ipynb):
-  runs a two-stage post-training pipeline (Stage 1B on-policy context-distilled
-  RFT via `gmlx train --mask-prompt` with a promotion gate, followed by Stage 2
-  stacked 3-turn `dapo` RLVR via `gmlx rl --init-adapter --stack-init-adapter
-  --env-cmd`) over 366 disjoint Apple Silicon `mx.fast.metal_kernel` autograd
-  and continuous-speedup optimization tasks, with locked OOD greedy and 3-seed
-  evaluation, Python retention checks, and `gmlx kld`. Targets
-  `Muse-Glimmer-1.5-30B-NVFP4` or a coding-capable 9B+ GGUF.
+  runs a two-stage post-training pipeline (Stage 1 on-policy context-distilled
+  RFT via `gmlx train --mask-prompt --keys all` with a promotion gate,
+  followed by Stage 2 stacked 3-turn `dapo` RLVR via `gmlx rl --init-adapter
+  --stack-init-adapter --keys all --prompt-order stratified --best-adapter-out
+  --metrics-out --env-cmd`) over 366 disjoint Apple Silicon
+  `mx.fast.metal_kernel` autograd and continuous-speedup optimization tasks,
+  with `gmlx validate --json`, `eval_rl_model` locked OOD greedy and 3-seed
+  evaluation, live GPU kernel benchmarking, Python retention checks, and
+  `gmlx kld`. Targets `Muse-Glimmer-1.5-30B-NVFP4` or a coding-capable 9B+
+  GGUF.
 
 ## Where to go next
 

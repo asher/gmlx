@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import collections
 import json
 import math
 import os
@@ -16,15 +15,13 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from gmlx.gen.rollout import build_multiturn_formatter, rollout_batch, rollout_multiturn_batch
 from gmlx.load.gguf_meta import read_string
 from gmlx.load.headerscan import scan_gguf
 from gmlx.load.loader import preflight
 from gmlx.load.tokenizer import bundled_chat_template_for_arch
-from gmlx.tui.reasoning import map_thinking_controls
+from gmlx.tui.reasoning import describe_template_controls
 from gmlx.tune.lora import resolve_model_arg
-from gmlx.tune.rl import validate_reasoning_effort_for_template
-from gmlx.tune.rl_env import EnvWorker
+from gmlx.tune.rl import RLConfig, eval_rl_model, validate_reasoning_effort_for_template
 
 from .task_registry import export_prompts_jsonl, task_map
 from .tasks_retention import get_retention_tasks
@@ -36,7 +33,7 @@ ENV_WORKER = str(HERE / "env_worker.py")
 
 
 def detect_reasoning_controls(model_path: str, preferred_effort: str = "low") -> dict[str, Any]:
-    """Inspect a GGUF's effective chat template and return compatible reasoning_effort/thinking kwargs."""
+    """Inspect a GGUF's effective chat template via describe_template_controls."""
     cand, _note, err = resolve_model_arg(model_path)
     resolved = os.path.expanduser(cand) if not err else os.path.expanduser(model_path)
     pf = preflight(resolved)
@@ -45,20 +42,25 @@ def detect_reasoning_controls(model_path: str, preferred_effort: str = "low") ->
     kv = scan.kv
     arch = read_string(kv, "general.architecture") or str(kv.get("general.architecture", ""))
     tmpl = bundled_chat_template_for_arch(arch) or read_string(kv, "tokenizer.chat_template")
-    if not tmpl:
-        return {"reasoning_effort": None, "thinking": None, "arch": arch}
+    tc = describe_template_controls(tmpl)
+    if not tc["has_template"]:
+        return {"reasoning_effort": None, "thinking": None, "arch": arch, "template_controls": tc}
 
-    try:
-        validate_reasoning_effort_for_template(preferred_effort, tmpl)
-        return {"reasoning_effort": preferred_effort, "thinking": None, "arch": arch}
-    except ValueError:
-        pass
+    if preferred_effort and tc["reasoning_effort_var"]:
+        try:
+            validate_reasoning_effort_for_template(preferred_effort, tmpl)
+            return {
+                "reasoning_effort": preferred_effort,
+                "thinking": None,
+                "arch": arch,
+                "template_controls": tc,
+            }
+        except ValueError:
+            pass
 
-    warns: list[str] = []
-    extra = map_thinking_controls({}, "off", None, tmpl, warn=warns.append)
-    if extra and not warns:
-        return {"reasoning_effort": None, "thinking": "off", "arch": arch}
-    return {"reasoning_effort": None, "thinking": None, "arch": arch}
+    if "off" in (tc.get("thinking_modes") or ()):
+        return {"reasoning_effort": None, "thinking": "off", "arch": arch, "template_controls": tc}
+    return {"reasoning_effort": None, "thinking": None, "arch": arch, "template_controls": tc}
 
 
 def wilson_ci(k: int, n: int, z: float = 1.959964) -> tuple[float, float]:
@@ -238,6 +240,8 @@ def eval_multiturn_split(
     split_name: str,
     prompts: list[dict[str, Any]],
     *,
+    init_adapter: str | Path | None = None,
+    base_arch: str | None = None,
     reasoning_effort: str | None = None,
     thinking: str | None = None,
     max_turns: int = 3,
@@ -249,64 +253,45 @@ def eval_multiturn_split(
     top_p: float = 1.0,
     seed: int = 0,
     label: str = "base",
+    rollouts_out: str | Path | None = None,
+    metrics_out: str | Path | None = None,
 ) -> dict[str, Any]:
-    fmt = build_multiturn_formatter(
-        tokenizer,
-        thinking=thinking,
-        reasoning_effort=reasoning_effort,
-        apply_chat_template=True,
-        max_obs_tokens=max_obs_tokens,
-    )
-    per_ep_turns: dict[int, list[dict[str, Any]]] = collections.defaultdict(list)
-    prefix = f"mrl_{label}_{split_name}_"
     metal_timeout = float(os.environ.get("METAL_VERIFIER_TIMEOUT", "18.0"))
     worker_timeout = max(300.0, len(prompts) * (metal_timeout + 4.0))
     t0 = time.perf_counter()
     worker_cmd = [sys.executable, ENV_WORKER, "--max-turns", str(max_turns), "--workers", "1"]
-    with EnvWorker(worker_cmd, timeout=worker_timeout) as worker:
-
-        def _traced_step(st: int, tu: int, items: list[Any]) -> tuple[Any, Any, Any]:
-            outs, val, errs = worker.step_batch(st, tu, items, on_env_error="abort")
-            for it, o in zip(items, outs):
-                fn_name = str((it.meta or {}).get("fn_name") or "")
-                code = extract_python_code(it.answer_text or "", fn_name=fn_name)
-                per_ep_turns[int(it.prompt_idx)].append(
-                    {
-                        "turn": int(tu),
-                        "finish_reason": it.finish_reason,
-                        "thinking_chars": len(it.thinking_text or ""),
-                        "answer_chars": len(it.answer_text or ""),
-                        "code": code or "",
-                        "done": bool(o.done),
-                        "reward": float(o.reward),
-                        "observation": o.observation,
-                    }
-                )
-            return outs, val, errs
-
-        trajs, rewards, valid, n_errs, _stats, ver_s = rollout_multiturn_batch(
-            model,
-            tokenizer,
-            config,
-            prompts,
-            _traced_step,
-            fmt,
+    ev_res = eval_rl_model(
+        model,
+        tokenizer,
+        config,
+        prompts=prompts,
+        config=RLConfig(
+            eval_only=True,
+            init_adapter=str(init_adapter) if init_adapter is not None else None,
+            env_cmd=worker_cmd,
+            env_timeout=worker_timeout,
+            on_env_error="abort",
             group_size=1,
             max_turns=max_turns,
             max_completion_tokens=max_tokens,
-            max_episode_tokens=None,
+            max_obs_tokens=max_obs_tokens,
             rollout_batch_size=batch_size,
+            temperature=0.0 if greedy else temperature,
+            top_p=1.0 if greedy else top_p,
             seed=seed,
-            greedy=greedy,
-            temperature=temperature if not greedy else 0.0,
-            top_p=top_p if not greedy else 1.0,
             thinking=thinking,
             reasoning_effort=reasoning_effort,
             apply_chat_template=True,
-            on_env_error="abort",
-            episode_id_prefix=prefix,
-        )
-        worker.close_episodes([f"{prefix}0:{i}:0" for i in range(len(prompts))])
+            rollouts_out=str(rollouts_out) if rollouts_out is not None else None,
+            metrics_out=str(metrics_out) if metrics_out is not None else None,
+        ),
+        base_arch=base_arch,
+    )
+    trajs = ev_res["trajectories"]
+    rewards = ev_res["rewards"]
+    valid = ev_res["valid"]
+    n_errs = int(ev_res["n_errors"])
+    ver_s = float((ev_res.get("summary") or {}).get("verify_s", 0.0))
 
     wall_s = time.perf_counter() - t0
     mx.synchronize()
@@ -317,7 +302,20 @@ def eval_multiturn_split(
     items: list[dict[str, Any]] = []
     for tr, rew, ok in zip(trajs, rewards, valid):
         meta = tr.meta or {}
-        turns = per_ep_turns.get(int(tr.prompt_idx), [])
+        fn_name = str(meta.get("fn_name") or "")
+        turns = [
+            {
+                "turn": int(trec.get("turn", idx)),
+                "finish_reason": trec.get("finish_reason", ""),
+                "thinking_chars": len(trec.get("thinking_text") or ""),
+                "answer_chars": len(trec.get("answer_text") or ""),
+                "code": extract_python_code(trec.get("answer_text") or "", fn_name=fn_name) or "",
+                "done": bool(trec.get("done", False)),
+                "reward": float(trec.get("reward", 0.0)),
+                "observation": trec.get("observation"),
+            }
+            for idx, trec in enumerate(getattr(tr, "turns", None) or ())
+        ]
         n_turns = int(getattr(tr, "num_turns", 1) or 1)
         passed_any = bool(ok and rew >= 0.799999)
         passed_t0 = bool(passed_any and n_turns == 1)
@@ -527,6 +525,8 @@ def eval_retention(
     tokenizer: Any,
     config: Any,
     *,
+    init_adapter: str | Path | None = None,
+    base_arch: str | None = None,
     reasoning_effort: str | None = None,
     thinking: str | None = None,
     max_tokens: int = 2048,
@@ -539,19 +539,26 @@ def eval_retention(
         for t in rtasks
     ]
     t0 = time.perf_counter()
-    trajs, _ = rollout_batch(
+    ev_res = eval_rl_model(
         model,
         tokenizer,
         config,
-        prompts,
-        group_size=1,
-        max_completion_tokens=max_tokens,
-        rollout_batch_size=batch_size,
-        greedy=True,
-        thinking=thinking,
-        reasoning_effort=reasoning_effort,
-        apply_chat_template=True,
+        prompts=prompts,
+        reward_fn=lambda _meta, _traj: 0.0,
+        config=RLConfig(
+            eval_only=True,
+            init_adapter=str(init_adapter) if init_adapter is not None else None,
+            group_size=1,
+            max_completion_tokens=max_tokens,
+            rollout_batch_size=batch_size,
+            temperature=0.0,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+            apply_chat_template=True,
+        ),
+        base_arch=base_arch,
     )
+    trajs = ev_res["trajectories"]
     wall_s = time.perf_counter() - t0
     mx.synchronize()
     mx.clear_cache()

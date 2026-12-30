@@ -17,7 +17,7 @@ dataset downloads.
 | `multiturn-env-rlvr.ipynb` | Teach a 4-turn binary-search game from interactive feedback (Python env, JSONL `--env-cmd`, `kld`). |
 | `adapter-types-and-cvec-rl.ipynb` | Compare size, drift, and steering across `lora`, `vera`, `tinylora`, and `cvec` (DPO, `kld`, RLVR). |
 | `decision-steering-lora.ipynb` | Train `/v1/systemone` rank-4 DPO adapters (`triage` and `autonomy`) on 90 balanced pairs with validation tracking, 30-shot comparison, strength sweeps, and `kld`. |
-| `metal-kernel-rlvr.ipynb` | Train stacked LoRA via Stage 1B on-policy RFT (`gmlx train --mask-prompt`) and Stage 2 3-turn `dapo` RLVR (`gmlx rl --env-cmd`) on 366 Metal tasks plus `kld`. |
+| `metal-kernel-rlvr.ipynb` | Train stacked LoRA via Stage 1 RFT (`gmlx train --mask-prompt --keys all`) and Stage 2 3-turn `dapo` RLVR (`--prompt-order stratified`, `--best-adapter-out`, `--env-cmd`). |
 
 ## Quick setup
 
@@ -83,17 +83,19 @@ post-training pipeline over 366 disjoint Apple Silicon `mx.fast.metal_kernel`
 tasks across two pillars (183 custom Metal autograd `.vjp` tasks and 183
 continuous-speedup Metal optimization tasks):
 
-1. Stage 1B on-policy context-distilled RFT (`gmlx train --mask-prompt
-   --scale 2.0 --lr-schedule cosine --grad-clip 1.0 --max-seq-length 6144
-   --grad-checkpoint`) on verified 1-turn passes, 2-turn verifier-feedback
-   repairs, and on-policy Python and prose replay collected from `sft_train`
-   (140 tasks), checked by a promotion gate on `dev` (10), `retention` (20),
-   and `gmlx kld`.
+1. Stage 1 on-policy context-distilled RFT (`gmlx train --mask-prompt
+   --keys all --scale 2.0 --lr-schedule cosine --grad-clip 1.0
+   --max-seq-length 6144 --grad-checkpoint`) on verified 1-turn passes,
+   2-turn verifier-feedback repairs, and on-policy Python and prose replay
+   collected from `sft_train` (140 tasks), checked by a promotion gate on
+   `dev` (10), `retention` (20), and `gmlx kld`.
 2. Stage 2 stacked multi-turn `dapo` RLVR (`gmlx rl --init-adapter ...
-   --stack-init-adapter --kl-beta 0.02 --max-turns 3 --env-cmd ...`) over
-   `rl_train` (180 tasks, 45 steps per epoch, checkpointing enabled),
-   evaluated on locked `dev` (10), locked `test_ood` (36, greedy and 3-seed
-   sampled), `retention` (20), and `gmlx kld`.
+   --stack-init-adapter --keys all --prompt-order stratified --stratify-key
+   meta.family --epochs 1 --kl-beta 0.02 --max-turns 3 --best-adapter-out ...
+   --metrics-out ... --env-cmd ...`) over `rl_train` (180 tasks, 45 steps
+   per epoch), evaluated via `eval_rl_model` (`--eval-only`) on locked `dev`
+   (10), locked `test_ood` (36, greedy and 3-seed sampled), `retention` (20),
+   and `gmlx kld`.
 
 If you ran Quick setup above in this shell
 (`export GMLX_MODEL="$PWD/Qwen3-0.6B-Q8_0.gguf"`), override `GMLX_MODEL`
@@ -101,11 +103,12 @@ before launching Jupyter. `0.6B` only exercises the mechanics.
 
 #### 64 GB+ Mac (`Muse-Glimmer-1.5-30B-NVFP4`, 15.2 GiB)
 
-On M5 Ultra, `quick` runs a 24-task Stage 1B smoke collection plus 12 Stage 2
-RLVR steps (~1.5 to 2 h total including greedy before/after evals), while
-`full` runs the full 140-task Stage 1B collection, 36 Stage 2 RLVR steps
-(0.8 epoch, zero prompt repeats), and paired greedy plus 3-seed `test_ood`
-evaluation (~6 to 8 h total):
+On M5 Ultra, `quick` runs a 24-task Stage 1 smoke collection plus 12 Stage 2
+RLVR steps (about 4 to 5 h total including greedy before/after evals), while
+`full` runs the full 140-task Stage 1 collection, 1 full epoch (45 steps,
+zero prompt repeats) of Stage 2 RLVR, and paired greedy plus 3-seed
+`test_ood` evaluation (about 21 h total on M5 Ultra, suitable for an
+overnight run with checkpointing enabled):
 
 ```sh
 gmlx pull hf:unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-NVFP4.gguf --to .
@@ -124,11 +127,12 @@ jupyter lab examples/rl/metal-kernel-rlvr.ipynb
 ```
 
 Optional env vars: `GMLX_RL_MODE` (`quick` or `full`, default `quick`),
-`GMLX_RL_STEPS` (override Stage 2 RLVR steps, default `12` quick or `36`
-full), `GMLX_RFT_LIMIT` (cap `sft_train` tasks in `quick` mode, default `24`),
-`GMLX_EVAL_SEEDS` (`1` greedy only or `3` for paired 3-seed `test_ood`),
-`GMLX_RANK` (default `16`), `GMLX_REASONING_EFFORT` (default `low` when
-supported by the model template), and `GMLX_WORK_DIR`.
+`GMLX_RL_STEPS` (override Stage 2 RLVR steps, defaulting to `12` in `quick`
+or `--epochs 1` = 45 steps in `full`), `GMLX_RFT_LIMIT` (cap `sft_train`
+tasks in `quick` mode, default `24`), `GMLX_EVAL_SEEDS` (`1` greedy only or
+`3` for paired 3-seed `test_ood`), `GMLX_RANK` (default `16`),
+`GMLX_REASONING_EFFORT` (default `low` when supported by `gmlx validate
+--json` `template_controls`), and `GMLX_WORK_DIR`.
 
 See [Reinforcement learning](../../docs/rl.md),
 [Preference optimization and SFT continuation](../../docs/rl-preference.md),

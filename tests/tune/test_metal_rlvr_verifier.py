@@ -26,7 +26,7 @@ from metal_rlvr.sft_dataset import (  # noqa: E402
     build_balanced_rft_split,
     build_messages_row,
     build_repair_messages_row,
-    check_stage1b_promotion_gate,
+    check_stage1_promotion_gate,
     collect_rft_dataset,
     contains_hint_reference,
     detect_adapter_targets,
@@ -339,7 +339,7 @@ def test_sft_replay_disjoint_and_verified(monkeypatch):
     assert r_zero == 0.0 < r_vjp_partial < r_inv_fail <= 0.45
     assert 0.55 <= r_slow_lo < r_slow_mid < r_slow_hi < 0.80
 
-    # Stage 1B promotion gate catches KLD drift, CoT collapse, repeat loops, and family regressions.
+    # Stage 1 promotion gate catches KLD drift, CoT collapse, repeat loops, and family regressions.
     base_dev = {
         "pass_t0": 1, "pass_any": 3, "mean_thinking_chars": 1800.0,
         "items": [
@@ -367,9 +367,9 @@ def test_sft_replay_disjoint_and_verified(monkeypatch):
     base_ret = {"passed": 20, "n": 20, "mean_thinking_chars": 400.0}
     good_ret = {"passed": 20, "n": 20, "mean_thinking_chars": 380.0}
     bad_ret = {"passed": 17, "n": 20, "mean_thinking_chars": 120.0}
-    g_ok = check_stage1b_promotion_gate(base_dev, good_dev, base_ret, good_ret, kld_mean=0.04, same_top_p=0.95)
+    g_ok = check_stage1_promotion_gate(base_dev, good_dev, base_ret, good_ret, kld_mean=0.04, same_top_p=0.95)
     assert g_ok["passed"], g_ok
-    g_bad = check_stage1b_promotion_gate(base_dev, bad_dev, base_ret, bad_ret, kld_mean=0.60, same_top_p=0.80)
+    g_bad = check_stage1_promotion_gate(base_dev, bad_dev, base_ret, bad_ret, kld_mean=0.60, same_top_p=0.80)
     assert not g_bad["passed"] and len(g_bad["failures"]) >= 5, g_bad
     # Tightened progress check: if base has unsolved vjp/perf_gemm, improving only perf_scan is not enough.
     no_vg_dev = {
@@ -380,7 +380,7 @@ def test_sft_replay_disjoint_and_verified(monkeypatch):
             {"family": "perf_scan", "passed_t0": True, "passed_any": True, "turns": [{"code": "d"}]},
         ],
     }
-    g_novg = check_stage1b_promotion_gate(base_dev, no_vg_dev, base_ret, good_ret, kld_mean=0.04, same_top_p=0.95)
+    g_novg = check_stage1_promotion_gate(base_dev, no_vg_dev, base_ret, good_ret, kld_mean=0.04, same_top_p=0.95)
     assert not g_novg["passed"] and not g_novg["checks"]["dev_progress"]["ok"], g_novg
 
     # Active SIMD reduction helper must accept honest collective ops and reject dead/literal calls.
@@ -1168,3 +1168,115 @@ def test_vjp_bwd_parallel_reduce_and_tight_ood_grad_checks():
     )
     assert "fd_mismatch" in res_js["reason"], f"unexpected: {res_js}"
     mx.clear_cache()
+
+
+def test_eval_harness_routes_through_eval_rl_model(monkeypatch, tmp_path):
+    """Verify eval_multiturn_split and eval_retention pass valid eval_only RLConfigs to eval_rl_model."""
+    from types import SimpleNamespace
+
+    from gmlx.tune.rl import validate_rl_config
+    from metal_rlvr import eval_harness as eh
+
+    seen_cfgs = []
+
+    def _fake_eval_rl_model(model, tokenizer, model_config, *, prompts, config, **kwargs):
+        validate_rl_config(config)
+        seen_cfgs.append(config)
+        trajs = []
+        for idx, item in enumerate(prompts):
+            meta = item.get("meta") or {}
+            fn_name = str(meta.get("fn_name") or "f")
+            code_txt = f"```python\ndef {fn_name}(*a):\n    return 0\n```"
+            trajs.append(
+                SimpleNamespace(
+                    prompt_idx=idx,
+                    meta=meta,
+                    num_turns=1,
+                    finish_reason="env_done" if config.env_cmd else "stop",
+                    completion_ids=[1, 2, 3],
+                    thinking_text="plan",
+                    answer_text=code_txt,
+                    turns=[
+                        {
+                            "turn": 0,
+                            "finish_reason": "stop",
+                            "thinking_text": "plan",
+                            "answer_text": code_txt,
+                            "done": True,
+                            "reward": 1.0,
+                            "observation": "",
+                        }
+                    ],
+                )
+            )
+        return {
+            "summary": {"verify_s": 0.05},
+            "trajectories": trajs,
+            "rewards": [1.0] * len(prompts),
+            "valid": [True] * len(prompts),
+            "n_errors": 0,
+        }
+
+    monkeypatch.setattr(eh, "eval_rl_model", _fake_eval_rl_model)
+    monkeypatch.setattr(
+        eh,
+        "run_child_verifier",
+        lambda *a, **k: {"reward": 1.0, "passed": 1, "total": 1, "stage": "full_pass", "reason": "ok"},
+    )
+    monkeypatch.setattr(
+        eh,
+        "_run_retention_child",
+        lambda *a, **k: {"passed": True, "reason": "ok"},
+    )
+
+    sample_prompts = [
+        {
+            "id": "dev_vjp_demo",
+            "prompt": "p",
+            "meta": {
+                "task_id": "dev_vjp_demo",
+                "kind": "metal",
+                "pillar": "vjp",
+                "family": "vjp_elem1",
+                "fn_name": "demo_fn",
+                "has_speed_bench": False,
+            },
+        }
+    ]
+    ad_path = tmp_path / "ad.gguf"
+    ad_path.write_bytes(b"stub")
+    r_greedy = eh.eval_multiturn_split(
+        object(),
+        object(),
+        {},
+        "dev",
+        sample_prompts,
+        init_adapter=ad_path,
+        reasoning_effort="low",
+        greedy=True,
+        rollouts_out=tmp_path / "roll.jsonl",
+        metrics_out=tmp_path / "met.jsonl",
+    )
+    assert r_greedy["pass_t0"] == 1 and r_greedy["pass_any"] == 1
+    assert seen_cfgs[-1].eval_only is True
+    assert seen_cfgs[-1].temperature == 0.0 and seen_cfgs[-1].top_p == 1.0
+    assert seen_cfgs[-1].rollouts_out == str(tmp_path / "roll.jsonl")
+    assert seen_cfgs[-1].metrics_out == str(tmp_path / "met.jsonl")
+
+    r_samp = eh.eval_multiturn_split(
+        object(),
+        object(),
+        {},
+        "test_ood_s101",
+        sample_prompts,
+        reasoning_effort="low",
+        greedy=False,
+        temperature=0.6,
+        top_p=0.95,
+        seed=101,
+    )
+    assert r_samp["pass_any"] == 1
+    assert seen_cfgs[-1].temperature == 0.6 and seen_cfgs[-1].top_p == 0.95
+
+    r_ret = eh.eval_retention(object(), object(), {}, init_adapter=tmp_path / "ad.gguf", reasoning_effort="low")
+    assert r_ret["passed"] == r_ret["n"] and seen_cfgs[-1].eval_only is True and seen_cfgs[-1].temperature == 0.0

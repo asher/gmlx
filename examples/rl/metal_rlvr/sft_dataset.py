@@ -1,10 +1,10 @@
-"""Stage 1B on-policy context-distilled RFT collector, dataset builder, and promotion gate.
+"""Stage 1 on-policy context-distilled RFT collector, dataset builder, and promotion gate.
 
 Collects verified 1-turn passes and genuine 2-turn verifier-feedback repair
 trajectories directly from the target GGUF model on the 140 disjoint `sft_train`
 tasks (70 VJP + 70 Perf), plus on-policy verified general Python and prose
 replay traces, and exports `train.jsonl` / `valid.jsonl` (`{"messages": [...]}`)
-for `gmlx train --mask-prompt --reasoning-effort ...`.
+for `gmlx train --mask-prompt --keys all --reasoning-effort ...`.
 
 Never touches any task from `rl_train` (180), locked `dev` (10), locked
 `test_ood` (36), or locked `retention` (20).
@@ -221,7 +221,7 @@ GENERAL_PYTHON_REPLAY: list[dict[str, str]] = [
 
 # 16 general prose and technical reasoning prompts (unrelated to Metal/MLX and disjoint from
 # pydoc(pathlib) used by gmlx kld) collected on-policy from the target model to anchor prose
-# next-token distributions and natural thinking length during Stage 1B RFT.
+# next-token distributions and natural thinking length during Stage 1 RFT.
 GENERAL_PROSE_REPLAY: list[dict[str, str]] = [
     {"id": "replay_prose_01", "prompt": "Explain why ocean tides have two high waters per day on most coastlines in two concise paragraphs."},
     {"id": "replay_prose_02", "prompt": "Compare B-trees and log-structured merge-trees (LSM-trees) for write-heavy vs read-heavy database workloads."},
@@ -396,11 +396,10 @@ def load_gguf_tokenizer(model_path: str) -> tuple[Any, str]:
 def detect_adapter_targets(model_path: str) -> dict[str, Any]:
     """Inspect a GGUF header and return exact adaptable dense keys and layer count.
 
-    Ensures Stage 1B `gmlx train --num-layers ... --keys ...` and Stage 2
-    `gmlx rl --num-layers ... --keys ...` cover the exact same dense modules
-    across architectures (for example adding `self_attn.gate_proj` on
-    Muse-Glimmer or `linear_attn.out_proj` on Qwen3.5 without passing
-    unmatched keys that `gmlx train --keys` refuses).
+    Stage 1 (`gmlx train --num-layers N --keys all`) and Stage 2 (`gmlx rl --keys all`)
+    now auto-discover exportable dense projections natively via `--keys all`; this
+    helper reads the transformer layer count (subtracting MTP `nextn_predict_layers`)
+    so `gmlx train` adapts all decoder layers to match `gmlx rl`.
     """
     cand, _note, err = resolve_model_arg(model_path)
     resolved = os.path.expanduser(cand) if not err else os.path.expanduser(model_path)
@@ -1290,7 +1289,7 @@ def _verbatim_repeat_rate(eval_res: dict[str, Any]) -> tuple[float, int, int]:
     return (round(n_rep / n_tot, 4) if n_tot else 0.0), n_rep, n_tot
 
 
-def check_stage1b_promotion_gate(
+def check_stage1_promotion_gate(
     base_dev: dict[str, Any],
     sft_dev: dict[str, Any],
     base_ret: dict[str, Any],
@@ -1305,7 +1304,7 @@ def check_stage1b_promotion_gate(
     ret_think_ratio_bounds: tuple[float, float] = (0.70, 1.30),
     max_repeat_rate: float = 0.05,
 ) -> dict[str, Any]:
-    """Audit whether a Stage 1B RFT adapter is healthy enough to initialize Stage 2 RLVR."""
+    """Audit whether a Stage 1 RFT adapter is healthy enough to initialize Stage 2 RLVR."""
     failures: list[str] = []
     checks: dict[str, Any] = {}
 
@@ -1426,7 +1425,7 @@ def check_stage1b_promotion_gate(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Stage 1B on-policy context-distilled RFT collector.")
+    p = argparse.ArgumentParser(description="Stage 1 on-policy context-distilled RFT collector.")
     p.add_argument("model", help="Path to target GGUF model.")
     p.add_argument("--out-dir", required=True, help="Output directory for train.jsonl / valid.jsonl.")
     p.add_argument("--reasoning-effort", default="low", help="Preferred reasoning effort (default: low).")
