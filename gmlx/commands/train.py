@@ -52,13 +52,15 @@ class TrainRefused(SFTConfigError):
     cannot take."""
 
 
-def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
+def train_lora(gguf_path: str | os.PathLike[str], data: str | os.PathLike[str],
+               out_path: str | os.PathLike[str], *, iters: int = 150,
                batch_size: int = 4, num_layers: int = 8, rank: int = 8,
                scale: float = 20.0, dropout: float = 0.0,
                learning_rate: float = 1e-4, max_seq_length: int = 2048,
                val_batches: int = 25, steps_per_report: int = 10,
                steps_per_eval: int = 200, seed: int = 0,
                hf_source: str | None = None,
+               config: str | os.PathLike[str] | None = None,
                grad_checkpoint: bool = False,
                keys: Iterable[str] | None = None,
                mask_prompt: bool = False,
@@ -68,10 +70,17 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
                warmup_steps: int = 0,
                min_lr_ratio: float | None = None,
                grad_clip: float = 0.0) -> tuple[str, int]:
-    """Train a LoRA adapter on a GGUF base and write it as a GGUF. Returns
-    ``(out_path, n_modules)``. The train loop runs on the GPU. Raises
-    TrainRefused on a setting it cannot train with, before the load, and
-    when the loaded model cannot take a requested setting."""
+    """Train a LoRA adapter on a GGUF base and write it as a GGUF.
+
+    Accepts a local path or server-config model id/alias for ``gguf_path``,
+    expands ``~`` on paths, validates dataset and output writability before
+    loading weights, and frees the model and MLX cache before returning
+    ``(out_path, n_modules)``. Raises ``TrainRefused`` on invalid settings.
+    """
+    raw_model = os.fspath(gguf_path)
+    raw_data = os.fspath(data)
+    raw_out = os.fspath(out_path)
+    cfg_path = os.fspath(config) if config is not None else None
     try:
         norm_keys, resolved_min_lr = validate_sft_config(
             iters=iters,
@@ -88,14 +97,25 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
             min_lr_ratio=min_lr_ratio,
             grad_clip=grad_clip,
         )
+    except SFTConfigError as e:
+        raise TrainRefused(str(e)) from None
+
+    raw_model, raw_data, out_path, note = _resolve_and_check_train_paths(
+        raw_model, raw_data, raw_out, config=cfg_path
+    )
+    if note is not None:
+        print(f"[config] {note}")
+    gguf_path = raw_model
+    try:
         check_local_sft_dataset_compat(
-            data,
+            raw_data,
             mask_prompt=mask_prompt,
             thinking=thinking,
             reasoning_effort=reasoning_effort,
         )
     except SFTConfigError as e:
         raise TrainRefused(str(e)) from None
+    data = raw_data
 
     import mlx.core as mx
     from gmlx._vendor.mlx_lm.tuner.datasets import load_dataset
@@ -150,6 +170,92 @@ def train_lora(gguf_path: str, data: str, out_path: str, *, iters: int = 150,
     with loadlog.load_ui(False, gguf_path), expert_store.off("training"):
         model, config, tokenizer = load_model(gguf_path, hf_source=hf_source)
 
+    try:
+        return _train_loaded_lora(
+            model,
+            config,
+            tokenizer,
+            data=data,
+            out_path=out_path,
+            base_arch=base_arch,
+            base_names=base_names,
+            norm_keys=norm_keys,
+            resolved_min_lr=resolved_min_lr,
+            iters=iters,
+            batch_size=batch_size,
+            num_layers=num_layers,
+            rank=rank,
+            scale=scale,
+            dropout=dropout,
+            learning_rate=learning_rate,
+            max_seq_length=max_seq_length,
+            val_batches=val_batches,
+            steps_per_report=steps_per_report,
+            steps_per_eval=steps_per_eval,
+            grad_checkpoint=grad_checkpoint,
+            mask_prompt=mask_prompt,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+            lr_schedule=lr_schedule,
+            warmup_steps=warmup_steps,
+            grad_clip=grad_clip,
+            load_dataset=load_dataset,
+            TrainingArgs=TrainingArgs,
+            train=train,
+            install_training_attention=install_training_attention,
+            install_training_gdn=install_training_gdn,
+            checkpoint_layers=checkpoint_layers,
+            install_index_stop_gradient=install_index_stop_gradient,
+            install_training_switch_gemm=install_training_switch_gemm,
+            refusal_summary=refusal_summary,
+        )
+    finally:
+        import gc
+
+        del model, config, tokenizer
+        gc.collect()
+        mx.clear_cache()
+
+
+def _train_loaded_lora(
+    model,
+    config,
+    tokenizer,
+    *,
+    data: str,
+    out_path: str,
+    base_arch: str,
+    base_names,
+    norm_keys,
+    resolved_min_lr: float,
+    iters: int,
+    batch_size: int,
+    num_layers: int,
+    rank: int,
+    scale: float,
+    dropout: float,
+    learning_rate: float,
+    max_seq_length: int,
+    val_batches: int,
+    steps_per_report: int,
+    steps_per_eval: int,
+    grad_checkpoint: bool,
+    mask_prompt: bool,
+    thinking: str | None,
+    reasoning_effort: str | None,
+    lr_schedule: str,
+    warmup_steps: int,
+    grad_clip: float,
+    load_dataset,
+    TrainingArgs,
+    train,
+    install_training_attention,
+    install_training_gdn,
+    checkpoint_layers,
+    install_index_stop_gradient,
+    install_training_switch_gemm,
+    refusal_summary,
+) -> tuple[str, int]:
     template_kwargs: dict = {}
     if thinking is not None or reasoning_effort is not None:
         tok_tmpl = getattr(tokenizer, "chat_template", None) or ""
@@ -361,6 +467,39 @@ def _parse_keys(text: str) -> tuple[str, ...]:
     return parts
 
 
+def _resolve_and_check_train_paths(
+    raw_model: str,
+    raw_data: str,
+    raw_out: str,
+    *,
+    config: str | None = None,
+) -> tuple[str, str, str, str | None]:
+    """Resolve model id/alias, expand paths, and validate dataset and output."""
+    base, note, err = resolve_model_arg(raw_model, config)
+    if err is not None:
+        raise TrainRefused(err)
+    gguf_path = os.path.abspath(os.path.expanduser(base))
+
+    # Fail on a bad local dataset dir before the (long) model load.
+    data_dir = os.path.expanduser(raw_data)
+    if raw_data.startswith((".", "/", "~")) or os.path.exists(data_dir):
+        if not os.path.isdir(data_dir):
+            raise TrainRefused(
+                f"--data {raw_data}: no such directory (need "
+                f"train.jsonl/valid.jsonl inside, or pass an HF dataset id)"
+            )
+        if not os.path.exists(os.path.join(data_dir, "train.jsonl")):
+            raise TrainRefused(f"--data {raw_data}: no train.jsonl inside")
+
+    out_path = os.path.abspath(os.path.expanduser(raw_out))
+    if raw_out.endswith(os.sep):
+        out_path += os.sep
+    werr = probe_writable(out_path)
+    if werr is not None:
+        raise TrainRefused(f"--adapter-out is not writable: {werr}")
+    return gguf_path, raw_data, out_path, note
+
+
 def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
     p = argparse.ArgumentParser(
         prog=prog,
@@ -465,65 +604,30 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
             min_lr_ratio=a.min_lr_ratio,
             grad_clip=a.grad_clip,
         )
-    except SFTConfigError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-
-    base, note, err = resolve_model_arg(a.model, a.config)
-    if err is not None:
-        print(f"error: {err}", file=sys.stderr)
-        return 2
-    if note is not None:
-        print(f"[config] {note}")
-
-    # Fail on a bad --data before the (long) model load: a path-shaped value
-    # that isn't a dataset directory would otherwise surface as a confusing
-    # HF repo-id validation error after the whole base model is in memory.
-    data_dir = os.path.expanduser(a.data)
-    if a.data.startswith((".", "/", "~")) or os.path.exists(data_dir):
-        if not os.path.isdir(data_dir):
-            print(f"error: --data {a.data}: no such directory (need "
-                  f"train.jsonl/valid.jsonl inside, or pass an HF dataset id)",
-                  file=sys.stderr)
-            return 2
-        if not os.path.exists(os.path.join(data_dir, "train.jsonl")):
-            print(f"error: --data {a.data}: no train.jsonl inside",
-                  file=sys.stderr)
-            return 2
-
-    try:
+        gguf_path, data_arg, adapter_out, note = _resolve_and_check_train_paths(
+            a.model, a.data, a.adapter_out, config=a.config
+        )
         check_local_sft_dataset_compat(
-            a.data,
+            data_arg,
             mask_prompt=a.mask_prompt,
             thinking=a.thinking,
             reasoning_effort=a.reasoning_effort,
         )
-    except SFTConfigError as e:
+    except (SFTConfigError, TrainRefused) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-
-    adapter_out = os.path.abspath(os.path.expanduser(a.adapter_out))
-    if a.adapter_out.endswith(os.sep):
-        # abspath drops the separator that names a folder, which the probe refuses
-        adapter_out += os.sep
-    # Prove the output path is writable before training: the GGUF writer only
-    # opens it after the run completes, and a bad path there would discard
-    # every trained weight.
-    err = probe_writable(adapter_out)
-    if err is not None:
-        print(f"error: --adapter-out is not writable: {err}", file=sys.stderr)
-        return 2
+    if note is not None:
+        print(f"[config] {note}")
 
     try:
         out, n = train_lora(
-            os.path.abspath(os.path.expanduser(base)), a.data,
-            adapter_out,
+            gguf_path, data_arg, adapter_out,
             iters=a.iters, batch_size=a.batch_size, num_layers=a.num_layers,
             rank=a.rank, scale=a.scale, dropout=a.dropout,
             learning_rate=a.learning_rate, max_seq_length=a.max_seq_length,
             val_batches=a.val_batches, steps_per_report=a.steps_per_report,
             steps_per_eval=a.steps_per_eval, seed=a.seed, hf_source=a.hf_source,
-            grad_checkpoint=a.grad_checkpoint, keys=a.keys,
+            config=a.config, grad_checkpoint=a.grad_checkpoint, keys=a.keys,
             mask_prompt=a.mask_prompt, thinking=a.thinking,
             reasoning_effort=a.reasoning_effort, lr_schedule=a.lr_schedule,
             warmup_steps=a.warmup_steps, min_lr_ratio=a.min_lr_ratio,

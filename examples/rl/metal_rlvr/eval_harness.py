@@ -683,3 +683,155 @@ def load_exported_split(data_dir: str | Path, split: str) -> list[dict[str, Any]
     if needs_export:
         export_prompts_jsonl(data_dir)
     return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def summarize_split(res: dict[str, Any]) -> str:
+    """Format a compact one-line summary for a multi-turn eval result."""
+    pil_parts = []
+    for pil, pv in (res.get("by_pillar") or {}).items():
+        spd = f" spd={pv['median_speedup_x']:.2f}x" if pv.get("median_speedup_x") else ""
+        pil_parts.append(f"{pil}:{pv['pass_t0']}->{pv['pass_any']}/{pv['n']}{spd}")
+    pil_txt = " ".join(pil_parts)
+    return (
+        f"{res['label']} {res['split']}: "
+        f"pass@1={res['pass_t0']}/{res['n']} ({100 * res['pass_t0_rate']:.1f}%, CI={res['pass_t0_ci']}) "
+        f"pass@mt({res['max_turns']})={res['pass_any']}/{res['n']} ({100 * res['pass_any_rate']:.1f}%, CI={res['pass_any_ci']}) "
+        f"func@mt={res['functional_pass_any']}/{res['n']} [{pil_txt}] "
+        f"r={res['mean_reward']:.4f} turns={res['mean_turns']} "
+        f"think_ch={res['mean_thinking_chars']:.0f} wall={res['wall_s']:.1f}s"
+    )
+
+
+def eval_suite(
+    model_path: str,
+    *,
+    data_dir: str | Path,
+    work_dir: str | Path,
+    controls: dict[str, Any],
+    adapter_path: str | Path | None,
+    label: str,
+    eval_ood: bool = True,
+    n_seeds: int = 1,
+    batch_size: int = 6,
+) -> dict[str, Any]:
+    """Load ``model_path`` once and evaluate ``dev``, optional ``test_ood``, and ``retention``."""
+    import gc
+
+    from gmlx import load_model
+
+    data_p = Path(data_dir)
+    work_p = Path(work_dir)
+    work_p.mkdir(parents=True, exist_ok=True)
+    mx.set_cache_limit(4 * 1024 * 1024 * 1024)
+    model, cfg, tok = load_model(model_path)
+    model.eval()
+    mx.synchronize()
+    out: dict[str, Any] = {}
+    base_arch = controls.get("arch") or None
+    effort = controls.get("reasoning_effort")
+    thinking = controls.get("thinking")
+    try:
+        dev_prompts = load_exported_split(data_p, "dev")
+        out["dev"] = eval_multiturn_split(
+            model,
+            tok,
+            cfg,
+            "dev",
+            dev_prompts,
+            init_adapter=adapter_path,
+            base_arch=base_arch,
+            reasoning_effort=effort,
+            thinking=thinking,
+            max_turns=3,
+            max_tokens=4096,
+            max_obs_tokens=512,
+            batch_size=batch_size,
+            greedy=True,
+            label=label,
+        )
+        (work_p / f"{label}_dev.json").write_text(json.dumps(out["dev"], indent=2), encoding="utf-8")
+        print(summarize_split(out["dev"]), flush=True)
+
+        if eval_ood:
+            ood_prompts = load_exported_split(data_p, "test_ood")
+            out["test_ood"] = eval_multiturn_split(
+                model,
+                tok,
+                cfg,
+                "test_ood",
+                ood_prompts,
+                init_adapter=adapter_path,
+                base_arch=base_arch,
+                reasoning_effort=effort,
+                thinking=thinking,
+                max_turns=3,
+                max_tokens=4096,
+                max_obs_tokens=512,
+                batch_size=batch_size,
+                greedy=True,
+                label=label,
+                rollouts_out=work_p / f"{label}_test_ood_rollouts.jsonl",
+                metrics_out=work_p / f"{label}_test_ood_metrics.jsonl",
+            )
+            (work_p / f"{label}_test_ood.json").write_text(
+                json.dumps(out["test_ood"], indent=2), encoding="utf-8"
+            )
+            print(summarize_split(out["test_ood"]), flush=True)
+
+            if n_seeds > 1:
+                sampled_runs = []
+                for sd in (101, 202, 303)[:n_seeds]:
+                    r_s = eval_multiturn_split(
+                        model,
+                        tok,
+                        cfg,
+                        f"test_ood_s{sd}",
+                        ood_prompts,
+                        init_adapter=adapter_path,
+                        base_arch=base_arch,
+                        reasoning_effort=effort,
+                        thinking=thinking,
+                        max_turns=3,
+                        max_tokens=4096,
+                        max_obs_tokens=512,
+                        batch_size=batch_size,
+                        greedy=False,
+                        temperature=0.6,
+                        top_p=1.0,
+                        seed=sd,
+                        label=f"{label}_s{sd}",
+                    )
+                    (work_p / f"{label}_test_ood_s{sd}.json").write_text(
+                        json.dumps(r_s, indent=2), encoding="utf-8"
+                    )
+                    print(summarize_split(r_s), flush=True)
+                    sampled_runs.append(r_s)
+                out["test_ood_sampled"] = sampled_runs
+
+        out["retention"] = eval_retention(
+            model,
+            tok,
+            cfg,
+            init_adapter=adapter_path,
+            base_arch=base_arch,
+            reasoning_effort=effort,
+            thinking=thinking,
+            max_tokens=2048,
+            batch_size=batch_size,
+            label=label,
+        )
+        (work_p / f"{label}_retention.json").write_text(
+            json.dumps(out["retention"], indent=2), encoding="utf-8"
+        )
+        ret = out["retention"]
+        print(
+            f"{label} retention: pass@1={ret['passed']}/{ret['n']} "
+            f"({100 * ret['pass_rate']:.1f}%, CI={ret['pass_ci']}) "
+            f"think_ch={ret['mean_thinking_chars']:.0f} wall={ret['wall_s']:.1f}s",
+            flush=True,
+        )
+    finally:
+        del model, cfg, tok
+        gc.collect()
+        mx.clear_cache()
+    return out

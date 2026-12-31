@@ -23,6 +23,13 @@ DOCS_URL = "https://asher.github.io/gmlx/"
 # environment fails at first *use* with a message naming the missing piece.
 _EXPORTS = {
     "load_model": "load.loader",
+    "resolve_model": "load.resolve",
+    "validate": "commands.manage",
+    "kld": "commands.kld",
+    "train_lora": "commands.train",
+    "train_rl": "tune.rl",
+    "RLConfig": "tune.rl",
+    "eval_rl_model": "tune.rl",
     "generate": "gen.generation",
     "bench": "gen.benchmarks",
     # The preflight function is deliberately not exported: it shares its name

@@ -83,19 +83,20 @@ post-training pipeline over 366 disjoint Apple Silicon `mx.fast.metal_kernel`
 tasks across two pillars (183 custom Metal autograd `.vjp` tasks and 183
 continuous-speedup Metal optimization tasks):
 
-1. Stage 1 on-policy context-distilled RFT (`gmlx train --mask-prompt
-   --keys all --scale 2.0 --lr-schedule cosine --grad-clip 1.0
-   --max-seq-length 6144 --grad-checkpoint`) on verified 1-turn passes,
-   2-turn verifier-feedback repairs, and on-policy Python and prose replay
-   collected from `sft_train` (140 tasks), checked by a promotion gate on
-   `dev` (10), `retention` (20), and `gmlx kld`.
-2. Stage 2 stacked multi-turn `dapo` RLVR (`gmlx rl --init-adapter ...
-   --stack-init-adapter --keys all --prompt-order stratified --stratify-key
-   meta.family --epochs 1 --kl-beta 0.02 --max-turns 3 --best-adapter-out ...
-   --metrics-out ... --env-cmd ...`) over `rl_train` (180 tasks, 45 steps
-   per epoch), evaluated via `eval_rl_model` (`--eval-only`) on locked `dev`
-   (10), locked `test_ood` (36, greedy and 3-seed sampled), `retention` (20),
-   and `gmlx kld`.
+1. Stage 1 on-policy context-distilled RFT (`gmlx.train_lora`, matching
+   `gmlx train --mask-prompt --keys all --scale 2.0 --lr-schedule cosine
+   --grad-clip 1.0 --max-seq-length 6144 --grad-checkpoint`) on verified
+   1-turn passes, 2-turn verifier-feedback repairs, and on-policy Python and
+   prose replay collected from `sft_train` (140 tasks), checked by a promotion
+   gate on `dev` (10), `retention` (20), and `gmlx.kld`.
+2. Stage 2 stacked multi-turn `dapo` RLVR (`gmlx.train_rl`, matching
+   `gmlx rl --init-adapter ... --stack-init-adapter --keys all --prompt-order
+   stratified --stratify-key meta.family --epochs 1 --kl-beta 0.02
+   --max-turns 3 --best-adapter-out ... --metrics-out ... --env-cmd ...`)
+   over `rl_train` (180 tasks, 45 steps per epoch), evaluated via
+   `gmlx.eval_rl_model` (`--eval-only`) on locked `dev` (10), locked
+   `test_ood` (36, greedy and 3-seed sampled), `retention` (20), and
+   `gmlx.kld`.
 
 If you ran Quick setup above in this shell
 (`export GMLX_MODEL="$PWD/Qwen3-0.6B-Q8_0.gguf"`), override `GMLX_MODEL`

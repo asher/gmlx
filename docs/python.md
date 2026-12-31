@@ -15,6 +15,8 @@ does not import MLX, so tools that only read metadata can use it. MLX loads
 at the first call that needs it.
 
 - [Load a model](#load-a-model)
+- [Resolve, validate, and score drift](#resolve-validate-and-score-drift)
+- [Training and RL](#training-and-rl)
 - [Generate](#generate)
 - [Benchmark](#benchmark)
 - [Preflight and errors](#preflight-and-errors)
@@ -48,6 +50,56 @@ from the GGUF metadata. For a split file, named
 Vision projectors and speculative decoding are not available here. They
 work in the CLI and the server, as [Vision and audio](vlm.md) and
 [Speculative decoding](speculative-decoding.md) describe.
+
+## Resolve, validate, and score drift
+
+Three helpers mirror the CLI commands without spawning a subprocess:
+
+- `resolve_model(raw, *, config=None)` accepts a path-like local path (with
+  `~` expansion) or looks up a server-config model id or alias (including
+  discovered models and `@profile` suffixes), returning an absolute path.
+  Raises `FileNotFoundError` when no file matches, or
+  `gmlx.config.ConfigError` when the server config cannot be read.
+- `validate(ref, *, arch=None, hf_source=None, max_mb=None)` checks a local
+  GGUF path, `hf:` ref, or HTTP(S) URL without loading weights (pass a
+  `gmlx.yaml` model id through `resolve_model` first) and returns the same
+  dict as `gmlx validate --json`, including `loadable`, `usable`, and
+  `template_controls`. Raises `gmlx.load.remote.RemoteError` on fetch or parse
+  errors, or `gmlx.load.remote.AmbiguousRepo` (with `.refs` and `.sizes`) when
+  an `hf:` repo holds multiple GGUFs.
+- `kld(model, texts, *, adapters=None, control_vectors=None,
+  control_vector_layer_range=None, control_vector_mode=None, reference=None,
+  ctx=512, chunks=None, config=None, log_fn=None, progress_fn=None)` scores KL
+  divergence and `same_top_p` in one model load. Provide at least one of
+  `adapters`, `control_vectors`, or `reference`. Each adapter or
+  control-vector entry accepts `PATH` or `PATH:STRENGTH`. Returns one dict per
+  `(text, point)` with `mean_kld`, `mean_kld_unc`, `same_top_p`,
+  `same_top_p_unc`, `positions`, `chunks`, `ctx`, `adapter`, `strength`,
+  `reference`, and `text`. Raises `gmlx.commands.kld.Refusal` on invalid
+  inputs.
+
+To inspect a chat template's thinking and reasoning-effort controls directly
+from a Jinja string, call `gmlx.tui.reasoning.describe_template_controls(template)`.
+
+## Training and RL
+
+The post-training entry points are also available directly from the package
+root:
+
+- `train_lora(gguf_path, data, out_path, ...)` runs LoRA supervised
+  fine-tuning on a frozen GGUF base (matching [gmlx train](cli.md#gmlx-train)
+  and [LoRA adapters](lora.md)), accepts path-like inputs or a server-config
+  id/alias, validates dataset and output writability before loading weights,
+  and frees the model and MLX cache before returning `(out_path, n_modules)`.
+  Raises `gmlx.commands.train.TrainRefused` on invalid settings. Keyword
+  arguments match the CLI flags (`iters`, `batch_size`, `num_layers`, `keys`,
+  `rank`, `scale`, `learning_rate`, `lr_schedule`, `warmup_steps`,
+  `min_lr_ratio`, `grad_clip`, `max_seq_length`, `mask_prompt`, `thinking`,
+  `reasoning_effort`, `grad_checkpoint`, `val_batches`, `seed`, `config`).
+- `train_rl`, `RLConfig`, and `eval_rl_model` re-export the programmatic RL,
+  preference training, and read-only evaluation API documented in
+  [RL reference](rl-reference.md#python-api). `train_rl` frees the model and
+  MLX cache before returning `(out_path, n_modules)`.
 
 ## Generate
 
@@ -249,12 +301,6 @@ inside the Metal kernel.
 `install_kquant_modules(model, hf_kquant_meta)` does that swap. It replaces
 each layer whose weight has a codec, whatever the architecture, so a custom
 loader can use it on any model.
-
-For programmatic RL, preference training, and read-only evaluation
-(`gmlx.tune.rl.train_rl`, `train_rl_model`, `eval_rl`, `eval_rl_model`,
-and `RLConfig`), see [RL reference](rl-reference.md#python-api). To
-inspect a chat template's thinking and reasoning-effort controls in
-Python, call `gmlx.tui.reasoning.describe_template_controls(template)`.
 
 Other modules, such as the VLM loader and the server, are internal and
 change without notice. So do the experimental `generate` arguments that

@@ -153,6 +153,7 @@ def test_grad_checkpoint_uses_the_layer_class_checkpointer(monkeypatch, tmp_path
     monkeypatch.setattr(checkpoint, "checkpoint_layers", lambda m: seen.setdefault("ckpt", m) and 2)
     monkeypatch.setattr(trainer, "train", lambda m, o, tr, va, args, **kw: seen.setdefault("args", args))
     monkeypatch.setattr(train, "save_trained_adapter", lambda *a, **k: 0)
+    (tmp_path / "train.jsonl").write_text('{"text": "hi"}\n', encoding="utf-8")
     train.train_lora("base.gguf", str(tmp_path), str(tmp_path / "out.gguf"),
                      iters=1, grad_checkpoint=True)
     assert seen["ckpt"] is model
@@ -364,6 +365,7 @@ def test_grad_checkpoint_refusal_restores_attention_and_exits_2(monkeypatch, tmp
     monkeypatch.setattr(checkpoint, "checkpoint_layers", refuse)
     monkeypatch.setattr(trainer, "train", lambda *a, **k: seen.append("trained"))
     orig = mx.argpartition
+    (tmp_path / "train.jsonl").write_text('{"text": "hi"}\n', encoding="utf-8")
     with pytest.raises(train.TrainRefused, match="--grad-checkpoint: per-layer checkpointing cannot run _Layer"):
         train.train_lora("base.gguf", str(tmp_path), str(tmp_path / "out.gguf"), iters=1, grad_checkpoint=True)
     assert seen == ["restored"]
@@ -414,6 +416,7 @@ def test_train_loop_runs_with_selection_ids_off_the_gradient(monkeypatch, tmp_pa
                         lambda *a, **k: seen.append((getattr(mx.argpartition, "_gmlx_index_stop_gradient", False),
                                                      os.environ.get("KQ_SWITCH_GEMM_MIN_ROWS"))))
     monkeypatch.setattr(train, "save_trained_adapter", lambda *a, **k: 0)
+    (tmp_path / "train.jsonl").write_text('{"text": "hi"}\n', encoding="utf-8")
     monkeypatch.setenv("KQ_SWITCH_GEMM_MIN_ROWS", "512")
     train.train_lora("base.gguf", str(tmp_path), str(tmp_path / "out.gguf"), iters=1)
     # kq's segment GEMM for large sorted expert calls has no backward
@@ -449,6 +452,7 @@ def test_a_train_loop_that_raises_restores_the_selection_ops_and_attention(monke
     monkeypatch.setattr(attention, "install_training_attention", lambda m: (lambda: seen.append("restored")))
     monkeypatch.setattr(gdn, "install_training_gdn", lambda m: None)
     monkeypatch.setattr(trainer, "train", boom)
+    (tmp_path / "train.jsonl").write_text('{"text": "hi"}\n', encoding="utf-8")
     monkeypatch.delenv("KQ_SWITCH_GEMM_MIN_ROWS", raising=False)
     with pytest.raises(RuntimeError, match="boom"):
         train.train_lora("base.gguf", str(tmp_path), str(tmp_path / "out.gguf"), iters=1)
@@ -482,6 +486,7 @@ def test_train_refuses_before_the_loop_when_the_adapter_could_not_hold_a_module(
     monkeypatch.setattr(trainer, "train", lambda *a, **k: seen.append("trained"))
     monkeypatch.setattr(train, "save_trained_adapter", lambda *a, **k: seen.append(k["base_names"]) or 3)
     monkeypatch.setattr(adapter, "base_tensor_names", lambda p: ["blk.0.attn_q.weight", "blk.0.ffn_down.weight"])
+    (tmp_path / "train.jsonl").write_text('{"text": "hi"}\n', encoding="utf-8")
     with pytest.raises(train.TrainRefused, match=r"^a GGUF adapter cannot hold 1 of the adapted modules, nothing "
                                                  r"was trained: model.layers.0.self_attn.k_proj \(no tensor"):
         train.train_lora("base.gguf", str(tmp_path), str(tmp_path / "out.gguf"), iters=1)

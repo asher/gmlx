@@ -815,10 +815,16 @@ the worker process group, and exits.
 
 ## Python API
 
+`RLConfig`, `train_rl`, and `eval_rl_model` are exported directly from the
+top-level `gmlx` package (and `gmlx.tune.rl` also exposes `RolloutTrajectory`,
+`train_rl_model`, and `eval_rl`). `train_rl` and `eval_rl` accept path-like
+arguments and free their loaded model and MLX cache before returning.
+
 ```python
 import re
 
-from gmlx.tune.rl import RLConfig, RolloutTrajectory, train_rl
+from gmlx import RLConfig, train_rl
+from gmlx.tune.rl import RolloutTrajectory
 
 def score(meta: dict, traj: RolloutTrajectory) -> float:
     m = re.search(r"ANSWER:\s*(-?\d+)", traj.answer_text)
