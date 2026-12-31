@@ -271,9 +271,12 @@ class PagedKVCache(KVCache):
         if not dep_list:
             return
         if self._dense_fallback:
-            from gmlx.cache.kv_append import depends_keys
+            from gmlx.cache.kv_append import _can_attach_deps, depends_keys
 
-            depends_keys(self._dense, dep_list)
+            if _can_attach_deps(self._dense):
+                depends_keys(self._dense, dep_list)
+            else:
+                object.__getattribute__(self, "_extra_deps").extend(dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -944,6 +947,7 @@ class PagedKVCache(KVCache):
                 "keys": ck,
                 "values": cv,
                 "offset": int(d.offset),
+                "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             }
         lease: RowLease = self._lease
         pool: PagePool = self._pool
@@ -988,6 +992,9 @@ class PagedKVCache(KVCache):
             d.keys = snap["keys"]
             d.values = snap["values"]
             d.offset = snap["offset"]
+            object.__setattr__(
+                self, "_extra_deps", list(snap.get("extra_deps") or ())
+            )
             return
         object.__setattr__(self, "_offset", int(snap["offset"]))
         object.__setattr__(self, "_run_k", snap["run_k"])
@@ -1082,8 +1089,12 @@ class PagedKVCache(KVCache):
                 object.__setattr__(self, "_v_heads", int(span_ref.v_heads))
             if getattr(span_ref, "kv_quant_unsupported", False):
                 object.__setattr__(self, "kv_quant_unsupported", True)
+                if self._dense is not None:
+                    self._dense.kv_quant_unsupported = True
             if getattr(span_ref, "kv_policy_exempt", False):
                 object.__setattr__(self, "kv_policy_exempt", True)
+                if self._dense is not None:
+                    self._dense.kv_policy_exempt = True
         v_dt = object.__getattribute__(self, "_v_dtype")
         v_h = object.__getattribute__(self, "_v_heads")
         if self._dense_fallback:
@@ -2388,6 +2399,12 @@ class PagedBatchKVCache(_BaseCache):
             if other_ed:
                 self.note_extra_deps(list(other_ed))
                 other_ed.clear()
+            other_bd = getattr(other, "_batch_deps", None)
+            if other_bd:
+                self._batch_deps.extend(
+                    a for a in other_bd if isinstance(a, mx.array)
+                )
+                other_bd.clear()
             return
 
         max_idx = max(int(self._idx), int(other._idx))
@@ -2435,6 +2452,12 @@ class PagedBatchKVCache(_BaseCache):
         if other_ed:
             self.note_extra_deps(list(other_ed))
             other_ed.clear()
+        other_bd = getattr(other, "_batch_deps", None)
+        if other_bd:
+            self._batch_deps.extend(
+                a for a in other_bd if isinstance(a, mx.array)
+            )
+            other_bd.clear()
 
     @classmethod
     def merge(cls, caches: list[Any]) -> "PagedBatchKVCache":
@@ -2519,12 +2542,13 @@ class PagedBatchKVCache(_BaseCache):
         if sample_k is None or sample_v is None:
             return None, None
         b_size = len(self.rows)
-        h = int(sample_k.shape[1])
+        hk = int(sample_k.shape[1])
+        hv = int(sample_v.shape[1])
         dk = int(sample_k.shape[3])
         dv = int(sample_v.shape[3])
         t = int(self._idx)
-        keys = mx.zeros((b_size, h, t, dk), dtype=sample_k.dtype)
-        vals = mx.zeros((b_size, h, t, dv), dtype=sample_v.dtype)
+        keys = mx.zeros((b_size, hk, t, dk), dtype=sample_k.dtype)
+        vals = mx.zeros((b_size, hv, t, dv), dtype=sample_v.dtype)
         pads_src = custom_pads if custom_pads is not None else self._pads
         for bi, (rk, rv) in enumerate(row_pairs):
             if rk is None or rv is None:
@@ -2909,9 +2933,12 @@ class PagedWindowKVCache(RotatingKVCache):
         if not dep_list:
             return
         if self._dense_fallback:
-            from gmlx.cache.kv_append import depends_keys
+            from gmlx.cache.kv_append import _can_attach_deps, depends_keys
 
-            depends_keys(self._dense, dep_list)
+            if _can_attach_deps(self._dense):
+                depends_keys(self._dense, dep_list)
+            else:
+                object.__getattribute__(self, "_extra_deps").extend(dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -3885,6 +3912,7 @@ class PagedWindowKVCache(RotatingKVCache):
                 "values": cv,
                 "offset": int(d.offset),
                 "_idx": int(d._idx),
+                "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             }
             if hasattr(d, "start_position"):
                 snap_d["start_position"] = int(d.start_position)
@@ -3939,6 +3967,9 @@ class PagedWindowKVCache(RotatingKVCache):
             d._idx = snap["_idx"]
             if "start_position" in snap and hasattr(d, "start_position"):
                 d.start_position = int(snap["start_position"])
+            object.__setattr__(
+                self, "_extra_deps", list(snap.get("extra_deps") or ())
+            )
             return
         object.__setattr__(self, "_offset", int(snap["offset"]))
         object.__setattr__(
@@ -4041,8 +4072,12 @@ class PagedWindowKVCache(RotatingKVCache):
                 object.__setattr__(self, "_v_heads", int(span_ref.v_heads))
             if getattr(span_ref, "kv_quant_unsupported", False):
                 object.__setattr__(self, "kv_quant_unsupported", True)
+                if self._dense is not None:
+                    self._dense.kv_quant_unsupported = True
             if getattr(span_ref, "kv_policy_exempt", False):
                 object.__setattr__(self, "kv_policy_exempt", True)
+                if self._dense is not None:
+                    self._dense.kv_policy_exempt = True
         v_dt = object.__getattribute__(self, "_v_dtype")
         v_h = object.__getattribute__(self, "_v_heads")
         if self._dense_fallback:
@@ -5451,11 +5486,12 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         if sample_k is None or sample_v is None or t_win <= 0:
             return None, None
         b_size = len(self.rows)
-        h = int(sample_k.shape[1])
+        hk = int(sample_k.shape[1])
+        hv = int(sample_v.shape[1])
         dk = int(sample_k.shape[3])
         dv = int(sample_v.shape[3])
-        keys = mx.zeros((b_size, h, t_win, dk), dtype=sample_k.dtype)
-        vals = mx.zeros((b_size, h, t_win, dv), dtype=sample_v.dtype)
+        keys = mx.zeros((b_size, hk, t_win, dk), dtype=sample_k.dtype)
+        vals = mx.zeros((b_size, hv, t_win, dv), dtype=sample_v.dtype)
         for bi, (rk, rv, rpad_b) in enumerate(row_pairs):
             if rk is None or rv is None:
                 continue
@@ -6630,6 +6666,14 @@ def ingest_dense_stack_for_paged_batch(
 
     all_leases: list[RowLease] = []
     out = list(dense_stack)
+
+    def _apply_ingest_flags(dst: Any, ca_in: Any, cb_in: Any) -> None:
+        _copy_template_flags(dst, ca_in)
+        _copy_template_flags(dst, cb_in)
+        for src in (ca_in, cb_in):
+            for r_s in getattr(src, "rows", ()) or ():
+                _copy_template_flags(dst, r_s)
+
     try:
         for pool, items in pool_groups.values():
             max_w = max(
@@ -6656,6 +6700,9 @@ def ingest_dense_stack_for_paged_batch(
                     wrapped = PagedBatchQSAKVCache.ingest_dense_qsa_for_batch(
                         pool, leases, li, cb
                     )
+                    for r_qsa in wrapped.rows:
+                        _apply_ingest_flags(r_qsa, ca, cb)
+                    _apply_ingest_flags(wrapped, ca, cb)
                     if is_single_nested and len(wrapped.rows) == 1:
                         wrapped = wrapped.rows[0]
                 elif kind == "nemochonk":
@@ -6668,6 +6715,9 @@ def ingest_dense_stack_for_paged_batch(
                             pool, leases, li, cb
                         )
                     )
+                    for r_nm in wrapped.rows:
+                        _apply_ingest_flags(r_nm, ca, cb)
+                    _apply_ingest_flags(wrapped, ca, cb)
                     if is_single_nested and len(wrapped.rows) == 1:
                         wrapped = wrapped.rows[0]
                 elif kind == "window":
@@ -6675,7 +6725,10 @@ def ingest_dense_stack_for_paged_batch(
                     win_rows: list[PagedWindowKVCache] = []
                     cb_has_keys = getattr(cb, "keys", None) is not None
                     for bi in range(b_in):
-                        rc_w = PagedWindowKVCache.create(pool, leases[bi], li, w)
+                        rc_w = PagedWindowKVCache.create(
+                            pool, leases[bi], li, w, template=ca
+                        )
+                        _apply_ingest_flags(rc_w, ca, cb)
                         if cb_has_keys:
                             ex = (
                                 cb.extract(bi)
@@ -6721,7 +6774,9 @@ def ingest_dense_stack_for_paged_batch(
                             win_rows,
                             w,
                             left_padding=cold_lp_w if all_cold_w else None,
+                            template=ca,
                         )
+                        _apply_ingest_flags(wrapped, ca, cb)
                         if not all_cold_w:
                             cb_offs = getattr(cb, "offset", None)
                             if isinstance(cb_offs, mx.array):
@@ -6759,7 +6814,9 @@ def ingest_dense_stack_for_paged_batch(
                             li,
                             group_size=int(ca.group_size),
                             bits=int(ca.bits),
+                            template=ca,
                         )
+                        _apply_ingest_flags(rc_q, ca, cb)
                         if cb_has_keys:
                             ex = (
                                 cb.extract(bi)
@@ -6814,7 +6871,9 @@ def ingest_dense_stack_for_paged_batch(
                             group_size=int(ca.group_size),
                             bits=int(ca.bits),
                             left_padding=base_lp_q,
+                            template=ca,
                         )
+                        _apply_ingest_flags(wrapped, ca, cb)
                         if q_pads_q is not None:
                             object.__setattr__(
                                 wrapped, "_query_left_pad", q_pads_q
@@ -6840,7 +6899,9 @@ def ingest_dense_stack_for_paged_batch(
                                 v_bits=int(ca.v_bits),
                                 tail_tokens=int(ca.tail_cap),
                                 sink_tokens=int(ca.sink_cap),
+                                template=ca,
                             )
+                            _apply_ingest_flags(wrapped, ca, cb)
                         else:
                             if type(cb) is BatchKVarNKVCache:
                                 cold_pads = list(cb._pads)
@@ -6861,6 +6922,7 @@ def ingest_dense_stack_for_paged_batch(
                                 tail_tokens=int(ca.tail_cap),
                                 sink_tokens=int(ca.sink_cap),
                             )
+                            _apply_ingest_flags(wrapped, ca, cb)
                             rp_k = getattr(cb, "_right_padding", None)
                             if rp_k is not None:
                                 wrapped._right_padding = (
@@ -6885,7 +6947,9 @@ def ingest_dense_stack_for_paged_batch(
                                 v_bits=int(ca.v_bits),
                                 tail_tokens=int(ca.tail_cap),
                                 sink_tokens=int(ca.sink_cap),
+                                template=ca,
                             )
+                            _apply_ingest_flags(rc_k, ca, cb)
                             if type(cb) in (BatchKVarNKVCache, BatchKVCache):
                                 ex = cb.extract(bi)
                             elif (
@@ -7003,7 +7067,8 @@ def ingest_dense_stack_for_paged_batch(
 
                         row_cls = PagedHyV4FlashKVCache
                     for bi in range(b_in):
-                        rc = row_cls.create(pool, leases[bi], li)
+                        rc = row_cls.create(pool, leases[bi], li, template=ca)
+                        _apply_ingest_flags(rc, ca, cb)
                         if cb_has_keys:
                             ex = cb.extract(bi) if type(cb) is BatchKVCache else cb
                             if ex.keys is not None and int(ex.offset) > 0:
@@ -7047,8 +7112,13 @@ def ingest_dense_stack_for_paged_batch(
                             else lp
                         )
                         wrapped = PagedBatchKVCache(
-                            pool, li, in_rows, left_padding=base_lp
+                            pool,
+                            li,
+                            in_rows,
+                            left_padding=base_lp,
+                            template=ca,
                         )
+                        _apply_ingest_flags(wrapped, ca, cb)
                         if q_pads is not None:
                             object.__setattr__(
                                 wrapped, "_query_left_pad", q_pads
@@ -7068,6 +7138,7 @@ def ingest_dense_stack_for_paged_batch(
                 stamp = getattr(cb, "_gmlx_cascade", None)
                 if stamp is not None:
                     wrapped._gmlx_cascade = stamp
+                _apply_ingest_flags(wrapped, ca, cb)
                 _set_cache_at_path(out, path, wrapped)
         return out
     except PagePoolOutOfMemoryError:
@@ -7093,7 +7164,7 @@ def _entry_has_active_paged(entry: Any) -> bool:
     ) and not getattr(entry, "_dense_fallback", False):
         if getattr(entry, "holds_row_caches", False):
             rows = getattr(entry, "rows", None)
-            if isinstance(rows, (list, tuple)) and rows:
+            if isinstance(rows, (list, tuple)):
                 return any(_entry_has_active_paged(r) for r in rows)
         return True
     if getattr(entry, "holds_row_caches", False):

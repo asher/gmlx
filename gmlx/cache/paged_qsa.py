@@ -253,6 +253,8 @@ class PagedQSAKVCache(QSAKVCache):
             elif d._kb is not None:
                 d._w_mark = None
                 d._kb = mx.depends(d._kb, dep_list)
+            else:
+                object.__getattribute__(self, "_extra_deps").extend(dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -1229,6 +1231,7 @@ class PagedQSAKVCache(QSAKVCache):
                 "pos": cpos,
                 "offset": int(d.offset),
                 "n_blocks": int(d.n_blocks),
+                "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             }
         lease: RowLease = self._lease
         pool: PagePool = self._pool
@@ -1283,6 +1286,9 @@ class PagedQSAKVCache(QSAKVCache):
             d._nbb = 0
             d.n_blocks = 0
             d.offset = int(snap["offset"])
+            object.__setattr__(
+                self, "_extra_deps", list(snap.get("extra_deps") or ())
+            )
             return
         object.__setattr__(self, "_offset", int(snap["offset"]))
         object.__setattr__(self, "_n_blocks", int(snap["n_blocks"]))
@@ -1349,6 +1355,12 @@ class PagedQSAKVCache(QSAKVCache):
                 ratio=self.ratio,
                 has_pos=has_pos,
                 n_blocks=nb,
+                kv_quant_unsupported=bool(
+                    getattr(self, "kv_quant_unsupported", True)
+                ),
+                kv_policy_exempt=bool(
+                    getattr(self, "kv_policy_exempt", False)
+                ),
             )
         span = self._pool.capture_span(lease, off, retire=False, holder_refs=1)
         if span is None:
@@ -1361,6 +1373,10 @@ class PagedQSAKVCache(QSAKVCache):
             ratio=self.ratio,
             has_pos=has_pos,
             n_blocks=nb,
+            kv_quant_unsupported=bool(
+                getattr(self, "kv_quant_unsupported", True)
+            ),
+            kv_policy_exempt=bool(getattr(self, "kv_policy_exempt", False)),
         )
 
     def restore_l0_span(
@@ -1375,6 +1391,15 @@ class PagedQSAKVCache(QSAKVCache):
                 "PagedQSAKVCache.restore_l0_span requires LayerPageSpan "
                 "(or explicit has_pos=...) so VLM positions are not lost"
             )
+        if isinstance(span_ref, LayerPageSpan):
+            if getattr(span_ref, "kv_quant_unsupported", False):
+                object.__setattr__(self, "kv_quant_unsupported", True)
+                if self._dense is not None:
+                    self._dense.kv_quant_unsupported = True
+            if getattr(span_ref, "kv_policy_exempt", False):
+                object.__setattr__(self, "kv_policy_exempt", True)
+                if self._dense is not None:
+                    self._dense.kv_policy_exempt = True
         if self._dense_fallback:
             self._restore_from_span_materialized(span_ref, has_pos=has_pos)
             return
@@ -1964,6 +1989,8 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
             )
         ):
             return False
+        if L <= 0:
+            return True
         cur_stream = mx.default_stream(mx.default_device())
         for b, row_c in enumerate(self.rows):
             assert isinstance(row_c, PagedQSAKVCache)
@@ -1975,25 +2002,22 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
             ):
                 pending_fb = [*self._extra_deps, *self._batch_deps]
                 if pending_fb:
-                    from gmlx.cache.kv_append import depends_keys
+                    from gmlx.cache.kv_append import _can_attach_deps, depends_keys
 
-                    attached_fb = False
+                    all_attached = bool(self.rows)
                     for r_fb in self.rows:
-                        if isinstance(r_fb, PagedQSAKVCache) and not r_fb._dense_fallback:
-                            if r_fb.lease.admitted and r_fb.lease.pages:
-                                r_fb.note_extra_deps(pending_fb)
-                                attached_fb = True
-                                break
-                        elif (
-                            getattr(r_fb, "_kb", None) is not None
-                            or getattr(r_fb, "_kt", None) is not None
-                        ):
+                        if isinstance(r_fb, PagedQSAKVCache):
+                            r_fb.note_extra_deps(pending_fb)
+                        elif _can_attach_deps(r_fb):
                             depends_keys(r_fb, pending_fb)
-                            attached_fb = True
-                            break
-                    if attached_fb:
+                        else:
+                            all_attached = False
+                    if all_attached:
                         self._batch_deps = []
                         self._extra_deps = []
+                    else:
+                        self._extra_deps = pending_fb
+                        self._batch_deps = []
                 return False
         streams = self.pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
@@ -2169,10 +2193,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         )
         out = []
         for bi, r in enumerate(self.rows):
-            if (
-                getattr(r, "is_paged", False)
-                and not getattr(r, "_dense_fallback", False)
-            ):
+            if isinstance(r, PagedQSAKVCache):
                 row_arrs = tuple(r.pool_eval_arrays())
             else:
                 row_arrs = tuple(

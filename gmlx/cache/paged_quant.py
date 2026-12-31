@@ -166,9 +166,12 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         if not dep_list:
             return
         if self._dense_fallback:
-            from gmlx.cache.kv_append import depends_keys
+            from gmlx.cache.kv_append import _can_attach_deps, depends_keys
 
-            depends_keys(self._dense, dep_list)
+            if _can_attach_deps(self._dense):
+                depends_keys(self._dense, dep_list)
+            else:
+                object.__getattribute__(self, "_extra_deps").extend(dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -849,6 +852,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                     else None
                 ),
                 "offset": int(d.offset),
+                "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             }
         lease: RowLease = self._lease
         pool: PagePool = self._pool
@@ -892,6 +896,9 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             d.keys = snap["keys"]
             d.values = snap["values"]
             d.offset = int(snap["offset"])
+            object.__setattr__(
+                self, "_extra_deps", list(snap.get("extra_deps") or ())
+            )
             return
         lease: RowLease = self._lease
         lease.invalidate_sibling_offset_cache()
@@ -1200,8 +1207,12 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             )
         if getattr(span, "kv_quant_unsupported", False):
             object.__setattr__(self, "kv_quant_unsupported", True)
+            if self._dense is not None:
+                self._dense.kv_quant_unsupported = True
         if getattr(span, "kv_policy_exempt", False):
             object.__setattr__(self, "kv_policy_exempt", True)
+            if self._dense is not None:
+                self._dense.kv_policy_exempt = True
         span_bits = int(getattr(span, "bits", 0) or 0)
         span_gs = int(getattr(span, "group_size", 0) or 0)
         geom_match = (span_bits == self.bits and span_gs == self.group_size)
@@ -2265,6 +2276,12 @@ class PagedBatchQuantizedKVCache(_BaseCache):
             if other_ed:
                 self.note_extra_deps(list(other_ed))
                 other_ed.clear()
+            other_bd = getattr(other, "_batch_deps", None)
+            if other_bd:
+                self._batch_deps.extend(
+                    a for a in other_bd if isinstance(a, mx.array)
+                )
+                other_bd.clear()
             return
 
         max_idx = max(int(self._idx), int(other._idx))
@@ -2309,6 +2326,12 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         if other_ed:
             self.note_extra_deps(list(other_ed))
             other_ed.clear()
+        other_bd = getattr(other, "_batch_deps", None)
+        if other_bd:
+            self._batch_deps.extend(
+                a for a in other_bd if isinstance(a, mx.array)
+            )
+            other_bd.clear()
 
     @classmethod
     def merge(cls, caches: list[Any]) -> "PagedBatchQuantizedKVCache":

@@ -226,11 +226,19 @@ def _restore_entry(c: Any, snap: Any) -> None:
         if callable(restore_span):
             restore_span(span)
             return
+
+        def _copy_span_flags(dst: Any) -> None:
+            if getattr(span, "kv_quant_unsupported", False):
+                dst.kv_quant_unsupported = True
+            if getattr(span, "kv_policy_exempt", False):
+                dst.kv_policy_exempt = True
+
         to_dense_kv = getattr(span, "to_dense_kvarn", None)
         if callable(to_dense_kv):
             dense = to_dense_kv()
             c.state = dense.state
             c.meta_state = dense.meta_state
+            _copy_span_flags(c)
             return
         span_kind = getattr(span, "kind", "")
         if span_kind in ("qsa", "msa", "nemochonk") and hasattr(
@@ -245,6 +253,7 @@ def _restore_entry(c: Any, snap: Any) -> None:
             arrs, off = span.materialize_streams(stream_indices=s_idx)
             if len(arrs) < 3 or off <= 0:
                 c.state = (None, None, None)
+                _copy_span_flags(c)
                 return
             k_m, v_m = arrs[0], arrs[1]
             ik_m = (
@@ -263,6 +272,7 @@ def _restore_entry(c: Any, snap: Any) -> None:
             else:
                 mx.async_eval(k_m, v_m, ik_m)
                 c.state = (k_m, v_m, ik_m)
+            _copy_span_flags(c)
             return
         materialize = getattr(span, "materialize", None)
         if callable(materialize):
@@ -281,12 +291,14 @@ def _restore_entry(c: Any, snap: Any) -> None:
                     c.values = tuple(mx.contiguous(a) for a in values)
                     mx.async_eval(*c.keys, *c.values)
                     c.offset = int(offset)
+                    _copy_span_flags(c)
                     return
                 keys = mx.dequantize(*keys, group_size=gs, bits=bits)
                 values = mx.dequantize(*values, group_size=gs, bits=bits)
             _restore_dense_kv(
                 c, keys, values, int(offset), _idx=int(keys.shape[2])
             )
+            _copy_span_flags(c)
             eval_arrs = []
             for side in (getattr(c, "keys", None), getattr(c, "values", None)):
                 if isinstance(side, mx.array):

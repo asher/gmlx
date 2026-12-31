@@ -272,6 +272,10 @@ def install_kvarn_apc() -> None:
             return stock_snap(self, c, prefix, arrays, metadata)
         metadata[f"{prefix}_kind"] = "kq_kvarn"
         metadata[f"{prefix}_meta"] = ",".join(c.meta_state)
+        if getattr(c, "kv_quant_unsupported", False):
+            metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+        if getattr(c, "kv_policy_exempt", False):
+            metadata[f"{prefix}_kv_policy_exempt"] = "1"
         for j, a in enumerate(c.state):
             arrays[f"{prefix}_s{j}"] = a
         return True
@@ -317,6 +321,10 @@ def install_kvarn_apc() -> None:
         except (KeyError, TypeError, ValueError):
             # Unknown layout or version: a clean cold miss, never a crash.
             return None
+        if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+            out.kv_quant_unsupported = True
+        if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+            out.kv_policy_exempt = True
         eval_targets.extend(state)
         return out
 

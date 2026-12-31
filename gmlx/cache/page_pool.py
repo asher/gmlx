@@ -7159,22 +7159,26 @@ class PagePool:
                 self.ensure_num_layers(len(eligible_qsa))
                 lease = self.create_lease()
                 wrapped_any_qsa = False
-                for paged_li, path in enumerate(eligible_qsa):
-                    if self.is_layer_refused(paged_li):
-                        continue
-                    orig = _get_cache_at_path(out, path)
-                    _set_cache_at_path(
-                        out,
-                        path,
-                        PagedQSAKVCache.create(
-                            self,
-                            lease,
-                            paged_li,
-                            ratio=int(orig.ratio),
-                            template=orig,
-                        ),
-                    )
-                    wrapped_any_qsa = True
+                try:
+                    for paged_li, path in enumerate(eligible_qsa):
+                        if self.is_layer_refused(paged_li):
+                            continue
+                        orig = _get_cache_at_path(out, path)
+                        _set_cache_at_path(
+                            out,
+                            path,
+                            PagedQSAKVCache.create(
+                                self,
+                                lease,
+                                paged_li,
+                                ratio=int(orig.ratio),
+                                template=orig,
+                            ),
+                        )
+                        wrapped_any_qsa = True
+                except BaseException:
+                    lease.release()
+                    raise
                 if not wrapped_any_qsa:
                     lease.release()
             if self.window_pool is not None:
@@ -7208,18 +7212,22 @@ class PagePool:
             self.ensure_num_layers(len(eligible_win))
             lease = self.create_lease(window_size=max_w)
             wrapped_any_w = False
-            for paged_li, path in enumerate(eligible_win):
-                if self.is_layer_refused(paged_li):
-                    continue
-                orig = _get_cache_at_path(out, path)
-                _set_cache_at_path(
-                    out,
-                    path,
-                    PagedWindowKVCache.create(
-                        self, lease, paged_li, int(orig.max_size), template=orig
-                    ),
-                )
-                wrapped_any_w = True
+            try:
+                for paged_li, path in enumerate(eligible_win):
+                    if self.is_layer_refused(paged_li):
+                        continue
+                    orig = _get_cache_at_path(out, path)
+                    _set_cache_at_path(
+                        out,
+                        path,
+                        PagedWindowKVCache.create(
+                            self, lease, paged_li, int(orig.max_size), template=orig
+                        ),
+                    )
+                    wrapped_any_w = True
+            except BaseException:
+                lease.release()
+                raise
             if not wrapped_any_w:
                 lease.release()
             return out
@@ -7250,26 +7258,30 @@ class PagePool:
                 self.ensure_num_layers(len(eligible_kv))
                 lease = self.create_lease()
                 wrapped_any_k = False
-                for paged_li, list_idx in enumerate(eligible_kv):
-                    if self.is_layer_refused(paged_li):
-                        object.__setattr__(out[list_idx], "_kvarn_refused", True)
-                        continue
-                    orig = out[list_idx]
-                    kb = int(getattr(orig, "k_bits", k_bits))
-                    vb = int(getattr(orig, "v_bits", v_bits))
-                    tc = int(getattr(orig, "tail_cap", tail_tokens))
-                    sc = int(getattr(orig, "sink_cap", sink_cap))
-                    out[list_idx] = PagedKVarNKVCache.create(
-                        self,
-                        lease,
-                        paged_li,
-                        k_bits=kb,
-                        v_bits=vb,
-                        tail_tokens=tc,
-                        sink_tokens=sc,
-                        template=orig,
-                    )
-                    wrapped_any_k = True
+                try:
+                    for paged_li, list_idx in enumerate(eligible_kv):
+                        if self.is_layer_refused(paged_li):
+                            object.__setattr__(out[list_idx], "_kvarn_refused", True)
+                            continue
+                        orig = out[list_idx]
+                        kb = int(getattr(orig, "k_bits", k_bits))
+                        vb = int(getattr(orig, "v_bits", v_bits))
+                        tc = int(getattr(orig, "tail_cap", tail_tokens))
+                        sc = int(getattr(orig, "sink_cap", sink_cap))
+                        out[list_idx] = PagedKVarNKVCache.create(
+                            self,
+                            lease,
+                            paged_li,
+                            k_bits=kb,
+                            v_bits=vb,
+                            tail_tokens=tc,
+                            sink_tokens=sc,
+                            template=orig,
+                        )
+                        wrapped_any_k = True
+                except BaseException:
+                    lease.release()
+                    raise
                 if not wrapped_any_k:
                     lease.release()
             try:
@@ -7287,11 +7299,13 @@ class PagePool:
         # If a peer kvarn_pool is attached or this dense_pool is sized only for
         # KVarN held-fp16 layers, run kvarn_pool first and only wrap remaining
         # held-fp16 layers when the stack actually has KVarN layers.
+        kvarn_peer_ran = False
         if self.kvarn_pool is not None or getattr(
             self, "_kvarn_held_fp16_only", False
         ):
             if self.kvarn_pool is not None:
                 out = self.kvarn_pool.wrap_prompt_cache(out, model=model)
+                kvarn_peer_ran = True
             has_kvarn_layer = any(
                 getattr(c, "is_paged_kvarn", False)
                 or getattr(c, "kv_quant_scheme", None) == "kvarn"
@@ -7310,64 +7324,142 @@ class PagePool:
                     raise
                 return out
 
-        qcfg = self.kv_quant_config
-        is_uniform_q = isinstance(qcfg, dict) and qcfg.get("scheme") == "uniform"
-        if is_uniform_q:
-            q_bits = int(qcfg["bits"])
-            q_group = int(qcfg["group_size"])
-            eligible_q: list[int] = []
-            for idx, c in enumerate(out):
-                if (type(c) is KVCache or type(c) is QuantizedKVCache) and c.empty():
-                    eligible_q.append(idx)
-            if eligible_q:
-                has_pre_q = any(type(out[idx]) is QuantizedKVCache for idx in eligible_q)
-                flags = kv_policy_flags(out) if not has_pre_q else None
-                self.ensure_num_layers(len(eligible_q))
-                lease = self.create_lease()
-                wrapped_any = False
-                for paged_li, list_idx in enumerate(eligible_q):
-                    orig = out[list_idx]
-                    want_q = (
-                        type(orig) is QuantizedKVCache
-                        if has_pre_q
-                        else bool(
-                            flags is not None
-                            and flags[list_idx]
-                            and not getattr(orig, "kv_quant_unsupported", False)
+        try:
+            qcfg = self.kv_quant_config
+            is_uniform_q = isinstance(qcfg, dict) and qcfg.get("scheme") == "uniform"
+            if is_uniform_q:
+                q_bits = int(qcfg["bits"])
+                q_group = int(qcfg["group_size"])
+                eligible_q: list[int] = []
+                for idx, c in enumerate(out):
+                    if (type(c) is KVCache or type(c) is QuantizedKVCache) and c.empty():
+                        eligible_q.append(idx)
+                if eligible_q:
+                    has_pre_q = any(type(out[idx]) is QuantizedKVCache for idx in eligible_q)
+                    flags = kv_policy_flags(out) if not has_pre_q else None
+                    self.ensure_num_layers(len(eligible_q))
+                    lease = self.create_lease()
+                    wrapped_any = False
+                    try:
+                        for paged_li, list_idx in enumerate(eligible_q):
+                            orig = out[list_idx]
+                            want_q = (
+                                type(orig) is QuantizedKVCache
+                                if has_pre_q
+                                else bool(
+                                    flags is not None
+                                    and flags[list_idx]
+                                    and not getattr(orig, "kv_quant_unsupported", False)
+                                )
+                            )
+                            if self.is_layer_refused(paged_li):
+                                if want_q and type(orig) is KVCache:
+                                    out[list_idx] = orig.to_quantized(
+                                        group_size=q_group, bits=q_bits
+                                    )
+                                continue
+                            if want_q:
+                                orig_bits = int(getattr(orig, "bits", q_bits))
+                                orig_group = int(getattr(orig, "group_size", q_group))
+                                if type(orig) is QuantizedKVCache and (
+                                    orig_bits != q_bits or orig_group != q_group
+                                ):
+                                    raise ValueError(
+                                        f"layer {list_idx} QuantizedKVCache geometry "
+                                        f"(bits={orig_bits}, group_size={orig_group}) "
+                                        f"does not match pool config (bits={q_bits}, group_size={q_group})"
+                                    )
+                                out[list_idx] = PagedQuantizedKVCache.create(
+                                    self,
+                                    lease,
+                                    paged_li,
+                                    group_size=orig_group,
+                                    bits=orig_bits,
+                                    template=orig,
+                                )
+                            else:
+                                out[list_idx] = PagedKVCache.create(
+                                    self, lease, paged_li, template=orig
+                                )
+                            wrapped_any = True
+                    except BaseException:
+                        lease.release()
+                        raise
+                    if not wrapped_any:
+                        lease.release()
+                try:
+                    if self.qsa_pool is not None:
+                        out = self.qsa_pool.wrap_prompt_cache(out, model=model)
+                    if self.window_pool is not None:
+                        out = self.window_pool.wrap_prompt_cache(out, model=model)
+                except BaseException:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(out)
+                    raise
+                return out
+
+            # Plain fp16 dense pool (or allow_latent MLA/indexer dense pool).
+            def _is_dense_eligible(c: Any) -> bool:
+                kind = _cache_leaf_kind(c)
+                if kind == "kv":
+                    return (
+                        c.empty()
+                        and not (
+                            self.kvarn_pool is not None
+                            and getattr(c, "kv_quant_scheme", None) == "kvarn"
                         )
+                        and not getattr(c, "_kvarn_refused", False)
                     )
-                    if self.is_layer_refused(paged_li):
-                        if want_q and type(orig) is KVCache:
-                            out[list_idx] = orig.to_quantized(
-                                group_size=q_group, bits=q_bits
+                if allow_lat and kind in ("hy_v4", "hy_v4_flash", "msa", "nemochonk"):
+                    return bool(c.empty())
+                return False
+
+            eligible_paths = _collect_paths(
+                out, _is_dense_eligible, recurse=allow_lat
+            )
+            if eligible_paths:
+                self.ensure_num_layers(len(eligible_paths))
+                lease = self.create_lease()
+                wrapped_any_d = False
+                latent_mod: Any = None
+                try:
+                    for paged_li, path in enumerate(eligible_paths):
+                        if self.is_layer_refused(paged_li):
+                            continue
+                        orig = _get_cache_at_path(out, path)
+                        kind = _cache_leaf_kind(orig)
+                        if kind == "kv":
+                            wrapped_leaf: Any = PagedKVCache.create(
+                                self, lease, paged_li, template=orig
                             )
-                        continue
-                    if want_q:
-                        orig_bits = int(getattr(orig, "bits", q_bits))
-                        orig_group = int(getattr(orig, "group_size", q_group))
-                        if type(orig) is QuantizedKVCache and (
-                            orig_bits != q_bits or orig_group != q_group
-                        ):
-                            lease.release()
-                            raise ValueError(
-                                f"layer {list_idx} QuantizedKVCache geometry "
-                                f"(bits={orig_bits}, group_size={orig_group}) "
-                                f"does not match pool config (bits={q_bits}, group_size={q_group})"
-                            )
-                        out[list_idx] = PagedQuantizedKVCache.create(
-                            self,
-                            lease,
-                            paged_li,
-                            group_size=orig_group,
-                            bits=orig_bits,
-                            template=orig,
-                        )
-                    else:
-                        out[list_idx] = PagedKVCache.create(
-                            self, lease, paged_li, template=orig
-                        )
-                    wrapped_any = True
-                if not wrapped_any:
+                        else:
+                            if latent_mod is None:
+                                from gmlx.cache import paged_latent as latent_mod
+                            if kind == "hy_v4":
+                                wrapped_leaf = latent_mod.PagedHyV4KVCache.create(
+                                    self, lease, paged_li, template=orig
+                                )
+                            elif kind == "hy_v4_flash":
+                                wrapped_leaf = latent_mod.PagedHyV4FlashKVCache.create(
+                                    self, lease, paged_li, template=orig
+                                )
+                            elif kind == "msa":
+                                wrapped_leaf = latent_mod.PagedMSAKVCache.create(
+                                    self, lease, paged_li, template=orig
+                                )
+                            elif kind == "nemochonk":
+                                wrapped_leaf = latent_mod.PagedNemochonkAttnCache.create(
+                                    self, lease, paged_li, template=orig
+                                )
+                            else:
+                                continue
+                        _set_cache_at_path(out, path, wrapped_leaf)
+                        wrapped_any_d = True
+                except BaseException:
+                    lease.release()
+                    raise
+                if not wrapped_any_d:
                     lease.release()
             try:
                 if self.qsa_pool is not None:
@@ -7380,76 +7472,12 @@ class PagePool:
                 release_prompt_cache(out)
                 raise
             return out
-
-        # Plain fp16 dense pool (or allow_latent MLA/indexer dense pool).
-        def _is_dense_eligible(c: Any) -> bool:
-            kind = _cache_leaf_kind(c)
-            if kind == "kv":
-                return (
-                    c.empty()
-                    and not (
-                        self.kvarn_pool is not None
-                        and getattr(c, "kv_quant_scheme", None) == "kvarn"
-                    )
-                    and not getattr(c, "_kvarn_refused", False)
-                )
-            if allow_lat and kind in ("hy_v4", "hy_v4_flash", "msa", "nemochonk"):
-                return bool(c.empty())
-            return False
-
-        eligible_paths = _collect_paths(
-            out, _is_dense_eligible, recurse=allow_lat
-        )
-        if eligible_paths:
-            self.ensure_num_layers(len(eligible_paths))
-            lease = self.create_lease()
-            wrapped_any_d = False
-            latent_mod: Any = None
-            for paged_li, path in enumerate(eligible_paths):
-                if self.is_layer_refused(paged_li):
-                    continue
-                orig = _get_cache_at_path(out, path)
-                kind = _cache_leaf_kind(orig)
-                if kind == "kv":
-                    wrapped_leaf: Any = PagedKVCache.create(
-                        self, lease, paged_li, template=orig
-                    )
-                else:
-                    if latent_mod is None:
-                        from gmlx.cache import paged_latent as latent_mod
-                    if kind == "hy_v4":
-                        wrapped_leaf = latent_mod.PagedHyV4KVCache.create(
-                            self, lease, paged_li, template=orig
-                        )
-                    elif kind == "hy_v4_flash":
-                        wrapped_leaf = latent_mod.PagedHyV4FlashKVCache.create(
-                            self, lease, paged_li, template=orig
-                        )
-                    elif kind == "msa":
-                        wrapped_leaf = latent_mod.PagedMSAKVCache.create(
-                            self, lease, paged_li, template=orig
-                        )
-                    elif kind == "nemochonk":
-                        wrapped_leaf = latent_mod.PagedNemochonkAttnCache.create(
-                            self, lease, paged_li, template=orig
-                        )
-                    else:
-                        continue
-                _set_cache_at_path(out, path, wrapped_leaf)
-                wrapped_any_d = True
-            if not wrapped_any_d:
-                lease.release()
-        try:
-            if self.qsa_pool is not None:
-                out = self.qsa_pool.wrap_prompt_cache(out, model=model)
-            if self.window_pool is not None:
-                out = self.window_pool.wrap_prompt_cache(out, model=model)
         except BaseException:
-            from gmlx.cache.kv_cache import release_prompt_cache
+            if kvarn_peer_ran:
+                from gmlx.cache.kv_cache import release_prompt_cache
 
-            release_prompt_cache(out)
+                release_prompt_cache(out)
             raise
-        return out
 
     def wrap_batch_prompt_cache(
         self,
@@ -7789,6 +7817,7 @@ class PagePool:
                 raise
             return out
 
+        kvarn_peer_ran = False
         if self.kvarn_pool is not None or getattr(
             self, "_kvarn_held_fp16_only", False
         ):
@@ -7796,6 +7825,7 @@ class PagePool:
                 out = self.kvarn_pool.wrap_batch_prompt_cache(
                     out, pads, model=model
                 )
+                kvarn_peer_ran = True
             # If the stack was not converted to KVarN (e.g. a KVarN-declined
             # path), do not bind all N plain BatchKVCache layers onto a
             # held-fp16-only dense_pool.
@@ -7821,93 +7851,306 @@ class PagePool:
                     raise
                 return out
 
-        qcfg = self.kv_quant_config
-        is_uniform_q = isinstance(qcfg, dict) and qcfg.get("scheme") == "uniform"
-        if is_uniform_q:
-            q_bits = int(qcfg["bits"])
-            q_group = int(qcfg["group_size"])
-            # Never bind 2-stream fp16 BatchKVCache onto a 6-stream quantized
-            # dense_pool (e.g. B > 1 MTP swaps quantized layers to fp16).
-            has_quant_batch = any(
-                type(c) is BatchQuantizedKVCache
-                and int(getattr(c, "bits", 0)) == q_bits
-                and int(getattr(c, "group_size", 0)) == q_group
-                for c in out
-            )
-            if has_quant_batch:
-                eligible_q: list[int] = []
-                for idx, c in enumerate(out):
-                    if (
-                        type(c) is BatchKVCache or type(c) is BatchQuantizedKVCache
-                    ) and c.empty():
-                        eligible_q.append(idx)
-                if eligible_q:
-                    self.ensure_num_layers(len(eligible_q))
-                    leases = [self.create_lease() for _ in pads]
-                    if len(pads) > 1:
-                        for lease in leases:
-                            lease.set_hit_route("batch")
-                    wrapped_any = False
-                    try:
-                        for paged_li, list_idx in enumerate(eligible_q):
-                            orig = out[list_idx]
-                            if self.is_layer_refused(paged_li) or getattr(
-                                orig, "kv_quant_unsupported", False
-                            ):
-                                continue
-                            if type(orig) is BatchQuantizedKVCache:
-                                orig_bits = int(getattr(orig, "bits", q_bits))
-                                orig_group = int(
-                                    getattr(orig, "group_size", q_group)
-                                )
-                                if orig_bits != q_bits or orig_group != q_group:
-                                    raise ValueError(
-                                        f"layer {list_idx} BatchQuantizedKVCache geometry "
-                                        f"(bits={orig_bits}, group_size={orig_group}) "
-                                        f"does not match pool config (bits={q_bits}, group_size={q_group})"
+        try:
+            qcfg = self.kv_quant_config
+            is_uniform_q = isinstance(qcfg, dict) and qcfg.get("scheme") == "uniform"
+            if is_uniform_q:
+                q_bits = int(qcfg["bits"])
+                q_group = int(qcfg["group_size"])
+                # Never bind 2-stream fp16 BatchKVCache onto a 6-stream quantized
+                # dense_pool (e.g. B > 1 MTP swaps quantized layers to fp16).
+                has_quant_batch = any(
+                    type(c) is BatchQuantizedKVCache
+                    and int(getattr(c, "bits", 0)) == q_bits
+                    and int(getattr(c, "group_size", 0)) == q_group
+                    for c in out
+                )
+                if has_quant_batch:
+                    eligible_q: list[int] = []
+                    for idx, c in enumerate(out):
+                        if (
+                            type(c) is BatchKVCache or type(c) is BatchQuantizedKVCache
+                        ) and c.empty():
+                            eligible_q.append(idx)
+                    if eligible_q:
+                        self.ensure_num_layers(len(eligible_q))
+                        leases = [self.create_lease() for _ in pads]
+                        if len(pads) > 1:
+                            for lease in leases:
+                                lease.set_hit_route("batch")
+                        wrapped_any = False
+                        try:
+                            for paged_li, list_idx in enumerate(eligible_q):
+                                orig = out[list_idx]
+                                if self.is_layer_refused(paged_li) or getattr(
+                                    orig, "kv_quant_unsupported", False
+                                ):
+                                    continue
+                                if type(orig) is BatchQuantizedKVCache:
+                                    orig_bits = int(getattr(orig, "bits", q_bits))
+                                    orig_group = int(
+                                        getattr(orig, "group_size", q_group)
                                     )
-                                rows_q = [
-                                    PagedQuantizedKVCache.create(
+                                    if orig_bits != q_bits or orig_group != q_group:
+                                        raise ValueError(
+                                            f"layer {list_idx} BatchQuantizedKVCache geometry "
+                                            f"(bits={orig_bits}, group_size={orig_group}) "
+                                            f"does not match pool config (bits={q_bits}, group_size={q_group})"
+                                        )
+                                    rows_q = [
+                                        PagedQuantizedKVCache.create(
+                                            self,
+                                            lease,
+                                            paged_li,
+                                            group_size=orig_group,
+                                            bits=orig_bits,
+                                            template=orig,
+                                        )
+                                        for lease in leases
+                                    ]
+                                    out[list_idx] = PagedBatchQuantizedKVCache(
                                         self,
-                                        lease,
                                         paged_li,
+                                        rows_q,
                                         group_size=orig_group,
                                         bits=orig_bits,
+                                        left_padding=pads,
                                         template=orig,
                                     )
-                                    for lease in leases
-                                ]
-                                out[list_idx] = PagedBatchQuantizedKVCache(
-                                    self,
-                                    paged_li,
-                                    rows_q,
-                                    group_size=orig_group,
-                                    bits=orig_bits,
-                                    left_padding=pads,
-                                    template=orig,
-                                )
-                            else:
-                                rows_f = [
-                                    PagedKVCache.create(
-                                        self, lease, paged_li, template=orig
+                                else:
+                                    rows_f = [
+                                        PagedKVCache.create(
+                                            self, lease, paged_li, template=orig
+                                        )
+                                        for lease in leases
+                                    ]
+                                    out[list_idx] = PagedBatchKVCache(
+                                        self,
+                                        paged_li,
+                                        rows_f,
+                                        left_padding=pads,
+                                        template=orig,
                                     )
-                                    for lease in leases
-                                ]
-                                out[list_idx] = PagedBatchKVCache(
+                                wrapped_any = True
+                        except BaseException:
+                            for lease in leases:
+                                lease.release()
+                            raise
+                        if not wrapped_any:
+                            for lease in leases:
+                                lease.release()
+                try:
+                    if self.qsa_pool is not None:
+                        out = self.qsa_pool.wrap_batch_prompt_cache(
+                            out, pads, model=model
+                        )
+                    if self.window_pool is not None:
+                        out = self.window_pool.wrap_batch_prompt_cache(
+                            out, pads, model=model
+                        )
+                except BaseException:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(out)
+                    raise
+                return out
+
+            # Enumerate all eligible BatchKVCache (and allow_latent 1-row/batched
+            # custom latent/indexer leaves) so paged_li matches wrap_prompt_cache.
+            batch_ops_ok_d = self.supports_paged_view and kq_has_paged_batch_ops(
+                self._kq
+            )
+
+            def _is_batch_dense_leaf(c: Any) -> bool:
+                if (
+                    (batch_ops_ok_d or (allow_lat and one_row_unpadded))
+                    and type(c) is BatchKVCache
+                    and c.empty()
+                ):
+                    return True
+                if not allow_lat:
+                    return False
+                if one_row_unpadded:
+                    kind = _cache_leaf_kind(c)
+                    if kind in ("kv", "hy_v4", "hy_v4_flash", "msa", "nemochonk"):
+                        return bool(c.empty())
+                cls = type(c)
+                mod = getattr(cls, "__module__", "") or ""
+                if mod.startswith("gmlx.models.") and cls.__name__ in (
+                    "BatchMSAKVCache",
+                    "BatchNemochonkAttnCache",
+                    "BatchHyV4KVCache",
+                ):
+                    if cls.__name__ == "BatchNemochonkAttnCache" and not batch_ops_ok_d:
+                        return False
+                    rows = getattr(c, "rows", ())
+                    if cls.__name__ == "BatchHyV4KVCache" and not all(
+                        type(r).__name__ == "HyV4KVCache" for r in rows
+                    ):
+                        return False
+                    return bool(c.empty()) and len(rows) == len(pads)
+                return False
+
+            eligible_paths = _collect_paths(
+                out, _is_batch_dense_leaf, recurse=allow_lat
+            )
+            if eligible_paths:
+                self.ensure_num_layers(len(eligible_paths))
+                leases = [self.create_lease() for _ in pads]
+                if len(pads) > 1:
+                    for lease in leases:
+                        lease.set_hit_route("batch")
+                wrapped_any = False
+                latent_mod_b: Any = None
+                try:
+                    for paged_li, path in enumerate(eligible_paths):
+                        orig = _get_cache_at_path(out, path)
+                        if self.is_layer_refused(paged_li) or (
+                            not allow_lat
+                            and getattr(orig, "kv_quant_unsupported", False)
+                        ):
+                            continue
+                        if type(orig) is BatchKVCache:
+                            rows = [
+                                PagedKVCache.create(
+                                    self, lease, paged_li, template=orig
+                                )
+                                for lease in leases
+                            ]
+                            _set_cache_at_path(
+                                out,
+                                path,
+                                PagedBatchKVCache(
                                     self,
                                     paged_li,
-                                    rows_f,
+                                    rows,
                                     left_padding=pads,
                                     template=orig,
-                                )
+                                ),
+                            )
                             wrapped_any = True
-                    except BaseException:
-                        for lease in leases:
-                            lease.release()
-                        raise
-                    if not wrapped_any:
-                        for lease in leases:
-                            lease.release()
+                        elif allow_lat:
+                            kind = _cache_leaf_kind(orig)
+                            if kind == "kv":
+                                _set_cache_at_path(
+                                    out,
+                                    path,
+                                    PagedKVCache.create(
+                                        self, leases[0], paged_li, template=orig
+                                    ),
+                                )
+                                wrapped_any = True
+                                continue
+                            if latent_mod_b is None:
+                                from gmlx.cache import paged_latent as latent_mod_b
+                            if kind == "hy_v4":
+                                _set_cache_at_path(
+                                    out,
+                                    path,
+                                    latent_mod_b.PagedHyV4KVCache.create(
+                                        self, leases[0], paged_li, template=orig
+                                    ),
+                                )
+                                wrapped_any = True
+                            elif kind == "hy_v4_flash":
+                                _set_cache_at_path(
+                                    out,
+                                    path,
+                                    latent_mod_b.PagedHyV4FlashKVCache.create(
+                                        self, leases[0], paged_li, template=orig
+                                    ),
+                                )
+                                wrapped_any = True
+                            elif kind == "msa":
+                                _set_cache_at_path(
+                                    out,
+                                    path,
+                                    latent_mod_b.PagedMSAKVCache.create(
+                                        self, leases[0], paged_li, template=orig
+                                    ),
+                                )
+                                wrapped_any = True
+                            elif kind == "nemochonk":
+                                _set_cache_at_path(
+                                    out,
+                                    path,
+                                    latent_mod_b.PagedNemochonkAttnCache.create(
+                                        self, leases[0], paged_li, template=orig
+                                    ),
+                                )
+                                wrapped_any = True
+                            elif type(orig).__name__ == "BatchMSAKVCache":
+                                from gmlx.models.minimax_m3 import BatchMSAKVCache
+
+                                _set_cache_at_path(
+                                    out,
+                                    path,
+                                    BatchMSAKVCache(
+                                        [
+                                            latent_mod_b.PagedMSAKVCache.create(
+                                                self,
+                                                lease,
+                                                paged_li,
+                                                template=orig.rows[bi]
+                                                if bi < len(orig.rows)
+                                                else None,
+                                            )
+                                            for bi, lease in enumerate(leases)
+                                        ]
+                                    ),
+                                )
+                                wrapped_any = True
+                            elif type(orig).__name__ == "BatchNemochonkAttnCache":
+                                _set_cache_at_path(
+                                    out,
+                                    path,
+                                    latent_mod_b.PagedBatchNemochonkAttnCache(
+                                        self,
+                                        paged_li,
+                                        [
+                                            latent_mod_b.PagedNemochonkAttnCache.create(
+                                                self,
+                                                lease,
+                                                paged_li,
+                                                template=orig.rows[bi]
+                                                if bi < len(orig.rows)
+                                                else None,
+                                            )
+                                            for bi, lease in enumerate(leases)
+                                        ],
+                                    ),
+                                )
+                                wrapped_any = True
+                            elif type(orig).__name__ == "BatchHyV4KVCache":
+                                from gmlx.models.hy_v4.model import (
+                                    BatchHyV4KVCache,
+                                )
+
+                                _set_cache_at_path(
+                                    out,
+                                    path,
+                                    BatchHyV4KVCache(
+                                        [
+                                            latent_mod_b.PagedHyV4KVCache.create(
+                                                self,
+                                                lease,
+                                                paged_li,
+                                                template=orig.rows[bi]
+                                                if bi < len(orig.rows)
+                                                else None,
+                                            )
+                                            for bi, lease in enumerate(leases)
+                                        ]
+                                    ),
+                                )
+                                wrapped_any = True
+                except BaseException:
+                    for lease in leases:
+                        lease.release()
+                    raise
+                if not wrapped_any:
+                    for lease in leases:
+                        lease.release()
             try:
                 if self.qsa_pool is not None:
                     out = self.qsa_pool.wrap_batch_prompt_cache(
@@ -7923,215 +8166,9 @@ class PagePool:
                 release_prompt_cache(out)
                 raise
             return out
-
-        # Enumerate all eligible BatchKVCache (and allow_latent 1-row/batched
-        # custom latent/indexer leaves) so paged_li matches wrap_prompt_cache.
-        batch_ops_ok_d = self.supports_paged_view and kq_has_paged_batch_ops(
-            self._kq
-        )
-
-        def _is_batch_dense_leaf(c: Any) -> bool:
-            if (
-                (batch_ops_ok_d or (allow_lat and one_row_unpadded))
-                and type(c) is BatchKVCache
-                and c.empty()
-            ):
-                return True
-            if not allow_lat:
-                return False
-            if one_row_unpadded:
-                kind = _cache_leaf_kind(c)
-                if kind in ("kv", "hy_v4", "hy_v4_flash", "msa", "nemochonk"):
-                    return bool(c.empty())
-            cls = type(c)
-            mod = getattr(cls, "__module__", "") or ""
-            if mod.startswith("gmlx.models.") and cls.__name__ in (
-                "BatchMSAKVCache",
-                "BatchNemochonkAttnCache",
-                "BatchHyV4KVCache",
-            ):
-                if cls.__name__ == "BatchNemochonkAttnCache" and not batch_ops_ok_d:
-                    return False
-                rows = getattr(c, "rows", ())
-                if cls.__name__ == "BatchHyV4KVCache" and not all(
-                    type(r).__name__ == "HyV4KVCache" for r in rows
-                ):
-                    return False
-                return bool(c.empty()) and len(rows) == len(pads)
-            return False
-
-        eligible_paths = _collect_paths(
-            out, _is_batch_dense_leaf, recurse=allow_lat
-        )
-        if eligible_paths:
-            self.ensure_num_layers(len(eligible_paths))
-            leases = [self.create_lease() for _ in pads]
-            if len(pads) > 1:
-                for lease in leases:
-                    lease.set_hit_route("batch")
-            wrapped_any = False
-            latent_mod_b: Any = None
-            try:
-                for paged_li, path in enumerate(eligible_paths):
-                    orig = _get_cache_at_path(out, path)
-                    if self.is_layer_refused(paged_li) or (
-                        not allow_lat
-                        and getattr(orig, "kv_quant_unsupported", False)
-                    ):
-                        continue
-                    if type(orig) is BatchKVCache:
-                        rows = [
-                            PagedKVCache.create(
-                                self, lease, paged_li, template=orig
-                            )
-                            for lease in leases
-                        ]
-                        _set_cache_at_path(
-                            out,
-                            path,
-                            PagedBatchKVCache(
-                                self,
-                                paged_li,
-                                rows,
-                                left_padding=pads,
-                                template=orig,
-                            ),
-                        )
-                        wrapped_any = True
-                    elif allow_lat:
-                        kind = _cache_leaf_kind(orig)
-                        if kind == "kv":
-                            _set_cache_at_path(
-                                out,
-                                path,
-                                PagedKVCache.create(
-                                    self, leases[0], paged_li, template=orig
-                                ),
-                            )
-                            wrapped_any = True
-                            continue
-                        if latent_mod_b is None:
-                            from gmlx.cache import paged_latent as latent_mod_b
-                        if kind == "hy_v4":
-                            _set_cache_at_path(
-                                out,
-                                path,
-                                latent_mod_b.PagedHyV4KVCache.create(
-                                    self, leases[0], paged_li, template=orig
-                                ),
-                            )
-                            wrapped_any = True
-                        elif kind == "hy_v4_flash":
-                            _set_cache_at_path(
-                                out,
-                                path,
-                                latent_mod_b.PagedHyV4FlashKVCache.create(
-                                    self, leases[0], paged_li, template=orig
-                                ),
-                            )
-                            wrapped_any = True
-                        elif kind == "msa":
-                            _set_cache_at_path(
-                                out,
-                                path,
-                                latent_mod_b.PagedMSAKVCache.create(
-                                    self, leases[0], paged_li, template=orig
-                                ),
-                            )
-                            wrapped_any = True
-                        elif kind == "nemochonk":
-                            _set_cache_at_path(
-                                out,
-                                path,
-                                latent_mod_b.PagedNemochonkAttnCache.create(
-                                    self, leases[0], paged_li, template=orig
-                                ),
-                            )
-                            wrapped_any = True
-                        elif type(orig).__name__ == "BatchMSAKVCache":
-                            from gmlx.models.minimax_m3 import BatchMSAKVCache
-
-                            _set_cache_at_path(
-                                out,
-                                path,
-                                BatchMSAKVCache(
-                                    [
-                                        latent_mod_b.PagedMSAKVCache.create(
-                                            self,
-                                            lease,
-                                            paged_li,
-                                            template=orig.rows[bi]
-                                            if bi < len(orig.rows)
-                                            else None,
-                                        )
-                                        for bi, lease in enumerate(leases)
-                                    ]
-                                ),
-                            )
-                            wrapped_any = True
-                        elif type(orig).__name__ == "BatchNemochonkAttnCache":
-                            _set_cache_at_path(
-                                out,
-                                path,
-                                latent_mod_b.PagedBatchNemochonkAttnCache(
-                                    self,
-                                    paged_li,
-                                    [
-                                        latent_mod_b.PagedNemochonkAttnCache.create(
-                                            self,
-                                            lease,
-                                            paged_li,
-                                            template=orig.rows[bi]
-                                            if bi < len(orig.rows)
-                                            else None,
-                                        )
-                                        for bi, lease in enumerate(leases)
-                                    ],
-                                ),
-                            )
-                            wrapped_any = True
-                        elif type(orig).__name__ == "BatchHyV4KVCache":
-                            from gmlx.models.hy_v4.model import (
-                                BatchHyV4KVCache,
-                            )
-
-                            _set_cache_at_path(
-                                out,
-                                path,
-                                BatchHyV4KVCache(
-                                    [
-                                        latent_mod_b.PagedHyV4KVCache.create(
-                                            self,
-                                            lease,
-                                            paged_li,
-                                            template=orig.rows[bi]
-                                            if bi < len(orig.rows)
-                                            else None,
-                                        )
-                                        for bi, lease in enumerate(leases)
-                                    ]
-                                ),
-                            )
-                            wrapped_any = True
-            except BaseException:
-                for lease in leases:
-                    lease.release()
-                raise
-            if not wrapped_any:
-                for lease in leases:
-                    lease.release()
-        try:
-            if self.qsa_pool is not None:
-                out = self.qsa_pool.wrap_batch_prompt_cache(
-                    out, pads, model=model
-                )
-            if self.window_pool is not None:
-                out = self.window_pool.wrap_batch_prompt_cache(
-                    out, pads, model=model
-                )
         except BaseException:
-            from gmlx.cache.kv_cache import release_prompt_cache
+            if kvarn_peer_ran:
+                from gmlx.cache.kv_cache import release_prompt_cache
 
-            release_prompt_cache(out)
+                release_prompt_cache(out)
             raise
-        return out

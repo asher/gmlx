@@ -54,6 +54,10 @@ def install_qsa_apc_support() -> None:
         metadata[f"{prefix}_kind"] = "kq_qsa"
         metadata[f"{prefix}_ratio"] = str(int(c.ratio))
         metadata[f"{prefix}_offset"] = str(off)
+        if getattr(c, "kv_quant_unsupported", False):
+            metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+        if getattr(c, "kv_policy_exempt", False):
+            metadata[f"{prefix}_kv_policy_exempt"] = "1"
         if c.ik is None or off <= 0:
             metadata[f"{prefix}_empty"] = "1"
             return True
@@ -101,6 +105,10 @@ def install_qsa_apc_support() -> None:
         except (KeyError, TypeError, ValueError):
             return None
         out = _qsa_cls()(ratio)
+        if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+            out.kv_quant_unsupported = True
+        if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+            out.kv_policy_exempt = True
         if metadata.get(f"{prefix}_empty") == "1":
             return out
         ik_ent = tensor_entries.get(f"{prefix}_ik")

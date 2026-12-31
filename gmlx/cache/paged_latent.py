@@ -178,6 +178,17 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
                 can_flatten_paged = False
                 flat.append(c)
             else:
+                if isinstance(c, PagedBatchKVCache):
+                    merged_batch_deps.extend(
+                        a
+                        for a in object.__getattribute__(c, "_batch_deps")
+                        if isinstance(a, mx.array)
+                    )
+                    merged_extra_deps.extend(
+                        a
+                        for a in object.__getattribute__(c, "_extra_deps")
+                        if isinstance(a, mx.array)
+                    )
                 flat.append(c)
         if (
             can_flatten_paged
@@ -229,6 +240,10 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
             else:
                 dense_list.append(c)
         out_b = BatchKVCache.merge(dense_list)
+        if (merged_batch_deps or merged_extra_deps) and out_b.keys is not None:
+            out_b.keys = mx.depends(
+                out_b.keys, [*merged_batch_deps, *merged_extra_deps]
+            )
         if has_aux:
             out_b.preserve_auxiliary_kv_state = True
         if has_unsup:
@@ -331,6 +346,8 @@ class PagedMSAKVCache(MSAKVCache):
                 from gmlx.cache.kv_append import depends_keys
 
                 depends_keys(self._dense, dep_list)
+            else:
+                object.__getattribute__(self, "_extra_deps").extend(dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -868,6 +885,7 @@ class PagedMSAKVCache(MSAKVCache):
                 "values": cv,
                 "ik": cik,
                 "offset": int(d.offset),
+                "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             }
         lease: RowLease = self._lease
         pool: PagePool = self._pool
@@ -914,6 +932,9 @@ class PagedMSAKVCache(MSAKVCache):
             d.values = snap["values"]
             d.ik = snap["ik"]
             d.offset = snap["offset"]
+            object.__setattr__(
+                self, "_extra_deps", list(snap.get("extra_deps") or ())
+            )
             return
         object.__setattr__(self, "_offset", int(snap["offset"]))
         object.__setattr__(self, "_run_k", snap["run_k"])
@@ -968,14 +989,41 @@ class PagedMSAKVCache(MSAKVCache):
             span = group[1]
             span.add_holder_ref()
             group[2].add(self.layer_idx)
-            return LayerPageSpan(span, self.layer_idx, kind="msa")
+            return LayerPageSpan(
+                span,
+                self.layer_idx,
+                kind="msa",
+                kv_quant_unsupported=bool(
+                    getattr(self, "kv_quant_unsupported", True)
+                ),
+                kv_policy_exempt=bool(
+                    getattr(self, "kv_policy_exempt", False)
+                ),
+            )
         span = self._pool.capture_span(lease, off, retire=False, holder_refs=1)
         if span is None:
             return None
         lease._l0_capture_group = (off, span, {self.layer_idx})
-        return LayerPageSpan(span, self.layer_idx, kind="msa")
+        return LayerPageSpan(
+            span,
+            self.layer_idx,
+            kind="msa",
+            kv_quant_unsupported=bool(
+                getattr(self, "kv_quant_unsupported", True)
+            ),
+            kv_policy_exempt=bool(getattr(self, "kv_policy_exempt", False)),
+        )
 
     def restore_l0_span(self, span_ref: Any) -> None:
+        if isinstance(span_ref, LayerPageSpan):
+            if getattr(span_ref, "kv_quant_unsupported", False):
+                object.__setattr__(self, "kv_quant_unsupported", True)
+                if self._dense is not None:
+                    self._dense.kv_quant_unsupported = True
+            if getattr(span_ref, "kv_policy_exempt", False):
+                object.__setattr__(self, "kv_policy_exempt", True)
+                if self._dense is not None:
+                    self._dense.kv_policy_exempt = True
         if self._dense_fallback:
             arrs, off = (
                 span_ref.materialize_streams(self.layer_idx)
@@ -1383,6 +1431,8 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
                 d._kt = new_kt
             elif d._kb is not None:
                 d._kb = mx.depends(d._kb, dep_list)
+            else:
+                object.__getattribute__(self, "_extra_deps").extend(dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -1963,6 +2013,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
                 "vb": cvb,
                 "ib": cib,
                 "offset": int(d.offset),
+                "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             }
         lease: RowLease = self._lease
         pool: PagePool = self._pool
@@ -2012,6 +2063,9 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
             d._tl = 0
             d._tail_own = None
             d.offset = int(snap["offset"])
+            object.__setattr__(
+                self, "_extra_deps", list(snap.get("extra_deps") or ())
+            )
             return
         object.__setattr__(self, "_offset", int(snap["offset"]))
         object.__setattr__(self, "_run_k", snap["run_k"])
@@ -2066,14 +2120,41 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
             span = group[1]
             span.add_holder_ref()
             group[2].add(self.layer_idx)
-            return LayerPageSpan(span, self.layer_idx, kind="nemochonk")
+            return LayerPageSpan(
+                span,
+                self.layer_idx,
+                kind="nemochonk",
+                kv_quant_unsupported=bool(
+                    getattr(self, "kv_quant_unsupported", True)
+                ),
+                kv_policy_exempt=bool(
+                    getattr(self, "kv_policy_exempt", False)
+                ),
+            )
         span = self._pool.capture_span(lease, off, retire=False, holder_refs=1)
         if span is None:
             return None
         lease._l0_capture_group = (off, span, {self.layer_idx})
-        return LayerPageSpan(span, self.layer_idx, kind="nemochonk")
+        return LayerPageSpan(
+            span,
+            self.layer_idx,
+            kind="nemochonk",
+            kv_quant_unsupported=bool(
+                getattr(self, "kv_quant_unsupported", True)
+            ),
+            kv_policy_exempt=bool(getattr(self, "kv_policy_exempt", False)),
+        )
 
     def restore_l0_span(self, span_ref: Any) -> None:
+        if isinstance(span_ref, LayerPageSpan):
+            if getattr(span_ref, "kv_quant_unsupported", False):
+                object.__setattr__(self, "kv_quant_unsupported", True)
+                if self._dense is not None:
+                    self._dense.kv_quant_unsupported = True
+            if getattr(span_ref, "kv_policy_exempt", False):
+                object.__setattr__(self, "kv_policy_exempt", True)
+                if self._dense is not None:
+                    self._dense.kv_policy_exempt = True
         if self._dense_fallback:
             arrs, off = (
                 span_ref.materialize_streams(self.layer_idx)
@@ -2532,6 +2613,8 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
             raise ValueError(
                 f"PagedBatchNemochonkAttnCache holds {len(self.rows)} rows, got batch {B}"
             )
+        if L <= 0 or not self.rows:
+            return
         cur_stream = mx.default_stream(mx.default_device())
         if (
             kq_has_paged_batch_ops(self.pool._kq)
@@ -2610,21 +2693,13 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                         layer_idx=self.layer_idx,
                     )
                 return
-        prev_deps = (
-            [*self._extra_deps, *self._batch_deps]
-            if L > 0
-            else list(self._batch_deps)
-        )
+        prev_deps = [*self._extra_deps, *self._batch_deps]
         self._batch_deps = []
-        if L > 0:
-            self._extra_deps = []
+        self._extra_deps = []
+        if prev_deps:
+            keys = mx.depends(keys, prev_deps)
         for b, r in enumerate(self.rows):
-            kb = (
-                mx.depends(keys[b : b + 1], prev_deps)
-                if (b == 0 and prev_deps)
-                else keys[b : b + 1]
-            )
-            r.append(kb, values[b : b + 1], ik[b : b + 1])
+            r.append(keys[b : b + 1], values[b : b + 1], ik[b : b + 1])
 
     @classmethod
     def ingest_dense_nemochonk_for_batch(
@@ -2708,10 +2783,7 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         )
         out = []
         for bi, r in enumerate(self.rows):
-            if (
-                isinstance(r, PagedNemochonkAttnCache)
-                and not r._dense_fallback
-            ):
+            if isinstance(r, PagedNemochonkAttnCache):
                 row_arrs = tuple(r.pool_eval_arrays())
             else:
                 row_arrs = tuple(r.lazy_arrays())

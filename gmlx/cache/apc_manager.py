@@ -1983,7 +1983,9 @@ class GmlxAPCManager(_apc.APCManager):
                                 qc.values = v
                                 qc.offset = off
                                 return _apply_disk_flags(qc, item)
-                            disk_eval.extend((k, v))
+                            disk_eval.append(k)
+                            if int(v.shape[-1]) > 0:
+                                disk_eval.append(v)
                             if kind == "hy_v4":
                                 from gmlx.models.hy_v4.model import HyV4KVCache
 
@@ -2003,15 +2005,22 @@ class GmlxAPCManager(_apc.APCManager):
                                 hfc.offset = off
                                 return _apply_disk_flags(hfc, item)
                             if item.span.window_size > 0:
+                                from .paged_kv import PagedWindowKVCache
+
                                 w_c = int(
                                     getattr(item, "max_size", 0)
                                     or item.span.window_size
                                 )
-                                rc = RotatingKVCache(max_size=w_c, keep=0)
-                                rc.keys = k
-                                rc.values = v
-                                rc.offset = off
-                                rc._idx = int(k.shape[2])
+                                rc = PagedWindowKVCache._build_dense_window_cache(
+                                    w_c, k, v, off
+                                )
+                                if rc.keys is not None:
+                                    disk_eval.append(rc.keys)
+                                    if (
+                                        rc.values is not None
+                                        and int(rc.values.shape[-1]) > 0
+                                    ):
+                                        disk_eval.append(rc.values)
                                 return _apply_disk_flags(rc, item)
                             kc = KVCache()
                             kc.keys = k
