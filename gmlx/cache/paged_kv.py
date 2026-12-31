@@ -679,6 +679,11 @@ class PagedKVCache(KVCache):
             try:
                 self._pool.admit_lease(lease, max(off, lease.pending_len))
             except (PagePoolOutOfMemoryError, ValueError):
+                if lease.no_grow > 0:
+                    raise RuntimeError(
+                        "paged_no_grow violation: cannot admit or fall back "
+                        "inside droppable graph build"
+                    ) from None
                 _log.warning(
                     "[paged-kv] PagePool exhausted on warm read; falling back to dense KVCache"
                 )
@@ -2438,19 +2443,17 @@ class PagedBatchKVCache(_BaseCache):
             return
         attached = False
         for r in self.rows:
-            if not r._dense_fallback and r.lease.admitted and r.lease.pages:
+            if r._dense_fallback:
+                if getattr(r._dense, "keys", None) is not None:
+                    from gmlx.cache.kv_append import depends_keys
+
+                    depends_keys(r._dense, dep_list)
+                    attached = True
+            elif r.lease.admitted and r.lease.pages:
                 r.note_extra_deps(dep_list)
                 attached = True
         if not attached:
-            if self.rows and all(r._dense_fallback for r in self.rows):
-                from gmlx.cache.kv_append import depends_keys
-
-                for r in self.rows:
-                    if getattr(r._dense, "keys", None) is not None:
-                        depends_keys(r._dense, dep_list)
-                        attached = True
-            if not attached:
-                object.__getattribute__(self, "_batch_deps").extend(dep_list)
+            object.__getattribute__(self, "_batch_deps").extend(dep_list)
 
     def lazy_arrays(self) -> list[mx.array]:
         return self.pool_eval_arrays()
@@ -6128,6 +6131,22 @@ def ingest_dense_stack_for_paged_batch(
         if not pool.supports_paged_view or not kq_has_paged_batch_ops(pool._kq):
             return None
         if getattr(ca, "is_paged_qsa", False):
+            # Hybrid qwen4_exp sets dense_lift=True on QSA layers so B>=2
+            # batches run on BatchKVCache; skip QSA ingest so other sibling
+            # layers still ingest cleanly.
+            if (
+                getattr(ca, "dense_lift", False)
+                or getattr(cb, "dense_lift", False)
+                or any(
+                    getattr(r, "dense_lift", False)
+                    for r in getattr(ca, "rows", ())
+                )
+                or any(
+                    getattr(r, "dense_lift", False)
+                    for r in getattr(cb, "rows", ())
+                )
+            ):
+                continue
             kind = "qsa"
             if not kq_has_paged_qsa_ops(pool._kq):
                 return None

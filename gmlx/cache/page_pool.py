@@ -1583,6 +1583,9 @@ class PagePool:
         # Holder keys whose lazy write deps were dropped on unretired abort
         # since last drain/sync, so restore_layer_slabs never resurrects them.
         self._aborted_lease_keys: set[int] = set()
+        # (layer_idx, extent_id, pos_key) entries where restore_slab_write_dep
+        # rolled a lease back after a retire=False pin so later captures merge.
+        self._rolled_back_pins: set[tuple[int, int, int]] = set()
         # Per-(layer_idx, extent_id) slab mutation history so cursor rollback
         # never clobbers another lease's intervening write to a shared extent.
         self._slab_write_seq: dict[tuple[int, int], int] = {}
@@ -1745,6 +1748,7 @@ class PagePool:
             self._page_to_hash_keys.clear()
             self._last_write_deps.clear()
             self._aborted_lease_keys.clear()
+            self._rolled_back_pins.clear()
             self._slab_write_seq.clear()
             self._slab_write_log.clear()
             self._slab_write_trunc.clear()
@@ -1814,6 +1818,7 @@ class PagePool:
         self._wait_bound_sessions_locked((self,), best_effort=True)
         self._last_write_deps.clear()
         self._aborted_lease_keys.clear()
+        self._rolled_back_pins.clear()
         self._slab_write_seq.clear()
         self._slab_write_log.clear()
         self._slab_write_trunc.clear()
@@ -2213,6 +2218,8 @@ class PagePool:
                 self.pool_evicted_extents += 1
                 for key in [k for k in self._last_write_deps if k[1] == eid]:
                     del self._last_write_deps[key]
+                for rbk in [k for k in self._rolled_back_pins if k[1] == eid]:
+                    self._rolled_back_pins.discard(rbk)
                 for li in range(len(ext.slabs)):
                     self._invalidate_slab_history_locked(li, eid)
                 # Scrub any remaining page_hash_index entries referencing this extent.
@@ -3074,12 +3081,12 @@ class PagePool:
         with self._lock:
             if not lease.admitted or page_idx < 0 or page_idx >= len(lease.pages):
                 return None
+            self._pin_lease_write_deps_locked(lease)
             pid = lease.pages[page_idx]
             handle = PagedBlockHandle(
                 self, pid, int(row_offset), int(length), layer_indices
             )
             self._add_holder(pid, handle, int(row_offset) + int(length))
-            self._pin_lease_write_deps_locked(lease)
             return handle
 
     def pin_block_handles(
@@ -3234,6 +3241,8 @@ class PagePool:
                     bucket[lid] = old_dep
                     changed = True
             if changed:
+                if lid < 0 and bucket is not None and (-lid) in bucket:
+                    self._rolled_back_pins.add((key[0], key[1], -lid))
                 seq = self._slab_write_seq.get(key, 0) + 1
                 self._slab_write_seq[key] = seq
                 log = self._slab_write_log.setdefault(key, [])
@@ -3294,7 +3303,15 @@ class PagePool:
             dep = bucket.get(lid)
             if dep is None:
                 continue
-            bucket[pos_key] = dep
+            rb_key = (li, eid, pos_key)
+            if rb_key in self._rolled_back_pins and pos_key in bucket:
+                prev_pin = bucket[pos_key]
+                seen_p = {id(a) for a in prev_pin}
+                bucket[pos_key] = prev_pin + tuple(
+                    a for a in dep if id(a) not in seen_p
+                )
+            else:
+                bucket[pos_key] = dep
             pos_keys = [k for k in bucket if k > 0 and k != pos_key]
             if len(pos_keys) >= 32:
                 pos_keys.sort()
@@ -3434,6 +3451,12 @@ class PagePool:
                     ext.slabs[li] = s
                     key = (li, eid)
                     self._last_write_deps.pop(key, None)
+                    for rbk in [
+                        k
+                        for k in self._rolled_back_pins
+                        if k[0] == li and k[1] == eid
+                    ]:
+                        self._rolled_back_pins.discard(rbk)
                     seq = self._slab_write_seq.get(key, 0) + 1
                     self._slab_write_seq[key] = seq
                     log = self._slab_write_log.setdefault(key, [])
@@ -3737,6 +3760,7 @@ class PagePool:
         for peer in self._budget_peers:
             peer._last_write_deps.clear()
             peer._aborted_lease_keys.clear()
+            peer._rolled_back_pins.clear()
             for eid, ext in enumerate(peer._extents):
                 if ext is not None:
                     for li in range(len(ext.slabs)):
@@ -5263,6 +5287,7 @@ class PagePool:
         for peer in self._budget_peers:
             peer._last_write_deps.clear()
             peer._aborted_lease_keys.clear()
+            peer._rolled_back_pins.clear()
             for eid, ext in enumerate(peer._extents):
                 if ext is not None:
                     for li in range(len(ext.slabs)):
@@ -5876,6 +5901,8 @@ class PagePool:
             valid_start_pos=base_vsp,
             layer_valid_start_pos=layer_vsp_ad or None,
         )
+        if not retire:
+            self._pin_lease_write_deps_locked(lease)
         if retire and skip_pages > 0:
             for pid in lease.pages[:skip_pages]:
                 ext, slot = self._ext_slot(pid)
@@ -5896,8 +5923,6 @@ class PagePool:
             self._retired_soft_tails[id(span)] = span
         if retire:
             lease.retired = True
-        else:
-            self._pin_lease_write_deps_locked(lease)
 
         # Register tip hashes and dedup only the superseded prior turn of this
         # conversation (lease.adopted_from), never sibling chats that happen to
@@ -5939,22 +5964,23 @@ class PagePool:
                 raise ValueError(
                     f"block_size {bs} must divide page_size {p}"
                 )
+            max_blocks = min(
+                n_blocks,
+                lease.offset // bs,
+                (len(lease.pages) * p) // bs,
+            )
+            if max_blocks <= 0:
+                return []
+            self._pin_lease_write_deps_locked(lease)
             handles: list[PagedBlockHandle] = []
-            for bi in range(n_blocks):
+            for bi in range(max_blocks):
                 tok_start = bi * bs
-                tok_end = tok_start + bs
-                if tok_end > lease.offset:
-                    break
                 page_idx = tok_start // p
                 row_off = tok_start % p
-                if page_idx >= len(lease.pages):
-                    break
                 pid = lease.pages[page_idx]
                 h = PagedBlockHandle(self, pid, row_off, bs, layer_indices)
                 self._add_holder(pid, h, row_off + bs)
                 handles.append(h)
-            if handles:
-                self._pin_lease_write_deps_locked(lease)
             return handles
 
     def _release_span_pages(self, span: PageSpan) -> None:
@@ -7302,6 +7328,10 @@ class PagePool:
                         bool(c.empty())
                         and len(rows_q) == len(pads)
                         and len(rows_q) > 0
+                    ):
+                        return False
+                    if len(rows_q) > 1 and any(
+                        getattr(r, "dense_lift", False) for r in rows_q
                     ):
                         return False
                     ratios = {int(getattr(r, "ratio", 0) or 0) for r in rows_q}

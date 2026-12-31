@@ -239,6 +239,10 @@ class PagedMSAKVCache(MSAKVCache):
         if not dep_list:
             return
         if self._dense_fallback:
+            if getattr(self._dense, "keys", None) is not None:
+                from gmlx.cache.kv_append import depends_keys
+
+                depends_keys(self._dense, dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -564,6 +568,11 @@ class PagedMSAKVCache(MSAKVCache):
             try:
                 self._pool.admit_lease(lease, max(off, lease.pending_len))
             except (PagePoolOutOfMemoryError, ValueError):
+                if lease.no_grow > 0:
+                    raise RuntimeError(
+                        "paged_no_grow violation: cannot admit or fall back "
+                        "inside droppable graph build"
+                    ) from None
                 dense = self._switch_lease_to_dense()
                 return dense.state
             off = int(object.__getattribute__(self, "_offset"))
@@ -1194,6 +1203,10 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         if not dep_list:
             return
         if self._dense_fallback:
+            if getattr(self._dense, "keys", None) is not None:
+                from gmlx.cache.kv_append import depends_keys
+
+                depends_keys(self._dense, dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -1528,6 +1541,11 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         try:
             self._pool.admit_lease(lease, max(off, lease.pending_len))
         except (PagePoolOutOfMemoryError, ValueError):
+            if lease.no_grow > 0:
+                raise RuntimeError(
+                    "paged_no_grow violation: cannot admit or fall back "
+                    "inside droppable graph build"
+                ) from None
             self._switch_lease_to_dense()
             return False
         return True

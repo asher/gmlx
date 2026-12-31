@@ -4299,7 +4299,8 @@ class TestPagedM6LifecycleAndMergeRegressions:
                     dst.kv_full()
             assert not dst._dense_fallback
 
-            # Dense-lift merge with a PagedBatchQSAKVCache unwraps cleanly.
+            # Dense-lift merge where dense_lift=True lives ONLY nested inside a
+            # BatchQSAKVCache row (post-flatten check) unwraps cleanly.
             qb = PagedBatchQSAKVCache(pool, 0, [src])
             dl = q4.QSAKVCache(4)
             dl.dense_lift = True
@@ -4308,12 +4309,213 @@ class TestPagedM6LifecycleAndMergeRegressions:
                 mx.ones((1, 2, 8, 32), dtype=mx.float16),
                 mx.ones((1, 8, 16), dtype=mx.float16),
             )
-            merged_dl = PagedQSAKVCache.merge([qb, dl])
+            dl_batch = q4.BatchQSAKVCache([dl])
+            assert not getattr(dl_batch, "dense_lift", False)
+            merged_dl = PagedQSAKVCache.merge([qb, dl_batch])
             assert type(merged_dl) is BatchKVCache
 
             span.release()
             l_dst.release()
             l_src.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_hybrid_qwen4_dense_lift_extend_and_batch_wrap(self):
+        """Hybrid qwen4_exp (dense_lift=True) joins active paged single-row
+        QSA with dense QSA through _extend_cache cleanly into BatchKVCache,
+        and wrap_batch_prompt_cache skips multi-row dense_lift BatchQSAKVCache."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=8 << 20,
+            pool_kind="qsa",
+        )
+        try:
+            k = mx.ones((1, 2, 8, 32), dtype=mx.float16)
+            v = mx.ones((1, 2, 8, 32), dtype=mx.float16)
+            ik = mx.ones((1, 8, 16), dtype=mx.float16)
+
+            # 1. _extend_cache([PagedQSAKVCache(dense_lift=True)], [QSAKVCache(dense_lift=True)])
+            la = pool.create_lease()
+            ca = PagedQSAKVCache.create(pool, la, 0, ratio=4)
+            ca.dense_lift = True
+            ca.append_qsa(k, v, ik)
+            cb = q4.QSAKVCache(4)
+            cb.dense_lift = True
+            cb.append_qsa(k, v, ik)
+
+            joined = _ar._extend_cache([ca], [cb])
+            assert type(joined[0]) is BatchKVCache
+            assert int(joined[0].keys.shape[0]) == 2
+            assert pool.pool_unclosed_leases == 0
+
+            # 2. PagedBatchQSAKVCache.to_dense_batch honors dense_lift=True.
+            lb = pool.create_lease()
+            rb = PagedQSAKVCache.create(pool, lb, 0, ratio=4)
+            rb.dense_lift = True
+            rb.append_qsa(k, v, ik)
+            pbatch = PagedBatchQSAKVCache(pool, 0, [rb])
+            dense_b = pbatch.to_dense_batch()
+            assert type(dense_b) is BatchKVCache
+            release_prompt_cache([pbatch])
+
+            # 3. wrap_batch_prompt_cache leaves multi-row dense_lift BatchQSAKVCache dense.
+            dr0 = q4.QSAKVCache(4)
+            dr1 = q4.QSAKVCache(4)
+            dr0.dense_lift = True
+            dr1.dense_lift = True
+            b_qsa = q4.BatchQSAKVCache([dr0, dr1])
+            wrapped = pool.wrap_batch_prompt_cache([b_qsa], [0, 0])
+            assert wrapped[0] is b_qsa
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_make_warm_batch_kv_cache_multi_asymmetric_mla_shapes(self):
+        """make_warm_batch_kv_cache_multi handles asymmetric MLA K/V widths
+        (e.g. k_dim=64, v_dim=16) and 1-stream width-0 V on both cold rows and
+        shorter left-padded warm rows."""
+        c_long = [KVCache(), KVCache()]
+        c_long[0].update_and_fetch(
+            mx.ones((1, 1, 8, 64), dtype=mx.float16),
+            mx.full((1, 1, 8, 16), 2.0, dtype=mx.float16),
+        )
+        c_long[1].update_and_fetch(
+            mx.full((1, 1, 8, 48), 3.0, dtype=mx.float16),
+            mx.zeros((1, 1, 8, 0), dtype=mx.float16),
+        )
+        c_short = [KVCache(), KVCache()]
+        c_short[0].update_and_fetch(
+            mx.full((1, 1, 4, 64), 4.0, dtype=mx.float16),
+            mx.full((1, 1, 4, 16), 5.0, dtype=mx.float16),
+        )
+        c_short[1].update_and_fetch(
+            mx.full((1, 1, 4, 48), 6.0, dtype=mx.float16),
+            mx.zeros((1, 1, 4, 0), dtype=mx.float16),
+        )
+        picks = [
+            {"prefix_len": 8, "warm_cache": c_long},
+            {"prefix_len": 4, "warm_cache": c_short},
+            None,
+        ]
+        out, max_pref = _apc.make_warm_batch_kv_cache_multi(picks, num_layers=2)
+        assert max_pref == 8
+        assert len(out) == 2
+        assert out[0].keys.shape == (3, 1, 8, 64)
+        assert out[0].values.shape == (3, 1, 8, 16)
+        assert out[1].keys.shape == (3, 1, 8, 48)
+        assert out[1].values.shape == (3, 1, 8, 0)
+
+    def test_pin_write_deps_preserved_across_restore_cursor_rollback(self):
+        """A retire=False capture after restore_slab_write_dep merges with the
+        pre-rollback pinned dep rather than overwriting and dropping it."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=8 << 20,
+        )
+        try:
+            lease = pool.create_lease()
+            pool.bind_layer(
+                0,
+                [
+                    kq.KVStream(1, 8, 1, mx.float16),
+                    kq.KVStream(1, 8, 1, mx.float16),
+                ],
+            )
+            pool.admit_lease(lease, 16)
+            eid = lease.extent_id
+            lid = lease._holder_key
+
+            dep_a = (mx.ones((1,), dtype=mx.float16),)
+            pool.note_slab_write(0, eid, dep_a, lease_id=lid)
+            dep_b = (mx.full((1,), 2.0, dtype=mx.float16),)
+            pool.note_slab_write(0, eid, dep_b, lease_id=lid)
+            lease.offset = 16
+            lease.committed = 16
+
+            sp_b = pool.capture_span(lease, 16, retire=False)
+            assert sp_b is not None
+            pool.restore_slab_write_dep(0, eid, lid, dep_a)
+            sp_a = pool.capture_span(lease, 8, retire=False)
+            assert sp_a is not None
+
+            pool._release_lease_now(lease)
+            pinned = pool._last_write_deps.get((0, eid), {}).get(-lid, ())
+            assert any(a is dep_b[0] for a in pinned)
+            assert any(a is dep_a[0] for a in pinned)
+
+            pool.drain()
+            assert not pool._last_write_deps
+            assert not pool._rolled_back_pins
+            sp_a.release()
+            sp_b.release()
+            lease.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_extend_cache_rollback_undoes_unmodified_cachelist_sibling_on_demotion(
+        self,
+    ):
+        """When _reconcile_paged_extend_pair rebuilds a CacheList because one
+        child demoted and a later layer fails, the un-demoted original sibling
+        inside the rebuilt CacheList is rolled back to its original width."""
+        from gmlx.cache.paged_kv import PagedBatchKVCache
+
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=8 << 20,
+            supports_paged_view=False,
+            allow_latent=True,
+        )
+        try:
+            la = pool.create_lease()
+            ra = PagedKVCache.create(pool, la, 0)
+            ra.update_and_fetch(
+                mx.ones((1, 1, 4, 8), dtype=mx.float16),
+                mx.zeros((1, 1, 4, 0), dtype=mx.float16),
+            )
+            pa = PagedBatchKVCache(pool, 0, [ra])
+            sib_a = BatchKVCache([0])
+            sib_a.update_and_fetch(
+                mx.ones((1, 1, 4, 8), dtype=mx.float16),
+                mx.ones((1, 1, 4, 8), dtype=mx.float16),
+            )
+
+            lb = pool.create_lease()
+            rb = PagedKVCache.create(pool, lb, 0)
+            rb.update_and_fetch(
+                mx.ones((1, 1, 4, 8), dtype=mx.float16),
+                mx.zeros((1, 1, 4, 0), dtype=mx.float16),
+            )
+            pb = PagedBatchKVCache(pool, 0, [rb])
+            sib_b = BatchKVCache([0])
+            sib_b.update_and_fetch(
+                mx.ones((1, 1, 4, 8), dtype=mx.float16),
+                mx.ones((1, 1, 4, 8), dtype=mx.float16),
+            )
+
+            class _BoomCache:
+                is_batch = True
+
+                def extend(self, _other):
+                    raise RuntimeError("injected layer 1 failure")
+
+            with pytest.raises(RuntimeError, match="injected layer 1 failure"):
+                _ar._extend_cache(
+                    [CacheList(pa, sib_a), _BoomCache()],
+                    [CacheList(pb, sib_b), _BoomCache()],
+                )
+            # sib_a must have been rolled back from batch width 2 to 1.
+            assert int(sib_a.keys.shape[0]) == 1
+            release_prompt_cache([CacheList(pa, sib_a)])
+            release_prompt_cache([CacheList(pb, sib_b)])
             assert pool.pool_unclosed_leases == 0
         finally:
             pool.close()

@@ -1145,6 +1145,15 @@ def _extend_cache(cache_a, cache_b):
     # transferred leases.
     orig_a_ids: set[int] = set()
     cache._collect_cache_ids(cache_a, orig_a_ids)
+    orig_a_leaves: set[int] = set()  # gmlx: includes non-releasable leaves
+    _leaf_stack = list(cache_a)
+    while _leaf_stack:
+        _c = _leaf_stack.pop()
+        _subs = getattr(_c, "caches", None)
+        if isinstance(_subs, (list, tuple)):
+            _leaf_stack.extend(_subs)
+        else:
+            orig_a_leaves.add(id(_c))
     mutated_a: list = []
 
     def _is_unallocated_arrays_cache(c_obj):
@@ -1183,6 +1192,8 @@ def _extend_cache(cache_a, cache_b):
             caches_c = getattr(cur, "caches", None)
             if isinstance(caches_c, (list, tuple)):
                 stack.extend(reversed(caches_c))
+                continue
+            if id(cur) not in orig_a_leaves:  # gmlx: record only original cache_a leaves
                 continue
             is_unalloc = _is_unallocated_arrays_cache(cur)
             mutated_a.append(
@@ -1245,8 +1256,7 @@ def _extend_cache(cache_a, cache_b):
                 if _d is not ca and _d is not cb:
                     replaced.append(_d)
             extended.append(ca)
-            if ca is ca_orig:
-                _record_mutated_targets(ca)
+            _record_mutated_targets(ca)  # gmlx: covers rebuilt CacheList children
             ca.extend(cb)
             if not _collect_no_copy_eval(ca, pooled_eval):
                 # gmlx: one layer's joined copy at a time, not every layer's at the

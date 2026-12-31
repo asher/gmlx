@@ -702,6 +702,15 @@ def install_batched_cachelist_admission() -> None:
 
         orig_a_ids: set[int] = set()
         _collect_cache_ids(cache_a, orig_a_ids)
+        orig_a_leaves: set[int] = set()
+        _leaf_stack = list(cache_a)
+        while _leaf_stack:
+            _c = _leaf_stack.pop()
+            _subs = getattr(_c, "caches", None)
+            if isinstance(_subs, (list, tuple)):
+                _leaf_stack.extend(_subs)
+            else:
+                orig_a_leaves.add(id(_c))
         mutated_a: list[tuple[Any, int | None, bool, Any]] = []
 
         def _is_unallocated_arrays_cache(c_obj: Any) -> bool:
@@ -739,6 +748,8 @@ def install_batched_cachelist_admission() -> None:
                 if isinstance(caches_c, (list, tuple)):
                     stack.extend(reversed(caches_c))
                     continue
+                if id(cur) not in orig_a_leaves:
+                    continue
                 is_unalloc = _is_unallocated_arrays_cache(cur)
                 mutated_a.append(
                     (
@@ -768,8 +779,7 @@ def install_batched_cachelist_admission() -> None:
                     if _d is not ca and _d is not cb:
                         replaced.append(_d)
                 extended.append(ca)
-                if ca is ca_orig:
-                    _record_mutated_targets(ca)
+                _record_mutated_targets(ca)
                 ca.extend(cb)
                 if not _collect_no_copy_eval(ca, batched_eval):
                     eval_cache(ca)

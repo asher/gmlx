@@ -866,6 +866,7 @@ def paged_commit(cache, outs, L: int, nb_new: int, *, pend: bool = False):
     new_off = prev + int(L)
     object.__setattr__(cache, "_offset", new_off)
     object.__setattr__(cache, "_n_blocks", int(nb_new))
+    object.__getattribute__(cache, "_split_deps").clear()
     pool.note_slab_write(
         cache.layer_idx, lease.extent_id, views, lease_id=lease._holder_key
     )

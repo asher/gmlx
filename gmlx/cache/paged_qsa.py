@@ -177,6 +177,10 @@ class PagedQSAKVCache(QSAKVCache):
         if not dep_list:
             return
         if self._dense_fallback:
+            if getattr(self._dense, "keys", None) is not None:
+                from gmlx.cache.kv_append import depends_keys
+
+                depends_keys(self._dense, dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
@@ -1863,12 +1867,17 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
             return row._detached_dense_copy()
         return super().extract(int(idx))
 
-    def to_dense_batch(self) -> BatchQSAKVCache:
+    def to_dense_batch(self) -> Any:
+        dense_rows = [
+            r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
+            for r in self.rows
+        ]
+        if any(getattr(r, "dense_lift", False) for r in self.rows):
+            from gmlx.cache.kv_cache import BatchKVCache
+
+            return BatchKVCache.merge(dense_rows)
         return BatchQSAKVCache(
-            [
-                r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
-                for r in self.rows
-            ],
+            dense_rows,
             prefill_left_pad=(
                 list(self._prefill_left_pad)
                 if self._prefill_left_pad is not None

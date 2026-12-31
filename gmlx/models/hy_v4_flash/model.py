@@ -1283,7 +1283,8 @@ class HyV4FlashAttention(nn.Module):
             pool_kernel = _kq_tail_kernel("sdpa_sparse_decode_pool")
             c = kv.cache
             if (
-                pool_kernel is not None
+                not self.window
+                and pool_kernel is not None
                 and getattr(c, "is_paged", False)
                 and not getattr(c, "is_paged_batch", False)
                 and not getattr(c, "is_paged_window", False)

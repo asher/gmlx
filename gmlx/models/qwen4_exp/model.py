@@ -3811,6 +3811,7 @@ class QSAIndexer(nn.Module):
         kq_shape = topk is not None and k == 512 and n_blocks >= k
         if (cache is not None and getattr(cache, "is_paged_qsa", False)
                 and not getattr(cache, "_dense_fallback", False)
+                and cache.lease.admitted
                 and not cache.lease.single_run
                 and L <= 8 and B == 1 and kq_shape
                 and _kq_score_fits(self.n_heads, self.head_dim)):
@@ -4987,7 +4988,18 @@ class Attention(nn.Module):
                 cache._prefill_left_pad = None
             return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
         roped = False
+        has_unattached_pending = any(
+            getattr(r, "is_paged_qsa", False)
+            and not getattr(r, "_dense_fallback", False)
+            and isinstance(r.offset, int)
+            and r.offset == 0
+            and not r.lease.admitted
+            and r.layer_idx not in r.lease._pending_attached_layers
+            and int(r.lease.pending_len) > 0
+            for r in rows
+        )
         if (positions is None and self._rope_scaled is None
+                and not has_unattached_pending
                 and all(isinstance(r.offset, int) for r in rows)):
             # One rope and one cast for every row: the same values the
             # row loop computes (a per-row offset rope is bit for bit the

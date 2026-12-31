@@ -5114,12 +5114,9 @@ def make_warm_batch_kv_cache_multi(
             joined[id(pick)] = join_blocks(pick["matched_blocks"])
         return joined[id(pick)][layer_idx]
 
-    # Discover dtype / head dims from the first non-empty pick.
-    sample = next(p for p in picks if p)
-    sample_k, _ = layer_tensors(sample, 0)  # [1, H, prefix_len, D]
-    n_kv_heads = sample_k.shape[1]
-    head_dim = sample_k.shape[-1]
-    dtype = sample_k.dtype
+    # Discover dtype / head dims per layer from the first non-empty pick so
+    # asymmetric MLA (k_dim != v_dim) and 1-stream (v_dim == 0) layers merge cleanly.
+    sample = next(p for p in picks if p)  # gmlx: per-layer K/V dims in loop below
 
     # gmlx: discover unsupported_mask / quant_mask from kv_quant_config or pick pools.
     multi_pool_qcfg = None
@@ -5166,6 +5163,14 @@ def make_warm_batch_kv_cache_multi(
     out: List[Any] = []
     eval_targets: List[mx.array] = []  # gmlx: submit merged copies only when detaching paged warm caches.
     for layer_idx in range(num_layers):
+        # gmlx: probe both K and V shapes/dtypes per layer for asymmetric MLA.
+        sample_k, sample_v = layer_tensors(sample, layer_idx)
+        k_heads = sample_k.shape[1]
+        k_dim = sample_k.shape[-1]
+        k_dtype = sample_k.dtype
+        v_heads = sample_v.shape[1]
+        v_dim = sample_v.shape[-1]
+        v_dtype = sample_v.dtype
         # Build per-row warm K/V tensors of shape [1, H, max_prefix, D]; rows
         # without a hit get zeros, rows with a shorter prefix get zero left-pad.
         row_keys: List[mx.array] = []
@@ -5180,10 +5185,10 @@ def make_warm_batch_kv_cache_multi(
             if pick is None:
                 # Cold row: full pre-warm zone is left padding (zeros).
                 row_keys.append(
-                    mx.zeros((1, n_kv_heads, max_prefix, head_dim), dtype=dtype)
+                    mx.zeros((1, k_heads, max_prefix, k_dim), dtype=k_dtype)
                 )
                 row_values.append(
-                    mx.zeros((1, n_kv_heads, max_prefix, head_dim), dtype=dtype)
+                    mx.zeros((1, v_heads, max_prefix, v_dim), dtype=v_dtype)
                 )
                 continue
             wc_p = pick.get("warm_cache")  # gmlx:
@@ -5198,8 +5203,8 @@ def make_warm_batch_kv_cache_multi(
             warm_k, warm_v = layer_tensors(pick, layer_idx)
             lp = max_prefix - pick["prefix_len"]
             if lp > 0:
-                pad_k = mx.zeros((1, n_kv_heads, lp, head_dim), dtype=dtype)
-                pad_v = mx.zeros((1, n_kv_heads, lp, head_dim), dtype=dtype)
+                pad_k = mx.zeros((1, k_heads, lp, k_dim), dtype=k_dtype)
+                pad_v = mx.zeros((1, v_heads, lp, v_dim), dtype=v_dtype)
                 warm_k = mx.concatenate([pad_k, warm_k], axis=2)
                 warm_v = mx.concatenate([pad_v, warm_v], axis=2)
             row_keys.append(warm_k)
