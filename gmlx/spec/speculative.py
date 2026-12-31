@@ -6500,7 +6500,9 @@ def _owned_decode_rounds_batch_body(
         if not _needs_shared_kv or gated:
             return False
         will_reread = has_paged_layers(prompt_cache) or any(
-            hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+            hasattr(c, "rotated")
+            or getattr(c, "is_paged_batch", False)
+            or getattr(c, "kv_quant_scheme", None) == "kvarn"
             for c in _leaf_caches(prompt_cache)
         )
         return not (will_reread and _can_reread_shared_kv(lm, prompt_cache))

@@ -644,10 +644,12 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                         object.__setattr__(sib, "_offset", 0)
                         sib._invalidate_run_view()
                 lease._pending_attached_layers = {self.layer_idx}
+                new_plen = int(match_len)
             else:
                 lease._pending_attached_layers.add(self.layer_idx)
-            if int(lease.pending_len) != int(match_len):
-                lease.pending_len = int(match_len)
+                new_plen = max(int(lease.pending_len), int(match_len))
+            if int(lease.pending_len) != new_plen:
+                lease.pending_len = new_plen
                 lease._sync_leak_box()
         object.__setattr__(self, "_offset", int(match_len))
 
@@ -693,10 +695,12 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                         object.__setattr__(sib, "_offset", 0)
                         sib._invalidate_run_view()
                 lease._pending_attached_layers = {self.layer_idx}
+                new_plen = int(match_len)
             else:
                 lease._pending_attached_layers.add(self.layer_idx)
-            if int(lease.pending_len) != int(match_len):
-                lease.pending_len = int(match_len)
+                new_plen = max(int(lease.pending_len), int(match_len))
+            if int(lease.pending_len) != new_plen:
+                lease.pending_len = new_plen
                 lease._sync_leak_box()
         object.__setattr__(self, "_offset", int(match_len))
 
@@ -916,12 +920,16 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             and int(sib.offset) > 0
             for ref in list(lease._layers)
         ) or lease.has_other_populated_batch_owner(self)
-        need_reset = (self.offset > 0) or (
-            not other_sib_populated
-            and (
-                lease.admitted
-                or lease.pending_span is not None
-                or lease.pending_blocks is not None
+        need_reset = (
+            self.offset > 0
+            or self.layer_idx in lease._pending_attached_layers
+            or (
+                not other_sib_populated
+                and (
+                    lease.admitted
+                    or lease.pending_span is not None
+                    or lease.pending_blocks is not None
+                )
             )
         )
         if need_reset:
@@ -930,6 +938,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                 if sib is not None and not getattr(sib, "_dense_fallback", False):
                     object.__setattr__(sib, "_offset", 0)
             pool._release_lease_now(lease)
+            other_sib_populated = False
         if off <= 0:
             object.__setattr__(self, "_offset", 0)
             return
@@ -1092,7 +1101,12 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             and int(sib.offset) > 0
             for ref in list(lease._layers)
         ) or lease.has_other_populated_batch_owner(self)
-        if self.offset == 0 and lease.pending_span is not span.span and other_sib_pop:
+        if (
+            self.offset == 0
+            and self.layer_idx not in lease._pending_attached_layers
+            and lease.pending_span is not span.span
+            and other_sib_pop
+        ):
             keys, values, off = span.materialize()
             if isinstance(keys, tuple):
                 self.restore_quantized_kv(keys, values, off)
@@ -1977,73 +1991,82 @@ class PagedBatchQuantizedKVCache(_BaseCache):
             b_other = int(other.batch_size) if hasattr(other, "batch_size") else 0
             other_has_kv = getattr(other, "keys", None) is not None
             in_rows: list[PagedQuantizedKVCache] = []
-            for bi in range(b_other):
-                lease = self.pool.create_lease()
-                lease.set_hit_route("batch")
-                rc = PagedQuantizedKVCache.create(
+            try:
+                for bi in range(b_other):
+                    lease = self.pool.create_lease()
+                    lease.set_hit_route("batch")
+                    try:
+                        rc = PagedQuantizedKVCache.create(
+                            self.pool,
+                            lease,
+                            self.layer_idx,
+                            group_size=self.group_size,
+                            bits=self.bits,
+                        )
+                    except BaseException:
+                        lease.release()
+                        raise
+                    in_rows.append(rc)
+                    if other_has_kv:
+                        ex = other.extract(bi)
+                        if ex.keys is not None and ex.offset > 0:
+                            rc.restore_quantized_kv(ex.keys, ex.values, int(ex.offset))
+                o_off_raw = getattr(other, "offset", None)
+                o_lp_raw = getattr(other, "left_padding", None)
+                o_offs = (
+                    [int(x) for x in o_off_raw.tolist()]
+                    if isinstance(o_off_raw, mx.array)
+                    and int(o_off_raw.size) == len(in_rows)
+                    else None
+                )
+                o_lp = (
+                    [max(0, int(x)) for x in o_lp_raw.tolist()]
+                    if (
+                        isinstance(o_lp_raw, mx.array)
+                        and int(o_lp_raw.size) == len(in_rows)
+                    )
+                    else None
+                )
+                o_qpad = (
+                    [max(0, -o) for o in o_offs]
+                    if o_offs is not None
+                    else [0] * len(in_rows)
+                )
+                has_warm = any(int(r.offset) > 0 for r in in_rows)
+                init_lp = (
+                    [max(0, p - qp) for p, qp in zip(o_lp, o_qpad)]
+                    if (o_lp is not None and has_warm)
+                    else (o_qpad if (not has_warm and o_offs is not None) else o_lp)
+                )
+                other_wrapped = PagedBatchQuantizedKVCache(
                     self.pool,
-                    lease,
                     self.layer_idx,
+                    in_rows,
                     group_size=self.group_size,
                     bits=self.bits,
+                    left_padding=init_lp,
                 )
-                if other_has_kv:
-                    ex = other.extract(bi)
-                    if ex.keys is not None and ex.offset > 0:
-                        rc.restore_quantized_kv(ex.keys, ex.values, int(ex.offset))
-                in_rows.append(rc)
-            o_off_raw = getattr(other, "offset", None)
-            o_lp_raw = getattr(other, "left_padding", None)
-            o_offs = (
-                [int(x) for x in o_off_raw.tolist()]
-                if isinstance(o_off_raw, mx.array)
-                and int(o_off_raw.size) == len(in_rows)
-                else None
-            )
-            o_lp = (
-                [max(0, int(x)) for x in o_lp_raw.tolist()]
-                if (
-                    isinstance(o_lp_raw, mx.array)
-                    and int(o_lp_raw.size) == len(in_rows)
-                )
-                else None
-            )
-            o_qpad = (
-                [max(0, -o) for o in o_offs]
-                if o_offs is not None
-                else [0] * len(in_rows)
-            )
-            has_warm = any(int(r.offset) > 0 for r in in_rows)
-            init_lp = (
-                [max(0, p - qp) for p, qp in zip(o_lp, o_qpad)]
-                if (o_lp is not None and has_warm)
-                else (o_qpad if (not has_warm and o_offs is not None) else o_lp)
-            )
-            other_wrapped = PagedBatchQuantizedKVCache(
-                self.pool,
-                self.layer_idx,
-                in_rows,
-                group_size=self.group_size,
-                bits=self.bits,
-                left_padding=init_lp,
-            )
-            if o_offs is not None and (has_warm or any(o < 0 for o in o_offs)):
-                o_idx = (
-                    max(
-                        max((int(r.offset) for r in in_rows), default=0),
-                        int(getattr(other, "_idx", 0) or 0),
+                if o_offs is not None and (has_warm or any(o < 0 for o in o_offs)):
+                    o_idx = (
+                        max(
+                            max((int(r.offset) for r in in_rows), default=0),
+                            int(getattr(other, "_idx", 0) or 0),
+                        )
+                        if has_warm
+                        else 0
                     )
-                    if has_warm
-                    else 0
-                )
-                object.__setattr__(other_wrapped, "_idx", o_idx)
-                object.__setattr__(other_wrapped, "_query_left_pad", o_qpad)
-                other_wrapped._set_pads([max(0, o_idx - o) for o in o_offs])
-                other_wrapped._rebind_offset()
-            stamp = getattr(other, "_gmlx_cascade", None)
-            if stamp is not None:
-                other_wrapped._gmlx_cascade = stamp
-            other = other_wrapped
+                    object.__setattr__(other_wrapped, "_idx", o_idx)
+                    object.__setattr__(other_wrapped, "_query_left_pad", o_qpad)
+                    other_wrapped._set_pads([max(0, o_idx - o) for o in o_offs])
+                    other_wrapped._rebind_offset()
+                stamp = getattr(other, "_gmlx_cascade", None)
+                if stamp is not None:
+                    other_wrapped._gmlx_cascade = stamp
+                other = other_wrapped
+            except BaseException:
+                for r_tmp in in_rows:
+                    r_tmp.release()
+                raise
 
         _cascade_extend(self, other)
         s_has = not self.empty()

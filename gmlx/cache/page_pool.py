@@ -1118,7 +1118,12 @@ class RowLease:
                         if ends is not None and bi < len(ends) and int(ends[bi]) > 0:
                             return True
                         ns_fn = getattr(owner, "n_sealed_row", None)
-                        if callable(ns_fn) and int(ns_fn(bi)) > 0:
+                        if (
+                            callable(ns_fn)
+                            and ends is not None
+                            and bi < len(ends)
+                            and int(ns_fn(bi)) > 0
+                        ):
                             return True
                 continue
             rows = getattr(owner, "rows", None)
@@ -1144,15 +1149,16 @@ class RowLease:
             leases = getattr(owner, "leases", None)
             if isinstance(leases, (list, tuple)):
                 ns_fn = getattr(owner, "n_sealed_row", None)
+                ends = getattr(owner, "ends", None)
                 if callable(ns_fn):
                     owner_li = getattr(owner, "layer_idx", None)
                     if owner_li is not None:
                         batch_kvarn_layers.add(int(owner_li))
+                    n_ends = len(ends) if isinstance(ends, (list, tuple)) else 0
                     for bi, ls in enumerate(leases):
-                        if ls is self:
+                        if ls is self and bi < n_ends:
                             best = max(best, int(ns_fn(bi)) * kvarn_group)
                 else:
-                    ends = getattr(owner, "ends", None)
                     if ends is not None:
                         for bi, ls in enumerate(leases):
                             if ls is self and bi < len(ends):
@@ -3597,6 +3603,7 @@ class PagePool:
             self._admit_from_span(lease, span, match_len, need_rows, cur_stream)
             lease.pending_span = None
             lease.pending_len = 0
+            lease._pending_attached_layers.clear()
             lease._sync_leak_box()
             span.unpin()
             return
@@ -3607,6 +3614,7 @@ class PagePool:
             self._admit_from_blocks(lease, blks, match_len, need_rows, cur_stream)
             lease.pending_blocks = None
             lease.pending_len = 0
+            lease._pending_attached_layers.clear()
             lease._sync_leak_box()
             for b in blks:
                 b.release()
@@ -3666,6 +3674,7 @@ class PagePool:
         lease.max_written = int(offset)
         lease.trimmed = False
         lease.admitted = True
+        lease._pending_attached_layers.clear()
         lease.single_run = bool(is_single)
         if is_single and pages:
             eid, s0 = decode_page_id(pages[0])

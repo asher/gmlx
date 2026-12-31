@@ -1156,7 +1156,17 @@ def _extend_cache(cache_a, cache_b):
     cache._collect_cache_ids(cache_a, orig_a_ids)
     mutated_a: list = []
 
-    def _batch_width(c_obj):
+    def _is_unallocated_arrays_cache(c_obj):
+        arrs = getattr(c_obj, "cache", None)
+        return (
+            isinstance(arrs, list)
+            and getattr(c_obj, "_slots", None) is None
+            and all(x is None for x in arrs)
+            and getattr(c_obj, "_left_padding", None) is None
+            and getattr(c_obj, "_lengths", None) is None
+        )
+
+    def _leaf_batch_width(c_obj):
         rows_c = getattr(c_obj, "rows", None)
         if isinstance(rows_c, (list, tuple)):
             return len(rows_c)
@@ -1167,13 +1177,27 @@ def _extend_cache(cache_a, cache_b):
         ends_c = getattr(c_obj, "ends", None)
         if isinstance(ends_c, (list, tuple)):
             return len(ends_c)
+        if _is_unallocated_arrays_cache(c_obj):
+            return None
         bs_c = getattr(c_obj, "batch_size", None)
         if isinstance(bs_c, int):
             return bs_c
-        caches_c = getattr(c_obj, "caches", None)
-        if isinstance(caches_c, (list, tuple)) and caches_c:
-            return _batch_width(caches_c[0])
         return None
+
+    def _record_mutated_targets(c_obj, sync_owner=None):
+        caches_c = getattr(c_obj, "caches", None)
+        if isinstance(caches_c, (list, tuple)):
+            for sub in caches_c:
+                _record_mutated_targets(sub)
+            return
+        mutated_a.append(
+            (
+                c_obj,
+                _leaf_batch_width(c_obj),
+                _is_unallocated_arrays_cache(c_obj),
+                sync_owner,
+            )
+        )
 
     def _collect_added_objs(c_obj, prev_b, out):
         rows_m = getattr(c_obj, "rows", None)
@@ -1183,10 +1207,6 @@ def _extend_cache(cache_a, cache_b):
             leases_m = getattr(c_obj, "leases", None)
             if isinstance(leases_m, (list, tuple)):
                 out.extend(leases_m[prev_b:])
-        caches_m = getattr(c_obj, "caches", None)
-        if isinstance(caches_m, (list, tuple)):
-            for sub in caches_m:
-                _collect_added_objs(sub, prev_b, out)
 
     try:
         for ca, cb, cb_orig in zip(cache_a, src_b, cache_b):
@@ -1246,10 +1266,11 @@ def _extend_cache(cache_a, cache_b):
                     cb, "_dense_fallback", False
                 ):
                     cb = cb.to_dense_batch()
-            prev_b = _batch_width(ca) if ca is ca_orig else None
             extended.append(ca)
-            if ca is ca_orig and prev_b is not None:
-                mutated_a.append((ca, prev_b))
+            if ca is ca_orig:
+                _record_mutated_targets(ca)
+            elif ca is getattr(ca_orig, "_dense", None):
+                _record_mutated_targets(ca, sync_owner=ca_orig)
             ca.extend(cb)
             if not _collect_no_copy_eval(ca, pooled_eval):
                 # gmlx: one layer's joined copy at a time, not every layer's at the
@@ -1269,9 +1290,15 @@ def _extend_cache(cache_a, cache_b):
 
             guard.eval(pooled_eval, site="extend-cache-pooled", owner="owned")
     except BaseException:
-        for ca_m, prev_b in mutated_a:
-            cur_b = _batch_width(ca_m)
-            if cur_b is not None and cur_b > prev_b:
+        for ca_m, prev_b, was_unalloc_arr, sync_owner in mutated_a:
+            if was_unalloc_arr:
+                if not _is_unallocated_arrays_cache(ca_m):
+                    ca_m.state = [None] * len(ca_m.cache)
+                    ca_m.left_padding = None
+                    ca_m.lengths = None
+                continue
+            cur_b = _leaf_batch_width(ca_m)
+            if prev_b is not None and cur_b is not None and cur_b > prev_b:
                 added_objs = []
                 _collect_added_objs(ca_m, prev_b, added_objs)
                 filt = getattr(ca_m, "filter", None)
@@ -1280,6 +1307,10 @@ def _extend_cache(cache_a, cache_b):
                         filt(mx.array(list(range(prev_b)), dtype=mx.int32))
                     except Exception:
                         pass
+                if sync_owner is not None and hasattr(
+                    sync_owner, "_sync_batch_from_dense"
+                ):
+                    sync_owner._sync_batch_from_dense()
                 if added_objs:
                     cache.release_prompt_cache(added_objs, _seen=set(orig_a_ids))
         if extended:

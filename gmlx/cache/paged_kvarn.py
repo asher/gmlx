@@ -966,6 +966,7 @@ class PagedKVarNKVCache(KVarNKVCache):
         if (
             self.offset == 0
             and self.n_sealed == 0
+            and self.layer_idx not in lease._pending_attached_layers
             and (sp is None or lease.pending_span is not sp)
             and other_sib_pop
         ):
@@ -982,6 +983,7 @@ class PagedKVarNKVCache(KVarNKVCache):
         need_reset = (
             self.n_sealed > 0
             or self.offset > 0
+            or self.layer_idx in lease._pending_attached_layers
             or lease.admitted
             or lease.pending_blocks is not None
             or (lease.pending_span is not None and lease.pending_span is not sp)
@@ -1053,12 +1055,21 @@ class PagedKVarNKVCache(KVarNKVCache):
                     lease.pending_span = sp
                     pinned_now = False
                     lease._pending_attached_layers = {self.layer_idx}
+                    lease.pending_len = int(n_sealed * GROUP)
                 elif reset_sibs_now:
+                    lease._pending_attached_layers = {self.layer_idx}
+                    lease.pending_len = int(n_sealed * GROUP)
+                else:
+                    lease._pending_attached_layers.add(self.layer_idx)
+                    lease.pending_len = max(
+                        int(lease.pending_len), int(n_sealed * GROUP)
+                    )
+                lease._sync_leak_box()
+            elif offset > 0:
+                if reset_sibs_now or not other_sib_pop:
                     lease._pending_attached_layers = {self.layer_idx}
                 else:
                     lease._pending_attached_layers.add(self.layer_idx)
-                lease.pending_len = int(n_sealed * GROUP)
-                lease._sync_leak_box()
         except BaseException:
             if pinned_now and sp is not None:
                 sp.unpin()
@@ -1103,12 +1114,17 @@ class PagedKVarNKVCache(KVarNKVCache):
             )
             for ref in list(lease._layers)
         ) or lease.has_other_populated_batch_owner(self)
-        need_reset = (self.n_sealed > 0 or self.offset > 0) or (
-            not other_sib_populated
-            and (
-                lease.admitted
-                or lease.pending_span is not None
-                or lease.pending_blocks is not None
+        need_reset = (
+            self.n_sealed > 0
+            or self.offset > 0
+            or self.layer_idx in lease._pending_attached_layers
+            or (
+                not other_sib_populated
+                and (
+                    lease.admitted
+                    or lease.pending_span is not None
+                    or lease.pending_blocks is not None
+                )
             )
         )
         if need_reset:
@@ -1121,6 +1137,7 @@ class PagedKVarNKVCache(KVarNKVCache):
                 ):
                     _reset_kvarn_sibling(sib)
             pool._release_lease_now(lease)
+            other_sib_populated = False
         if not dense._allocated():
             self.offset = 0
             self.n_sealed = 0
@@ -2215,6 +2232,25 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                     f"[kvarn] PagedBatchKVarNKVCache cannot extend with "
                     f"{type(other).__name__}"
                 )
+            if self._pads and (self._allocated() != other._allocated()):
+                raise ValueError(
+                    "[kvarn] cannot extend an empty batch with a filled one."
+                )
+            if self._allocated() and other._allocated():
+                if (
+                    int(self.stage_k.shape[1]),
+                    int(self.stage_k.shape[3]),
+                    int(self.stage_v.shape[1]),
+                    int(self.stage_v.shape[3]),
+                ) != (
+                    int(other.stage_k.shape[1]),
+                    int(other.stage_k.shape[3]),
+                    int(other.stage_v.shape[1]),
+                    int(other.stage_v.shape[3]),
+                ):
+                    raise ValueError(
+                        "[kvarn] PagedBatchKVarNKVCache extend head/dim mismatch"
+                    )
             other = PagedBatchKVarNKVCache.merge([other])
         if not self._compatible_paged(other):
             raise ValueError(
@@ -2260,6 +2296,21 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             raise ValueError(
                 "[kvarn] cannot extend an empty batch with a filled one."
             )
+        if (
+            int(self.stage_k.shape[1]),
+            int(self.stage_k.shape[3]),
+            int(self.stage_v.shape[1]),
+            int(self.stage_v.shape[3]),
+        ) != (
+            int(other.stage_k.shape[1]),
+            int(other.stage_k.shape[3]),
+            int(other.stage_v.shape[1]),
+            int(other.stage_v.shape[3]),
+        ):
+            raise ValueError(
+                "[kvarn] PagedBatchKVarNKVCache extend head/dim mismatch"
+            )
+        new_sides: dict[str, mx.array] = {}
         for f in _SIDE_FIELDS:
             xa, xb = getattr(self, f), getattr(other, f)
             rows = max(int(xa.shape[2]), int(xb.shape[2]))
@@ -2272,7 +2323,9 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                     )
                     x = mx.concatenate([x, pad], axis=2)
                 grown.append(x)
-            setattr(self, f, mx.concatenate(grown, axis=0))
+            new_sides[f] = mx.concatenate(grown, axis=0)
+        for f, val in new_sides.items():
+            setattr(self, f, val)
         transferred = list(other.leases)
         for lease in transferred:
             lease.unregister_batch_owner(other)
@@ -2413,7 +2466,31 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         sealed_override: dict[int, int] | None = None,
     ) -> BatchKVarNKVCache:
         if self._dense_fallback and self._dense is not None:
-            return self._dense
+            d = self._dense
+            out = BatchKVarNKVCache(
+                list(d._pads),
+                k_bits=d.k_bits,
+                v_bits=d.v_bits,
+                tail_tokens=d.tail_cap,
+                sink_tokens=d.sink_cap,
+            )
+            out.starts = list(d.starts)
+            out.ends = list(d.ends)
+            out.tail_ends = list(d.tail_ends)
+            out.horizon_valid = list(d.horizon_valid)
+            out._idx = int(d._idx)
+            out._right_padding = (
+                list(d._right_padding) if d._right_padding is not None else None
+            )
+            out._set_pads(list(d._pads))
+            if d._allocated():
+                copied = []
+                for f in d._ARRAY_FIELDS:
+                    ca = owned_copy(getattr(d, f))
+                    setattr(out, f, ca)
+                    copied.append(ca)
+                mx.async_eval(*copied)
+            return out
         out = BatchKVarNKVCache(
             list(self._pads),
             k_bits=self.k_bits,
@@ -2644,10 +2721,18 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
 
     @classmethod
     def from_state(cls, state, meta_state):
-        return BatchKVarNKVCache.from_state(state, meta_state)
+        copied = tuple(
+            owned_copy(a) if isinstance(a, mx.array) else a for a in state
+        )
+        arrays = [a for a in copied if isinstance(a, mx.array)]
+        if arrays:
+            mx.async_eval(*arrays)
+        return BatchKVarNKVCache.from_state(copied, meta_state)
 
     @property
     def state(self):
+        if self._dense_fallback and self._dense is not None:
+            return self._dense.state
         return self.to_dense_batch().state
 
     @state.setter

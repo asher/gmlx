@@ -3810,6 +3810,13 @@ class BatchRotatingKVCache(_BaseCache):
                 set_host_row(self, name, [rows[i] for i in kept])
         if self._lengths is not None:
             self._lengths = self._lengths[batch_indices]
+        if int(self.offset.shape[0]) == 0:
+            self.keys = None
+            self.values = None
+            self._idx = 0
+            self._offset = 0
+            self.rotated = False
+            self._lengths = None
         vars(self).pop("_mtp_undo", None)
 
     def extend(self, other):
@@ -3902,7 +3909,18 @@ class BatchRotatingKVCache(_BaseCache):
             release_ring(c)
 
         offsets = [c.offset for c in caches]
-        lengths = [c.size() for c in caches]
+        ordered: List[tuple] = []
+        lengths: List[int] = []
+        for c in caches:
+            if c.keys is None:
+                ordered.append((None, None))
+                lengths.append(0)
+            else:
+                tk = c._temporal_order(c.keys)
+                tv = c._temporal_order(c.values)
+                length = min(max(0, int(c.size())), int(tk.shape[2]))
+                ordered.append((tk, tv))
+                lengths.append(length)
         max_length = max(lengths)
 
         # No cache has content so make an empty one
@@ -3911,22 +3929,20 @@ class BatchRotatingKVCache(_BaseCache):
 
         padding = [max_length - length for length in lengths]
         B = len(caches)
-        H = max(c.keys.shape[1] for c in caches if c.keys is not None)
-        Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
-        Dv = max(c.values.shape[3] for c in caches if c.values is not None)
-        dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
+        H = max(tk.shape[1] for tk, _ in ordered if tk is not None)
+        Dk = max(tk.shape[3] for tk, _ in ordered if tk is not None)
+        Dv = max(tv.shape[3] for _, tv in ordered if tv is not None)
+        dt = next(iter(tk.dtype for tk, _ in ordered if tk is not None))
 
         keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
         values = mx.zeros((B, H, max_length, Dv), dtype=dt)
-        for i, (p, length, c) in enumerate(zip(padding, lengths, caches)):
-            if c.keys is None or length == 0:
+        for i, (p, length, (tk, tv)) in enumerate(
+            zip(padding, lengths, ordered)
+        ):
+            if tk is None or tv is None or length == 0:
                 continue
-            keys[i : i + 1, :, p : p + length] = c._temporal_order(c.keys)[
-                ..., -length:, :
-            ]
-            values[i : i + 1, :, p : p + length] = c._temporal_order(c.values)[
-                ..., -length:, :
-            ]
+            keys[i : i + 1, :, p : p + length] = tk[..., -length:, :]
+            values[i : i + 1, :, p : p + length] = tv[..., -length:, :]
 
         cache = cls(caches[0].max_size, padding)
         cache.keys = keys
@@ -4078,6 +4094,11 @@ class BufferedRotatingKVCache(RotatingKVCache):
         if self.keep:
             return super()._temporal_order(v)
         return v[..., : self._idx, :]
+
+    def size(self):
+        if self.keep:
+            return super().size()
+        return min(int(self._idx), self.max_size)
 
     def trim(self, n):
         n = min(int(n), self._idx, self.offset)

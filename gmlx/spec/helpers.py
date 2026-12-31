@@ -448,18 +448,25 @@ def _left_align_kvarn_pair(k_cache: Any) -> tuple[mx.array, mx.array]:
 
     km, vm = k_cache.materialize()
     km, vm = kq.kvarn_rotate(km), kq.kvarn_rotate(vm)
+    def _finish_pair(rk_out: mx.array, rv_out: mx.array) -> tuple[mx.array, mx.array]:
+        if getattr(k_cache, "is_paged", False) or getattr(
+            k_cache, "is_paged_kvarn", False
+        ):
+            mx.async_eval(rk_out, rv_out)
+        return rk_out, rv_out
+
     starts = getattr(k_cache, "starts", None)
     ends = getattr(k_cache, "ends", None)
     if starts is None or ends is None or int(km.ndim) != 4:
-        return km, vm
+        return _finish_pair(km, vm)
     b_sz = int(km.shape[0])
     if b_sz != len(starts) or b_sz != len(ends):
-        return km, vm
+        return _finish_pair(km, vm)
     t_tot = int(km.shape[2])
     lens = [max(0, min(int(e), t_tot) - max(0, int(s))) for s, e in zip(starts, ends)]
     max_v = max(1, max(lens, default=0))
     if all(int(s) == 0 and int(e) >= t_tot for s, e in zip(starts, ends)):
-        return km, vm
+        return _finish_pair(km, vm)
     h, d = int(km.shape[1]), int(km.shape[3])
     rows_k: list[mx.array] = []
     rows_v: list[mx.array] = []
@@ -479,7 +486,7 @@ def _left_align_kvarn_pair(k_cache: Any) -> tuple[mx.array, mx.array]:
             )
         rows_k.append(rk)
         rows_v.append(rv)
-    return (
+    return _finish_pair(
         rows_k[0] if len(rows_k) == 1 else mx.concatenate(rows_k, axis=0),
         rows_v[0] if len(rows_v) == 1 else mx.concatenate(rows_v, axis=0),
     )
@@ -783,9 +790,6 @@ def _mtp_draft_hidden(lm: nn.Module, hidden: mx.array) -> mx.array:
     return prepare(hidden) if callable(prepare) else hidden
 
 
-_WARNED_KVARN_READBACK = [False]
-
-
 def _can_reread_shared_kv(lm: nn.Module, prompt_cache: list[Any]) -> bool:
     """True when ``_mtp_shared_kv_from_prompt_cache`` can read shared K/V
     directly from ``prompt_cache`` after rollback."""
@@ -801,10 +805,14 @@ def _can_reread_shared_kv(lm: nn.Module, prompt_cache: list[Any]) -> bool:
         and n_cache == first_shared
     ):
         return False
-    if any(getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache):
-        return False
     return any(
-        _has_state_attr(c)
+        (
+            _has_state_attr(c)
+            or (
+                getattr(c, "kv_quant_scheme", None) == "kvarn"
+                and callable(getattr(c, "materialize", None))
+            )
+        )
         and getattr(layer, "layer_type", None) is not None
         for layer, c in zip(layers[:n_cache], prompt_cache)
     )
@@ -833,18 +841,6 @@ def _mtp_shared_kv_from_prompt_cache(
         and n_cache == first_shared
     ):
         return {}
-    if not prefix_align_paged_batch and any(
-        getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache
-    ):
-        # state[:2] on a kvarn cache is (codes, axes), not (K, V); the
-        # install paths decline kvarn for readback targets, so reaching
-        # here means a gap in that gate -- degrade to no shared KV.
-        if not _WARNED_KVARN_READBACK[0]:
-            _WARNED_KVARN_READBACK[0] = True
-            _log.warning("[mtp] shared-KV readback skipped: kvarn cache "
-                         "records are not raw K/V")
-        return {}
-
     shared_kv_states = {}
     for layer, layer_cache in reversed(list(zip(layers[:n_cache], prompt_cache))):
         lt = getattr(layer, "layer_type", None)
@@ -863,6 +859,10 @@ def _mtp_shared_kv_from_prompt_cache(
 
                     km, vm = layer_cache.materialize()
                     keys, values = kq.kvarn_rotate(km), kq.kvarn_rotate(vm)
+                    if getattr(layer_cache, "is_paged", False) or getattr(
+                        layer_cache, "is_paged_kvarn", False
+                    ):
+                        mx.async_eval(keys, values)
                 shared_kv_states[lt] = (keys, values)
             continue
         if not _has_state_attr(layer_cache):

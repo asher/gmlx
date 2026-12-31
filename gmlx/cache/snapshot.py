@@ -3948,6 +3948,7 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                     warm.append(None)
                 else:
                     warm.append(e)
+            paged_kv_k: list[Any] | None = None
             if kvarn_disk_slots:
                 from .page_pool import PagePoolOutOfMemoryError, pool_for_kind
                 from .paged_kv import commit_prompt_cache
@@ -3955,7 +3956,6 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                 kvarn_pool = pool_for_kind(
                     getattr(manager, "kv_pool", None), "kvarn"
                 )
-                paged_kv_k: list[Any] | None = None
                 if kvarn_pool is not None:
                     from .kvarn_cache import GROUP as _KV_GROUP
                     from .paged_kvarn import PagedKVarNKVCache
@@ -4085,6 +4085,7 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                             is_held_fp16_pool
                             and (
                                 not kvarn_disk_slots
+                                or paged_kv_k is None
                                 or len(plain_kv_slots)
                                 > int(getattr(kv_pool_mgr, "num_layers", 0) or 0)
                             )

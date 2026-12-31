@@ -36,6 +36,7 @@ width on the vector kernel (an A/B). Both read at call time.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 import mlx.core as mx
@@ -508,7 +509,11 @@ def _join_heads(outs, kvh: int, hq: int):
 def _fa_available() -> bool:
     import mlx_kquant as kq
 
-    return hasattr(kq, "sdpa_fa_verify_kvarn") and env_bool("GMLX_KVARN_FA", True)
+    return (
+        hasattr(kq, "sdpa_fa_verify_kvarn")
+        and hasattr(kq, "sdpa_fa_verify")
+        and env_bool("GMLX_KVARN_FA", True)
+    )
 
 
 def _kvarn_pool_decode_available() -> bool:
@@ -520,15 +525,29 @@ def _kvarn_pool_decode_available() -> bool:
 def _kvarn_pool_fa_available() -> bool:
     import mlx_kquant as kq
 
-    return hasattr(kq, "sdpa_fa_verify_kvarn_pool") and env_bool("GMLX_KVARN_FA", True)
+    return (
+        hasattr(kq, "sdpa_fa_verify_kvarn_pool")
+        and hasattr(kq, "sdpa_fa_verify")
+        and env_bool("GMLX_KVARN_FA", True)
+    )
 
 
 _fa_ok: dict[Any, bool] = {}
 _fa_pool_ok: dict[tuple, bool] = {}
 
 
+def _fa_nax_env_key() -> tuple[str, str, str]:
+    return (
+        os.environ.get("KQ_DISABLE_NAX", ""),
+        os.environ.get("KQ_FA_VERIFY_NAX", ""),
+        os.environ.get("KQ_FA_VERIFY_NAX_WN", ""),
+    )
+
+
 def _kvarn_fa_bq(n_rows: int) -> int:
     nr = int(n_rows)
+    if nr <= 16:
+        return 16
     if nr <= 32:
         return 32
     if nr <= 48:
@@ -556,13 +575,24 @@ def _fa_runs(
         return False
     import mlx_kquant as kq
 
+    if not (
+        hasattr(kq, "sdpa_fa_verify_kvarn") and hasattr(kq, "sdpa_fa_verify")
+    ):
+        return False
     kb, vb, bq = int(k_bits), int(v_bits), _kvarn_fa_bq(n_rows)
-    key = (dev_type, id(kq), d_i, kb, vb, dtype, bq)
+    nax_env = _fa_nax_env_key()
+    key = (dev_type, id(kq), d_i, kb, vb, dtype, bq, nax_env)
     with _tg_lock:
         cached = _fa_ok.get(key)
     if cached is not None:
         return cached
-    if kb == 6 and vb == 6 and dtype == mx.float16 and bq == 32:
+    if (
+        kb == 6
+        and vb == 6
+        and dtype == mx.float16
+        and bq == 16
+        and nax_env == ("", "", "")
+    ):
         probed = _probe_fa(d_i)
     else:
         probed = _probe_fa_variant(d_i, kb, vb, dtype, bq)
@@ -588,12 +618,27 @@ def _fa_pool_runs(
         return False
     import mlx_kquant as kq
 
-    if not hasattr(kq, "sdpa_fa_verify_kvarn_pool"):
+    if not (
+        hasattr(kq, "sdpa_fa_verify_kvarn_pool")
+        and hasattr(kq, "sdpa_fa_verify")
+    ):
         return False
     ext_c = _kvarn_ext_class(int(n_extents))
     bq = _kvarn_fa_bq(n_rows)
     qc = max(1, int(q_chunks))
-    key = (dev_type, id(kq), int(d), int(k_bits), int(v_bits), ext_c, dtype, bq, qc)
+    nax_env = _fa_nax_env_key()
+    key = (
+        dev_type,
+        id(kq),
+        int(d),
+        int(k_bits),
+        int(v_bits),
+        ext_c,
+        dtype,
+        bq,
+        qc,
+        nax_env,
+    )
     with _tg_lock:
         cached = _fa_pool_ok.get(key)
     if cached is not None:
@@ -615,7 +660,7 @@ def _probe_fa_pool(
     ext_class: int,
     dtype: mx.Dtype,
     *,
-    bq: int = 32,
+    bq: int = 16,
     q_chunks: int = 1,
 ) -> bool | None:
     import mlx_kquant as kq
@@ -626,6 +671,11 @@ def _probe_fa_pool(
     )
     from gmlx.eval_guard import guard
 
+    if not (
+        hasattr(kq, "sdpa_fa_verify_kvarn_pool")
+        and hasattr(kq, "sdpa_fa_verify")
+    ):
+        return False
     from .kvarn_cache import GROUP
 
     slices = d // GROUP
@@ -659,6 +709,8 @@ def _probe_fa_pool(
     qc = max(1, int(q_chunks))
     probe_rows = max(2, int(bq))
     qf = mx.zeros((1, qc, probe_rows, d), dtype)
+    qf_tail = mx.zeros((1, 1, probe_rows, d), dtype)
+    tk_tail = mx.zeros((1, 1, 8, d), dtype)
     try:
         guard.eval(
             kq.sdpa_fa_verify_kvarn_pool(
@@ -675,6 +727,11 @@ def _probe_fa_pool(
             site="kvarn-pool-fa-probe",
             owner="scratch",
         )
+        guard.eval(
+            kq.sdpa_fa_verify(qf_tail, tk_tail, tk_tail, 1.0, 2),
+            site="kvarn-pool-fa-tail-probe",
+            owner="scratch",
+        )
     except Exception as exc:
         msg = str(exc).lower()
         if "threadgroup" in msg or "pipeline" in msg or "unsupported" in msg:
@@ -684,7 +741,7 @@ def _probe_fa_pool(
 
 
 def _probe_fa(d: int) -> bool | None:
-    return _probe_fa_variant(int(d), 6, 6, mx.float16, 32)
+    return _probe_fa_variant(int(d), 6, 6, mx.float16, 16)
 
 
 def _probe_fa_variant(
@@ -695,6 +752,10 @@ def _probe_fa_variant(
     import mlx_kquant as kq
     from gmlx.eval_guard import guard
 
+    if not (
+        hasattr(kq, "sdpa_fa_verify_kvarn") and hasattr(kq, "sdpa_fa_verify")
+    ):
+        return False
     from .kvarn_cache import GROUP
 
     c = KVarNKVCache(k_bits=k_bits, v_bits=v_bits, tail_tokens=0)
@@ -702,6 +763,7 @@ def _probe_fa_variant(
     c.update_and_fetch(kv, kv)
     probe_rows = max(2, int(bq))
     qf = mx.zeros((1, 1, probe_rows, d), dtype)
+    tk_tail = mx.zeros((1, 1, 8, d), dtype)
     try:
         guard.eval(
             kq.sdpa_fa_verify_kvarn(
@@ -719,6 +781,11 @@ def _probe_fa_variant(
                 2,
             ),
             site="kvarn-sdpa-fa-probe",
+            owner="scratch",
+        )
+        guard.eval(
+            kq.sdpa_fa_verify(qf, tk_tail, tk_tail, 1.0, 2),
+            site="kvarn-sdpa-fa-tail-probe",
             owner="scratch",
         )
     except Exception as exc:

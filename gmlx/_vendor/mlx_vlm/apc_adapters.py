@@ -484,6 +484,16 @@ def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens):
     return out
 
 
+def _copy_kv_markers(src, dst):
+    # gmlx: preserve kv policy markers across recursive CacheList / tuple / row clones.
+    if dst is not None and not isinstance(dst, tuple):
+        if getattr(src, "kv_quant_unsupported", False):
+            setattr(dst, "kv_quant_unsupported", True)
+        if getattr(src, "kv_policy_exempt", False):
+            setattr(dst, "kv_policy_exempt", True)
+    return dst
+
+
 def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
     from .models import cache as lm
 
@@ -496,12 +506,17 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
         # 1-row batches to extract(0) rather than returning a plain KVCache.
         if c.empty() and not getattr(c, "holds_row_caches", False):
             if isinstance(c, lm.BatchRotatingKVCache):
-                return lm.RotatingKVCache(max_size=int(c.max_size))
-            return lm.KVCache()
-        return clone_cache_entry(
-            c.extract(0),
-            min_capacity_tokens=min_capacity_tokens,
-            eval_targets=eval_targets,
+                return _copy_kv_markers(
+                    c, lm.RotatingKVCache(max_size=int(c.max_size))
+                )
+            return _copy_kv_markers(c, lm.KVCache())
+        return _copy_kv_markers(
+            c,
+            clone_cache_entry(
+                c.extract(0),
+                min_capacity_tokens=min_capacity_tokens,
+                eval_targets=eval_targets,
+            ),
         )
     if isinstance(c, lm.CacheList):
         subs = [
@@ -510,7 +525,12 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
             )
             for s in c.caches
         ]
-        return None if any(s is None for s in subs) else lm.CacheList(*subs)
+        # gmlx: copy policy flags onto cloned CacheList wrapper.
+        return (
+            None
+            if any(s is None for s in subs)
+            else _copy_kv_markers(c, lm.CacheList(*subs))
+        )
     if isinstance(c, tuple):
         subs = [
             clone_cache_entry(
@@ -523,11 +543,14 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
     # float-K/V fallback. Quantized caches use this to preserve their packed
     # representation end to end.
     if _has_explicit_snapshot_contract(c):
-        return _snapshot_contract_clone(c, eval_targets, min_capacity_tokens)
+        # gmlx: preserve kv policy markers across snapshot-contract clones.
+        return _copy_kv_markers(
+            c, _snapshot_contract_clone(c, eval_targets, min_capacity_tokens)
+        )
     if hasattr(c, "dequantize_for_apc"):
         dk, dv = c.dequantize_for_apc()
         if dk is None or dv is None:
-            return lm.KVCache()
+            return _copy_kv_markers(c, lm.KVCache())  # gmlx: preserve kv policy markers
         out = lm.KVCache()
         out.keys, out.values, out.offset = (
             _copy_array(dk),
@@ -535,9 +558,12 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
             dk.shape[-2],
         )
         eval_targets.extend([out.keys, out.values])
-        return out
+        return _copy_kv_markers(c, out)  # gmlx: preserve kv policy markers
     if _custom_state_contract(c):
-        return _state_clone(c, eval_targets, min_capacity_tokens)
+        # gmlx: preserve kv policy markers across state-contract clones.
+        return _copy_kv_markers(
+            c, _state_clone(c, eval_targets, min_capacity_tokens)
+        )
     return None
 
 

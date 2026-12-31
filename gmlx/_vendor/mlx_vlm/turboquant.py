@@ -6692,6 +6692,13 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
             self.values = _filter_state(self.values, batch_indices)
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
+        # gmlx: empty filter resets state instead of calling min() on 0 rows.
+        if int(self.left_padding.size) == 0:
+            self.keys = None
+            self.values = None
+            self._idx = 0
+            self._refresh_fused_attention_eligibility()
+            return
 
         min_lp = self.left_padding.min().item()
         if min_lp > 0:

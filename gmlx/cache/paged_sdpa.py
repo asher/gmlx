@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import os
 import threading
 from typing import Any
 
@@ -528,7 +529,22 @@ def _fa_pool_ok(
     tile_rows = _fa_pool_tile_rows(n_rows)
     has_win = bool(has_window)
     qc = max(1, int(q_chunks))
-    key = (dev_type, id(kq), dtype, int(d), ext_class, tile_rows, has_win, qc)
+    nax_env = (
+        os.environ.get("KQ_DISABLE_NAX", ""),
+        os.environ.get("KQ_FA_VERIFY_NAX", ""),
+        os.environ.get("KQ_FA_VERIFY_NAX_WN", ""),
+    )
+    key = (
+        dev_type,
+        id(kq),
+        dtype,
+        int(d),
+        ext_class,
+        tile_rows,
+        has_win,
+        qc,
+        nax_env,
+    )
     with _pool_tg_lock:
         cached = _pool_fa_ok_cache.get(key)
     if cached is not None:
@@ -943,13 +959,14 @@ def paged_attention(
     fa_chunks = None
     if fa_cand is not None:
         n_rows_cand = (gqa // fa_cand) * q_len
+        eff_max_kv = max(1, max(lengths, default=0))
         if _fa_pool_ok(
             kq,
             queries.dtype,
             d,
             n_extents=n_ext_live,
             n_rows=n_rows_cand,
-            has_window=int(window) > 0,
+            has_window=int(window) > 0 and int(window) < eff_max_kv,
             q_chunks=fa_cand,
         ):
             fa_chunks = fa_cand

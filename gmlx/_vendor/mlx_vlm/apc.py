@@ -345,12 +345,28 @@ def _clone_cache_entry_for_apc(
             cloned = clone_cache_entry(
                 c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
             )
-        # gmlx: preserve kv policy markers across exact-cache clones.
-        if cloned is not None:
-            if getattr(c, "kv_quant_unsupported", False):
-                setattr(cloned, "kv_quant_unsupported", True)
-            if getattr(c, "kv_policy_exempt", False):
-                setattr(cloned, "kv_policy_exempt", True)
+        # gmlx: preserve kv policy markers across exact-cache clones (including
+        # CacheList and tuple children).
+        def _sync_kv_markers(src_e: Any, dst_e: Any) -> None:
+            if dst_e is None:
+                return
+            if not isinstance(dst_e, tuple):
+                if getattr(src_e, "kv_quant_unsupported", False):
+                    setattr(dst_e, "kv_quant_unsupported", True)
+                if getattr(src_e, "kv_policy_exempt", False):
+                    setattr(dst_e, "kv_policy_exempt", True)
+            src_subs = getattr(src_e, "caches", None)
+            dst_subs = getattr(dst_e, "caches", None)
+            if isinstance(src_subs, (list, tuple)) and isinstance(
+                dst_subs, (list, tuple)
+            ):
+                for s_c, d_c in zip(src_subs, dst_subs):
+                    _sync_kv_markers(s_c, d_c)
+            elif isinstance(src_e, tuple) and isinstance(dst_e, tuple):
+                for s_c, d_c in zip(src_e, dst_e):
+                    _sync_kv_markers(s_c, d_c)
+
+        _sync_kv_markers(c, cloned)
         return cloned
     except ClusterCacheMiss as e:
         logger.info("APC: remote segment snapshot unavailable (%s)", e)
@@ -4703,23 +4719,20 @@ def make_warm_kv_cache(
         prefix_len = sum(h.tokens for h in handles)
         lease = pool.create_lease()
         if isinstance(kv_quant_config, dict) and kv_quant_config.get("bits") is not None:
+            from gmlx.cache.paged_kv import _parse_group_size
             from gmlx.cache.paged_quant import PagedQuantizedKVCache
 
-            q_bits = int(kv_quant_config["bits"])
-            q_gs = int(kv_quant_config.get("group_size", 64))
+            q_bits = int(round(float(kv_quant_config["bits"])))
+            q_gs = _parse_group_size(kv_quant_config) or 64
             n_h_layers = len(first_h.layer_indices)
-            # gmlx: honor pool unsupported_mask / quant_mask for unbound layers.
+            # gmlx: honor kv_quant_config and pool unsupported_mask / quant_mask for unbound layers.
             pool_qcfg_h = getattr(pool, "kv_quant_config", None)
-            unsup_h = (
-                pool_qcfg_h.get("unsupported_mask")
-                if isinstance(pool_qcfg_h, dict)
-                else None
-            )
-            qmask_h = (
-                pool_qcfg_h.get("quant_mask")
-                if isinstance(pool_qcfg_h, dict)
-                else None
-            )
+            unsup_h = kv_quant_config.get("unsupported_mask")
+            if unsup_h is None and isinstance(pool_qcfg_h, dict):
+                unsup_h = pool_qcfg_h.get("unsupported_mask")
+            qmask_h = kv_quant_config.get("quant_mask")
+            if qmask_h is None and isinstance(pool_qcfg_h, dict):
+                qmask_h = pool_qcfg_h.get("quant_mask")
             out = []
             for idx_l, li in enumerate(first_h.layer_indices):
                 st_l = pool.layer_streams(li)
@@ -4857,7 +4870,13 @@ def make_warm_kv_cache_from_layers(
             from gmlx.cache.paged_kv import restore_disk_layers_to_paged
 
             unsup_mask = None
-            if isinstance(pool_qcfg, dict) and pool_qcfg.get("scheme") == "uniform":
+            if isinstance(kv_quant_config, dict):
+                unsup_mask = kv_quant_config.get("unsupported_mask")
+            if (
+                unsup_mask is None
+                and isinstance(pool_qcfg, dict)
+                and pool_qcfg.get("scheme") == "uniform"
+            ):
                 unsup_mask = pool_qcfg.get("unsupported_mask")
                 if unsup_mask is None:
                     unsup_mask = (False,) * len(layer_keys)
