@@ -1057,6 +1057,8 @@ class RowLease:
         self.pending_len: int = 0
         self.pending_blocks: list[PagedBlockHandle] | None = None
         self._pending_attached_layers: set[int] = set()
+        self._pending_qsa_has_pos: bool = False
+        self._pending_qsa_n_blocks: int = 0
         self._touched_layers: set[int] = set()
         # Weakref to the prior turn's PageSpan this lease adopted/continued from
         # (used to dedup only the superseded turn of this conversation).
@@ -1422,6 +1424,8 @@ class RowLease:
                 b.release()
         self.pending_len = 0
         self._pending_attached_layers.clear()
+        self._pending_qsa_has_pos = False
+        self._pending_qsa_n_blocks = 0
         if not self.admitted:
             self.valid_start_pos = 0
         self._sync_leak_box()
@@ -3392,6 +3396,14 @@ class PagePool:
                         dep_slab = mx.depends(ext.slabs[li], list(old_dep))
                         ext.slabs[li] = dep_slab
                         evict_arrs.append(dep_slab)
+                        wkey = (li, eid)
+                        seq = self._slab_write_seq.get(wkey, 0) + 1
+                        self._slab_write_seq[wkey] = seq
+                        log = self._slab_write_log.setdefault(wkey, [])
+                        log.append((seq, None))
+                        if len(log) > 64:
+                            drop_seq, _ = log.pop(0)
+                            self._slab_write_trunc[wkey] = drop_seq
                     evict_arrs.extend(old_dep)
             if evict_arrs:
                 cur_stream = mx.default_stream(mx.default_device())
@@ -4230,14 +4242,17 @@ class PagePool:
             match_len = lease.pending_len
             pre_attached = set(lease._pending_attached_layers)
             pre_touched = set(lease._touched_layers)
+            pre_qsa_has_pos = bool(lease._pending_qsa_has_pos)
+            pre_qsa_n_blocks = int(lease._pending_qsa_n_blocks)
             self._admit_from_span(lease, span, match_len, need_rows, cur_stream)
             lease.pending_span = None
             lease.pending_len = 0
+            lease._pending_qsa_has_pos = False
+            lease._pending_qsa_n_blocks = 0
             lease._touched_layers.update(pre_attached)
             lease._pending_attached_layers.clear()
             admitted_off = int(lease.offset)
             if admitted_off > 0:
-                span_vs = int(getattr(span, "valid_start_pos", 0) or 0)
                 for ref in list(lease._layers):
                     sib = ref()
                     if (
@@ -4250,13 +4265,23 @@ class PagePool:
                     ):
                         object.__setattr__(sib, "_offset", admitted_off)
                         if getattr(sib, "is_paged_window", False):
-                            w_sz = int(getattr(sib, "max_size", 0) or 0)
-                            vs = (
-                                max(span_vs, admitted_off - w_sz)
-                                if w_sz > 0
-                                else span_vs
+                            vs = max(
+                                int(span.window_start_pos),
+                                int(span.layer_valid_start_pos(sib.layer_idx)),
                             )
                             object.__setattr__(sib, "_valid_start_pos", vs)
+                        elif getattr(sib, "is_paged_qsa", False):
+                            if pre_qsa_has_pos:
+                                object.__setattr__(sib, "_has_pos", True)
+                            r_q = max(1, int(getattr(sib, "ratio", 1) or 1))
+                            object.__setattr__(
+                                sib,
+                                "_n_blocks",
+                                min(
+                                    max(0, pre_qsa_n_blocks),
+                                    admitted_off // r_q,
+                                ),
+                            )
             lease.invalidate_sibling_offset_cache()
             lease._sync_leak_box()
             span.unpin()
@@ -4270,6 +4295,8 @@ class PagePool:
             self._admit_from_blocks(lease, blks, match_len, need_rows, cur_stream)
             lease.pending_blocks = None
             lease.pending_len = 0
+            lease._pending_qsa_has_pos = False
+            lease._pending_qsa_n_blocks = 0
             lease._touched_layers.update(pre_attached)
             lease._pending_attached_layers.clear()
             admitted_off = int(lease.offset)
@@ -4286,9 +4313,7 @@ class PagePool:
                     ):
                         object.__setattr__(sib, "_offset", admitted_off)
                         if getattr(sib, "is_paged_window", False):
-                            w_sz = int(getattr(sib, "max_size", 0) or 0)
-                            vs = max(0, admitted_off - w_sz) if w_sz > 0 else 0
-                            object.__setattr__(sib, "_valid_start_pos", vs)
+                            object.__setattr__(sib, "_valid_start_pos", 0)
             lease.invalidate_sibling_offset_cache()
             lease._sync_leak_box()
             for b in blks:

@@ -168,6 +168,33 @@ class PagedKVarNKVCache(KVarNKVCache):
         self._run_version = -1
         self._split_deps = []
 
+    def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
+        if self._dense_fallback:
+            d = self._dense
+            if d is not None and d._allocated():
+                d.stage_k = mx.depends(d.stage_k, dep_list)
+                self.stage_k = d.stage_k
+            return
+        extra = list(dep_list)
+        if self._lease.admitted and self._lease.pages:
+            self._pool.append_lease_extra_deps(
+                self.layer_idx, self._lease, dep_list
+            )
+            if self._lease.single_run:
+                if self._run_views is not None:
+                    extra = [
+                        a for a in self._run_views if isinstance(a, mx.array)
+                    ] + extra
+                self._run_views = None
+                self._run_version = -1
+        if self.stage_k is not None:
+            self.stage_k = mx.depends(self.stage_k, extra)
+        else:
+            self._split_deps.extend(extra)
+
     def _allocated(self) -> bool:
         if self._dense_fallback:
             return self._dense._allocated()
@@ -456,6 +483,9 @@ class PagedKVarNKVCache(KVarNKVCache):
         d = int(keys.shape[-1])
         if not self._allocated():
             self._alloc_side_buffers(h, d)
+            if self._split_deps:
+                self.stage_k = mx.depends(self.stage_k, self._split_deps)
+                self._split_deps.clear()
         elif int(self.stage_k.shape[1]) != h:
             raise RuntimeError("[kvarn] cache head count changed mid-stream.")
 
@@ -562,6 +592,10 @@ class PagedKVarNKVCache(KVarNKVCache):
         xs = [ck, ak_flat, cv, av_flat]
         if lease.single_run:
             views = self._ensure_run_views()
+            if self._split_deps:
+                if self.stage_k is not None:
+                    self.stage_k = mx.depends(self.stage_k, self._split_deps)
+                self._split_deps.clear()
             kq_m = pool._kq
             new_views = tuple(
                 kq_m.kv_append_strided(views[i], xs[i], g) for i in range(4)
@@ -1292,6 +1326,10 @@ class PagedKVarNKVCache(KVarNKVCache):
         xs = [ck, ak, cv, av]
         if lease.single_run:
             views = self._ensure_run_views()
+            if self._split_deps:
+                if self.stage_k is not None:
+                    self.stage_k = mx.depends(self.stage_k, self._split_deps)
+                self._split_deps.clear()
             kq_m = pool._kq
             new_views = tuple(
                 kq_m.kv_append_strided(views[i], xs[i], 0) for i in range(4)
@@ -1822,6 +1860,9 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             if self._pos:
                 raise RuntimeError("[kvarn] cache head count changed mid-stream.")
             self._alloc(int(keys.shape[0]), int(keys.shape[1]), int(keys.shape[-1]))
+            if self._batch_deps:
+                self.stage_k = mx.depends(self.stage_k, self._batch_deps)
+                self._batch_deps.clear()
         cur_stream = mx.default_stream(mx.default_device())
         if not self._ensure_all_pending_admitted(cur_stream):
             views = self._dense.update_and_fetch(keys, values)
@@ -1910,6 +1951,10 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         xs = [ck, ak_flat, cv, av_flat]
         if b_size == 1 and self.leases[0].single_run:
             views = self._ensure_single_run_views()
+            if self._batch_deps:
+                if self.stage_k is not None:
+                    self.stage_k = mx.depends(self.stage_k, self._batch_deps)
+                self._batch_deps.clear()
             kq_m = self.pool._kq
             new_views = tuple(
                 kq_m.kv_append_strided(views[i], xs[i], g) for i in range(4)
@@ -2861,6 +2906,31 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         raise TypeError(
             "direct meta_state assignment is forbidden on PagedBatchKVarNKVCache"
         )
+
+    def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
+        if self._dense_fallback:
+            d = self._dense
+            if d is not None and d._allocated():
+                d.stage_k = mx.depends(d.stage_k, dep_list)
+                self.stage_k = d.stage_k
+            return
+        extra = list(dep_list)
+        for ls in self.leases:
+            if ls.admitted and ls.pages:
+                self.pool.append_lease_extra_deps(self.layer_idx, ls, dep_list)
+        if self._run_views is not None:
+            extra = [
+                a for a in self._run_views if isinstance(a, mx.array)
+            ] + extra
+            self._run_views = None
+            self._run_version = -1
+        if self.stage_k is not None:
+            self.stage_k = mx.depends(self.stage_k, extra)
+        else:
+            self._batch_deps.extend(extra)
 
     def __reduce__(self):
         raise TypeError("PagedBatchKVarNKVCache cannot be pickled")

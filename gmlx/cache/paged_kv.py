@@ -438,6 +438,16 @@ class PagedKVCache(KVCache):
             and self.layer_idx not in lease._touched_layers
         ):
             cur = int(lease.pending_len)
+            sp_p = lease.pending_span
+            vs = (
+                max(
+                    int(sp_p.window_start_pos),
+                    int(sp_p.layer_valid_start_pos(self.layer_idx)),
+                )
+                if sp_p is not None
+                else 0
+            )
+            object.__setattr__(self, "_valid_start_pos", vs)
             object.__setattr__(self, "_offset", cur)
             lease._pending_attached_layers.add(self.layer_idx)
             lease.invalidate_sibling_offset_cache()
@@ -1371,7 +1381,8 @@ class PagedKVCache(KVCache):
         eval_arrs = self.pool_eval_arrays()
         if eval_arrs:
             mx.async_eval(*eval_arrs)
-        lease.committed = max(lease.committed, off)
+        if not self._dense_fallback:
+            lease.committed = max(lease.committed, off)
 
     # ---- Dense copy-out methods (submit-before-release via mx.async_eval) ---
 
@@ -3734,6 +3745,16 @@ class PagedWindowKVCache(RotatingKVCache):
             and self.layer_idx not in lease._touched_layers
         ):
             cur = int(lease.pending_len)
+            sp_p = lease.pending_span
+            vs = (
+                max(
+                    int(sp_p.window_start_pos),
+                    int(sp_p.layer_valid_start_pos(self.layer_idx)),
+                )
+                if sp_p is not None
+                else 0
+            )
+            object.__setattr__(self, "_valid_start_pos", vs)
             object.__setattr__(self, "_offset", cur)
             lease._pending_attached_layers.add(self.layer_idx)
             lease.invalidate_sibling_offset_cache()
@@ -5636,19 +5657,8 @@ def prepare_paged_capacity(
                         lease.pool.ensure_capacity(lease, target_rec, stream=stream)
                 continue
             if not lease.admitted:
-                pre_admit_attached = set(lease._pending_attached_layers)
                 target_off = max(int(lease.pending_len), int(lease.offset)) + extra
                 lease.pool.admit_lease(lease, target_off, stream=stream)
-                for ref in list(lease._layers):
-                    sib = ref()
-                    if (
-                        sib is not None
-                        and not sib._dense_fallback
-                        and sib.layer_idx not in pre_admit_attached
-                        and int(object.__getattribute__(sib, "_offset")) == 0
-                        and lease.offset != 0
-                    ):
-                        object.__setattr__(sib, "_offset", int(lease.offset))
             if lease.admitted:
                 target_off = int(lease.offset) + extra
                 min_sib = lease.min_live_sibling_offset()
@@ -6966,24 +6976,26 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
         )
 
     def _lift_qsa_to_batch_kv(x: Any) -> Any:
+        from gmlx.cache.paged_qsa import _merge_qsa_rows_to_batch_kv
+
         dense_rows = [
             r._detached_dense_copy()
             if getattr(r, "is_paged_qsa", False)
             else r
             for r in getattr(x, "rows", ())
         ]
-        out_kv = BatchKVCache.merge(dense_rows)
-        plp = getattr(x, "_prefill_left_pad", None)
-        if (
-            out_kv.keys is None
-            and plp is not None
-            and len(plp) == len(dense_rows)
-        ):
-            out_kv = BatchKVCache(list(plp))
+        out_kv = _merge_qsa_rows_to_batch_kv(
+            dense_rows, getattr(x, "_prefill_left_pad", None)
+        )
         stamp = getattr(x, "_gmlx_cascade", None)
         if stamp is not None:
             out_kv._gmlx_cascade = stamp
         return out_kv
+
+    def _qsa_holds_paged_rows(x: Any) -> bool:
+        return bool(getattr(x, "is_paged_batch", False)) or any(
+            getattr(r, "is_paged", False) for r in (getattr(x, "rows", ()) or ())
+        )
 
     qsa_a = _is_qsa_batch(ca)
     qsa_b = _is_qsa_batch(cb)
@@ -6999,7 +7011,7 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
         and (_qsa_wants_dense_lift(cb) or type(ca) is BatchKVCache)
     ):
         if qsa_a:
-            if getattr(ca, "is_paged_batch", False):
+            if _qsa_holds_paged_rows(ca):
                 demoted.append(ca)
             ca = _lift_qsa_to_batch_kv(ca)
         elif getattr(ca, "is_paged_batch", False):
@@ -7008,7 +7020,7 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
                 demoted.append(ca)
                 ca = to_dense_a()
         if qsa_b:
-            if getattr(cb, "is_paged_batch", False):
+            if _qsa_holds_paged_rows(cb):
                 demoted.append(cb)
             cb = _lift_qsa_to_batch_kv(cb)
         elif getattr(cb, "is_paged_batch", False):

@@ -160,6 +160,31 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         object.__setattr__(self, "_run_version", -1)
         object.__setattr__(self, "_split_deps", [])
 
+    def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
+        if self._dense_fallback:
+            from gmlx.cache.kv_append import depends_keys
+
+            depends_keys(self._dense, dep_list)
+            return
+        lease: RowLease = self._lease
+        deps = object.__getattribute__(self, "_split_deps")
+        if lease.admitted and lease.pages:
+            self._pool.append_lease_extra_deps(
+                self.layer_idx, lease, dep_list
+            )
+            if lease.single_run:
+                prev_views = object.__getattribute__(self, "_run_views")
+                if prev_views is not None:
+                    deps.extend(
+                        a for a in prev_views if isinstance(a, mx.array)
+                    )
+                object.__setattr__(self, "_run_views", None)
+                object.__setattr__(self, "_run_version", -1)
+        deps.extend(dep_list)
+
     def _ensure_run_views(self) -> tuple[mx.array, ...]:
         lease: RowLease = self._lease
         rv = object.__getattribute__(self, "_run_views")
@@ -374,6 +399,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
 
         if lease.single_run:
             views = self._ensure_run_views()
+            object.__getattribute__(self, "_split_deps").clear()
             kq = pool._kq
             new_views = tuple(
                 kq.kv_append_strided(views[i], xs[i], prev) for i in range(6)
@@ -1037,6 +1063,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         ]
         if lease.single_run:
             views = self._ensure_run_views()
+            object.__getattribute__(self, "_split_deps").clear()
             kq = pool._kq
             new_views = tuple(
                 kq.kv_append_strided(views[i], xs[i], 0) for i in range(6)
@@ -2406,6 +2433,24 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         for r in self.rows:
             out.extend(r.pool_eval_arrays())
         return out
+
+    def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
+        attached = False
+        for r in self.rows:
+            if r._dense_fallback:
+                if getattr(r._dense, "keys", None) is not None:
+                    from gmlx.cache.kv_append import depends_keys
+
+                    depends_keys(r._dense, dep_list)
+                    attached = True
+            elif r.lease.admitted and r.lease.pages:
+                r.note_extra_deps(dep_list)
+                attached = True
+        if not attached:
+            object.__getattribute__(self, "_batch_deps").extend(dep_list)
 
     def lazy_arrays(self) -> list[mx.array]:
         return self.pool_eval_arrays()

@@ -2475,6 +2475,8 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                     if keys.dtype == streams[0].dtype
                     else keys.astype(streams[0].dtype)
                 )
+                if self._batch_deps:
+                    k_in = mx.depends(k_in, self._batch_deps)
                 v_in = (
                     values
                     if values.dtype == streams[1].dtype
@@ -2509,9 +2511,15 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                         layer_idx=self.layer_idx,
                     )
                 return
+        prev_deps = list(self._batch_deps)
         self._batch_deps = []
         for b, r in enumerate(self.rows):
-            r.append(keys[b : b + 1], values[b : b + 1], ik[b : b + 1])
+            kb = (
+                mx.depends(keys[b : b + 1], prev_deps)
+                if (b == 0 and prev_deps)
+                else keys[b : b + 1]
+            )
+            r.append(kb, values[b : b + 1], ik[b : b + 1])
 
     @classmethod
     def ingest_dense_nemochonk_for_batch(
@@ -2658,6 +2666,24 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
             else:
                 out.extend(r.lazy_arrays())
         return out
+
+    def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
+        from gmlx.cache.kv_append import depends_keys
+
+        attached = False
+        for r in self.rows:
+            if isinstance(r, PagedNemochonkAttnCache) and not r._dense_fallback:
+                if r.lease.admitted and r.lease.pages:
+                    r.note_extra_deps(dep_list)
+                    attached = True
+            elif int(getattr(r, "offset", 0) or 0) > 0:
+                depends_keys(r, dep_list)
+                attached = True
+        if not attached:
+            self._batch_deps.extend(dep_list)
 
     def lazy_arrays(self) -> list[mx.array]:
         return self.pool_eval_arrays()

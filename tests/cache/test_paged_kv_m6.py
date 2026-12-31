@@ -1,5 +1,5 @@
-"""Tests for Milestone 6 of the paged KV cache plan: MLA latent, indexer,
-and QSA 5-stream paged caches (`GMLX_KV_PAGED=latent`, `qsa`, `all`)."""
+"""Tests for MLA latent, indexer, and QSA 5-stream paged KV caches
+(`GMLX_KV_PAGED=latent`, `qsa`, `all`)."""
 
 from __future__ import annotations
 
@@ -5977,3 +5977,571 @@ class TestPagedM6ReviewRegressions:
                 pool_d.close()
                 if pool_w is not None:
                     pool_w.close()
+
+
+def test_join_injected_caches_releases_plain_batch_qsa_on_dense_lift():
+    """_join_injected_caches releases PagedQSAKVCache leases held by a plain
+    BatchQSAKVCache (top-level or inside CacheList) when lifted to BatchKVCache."""
+    from gmlx.spec.speculative import _join_injected_caches
+
+    for wrap_cachelist in (False, True):
+        pool = PagePool(
+            num_layers=1, page_size=128, context_length=512, pool_kind="qsa"
+        )
+        try:
+            k = mx.ones((1, 2, 4, 16), dtype=mx.float16)
+            v = mx.ones((1, 2, 4, 16), dtype=mx.float16)
+            ik = mx.ones((1, 4, 8), dtype=mx.float16)
+            l0, l1 = pool.create_lease(), pool.create_lease()
+            r0 = PagedQSAKVCache.create(pool, l0, 0, ratio=4)
+            r1 = PagedQSAKVCache.create(pool, l1, 0, ratio=4)
+            r0.append_qsa(k, v, ik)
+            r1.append_qsa(k, v, ik)
+            mx.eval(*r0.pool_eval_arrays(), *r1.pool_eval_arrays())
+            live_b = BatchQSAKVCache([r0, r1])
+            q_inj = QSAKVCache(4)
+            q_inj.dense_lift = True
+            q_inj.append_qsa(k, v, ik)
+            inj_b = BatchQSAKVCache([q_inj])
+            if wrap_cachelist:
+                live = [CacheList(live_b)]
+                inj = [CacheList(inj_b)]
+            else:
+                live = [live_b]
+                inj = [inj_b]
+            _join_injected_caches(live, inj)
+            assert l0.released and l1.released
+            leaf = live[0].caches[0] if wrap_cachelist else live[0]
+            assert type(leaf) is BatchKVCache
+            assert leaf.batch_size == 3
+            release_prompt_cache(live)
+            pool.drain()
+            pool.drop_empty_extents()
+            assert pool.pool_bytes() == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+
+def test_apc_manager_releases_cachelist_spans_across_evict_replace_and_clear():
+    """APCManager releases LayerPageSpan entries inside CacheList on key
+    replacement, LRU eviction, _make_room, clear(), and refuses evicted remote
+    stand-ins inside CacheList."""
+    pool = PagePool(
+        num_layers=1, page_size=128, context_length=512, pool_kind="dense"
+    )
+    mgr = _apc.APCManager(
+        num_blocks=4,
+        block_size=16,
+    )
+    mgr._exact_cache_max = 1
+    mgr.exact_cache_min_tokens = 1
+    mgr.memory_max_bytes = 1 << 20
+    try:
+        k = mx.ones((1, 2, 16, 16), dtype=mx.float16)
+        v = mx.ones((1, 2, 16, 16), dtype=mx.float16)
+
+        def _make_entry():
+            lease = pool.create_lease()
+            c = PagedKVCache.create(pool, lease, 0)
+            c.update_and_fetch(k, v)
+            mx.eval(*c.pool_eval_arrays())
+            sp = pool.capture_span(lease, 16, retire=True)
+            assert sp is not None
+            lease.release()
+            pad = KVCache()
+            pad.keys = mx.zeros((1, 2, 16, 16), dtype=mx.float16)
+            pad.values = mx.zeros((1, 2, 16, 16), dtype=mx.float16)
+            pad.offset = 16
+            return sp, [CacheList(LayerPageSpan(sp, 0), pad)]
+
+        t1 = tuple(range(16))
+        t2 = tuple(range(16, 32))
+        sp1, e1 = _make_entry()
+        sp1_rep, e1_rep = _make_entry()
+        sp2, e2 = _make_entry()
+
+        assert mgr.store_exact_cache(t1, e1, materialize=[])
+        assert not sp1.is_released
+        # Key replacement releases sp1 inside CacheList.
+        assert mgr.store_exact_cache(t1, e1_rep, materialize=[])
+        assert sp1.is_released
+        assert not sp1_rep.is_released
+        # LRU eviction releases sp1_rep inside CacheList.
+        assert mgr.store_exact_cache(t2, e2, materialize=[])
+        assert sp1_rep.is_released
+        assert not sp2.is_released
+        # _make_room eviction releases sp2 inside CacheList.
+        prev_max = mgr.memory_max_bytes
+        mgr.memory_max_bytes = 0
+        mgr._make_room(1024)
+        assert sp2.is_released
+        mgr.memory_max_bytes = prev_max
+        # clear() releases spans inside CacheList.
+        sp3, e3 = _make_entry()
+        assert mgr.store_exact_cache(t1, e3, materialize=[])
+        mgr.clear()
+        assert sp3.is_released
+        # Evicted cluster_remote leaf inside CacheList is rejected.
+        remote = types.SimpleNamespace(
+            cluster_remote=True, evicted=True, nbytes=0
+        )
+        assert not mgr.store_exact_cache(
+            t2, [CacheList(remote)], materialize=[]
+        )
+        # GmlxAPCManager evict_bytes and clear release CacheList spans too.
+        gmgr = GmlxAPCManager(num_blocks=4, block_size=16)
+        gmgr._exact_cache_max = 1
+        gmgr.exact_cache_min_tokens = 1
+        gmgr.memory_max_bytes = 1 << 20
+        gmgr.kv_pool = pool
+        sp4, e4 = _make_entry()
+        assert gmgr.store_exact_cache(t1, e4, materialize=[])
+        gmgr.evict_bytes(1 << 20, include_paged=False)
+        assert sp4.is_released
+        sp5, e5 = _make_entry()
+        assert gmgr.store_exact_cache(t2, e5, materialize=[])
+        gmgr.clear()
+        assert sp5.is_released
+        pool.drain()
+        pool.drop_empty_extents()
+        assert pool.pool_bytes() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+
+def test_unattached_pending_qsa_and_window_siblings_sync_metadata():
+    """Unattached PagedQSAKVCache siblings sync _has_pos and exact _n_blocks
+    (0 at dense depth, >0 when finished), and unattached PagedWindowKVCache
+    siblings preserve per-layer valid_start_pos without blocking trim()."""
+    # Part A: QSA _has_pos and exact _n_blocks sync.
+    qpool = PagePool(
+        num_layers=2, page_size=128, context_length=512, pool_kind="qsa"
+    )
+    try:
+        k = mx.ones((1, 2, 12, 16), dtype=mx.float16)
+        v = mx.ones((1, 2, 12, 16), dtype=mx.float16)
+        ik = mx.ones((1, 12, 8), dtype=mx.float16)
+        base = mx.arange(12, dtype=mx.int32)
+        pos = mx.stack([100 + base, 200 + base, 300 + base], axis=0)[:, None, :]
+
+        l_src = qpool.create_lease()
+        s0 = PagedQSAKVCache.create(qpool, l_src, 0, ratio=4)
+        s1 = PagedQSAKVCache.create(qpool, l_src, 1, ratio=4)
+        s0.append_qsa(k, v, ik, pos=pos)
+        s1.append_qsa(k, v, ik, pos=pos)
+        mx.eval(*s0.pool_eval_arrays(), *s1.pool_eval_arrays())
+        assert s0._n_blocks == 0 and s1._n_blocks == 0
+        sp = qpool.capture_span(l_src, 12, retire=True)
+        assert sp is not None
+        l_src.release()
+
+        # sync_pending_offset preserves _has_pos=True and _n_blocks=0.
+        l_sync = qpool.create_lease()
+        n0 = PagedQSAKVCache.create(qpool, l_sync, 0, ratio=4)
+        n1 = PagedQSAKVCache.create(qpool, l_sync, 1, ratio=4)
+        n0.set_pending_span(sp, 12, has_pos=True, n_blocks=0)
+        assert n1.sync_pending_offset() == 12
+        assert n1._has_pos is True
+        assert n1._n_blocks == 0
+        l_sync.release()
+
+        # admit_lease preserves _has_pos=True (3D mrope intact after text append)
+        # and keeps _n_blocks=0 at dense depth.
+        l_adm = qpool.create_lease()
+        m0 = PagedQSAKVCache.create(qpool, l_adm, 0, ratio=4)
+        m1 = PagedQSAKVCache.create(qpool, l_adm, 1, ratio=4)
+        m0.set_pending_span(sp, 12, has_pos=True, n_blocks=0)
+        qpool.admit_lease(l_adm, 16)
+        assert m1.offset == 12
+        assert m1._has_pos is True
+        assert m1._n_blocks == 0
+        m1.append_qsa(k[:, :, :2, :], v[:, :, :2, :], ik[:, :2, :], pos=None)
+        mx.eval(*m1.pool_eval_arrays())
+        assert m1.pos is not None
+        assert mx.array_equal(m1.pos[:, :, :12], pos).item()
+        l_adm.release()
+
+        # When the span carries finished blocks (n_blocks=2), both paths sync 2.
+        l_nb = qpool.create_lease()
+        b0 = PagedQSAKVCache.create(qpool, l_nb, 0, ratio=4)
+        b1 = PagedQSAKVCache.create(qpool, l_nb, 1, ratio=4)
+        b0.set_pending_span(sp, 12, has_pos=False, n_blocks=2)
+        assert b1.sync_pending_offset() == 12
+        assert b1._n_blocks == 2
+        l_nb.release()
+
+        l_nb2 = qpool.create_lease()
+        c0 = PagedQSAKVCache.create(qpool, l_nb2, 0, ratio=4)
+        c1 = PagedQSAKVCache.create(qpool, l_nb2, 1, ratio=4)
+        c0.set_pending_span(sp, 12, has_pos=False, n_blocks=2)
+        qpool.admit_lease(l_nb2, 16)
+        assert c1.offset == 12
+        assert c1._n_blocks == 2
+        l_nb2.release()
+        sp.release()
+        qpool.drain()
+        qpool.drop_empty_extents()
+        assert qpool.pool_bytes() == 0
+    finally:
+        qpool.close()
+
+    # Part B: Window per-layer valid_start_pos sync without blocking trim().
+    wpool = PagePool(
+        num_layers=2, page_size=128, context_length=512, pool_kind="window"
+    )
+    try:
+        kw = mx.ones((1, 2, 320, 16), dtype=mx.float16)
+        vw = mx.ones((1, 2, 320, 16), dtype=mx.float16)
+        lw = wpool.create_lease(window_size=128)
+        w0 = PagedWindowKVCache.create(wpool, lw, 0, 128)
+        w1 = PagedWindowKVCache.create(wpool, lw, 1, 128)
+        w0.update_and_fetch(kw, vw)
+        w1.update_and_fetch(kw, vw)
+        mx.eval(*w0.pool_eval_arrays(), *w1.pool_eval_arrays())
+        wsp = wpool.capture_span(lw, 320, retire=True)
+        assert wsp is not None
+        object.__setattr__(wsp, "window_start_pos", 128)
+        object.__setattr__(wsp, "valid_start_pos", 128)
+        object.__setattr__(wsp, "_layer_valid_start_pos", {0: 128, 1: 140})
+        lw.release()
+
+        ls1 = wpool.create_lease(window_size=128)
+        nw0 = PagedWindowKVCache.create(wpool, ls1, 0, 128)
+        nw1 = PagedWindowKVCache.create(wpool, ls1, 1, 128)
+        nw0.set_pending_span(wsp, 320)
+        assert nw1.sync_pending_offset() == 320
+        assert nw1.valid_start_pos == 140
+        ls1.release()
+
+        ls2 = wpool.create_lease(window_size=128)
+        mw0 = PagedWindowKVCache.create(wpool, ls2, 0, 128)
+        mw1 = PagedWindowKVCache.create(wpool, ls2, 1, 128)
+        mw0.set_pending_span(wsp, 320)
+        wpool.admit_lease(ls2, 320)
+        assert mw1.offset == 320
+        assert mw1.valid_start_pos == 140
+        assert mw0.trim(150) == 64
+        assert mw0.offset == 256
+        ls2.release()
+        wsp.release()
+        wpool.drain()
+        wpool.drop_empty_extents()
+        assert wpool.pool_bytes() == 0
+    finally:
+        wpool.close()
+
+
+def test_depends_keys_all_paged_and_dense_cache_types():
+    """depends_keys attaches dependencies cleanly across CacheList, paged and
+    dense quantized, KVarN, QSA, and Nemochonk caches without leaking deps or
+    corrupting tuple/tail ownership."""
+    from gmlx.cache.kv_append import depends_keys
+    from gmlx.cache.kv_cache import QuantizedKVCache
+    from gmlx.cache.kvarn_cache import KVarNKVCache
+    from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
+    from gmlx.cache.paged_quant import (
+        PagedBatchQuantizedKVCache,
+        PagedQuantizedKVCache,
+    )
+
+    h = mx.ones((1, 2), dtype=mx.float32)
+
+    # 1. CacheList unwraps to caches[-1].
+    kv_leaf = KVCache()
+    kv_leaf.update_and_fetch(
+        mx.ones((1, 2, 4, 8), dtype=mx.float16),
+        mx.ones((1, 2, 4, 8), dtype=mx.float16),
+    )
+    depends_keys(CacheList(kv_leaf), h)
+    mx.eval(kv_leaf.keys)
+
+    # 2. Dense QuantizedKVCache preserves tuple keys.
+    dq = QuantizedKVCache(group_size=32, bits=8)
+    dq.update_and_fetch(
+        mx.ones((1, 2, 4, 32), dtype=mx.float16),
+        mx.ones((1, 2, 4, 32), dtype=mx.float16),
+    )
+    depends_keys(dq, h)
+    assert isinstance(dq.keys, tuple) and len(dq.keys) == 3
+    mx.eval(*dq.keys)
+
+    # 3. Dense KVarNKVCache wraps stage_k without AttributeError.
+    dkv = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128)
+    dkv.stage_k = mx.zeros((1, 2, 256, 128), dtype=mx.float16)
+    prev_sk = dkv.stage_k
+    depends_keys(dkv, h)
+    assert dkv.stage_k is not prev_sk
+    mx.eval(dkv.stage_k)
+
+    # 4. Dense QSAKVCache & NemochonkAttnCache wrap _kt/_kb without folding tail.
+    for cls_c, is_qsa in ((QSAKVCache, True), (NemochonkAttnCache, False)):
+        c_b = cls_c(4) if is_qsa else cls_c()
+        k4 = mx.ones((1, 2, 4, 16), dtype=mx.float16)
+        v4 = mx.ones((1, 2, 4, 16), dtype=mx.float16)
+        ik4 = mx.ones((1, 4, 8), dtype=mx.float16)
+        if is_qsa:
+            c_b.append_qsa(k4, v4, ik4)
+        else:
+            c_b.append(k4, v4, ik4)
+        prev_kb = c_b._kb
+        depends_keys(c_b, h)
+        assert c_b._kb is not prev_kb
+        if is_qsa:
+            c_b.append_qsa(k4[:, :, :1, :], v4[:, :, :1, :], ik4[:, :1, :])
+        else:
+            c_b.append(k4[:, :, :1, :], v4[:, :, :1, :], ik4[:, :1, :])
+        assert c_b._tl == 1
+        prev_kt = c_b._kt
+        depends_keys(c_b, h)
+        assert c_b._kt is not prev_kt
+        assert c_b._tail_own is not None and c_b._tail_own[1] is c_b._kt
+        assert c_b._tl == 1
+        mx.eval(c_b._kt)
+
+    # 5. PagedQuantizedKVCache & PagedBatchQuantizedKVCache.
+    qp_d = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=512,
+        pool_kind="dense",
+        kv_quant_config={"bits": 8, "group_size": 64},
+    )
+    try:
+        lq = qp_d.create_lease()
+        pq = PagedQuantizedKVCache.create(qp_d, lq, 0, group_size=64, bits=8)
+        kq64 = mx.ones((1, 2, 4, 64), dtype=mx.float16)
+        vq64 = mx.ones((1, 2, 4, 64), dtype=mx.float16)
+        pq.update_and_fetch(kq64, vq64)
+        mx.eval(*pq.pool_eval_arrays())
+        depends_keys(pq, h)
+        assert len(object.__getattribute__(pq, "_split_deps")) >= 1
+        pq.update_and_fetch(kq64[:, :, :1, :], vq64[:, :, :1, :])
+        assert object.__getattribute__(pq, "_split_deps") == []
+        mx.eval(*pq.pool_eval_arrays())
+        pbq = PagedBatchQuantizedKVCache(
+            qp_d, 0, [pq], group_size=64, bits=8
+        )
+        depends_keys(pbq, h)
+        pbq_empty = PagedBatchQuantizedKVCache(
+            qp_d, 0, [], group_size=64, bits=8
+        )
+        depends_keys(pbq_empty, h)
+        assert len(object.__getattribute__(pbq_empty, "_batch_deps")) == 1
+        lq.release()
+    finally:
+        qp_d.close()
+
+    # 6. PagedKVarNKVCache & PagedBatchKVarNKVCache.
+    kp = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=512,
+        pool_kind="kvarn",
+    )
+    try:
+        lk = kp.create_lease()
+        pk = PagedKVarNKVCache.create(
+            kp, lk, 0, k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
+        )
+        pk._alloc_side_buffers(2, 128)
+        prev_psk = pk.stage_k
+        depends_keys(pk, h)
+        assert pk.stage_k is not prev_psk
+        assert pk._split_deps == []
+        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
+            kk = mx.ones((1, 2, 4, 128), dtype=mx.float16)
+            vk = mx.ones((1, 2, 4, 128), dtype=mx.float16)
+            pk.update_and_fetch(kk, vk)
+            depends_keys(pk, h)
+            pk.update_and_fetch(kk[:, :, :1, :], vk[:, :, :1, :])
+            assert pk._split_deps == []
+            mx.eval(*pk.pool_eval_arrays())
+        pbk = PagedBatchKVarNKVCache(
+            kp, 0, [lk], [0], k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
+        )
+        pbk._alloc(1, 2, 128)
+        prev_pbsk = pbk.stage_k
+        depends_keys(pbk, h)
+        assert pbk.stage_k is not prev_pbsk
+        assert pbk._batch_deps == []
+        lk.release()
+    finally:
+        kp.close()
+
+    # 7. PagedBatchQSAKVCache & PagedBatchNemochonkAttnCache.
+    qsp = PagePool(
+        num_layers=1, page_size=128, context_length=512, pool_kind="qsa"
+    )
+    npool = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=512,
+        pool_kind="dense",
+        allow_latent=True,
+    )
+    try:
+        k4 = mx.ones((1, 2, 4, 16), dtype=mx.float16)
+        v4 = mx.ones((1, 2, 4, 16), dtype=mx.float16)
+        ik4 = mx.ones((1, 4, 8), dtype=mx.float16)
+        lqs = qsp.create_lease()
+        pqsa = PagedQSAKVCache.create(qsp, lqs, 0, ratio=4)
+        pqsa.append_qsa(k4, v4, ik4)
+        mx.eval(*pqsa.pool_eval_arrays())
+        pbqsa = PagedBatchQSAKVCache(qsp, 0, [pqsa])
+        depends_keys(pbqsa, h)
+        assert len(object.__getattribute__(pqsa, "_split_deps")) >= 1
+        pbqsa_empty = PagedBatchQSAKVCache(qsp, 0, [])
+        depends_keys(pbqsa_empty, h)
+        assert len(pbqsa_empty._batch_deps) == 1
+        lqs.release()
+
+        lnm = npool.create_lease()
+        pnm = PagedNemochonkAttnCache.create(npool, lnm, 0)
+        pnm.append(k4, v4, ik4)
+        mx.eval(*pnm.pool_eval_arrays())
+        pbnm = PagedBatchNemochonkAttnCache(npool, 0, [pnm])
+        depends_keys(pbnm, h)
+        assert len(object.__getattribute__(pnm, "_split_deps")) >= 1
+        pbnm_empty = PagedBatchNemochonkAttnCache(npool, 0, [])
+        depends_keys(pbnm_empty, h)
+        assert len(pbnm_empty._batch_deps) == 1
+        lnm.release()
+    finally:
+        qsp.close()
+        npool.close()
+
+
+def test_qsa_dense_lift_preserves_prefill_left_pad():
+    """Mixing a warm QSA row with a cold left-padded QSA row under dense_lift
+    keeps _prefill_left_pad in BatchKVCache.left_padding and offset across
+    to_dense_batch, _reconcile_paged_extend_pair, and PagedQSAKVCache.merge."""
+    from gmlx.cache.paged_kv import _reconcile_paged_extend_pair
+
+    pool = PagePool(
+        num_layers=1, page_size=128, context_length=512, pool_kind="qsa"
+    )
+    try:
+        k = mx.ones((1, 2, 6, 16), dtype=mx.float16)
+        v = mx.ones((1, 2, 6, 16), dtype=mx.float16)
+        ik = mx.ones((1, 6, 8), dtype=mx.float16)
+
+        def _make_pair():
+            l0, l1 = pool.create_lease(), pool.create_lease()
+            r0 = PagedQSAKVCache.create(pool, l0, 0, ratio=4)
+            r1 = PagedQSAKVCache.create(pool, l1, 0, ratio=4)
+            r0.dense_lift = True
+            r0.append_qsa(k, v, ik)
+            mx.eval(*r0.pool_eval_arrays())
+            return PagedBatchQSAKVCache(
+                pool, 0, [r0, r1], prefill_left_pad=[0, 4]
+            ), (l0, l1)
+
+        # (a) to_dense_batch
+        b1, ls1 = _make_pair()
+        d1 = b1.to_dense_batch()
+        mx.eval(d1.keys, d1.values, d1.left_padding, d1.offset)
+        assert type(d1) is BatchKVCache
+        assert d1.left_padding.tolist() == [0, 10]
+        assert d1.offset.tolist() == [6, -4]
+        for ls in ls1:
+            ls.release()
+
+        # (b) _reconcile_paged_extend_pair (_lift_qsa_to_batch_kv)
+        b2, ls2 = _make_pair()
+        d2, _, dem = _reconcile_paged_extend_pair(b2, BatchKVCache([0]))
+        mx.eval(d2.keys, d2.values, d2.left_padding, d2.offset)
+        assert type(d2) is BatchKVCache
+        assert b2 in dem
+        assert d2.left_padding.tolist() == [0, 10]
+        assert d2.offset.tolist() == [6, -4]
+        for ls in ls2:
+            ls.release()
+
+        # (c) PagedQSAKVCache.merge
+        b3, ls3 = _make_pair()
+        d3 = PagedQSAKVCache.merge([b3])
+        mx.eval(d3.keys, d3.values, d3.left_padding, d3.offset)
+        assert type(d3) is BatchKVCache
+        assert d3.left_padding.tolist() == [0, 10]
+        assert d3.offset.tolist() == [6, -4]
+        for ls in ls3:
+            ls.release()
+
+        pool.drain()
+        pool.drop_empty_extents()
+        assert pool.pool_bytes() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+
+def test_restore_dense_kv_oom_leaves_committed_zero_and_mla_one_row_demote():
+    """Full-pool OOM in PagedKVCache.restore_dense_kv leaves lease.committed=0,
+    and 1-row unpadded MLA BatchKVCache wraps paged then demotes cleanly at B=2."""
+    from gmlx.cache.page_pool import MAX_EXTENTS
+    from gmlx.cache.paged_kv import _reconcile_paged_extend_pair
+
+    # Part A: full-pool OOM leaves lease.committed == 0.
+    pool = PagePool(
+        num_layers=1, page_size=128, context_length=512, pool_kind="dense"
+    )
+    holders = []
+    try:
+        pool._headroom_fn = lambda: 0
+        k = mx.ones((1, 2, 8, 16), dtype=mx.float16)
+        v = mx.ones((1, 2, 8, 16), dtype=mx.float16)
+        for _ in range(MAX_EXTENTS):
+            lh = pool.create_lease()
+            ch = PagedKVCache.create(pool, lh, 0)
+            ch.update_and_fetch(k, v)
+            mx.eval(*ch.pool_eval_arrays())
+            holders.append(ch)
+        l_oom = pool.create_lease()
+        c_oom = PagedKVCache.create(pool, l_oom, 0)
+        c_oom.restore_dense_kv(k, v, 8)
+        assert c_oom._dense_fallback is True
+        assert c_oom.offset == 8
+        assert l_oom.committed == 0
+        release_prompt_cache([c_oom, *holders])
+        pool.drain()
+        pool.drop_empty_extents()
+        assert pool.pool_bytes() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+    # Part B: 1-row unpadded MLA wrap -> B=2 extend demotion -> filter.
+    mpool = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=512,
+        pool_kind="dense",
+        allow_latent=True,
+        supports_paged_view=False,
+    )
+    try:
+        b1 = mpool.wrap_batch_prompt_cache([BatchKVCache([0])], [0])
+        b2 = mpool.wrap_batch_prompt_cache([BatchKVCache([0])], [0])
+        assert getattr(b1[0], "is_paged_batch", False)
+        assert getattr(b2[0], "is_paged_batch", False)
+        k_mla = mx.ones((1, 1, 4, 16), dtype=mx.float16)
+        v_mla = mx.zeros((1, 1, 4, 0), dtype=mx.float16)
+        b1[0].update_and_fetch(k_mla, v_mla)
+        b2[0].update_and_fetch(k_mla, v_mla)
+        mx.eval(*b1[0].pool_eval_arrays(), *b2[0].pool_eval_arrays())
+        da, db, dem = _reconcile_paged_extend_pair(b1[0], b2[0])
+        assert type(da) is BatchKVCache and type(db) is BatchKVCache
+        assert b1[0] in dem and b2[0] in dem
+        da.extend(db)
+        assert da.batch_size == 2
+        da.filter([0])
+        assert da.batch_size == 1
+        release_prompt_cache(dem)
+        mpool.drain()
+        mpool.drop_empty_extents()
+        assert mpool.pool_bytes() == 0
+        assert mpool.pool_unclosed_leases == 0
+    finally:
+        mpool.close()

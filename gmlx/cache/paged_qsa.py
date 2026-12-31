@@ -62,6 +62,40 @@ def _identity_pos_slab(start: int, count: int) -> mx.array:
     )
 
 
+def _merge_qsa_rows_to_batch_kv(
+    dense_rows: Sequence[Any],
+    prefill_left_pad: Sequence[int] | None = None,
+) -> Any:
+    """Merge detached dense QSA rows into a ``BatchKVCache`` while keeping
+    per-row ``_prefill_left_pad`` on empty cold rows."""
+    from gmlx.cache.kv_cache import BatchKVCache
+
+    row_list = list(dense_rows)
+    out_kv = BatchKVCache.merge(row_list)
+    if out_kv.keys is not None and out_kv.values is not None:
+        mx.async_eval(out_kv.keys, out_kv.values)
+    if (
+        prefill_left_pad is not None
+        and len(prefill_left_pad) == len(row_list)
+        and any(int(p) > 0 for p in prefill_left_pad)
+    ):
+        if out_kv.keys is None:
+            out_kv = BatchKVCache([int(p) for p in prefill_left_pad])
+        elif any(
+            int(r.size()) == 0 and int(p) > 0
+            for r, p in zip(row_list, prefill_left_pad)
+        ):
+            base_lp = [int(x) for x in out_kv.left_padding.tolist()]
+            base_off = [int(x) for x in out_kv.offset.tolist()]
+            for bi, (r, p) in enumerate(zip(row_list, prefill_left_pad)):
+                if int(r.size()) == 0 and int(p) > 0:
+                    base_lp[bi] += int(p)
+                    base_off[bi] -= int(p)
+            out_kv.left_padding = mx.array(base_lp, dtype=mx.int32)
+            out_kv.offset = mx.array(base_off, dtype=mx.int32)
+    return out_kv
+
+
 class PagedQSAKVCache(QSAKVCache):
     """Single-row 5-stream paged QSA cache sharing a RowLease across QSA layers."""
 
@@ -188,6 +222,16 @@ class PagedQSAKVCache(QSAKVCache):
         ):
             cur = int(lease.pending_len)
             object.__setattr__(self, "_offset", cur)
+            if lease._pending_qsa_has_pos:
+                object.__setattr__(self, "_has_pos", True)
+            object.__setattr__(
+                self,
+                "_n_blocks",
+                min(
+                    max(0, int(lease._pending_qsa_n_blocks)),
+                    cur // max(1, int(self.ratio)),
+                ),
+            )
             lease._pending_attached_layers.add(self.layer_idx)
             lease.invalidate_sibling_offset_cache()
         return cur
@@ -274,7 +318,10 @@ class PagedQSAKVCache(QSAKVCache):
             or pool.layer_streams(self.layer_idx) is None
         ):
             return dense
-        has_pos = bool(object.__getattribute__(self, "_has_pos"))
+        has_pos = bool(
+            object.__getattribute__(self, "_has_pos")
+            or getattr(self._lease, "_pending_qsa_has_pos", False)
+        )
         idx_sel = (0, 1, 2, 4) if has_pos else (0, 1, 2)
         arrs = pool.gather_pages_layer(
             self.layer_idx,
@@ -491,7 +538,10 @@ class PagedQSAKVCache(QSAKVCache):
         ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
         ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
 
-        has_pos = bool(object.__getattribute__(self, "_has_pos"))
+        has_pos = bool(
+            object.__getattribute__(self, "_has_pos")
+            or getattr(self._lease, "_pending_qsa_has_pos", False)
+        )
         need_pos = pos is not None or has_pos
         pos_in: mx.array | None = None
         if need_pos:
@@ -1263,7 +1313,10 @@ class PagedQSAKVCache(QSAKVCache):
         if (not lease.admitted and lease.pending_span is None) or off <= 0:
             return None
         group = getattr(lease, "_l0_capture_group", None)
-        has_pos = bool(object.__getattribute__(self, "_has_pos"))
+        has_pos = bool(
+            object.__getattribute__(self, "_has_pos")
+            or getattr(self._lease, "_pending_qsa_has_pos", False)
+        )
         nb = int(object.__getattribute__(self, "_n_blocks"))
         if (
             group is not None
@@ -1391,6 +1444,7 @@ class PagedQSAKVCache(QSAKVCache):
             return
         lease: RowLease = self._lease
         ml = int(match_len)
+        clamped_nb = min(max(0, int(n_blocks)), ml // self.ratio)
         if lease.pending_span is not span:
             if not span.pin():
                 raise RuntimeError("cannot restore a released PageSpan")
@@ -1418,6 +1472,8 @@ class PagedQSAKVCache(QSAKVCache):
             lease.pending_span = span
             lease.pending_len = ml
             lease._pending_attached_layers = {self.layer_idx}
+            lease._pending_qsa_has_pos = bool(has_pos)
+            lease._pending_qsa_n_blocks = clamped_nb
             lease._sync_leak_box()
         else:
             if self.offset > 0 or self.layer_idx in lease._pending_attached_layers:
@@ -1434,9 +1490,17 @@ class PagedQSAKVCache(QSAKVCache):
                         sib._invalidate_run_view()
                 lease.invalidate_sibling_offset_cache()
                 lease._pending_attached_layers = {self.layer_idx}
+                lease._pending_qsa_has_pos = bool(has_pos)
+                lease._pending_qsa_n_blocks = clamped_nb
                 new_plen = ml
             else:
                 lease._pending_attached_layers.add(self.layer_idx)
+                lease._pending_qsa_has_pos = bool(
+                    lease._pending_qsa_has_pos or has_pos
+                )
+                lease._pending_qsa_n_blocks = min(
+                    int(lease._pending_qsa_n_blocks), clamped_nb
+                )
                 new_plen = max(int(lease.pending_len), ml)
             if int(lease.pending_len) != new_plen:
                 lease.pending_len = new_plen
@@ -1444,9 +1508,7 @@ class PagedQSAKVCache(QSAKVCache):
         lease.invalidate_sibling_offset_cache()
         object.__setattr__(self, "_offset", ml)
         object.__setattr__(self, "_has_pos", bool(has_pos))
-        object.__setattr__(
-            self, "_n_blocks", min(max(0, int(n_blocks)), ml // self.ratio)
-        )
+        object.__setattr__(self, "_n_blocks", clamped_nb)
 
     def restore_dense_qsa(
         self,
@@ -1738,13 +1800,13 @@ class PagedQSAKVCache(QSAKVCache):
         if any(getattr(e, "dense_lift", False) for e in entries) or any(
             getattr(r, "dense_lift", False) for r in flat
         ):
-            from gmlx.cache.kv_cache import BatchKVCache
-
             dense_rows = [
                 r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
                 for r in flat
             ]
-            return BatchKVCache.merge(dense_rows)
+            return _merge_qsa_rows_to_batch_kv(
+                dense_rows, lpad if has_lpad else None
+            )
         if (
             flat
             and all(
@@ -1884,11 +1946,17 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 ik[b : b + 1],
                 cur_stream,
             ):
+                if self._batch_deps and self.rows:
+                    r0_note = getattr(self.rows[0], "note_extra_deps", None)
+                    if callable(r0_note):
+                        r0_note(self._batch_deps)
                 self._batch_deps = []
                 return False
         streams = self.pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
         k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
+        if self._batch_deps:
+            k_in = mx.depends(k_in, self._batch_deps)
         v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
         ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
         ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
@@ -2103,9 +2171,9 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
             for r in self.rows
         ]
         if any(getattr(r, "dense_lift", False) for r in self.rows):
-            from gmlx.cache.kv_cache import BatchKVCache
-
-            return BatchKVCache.merge(dense_rows)
+            return _merge_qsa_rows_to_batch_kv(
+                dense_rows, self._prefill_left_pad
+            )
         return BatchQSAKVCache(
             dense_rows,
             prefill_left_pad=(
@@ -2114,6 +2182,24 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 else None
             ),
         )
+
+    def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
+        from gmlx.cache.kv_append import depends_keys
+
+        attached = False
+        for r in self.rows:
+            if isinstance(r, PagedQSAKVCache) and not r._dense_fallback:
+                if r.lease.admitted and r.lease.pages:
+                    r.note_extra_deps(dep_list)
+                    attached = True
+            elif int(getattr(r, "offset", 0) or 0) > 0:
+                depends_keys(r, dep_list)
+                attached = True
+        if not attached:
+            self._batch_deps.extend(dep_list)
 
     def commit(self, *, stream: Any = None) -> None:
         for r in self.rows:

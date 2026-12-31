@@ -159,23 +159,59 @@ def cache_arrays(cache) -> list:
 def depends_keys(cache, deps) -> None:
     """``cache.keys = mx.depends(cache.keys, deps)``, keeping the append in
     place: the result shares the buffer of the keys it wraps."""
-    if getattr(cache, "is_paged", False) and not getattr(
-        cache, "_dense_fallback", False
-    ):
-        dep_seq = (deps,) if isinstance(deps, mx.array) else deps
-        note = getattr(cache, "note_extra_deps", None)
-        if callable(note):
-            note(dep_seq)
-        else:
-            sd = getattr(cache, "_split_deps", None)
-            if isinstance(sd, list) and isinstance(dep_seq, (list, tuple)):
-                sd.extend(a for a in dep_seq if isinstance(a, mx.array))
+    if cache is None:
+        return
+    dep_list = (
+        [deps]
+        if isinstance(deps, mx.array)
+        else [a for a in (deps or ()) if isinstance(a, mx.array)]
+    )
+    if not dep_list:
+        return
+    subs = getattr(cache, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        if subs:
+            depends_keys(subs[-1], dep_list)
+        return
+    note = getattr(cache, "note_extra_deps", None)
+    if callable(note):
+        note(dep_list)
+        return
+    if getattr(cache, "holds_row_caches", False):
+        for r in getattr(cache, "rows", ()) or ():
+            depends_keys(r, dep_list)
+        return
+    if hasattr(cache, "stage_k"):
+        if cache.stage_k is not None:
+            cache.stage_k = mx.depends(cache.stage_k, dep_list)
+        return
+    if hasattr(cache, "_kb") and hasattr(cache, "_kt"):
+        if getattr(cache, "_tl", 0) > 0 and cache._kt is not None:
+            new_kt = mx.depends(cache._kt, dep_list)
+            own_t = getattr(cache, "_tail_own", None)
+            if own_t is not None and own_t[1] is cache._kt:
+                cache._tail_own = (own_t[0], new_kt, *own_t[2:])
+            if hasattr(cache, "_w_mark"):
+                cache._w_mark = None
+            cache._kt = new_kt
+        elif cache._kb is not None:
+            if hasattr(cache, "_w_mark"):
+                cache._w_mark = None
+            cache._kb = mx.depends(cache._kb, dep_list)
+        return
+    k_cur = getattr(cache, "keys", None)
+    if isinstance(k_cur, tuple):
+        if k_cur and isinstance(k_cur[0], mx.array):
+            cache.keys = (mx.depends(k_cur[0], dep_list), *k_cur[1:])
+        return
+    if k_cur is None:
         return
     own = getattr(cache, "_kv_own", None)
-    held = own is not None and own[1] is cache.keys
-    cache.keys = mx.depends(cache.keys, deps)
+    held = own is not None and own[1] is k_cur
+    new_k = mx.depends(k_cur, dep_list)
+    cache.keys = new_k
     if held:
-        cache._kv_own = (own[0], cache.keys, own[2])
+        cache._kv_own = (own[0], new_k, own[2])
 
 
 def depends_cache(dst, src) -> None:

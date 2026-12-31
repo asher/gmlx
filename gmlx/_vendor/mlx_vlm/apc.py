@@ -293,6 +293,27 @@ def apc_disk_namespace(
     return f"{model_path}#s{ADAPTER_SCHEMA_VERSION}-{fingerprint:08x}"
 
 
+# gmlx: unwrap nested CacheList containers in _exact_cache entries.
+def _iter_exact_cache_leaves(items: Any):
+    stack = list(reversed(items or ()))
+    while stack:
+        node = stack.pop()
+        subs = getattr(node, "caches", None)
+        if isinstance(subs, (list, tuple)):
+            stack.extend(reversed(subs))
+            continue
+        yield node
+
+
+def _release_exact_cache_entry(entry: Any) -> None:
+    if entry is None:
+        return
+    for leaf in _iter_exact_cache_leaves(getattr(entry, "prompt_cache", None)):
+        rel = getattr(leaf, "release", None)
+        if callable(rel):
+            rel()
+
+
 def _copy_mlx_array(x: mx.array) -> mx.array:
     """Materialize ``x`` into a fresh MLX-owned contiguous buffer."""
     return mx.contiguous(mx.array(x, dtype=x.dtype))
@@ -3787,16 +3808,7 @@ class APCManager:
                     )
                     # gmlx: release any paged PageSpan items (including inside CacheList) held by evicted exact entries.
                     _, _ev = self._exact_cache.popitem(last=False)
-                    _ev_stack = list(getattr(_ev, "prompt_cache", ()) or ())
-                    while _ev_stack:
-                        _it = _ev_stack.pop()
-                        _subs = getattr(_it, "caches", None)
-                        if isinstance(_subs, (list, tuple)):
-                            _ev_stack.extend(_subs)
-                            continue
-                        _rel = getattr(_it, "release", None)
-                        if callable(_rel):
-                            _rel()
+                    _release_exact_cache_entry(_ev)
                 else:
                     block = self._free_head
                     while block is not None and block.block_hash is None:
@@ -3866,17 +3878,10 @@ class APCManager:
                     if entry.extra_hash != extra_hash:
                         continue
                     # gmlx: skip paged exact entries (including nested CacheList leaves) because GmlxAPCManager._lookup_exact_paged owns them.
-                    _has_span = False
-                    _chk = list(entry.prompt_cache or ())
-                    while _chk:
-                        _node = _chk.pop()
-                        if hasattr(_node, "span") and hasattr(_node, "layer_idx"):
-                            _has_span = True
-                            break
-                        _subs_n = getattr(_node, "caches", None)
-                        if isinstance(_subs_n, (list, tuple)):
-                            _chk.extend(_subs_n)
-                    if _has_span:
+                    if any(
+                        hasattr(_node, "span") and hasattr(_node, "layer_idx")
+                        for _node in _iter_exact_cache_leaves(entry.prompt_cache)
+                    ):
                         continue
                     candidate_len = _checkpoint_match_len(
                         token_tuple,
@@ -4003,10 +4008,7 @@ class APCManager:
                                             ):
                                                 # gmlx: release paged spans on exact-cache eviction.
                                                 _, _ev = self._exact_cache.popitem(last=False)
-                                                for _it in getattr(_ev, "prompt_cache", ()) or ():
-                                                    _rel = getattr(_it, "release", None)
-                                                    if callable(_rel):
-                                                        _rel()
+                                                _release_exact_cache_entry(_ev)
                                     return prompt_cache, disk_prefix_len
                             with self.lock:
                                 self.stats.exact_hits += 1
@@ -4035,10 +4037,7 @@ class APCManager:
                 if best_key is not None and self._exact_cache.get(best_key) is best_entry:
                     # gmlx: release paged spans on dropped exact entry.
                     _ev = self._exact_cache.pop(best_key, None)
-                    for _it in getattr(_ev, "prompt_cache", ()) or ():
-                        _rel = getattr(_it, "release", None)
-                        if callable(_rel):
-                            _rel()
+                    _release_exact_cache_entry(_ev)
             return None, 0
         with self.lock:
             self.stats.exact_hits += 1
@@ -4070,8 +4069,11 @@ class APCManager:
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             prompt_cache, len(token_tuple), live_bytes=size
         )
-        # gmlx: remote cluster stand-ins cannot spill to disk.
-        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
+        # gmlx: remote cluster stand-ins (including inside CacheList) cannot spill to disk.
+        has_remote = any(
+            getattr(c, "cluster_remote", False)
+            for c in _iter_exact_cache_leaves(prompt_cache)
+        )
         if self.disk is not None:
             self.disk.flush()
         retain = (
@@ -4140,7 +4142,7 @@ class APCManager:
             # between clone and lock acquisition never displaces a live LRU slot.
             if any(
                 getattr(c, "cluster_remote", False) and getattr(c, "evicted", False)
-                for c in copied
+                for c in _iter_exact_cache_leaves(copied)
             ):
                 self.stats.record_reject(
                     "remote_unavailable",
@@ -4150,10 +4152,7 @@ class APCManager:
             if self._exact_cache_max > 0:
                 # gmlx: release replaced or evicted paged spans in _exact_cache.
                 _old = self._exact_cache.pop(key, None)
-                for _it in getattr(_old, "prompt_cache", ()) or ():
-                    _rel = getattr(_it, "release", None)
-                    if callable(_rel):
-                        _rel()
+                _release_exact_cache_entry(_old)
                 self._exact_cache[key] = APCExactCacheEntry(
                     token_ids=token_tuple,
                     extra_hash=int(extra_hash),
@@ -4162,10 +4161,7 @@ class APCManager:
                 self._exact_cache.move_to_end(key)
                 while len(self._exact_cache) > self._exact_cache_max:
                     _, _ev = self._exact_cache.popitem(last=False)
-                    for _it in getattr(_ev, "prompt_cache", ()) or ():
-                        _rel = getattr(_it, "release", None)
-                        if callable(_rel):
-                            _rel()
+                    _release_exact_cache_entry(_ev)
                 stored = True
         if stored:
             apc_trace(
@@ -4397,10 +4393,7 @@ class APCManager:
                     key = _sequence_hash(token_tuple, extra_hash, self.block_size)
                     # gmlx: release replaced or evicted paged spans in _exact_cache.
                     _old = self._exact_cache.pop(key, None)
-                    for _it in getattr(_old, "prompt_cache", ()) or ():
-                        _rel = getattr(_it, "release", None)
-                        if callable(_rel):
-                            _rel()
+                    _release_exact_cache_entry(_old)
                     self._exact_cache[key] = APCExactCacheEntry(
                         token_ids=token_tuple,
                         extra_hash=int(extra_hash),
@@ -4409,10 +4402,7 @@ class APCManager:
                     self._exact_cache.move_to_end(key)
                     while len(self._exact_cache) > self._exact_cache_max:
                         _, _ev = self._exact_cache.popitem(last=False)
-                        for _it in getattr(_ev, "prompt_cache", ()) or ():
-                            _rel = getattr(_it, "release", None)
-                            if callable(_rel):
-                                _rel()
+                        _release_exact_cache_entry(_ev)
                     self.stats.exact_stores += 1
                     layer_major_stored = True
             parent = SEED_PARENT_HASH
@@ -4559,10 +4549,7 @@ class APCManager:
                 self._free_push(b)
             # gmlx: release paged spans before clearing _exact_cache.
             for _ev in self._exact_cache.values():
-                for _it in getattr(_ev, "prompt_cache", ()) or ():
-                    _rel = getattr(_it, "release", None)
-                    if callable(_rel):
-                        _rel()
+                _release_exact_cache_entry(_ev)
             self._exact_cache.clear()
             self.stats = APCStats()
 

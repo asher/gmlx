@@ -5141,10 +5141,16 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
                 cur_inj_entry = src_inj[i]
                 orig_inj_members = getattr(cur_inj_entry, "caches", None)
                 other = _lift_injected_cache(cache, cur_inj_entry)
+                prev_cache = cache
+                prev_other = other
                 new_cache, other, _dem = _reconcile_paged_extend_pair(cache, other)
-                if new_cache is not cache:
+                if new_cache is not prev_cache:
                     prompt_cache[i] = cache = new_cache
                     extend_fn = cache.extend
+                    if prev_cache is not other:
+                        replaced.append(prev_cache)
+                if prev_other is not other and prev_other is not cache:
+                    replaced.append(prev_other)
                 for _d in _dem:
                     if _d is not cache and _d is not other:
                         replaced.append(_d)

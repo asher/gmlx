@@ -1154,7 +1154,7 @@ class TestM4ModelFamiliesAndSpec:
         _ensure_text_embedding_probe(model, raw)
         if family in ("deepseek_v4", "hy_v4_flash", "deepseek_v41"):
             # MLA families skip PagePool under dense,window without latent,
-            # and build a paged latent pool under GMLX_KV_PAGED=all (M6).
+            # and build a paged latent pool under GMLX_KV_PAGED=all.
             assert (
                 build_page_pool_for_model(
                     model, env={"GMLX_KV_PAGED": "dense,window"}, context_length=512
