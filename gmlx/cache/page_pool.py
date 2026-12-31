@@ -28,7 +28,7 @@ from gmlx.envflags import env_bool, env_value
 
 _log = logging.getLogger(__name__)
 _LEASE_HOLDER_SEQ = itertools.count(1)
-_PINNED_DEP_SEQ = itertools.count(1)
+_POOL_UID_SEQ = itertools.count(1)
 
 
 def _holder_key(holder: Any) -> int:
@@ -1471,6 +1471,7 @@ class PagePool:
         allow_latent: bool = False,
     ) -> None:
         self._kq = _kq_module()
+        self._pool_uid: int = next(_POOL_UID_SEQ)
         self.supports_paged_view: bool = bool(supports_paged_view)
         self.pool_kind: str = str(pool_kind or "dense")
         self.allow_latent: bool = bool(allow_latent)
@@ -3241,16 +3242,51 @@ class PagePool:
                     drop_seq, _ = log.pop(0)
                     self._slab_write_trunc[key] = drop_seq
 
+    def append_slab_write_deps(
+        self,
+        layer_idx: int,
+        extent_id: int,
+        extra: Sequence[mx.array],
+        *,
+        lease_id: int,
+    ) -> None:
+        """Merge extra write-ordering deps into a lease's slab-write bucket so
+        the next slab read evaluates them and releases prior references."""
+        add = tuple(a for a in extra if isinstance(a, mx.array))
+        if not add:
+            return
+        key = (int(layer_idx), int(extent_id))
+        lid = int(lease_id)
+        with self._lock:
+            self._bind_owner_thread()
+            bucket = self._last_write_deps.setdefault(key, {})
+            cur = bucket.get(lid) or ()
+            seen = {id(a) for a in cur}
+            merged = cur + tuple(a for a in add if id(a) not in seen)
+            bucket[lid] = merged
+            seq = self._slab_write_seq.get(key, 0) + 1
+            self._slab_write_seq[key] = seq
+            log = self._slab_write_log.setdefault(key, [])
+            log.append((seq, frozenset((lid,)) if lid != 0 else None))
+            if len(log) > 64:
+                drop_seq, _ = log.pop(0)
+                self._slab_write_trunc[key] = drop_seq
+
     def _pin_lease_write_deps_locked(self, lease: RowLease) -> None:
-        """Pin a single-run lease's current lazy slab write deps under a
-        positive key so retire=False span/block captures survive a later
-        unretired abort or in-place reset of the source lease."""
+        """Pin a single-run lease's current lazy slab write deps under its
+        positive epoch key ``-lease._holder_key`` so retire=False span/block
+        captures survive an unretired abort or in-place reset without
+        unbounded growth across repeated captures."""
         if not lease.admitted or not lease.single_run:
             return
         eid = int(lease.extent_id)
         if eid < 0:
             return
         lid = lease._holder_key
+        pos_key = -lid
+        if pos_key <= 0:
+            return
+        evict_arrs: list[mx.array] = []
         for li in range(self.num_layers):
             bucket = self._last_write_deps.get((li, eid))
             if bucket is None:
@@ -3258,11 +3294,19 @@ class PagePool:
             dep = bucket.get(lid)
             if dep is None:
                 continue
-            if any(
-                k > 0 and existing is dep for k, existing in bucket.items()
-            ):
-                continue
-            bucket[next(_PINNED_DEP_SEQ)] = dep
+            bucket[pos_key] = dep
+            pos_keys = [k for k in bucket if k > 0 and k != pos_key]
+            if len(pos_keys) >= 32:
+                pos_keys.sort()
+                for old_k in pos_keys[:-16]:
+                    old_dep = bucket.pop(old_k, None)
+                    if old_dep is not None:
+                        evict_arrs.extend(old_dep)
+        if evict_arrs:
+            self._flush_active_bound_sessions_locked()
+            cur_stream = mx.default_stream(mx.default_device())
+            mx.async_eval(*evict_arrs)
+            self.note_writer_stream(cur_stream)
 
     def _flush_active_bound_sessions_locked(self) -> None:
         """Commit any open bound Metal command buffer that wrote to this pool
@@ -3315,10 +3359,23 @@ class PagePool:
                             )
                             drop_fn = getattr(vb, "_drop", None)
                             if callable(drop_fn):
-                                try:
-                                    drop_fn()
-                                except Exception:  # noqa: S110 - best-effort drop
-                                    pass
+                                cur_fn = getattr(vb, "current", None)
+                                cur_s = cur_fn() if callable(cur_fn) else None
+                                local_held = getattr(
+                                    getattr(vb, "_local", None), "sid", None
+                                )
+                                matches_thread = (
+                                    cur_s is not None
+                                    and int(getattr(cur_s, "sid", -1)) == sid
+                                ) or (
+                                    local_held is not None
+                                    and int(getattr(local_held, "sid", -1)) == sid
+                                )
+                                if matches_thread:
+                                    try:
+                                        drop_fn()
+                                    except Exception:  # noqa: S110 - best-effort drop
+                                        pass
                             if best_effort:
                                 _log.debug(
                                     "[paged-kv] close bound_wait failed",
@@ -3350,8 +3407,13 @@ class PagePool:
             bucket = self._last_write_deps.get((int(layer_idx), int(extent_id)))
             if bucket:
                 all_deps: list[mx.array] = []
+                seen_ids: set[int] = set()
                 for deps in bucket.values():
-                    all_deps.extend(deps)
+                    for a in deps:
+                        aid = id(a)
+                        if aid not in seen_ids:
+                            seen_ids.add(aid)
+                            all_deps.append(a)
                 if all_deps:
                     return mx.depends(slab, all_deps)
             return slab

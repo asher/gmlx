@@ -32,6 +32,7 @@ from gmlx.cache.page_pool import (
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
+    decode_page_id,
     owned_copy,
 )
 from gmlx.cache.paged_kv import (
@@ -172,12 +173,31 @@ class PagedQSAKVCache(QSAKVCache):
         return views
 
     def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
         if self._dense_fallback:
             return
+        lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
-        for a in arrs:
-            if isinstance(a, mx.array):
-                deps.append(a)
+        if lease.admitted and lease.pages:
+            eid = (
+                int(lease.extent_id)
+                if lease.single_run
+                else decode_page_id(lease.pages[0])[0]
+            )
+            self._pool.append_slab_write_deps(
+                self.layer_idx, eid, dep_list, lease_id=lease._holder_key
+            )
+            if lease.single_run:
+                prev_views = object.__getattribute__(self, "_run_views")
+                if prev_views is not None:
+                    deps.extend(
+                        a for a in prev_views if isinstance(a, mx.array)
+                    )
+                object.__setattr__(self, "_run_views", None)
+                object.__setattr__(self, "_run_version", -1)
+        deps.extend(dep_list)
 
     def _fall_back_dense(self) -> QSAKVCache:
         if not self._dense_fallback:
@@ -464,6 +484,7 @@ class PagedQSAKVCache(QSAKVCache):
 
         if lease.single_run:
             rk, rv, rik, rblk, rpos = self._ensure_run_views()
+            object.__getattribute__(self, "_split_deps").clear()
             kq = pool._kq
             rk = kq.kv_append_strided(rk, k_in, prev)
             rv = kq.kv_append_strided(rv, v_in, prev)
@@ -648,6 +669,11 @@ class PagedQSAKVCache(QSAKVCache):
         try:
             self._pool.admit_lease(lease, max(off, lease.pending_len))
         except (PagePoolOutOfMemoryError, ValueError):
+            if lease.no_grow > 0:
+                raise RuntimeError(
+                    "paged_no_grow violation: cannot admit or fall back "
+                    "inside droppable graph build"
+                ) from None
             self._switch_lease_to_dense()
             return False
         return True
@@ -1544,14 +1570,6 @@ class PagedQSAKVCache(QSAKVCache):
                     d.trim(d.offset - p)
                 return d
             return QSAKVCache.merge(entries, prefix_lens)
-        if any(getattr(e, "dense_lift", False) for e in entries):
-            from gmlx.cache.kv_cache import BatchKVCache
-
-            dense_rows = [
-                e._detached_dense_copy() if isinstance(e, PagedQSAKVCache) else e
-                for e in entries
-            ]
-            return BatchKVCache.merge(dense_rows)
         flat: list[Any] = []
         lpad: list[int] = []
         has_lpad = False
@@ -1566,6 +1584,16 @@ class PagedQSAKVCache(QSAKVCache):
             else:
                 flat.append(e)
                 lpad.append(0)
+        if any(getattr(e, "dense_lift", False) for e in entries) or any(
+            getattr(r, "dense_lift", False) for r in flat
+        ):
+            from gmlx.cache.kv_cache import BatchKVCache
+
+            dense_rows = [
+                r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
+                for r in flat
+            ]
+            return BatchKVCache.merge(dense_rows)
         if (
             flat
             and all(

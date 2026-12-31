@@ -4825,8 +4825,16 @@ class Attention(nn.Module):
                     or r.pool is not cache.pool
                     or r.layer_idx != cache.layer_idx
                     or r.ratio != ratio
-                    or not isinstance(r.offset, int)
-                    or (r.offset + L) // ratio > topk):
+                    or not isinstance(r.offset, int)):
+                return None
+            eff_off = r.offset
+            if (
+                eff_off == 0
+                and not r.lease.admitted
+                and r.layer_idx not in r.lease._pending_attached_layers
+            ):
+                eff_off = max(eff_off, int(r.lease.pending_len))
+            if (eff_off + L) // ratio > topk:
                 return None
         if len({id(r.lease) for r in rows}) != B:
             return None
@@ -6683,7 +6691,7 @@ def _paged_whole_key(h_shape, h_dtype, c, L: int, fold_tag=0) -> tuple:
         "whole-paged",
         h_shape,
         h_dtype,
-        id(c.pool),
+        getattr(c.pool, "_pool_uid", id(c.pool)),
         ext_pages,
         rk.shape,
         rk.dtype,

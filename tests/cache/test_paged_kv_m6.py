@@ -3729,13 +3729,23 @@ class TestPagedM6LifecycleAndMergeRegressions:
             assert span is not None
             bucket = pool._last_write_deps.get((0, eid), {})
             pos_keys = [k for k in bucket if k > 0]
-            assert len(pos_keys) == 1
-            assert bucket[pos_keys[0]] is dep_prefix
+            assert pos_keys == [-lid]
+            assert bucket[-lid] is dep_prefix
+
+            # Capturing again after another write on the same lease coalesces
+            # into the same -lid positive key (O(1) entries per epoch).
+            dep_prefix2 = (mx.full((1,), 2.0, dtype=mx.float16),)
+            pool.note_slab_write(0, eid, dep_prefix2, lease_id=lid)
+            span2 = pool.capture_span(lease, 16, retire=False)
+            assert span2 is not None
+            assert [k for k in bucket if k > 0] == [-lid]
+            assert bucket[-lid] is dep_prefix2
+            dep_prefix = dep_prefix2
 
             # Capturing block handles with the same dep does not duplicate.
             handles = pool.capture_block_handles(lease, 16, 1, (0,))
             assert len(handles) == 1
-            assert len([k for k in bucket if k > 0]) == 1
+            assert [k for k in bucket if k > 0] == [-lid]
 
             # A subsequent failed decode step overwrites bucket[lid] only;
             # unretired release pops bucket[lid] and keeps bucket[pos_key].
@@ -3761,6 +3771,7 @@ class TestPagedM6LifecycleAndMergeRegressions:
 
             for h in handles:
                 h.release()
+            span2.release()
             span.release()
             lease.release()
             assert pool.pool_unclosed_leases == 0
@@ -4125,6 +4136,184 @@ class TestPagedM6LifecycleAndMergeRegressions:
             l2.release()
             span.release()
             lease.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_reconcile_paged_extend_demotes_supports_paged_view_false_mla_batches(
+        self,
+    ):
+        """Joining two 1-row unpadded PagedBatchKVCache stacks on a
+        supports_paged_view=False MLA pool demotes both to dense BatchKVCache
+        instead of leaving B>=2 on PagedBatchKVCache."""
+        from gmlx.cache.paged_kv import PagedBatchKVCache
+        from tests.cluster import tiny_families as tf
+
+        model = tf.build("deepseek_v3")
+        model.eval()
+        pool = build_page_pool_for_model(
+            model, env={"GMLX_KV_PAGED": "latent"}, context_length=256
+        )
+        assert pool is not None
+        assert not pool.supports_paged_view
+        try:
+            c0 = _ar._make_cache(model, [0], kv_pool=pool)
+            c1 = _ar._make_cache(model, [0], kv_pool=pool)
+            assert any(isinstance(c, PagedBatchKVCache) for c in c0)
+            assert any(isinstance(c, PagedBatchKVCache) for c in c1)
+
+            p0 = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+            p1 = mx.array([[5, 6, 7, 8]], dtype=mx.int32)
+            mx.eval(model(p0, cache=c0))
+            mx.eval(model(p1, cache=c1))
+
+            joined = _ar._extend_cache(c0, c1)
+            assert not any(isinstance(c, PagedBatchKVCache) for c in joined)
+            assert any(type(c) is BatchKVCache for c in joined)
+
+            # Parity against pure dense B=2 reference.
+            d0 = _ar._make_cache(model, [0])
+            d1 = _ar._make_cache(model, [0])
+            mx.eval(model(p0, cache=d0))
+            mx.eval(model(p1, cache=d1))
+            d_joined = _ar._extend_cache(d0, d1)
+            step = mx.array([[9], [10]], dtype=mx.int32)
+            got = model(step, cache=joined)[:, -1, :]
+            ref = model(step, cache=d_joined)[:, -1, :]
+            mx.eval(got, ref)
+            assert _max_abs_diff(got, ref) < 5e-2
+            release_prompt_cache(joined)
+            for pp in iter_pools(pool):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_depends_keys_wires_step_edge_and_releases_prior_deps_without_growth(
+        self,
+    ):
+        """depends_keys / note_extra_deps on active PagedKVCache and
+        PagedBatchKVCache chains Step t deps into Step t+1's slab read and
+        clears Python dep lists on Step t+1 without O(T) growth."""
+        from gmlx.cache.kv_append import depends_keys
+        from gmlx.cache.paged_kv import PagedBatchKVCache
+
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=8 << 20,
+            allow_latent=True,
+        )
+        try:
+            # 1. Single-run PagedKVCache.
+            lease = pool.create_lease()
+            pc = PagedKVCache.create(pool, lease, 0)
+            for step in range(5):
+                k = mx.full((1, 2, 1, 8), float(step + 1), dtype=mx.float16)
+                v = mx.zeros((1, 2, 1, 0), dtype=mx.float16)
+                rk, _ = pc.update_and_fetch(k, v)
+                assert len(object.__getattribute__(pc, "_split_deps")) == 0
+                bucket = pool._last_write_deps.get((0, lease.extent_id), {})
+                assert len(bucket.get(lease._holder_key, ())) == 1
+                mx.eval(rk)
+
+                side = mx.full((1, 4), float(step + 10), dtype=mx.float16)
+                depends_keys(pc, [side])
+                # Immediately after depends_keys, pool_eval_arrays retains
+                # both the slab write and side dep, and _run_version is reset.
+                assert object.__getattribute__(pc, "_run_version") == -1
+                eval_arrs = pc.pool_eval_arrays()
+                assert any(a is side for a in eval_arrs)
+                bucket_after = pool._last_write_deps.get(
+                    (0, lease.extent_id), {}
+                )
+                assert any(
+                    a is side for a in bucket_after.get(lease._holder_key, ())
+                )
+            release_prompt_cache([pc])
+
+            # 2. PagedBatchKVCache (B=1 Fast Path A and B=2 Fast Path B).
+            l0 = pool.create_lease()
+            l1 = pool.create_lease()
+            r0 = PagedKVCache.create(pool, l0, 0)
+            r1 = PagedKVCache.create(pool, l1, 0)
+            r0.update_and_fetch(
+                mx.ones((1, 2, 2, 8), dtype=mx.float16),
+                mx.zeros((1, 2, 2, 0), dtype=mx.float16),
+            )
+            r1.update_and_fetch(
+                mx.ones((1, 2, 2, 8), dtype=mx.float16),
+                mx.zeros((1, 2, 2, 0), dtype=mx.float16),
+            )
+            bc = PagedBatchKVCache.merge([r0, r1])
+            assert isinstance(bc, PagedBatchKVCache)
+            for step in range(4):
+                side_b = mx.full((2, 4), float(step), dtype=mx.float16)
+                depends_keys(bc, [side_b])
+                assert any(a is side_b for a in bc.pool_eval_arrays())
+                bc.update_and_fetch(
+                    mx.ones((2, 2, 1, 8), dtype=mx.float16),
+                    mx.zeros((2, 2, 1, 0), dtype=mx.float16),
+                )
+                for r in bc.rows:
+                    assert len(object.__getattribute__(r, "_split_deps")) == 0
+                assert len(bc._batch_deps) <= 2
+            release_prompt_cache([bc])
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_qsa_ensure_admitted_for_read_respects_paged_no_grow(self):
+        """Reading or finishing blocks on a pending PagedQSAKVCache inside
+        paged_no_grow raises RuntimeError instead of silently demoting."""
+        from gmlx.cache.paged_kv import paged_no_grow
+
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=8 << 20,
+            pool_kind="qsa",
+        )
+        try:
+            l_src = pool.create_lease()
+            src = PagedQSAKVCache.create(pool, l_src, 0, ratio=4)
+            src.append_qsa(
+                mx.ones((1, 2, 8, 32), dtype=mx.float16),
+                mx.ones((1, 2, 8, 32), dtype=mx.float16),
+                mx.ones((1, 8, 16), dtype=mx.float16),
+            )
+            span = pool.capture_span(l_src, 8, retire=False)
+            assert span is not None
+
+            l_dst = pool.create_lease()
+            dst = PagedQSAKVCache.create(pool, l_dst, 0, ratio=4)
+            dst.restore_l0_span(
+                LayerPageSpan(
+                    span, 0, kind="qsa", ratio=4, has_pos=False, n_blocks=0
+                )
+            )
+            assert not l_dst.admitted
+            with paged_no_grow([dst]):
+                with pytest.raises(RuntimeError, match="paged_no_grow"):
+                    dst.kv_full()
+            assert not dst._dense_fallback
+
+            # Dense-lift merge with a PagedBatchQSAKVCache unwraps cleanly.
+            qb = PagedBatchQSAKVCache(pool, 0, [src])
+            dl = q4.QSAKVCache(4)
+            dl.dense_lift = True
+            dl.append_qsa(
+                mx.ones((1, 2, 8, 32), dtype=mx.float16),
+                mx.ones((1, 2, 8, 32), dtype=mx.float16),
+                mx.ones((1, 8, 16), dtype=mx.float16),
+            )
+            merged_dl = PagedQSAKVCache.merge([qb, dl])
+            assert type(merged_dl) is BatchKVCache
+
+            span.release()
+            l_dst.release()
+            l_src.release()
             assert pool.pool_unclosed_leases == 0
         finally:
             pool.close()

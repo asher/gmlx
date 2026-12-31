@@ -162,16 +162,14 @@ def depends_keys(cache, deps) -> None:
     if getattr(cache, "is_paged", False) and not getattr(
         cache, "_dense_fallback", False
     ):
+        dep_seq = (deps,) if isinstance(deps, mx.array) else deps
         note = getattr(cache, "note_extra_deps", None)
         if callable(note):
-            note(deps)
+            note(dep_seq)
         else:
             sd = getattr(cache, "_split_deps", None)
-            if isinstance(sd, list):
-                if isinstance(deps, mx.array):
-                    sd.append(deps)
-                elif isinstance(deps, (list, tuple)):
-                    sd.extend(a for a in deps if isinstance(a, mx.array))
+            if isinstance(sd, list) and isinstance(dep_seq, (list, tuple)):
+                sd.extend(a for a in dep_seq if isinstance(a, mx.array))
         return
     own = getattr(cache, "_kv_own", None)
     held = own is not None and own[1] is cache.keys

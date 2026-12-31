@@ -47,7 +47,7 @@ def _gather_blocks_float_kv(pool, layer_idx: int, handles) -> tuple[mx.array, mx
     streams = pool.layer_streams(layer_idx)
     s_idx = (
         (0, 1)
-        if (streams is not None and len(streams) == 5 and pool.pool_kind == "qsa")
+        if (streams is not None and len(streams) in (3, 5))
         else None
     )
     gathered = pool.gather_blocks_layer(layer_idx, handles, stream_indices=s_idx)

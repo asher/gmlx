@@ -38,6 +38,7 @@ from gmlx.cache.page_pool import (
     PageSpan,
     RowLease,
     choose_page_size,
+    decode_page_id,
     iter_pools,
     owned_copy,
     paged_dense_enabled,
@@ -266,12 +267,36 @@ class PagedKVCache(KVCache):
         )
 
     def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
-        if self._dense_fallback:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
             return
+        if self._dense_fallback:
+            from gmlx.cache.kv_append import depends_keys
+
+            depends_keys(self._dense, dep_list)
+            return
+        lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
-        for a in arrs:
-            if isinstance(a, mx.array):
-                deps.append(a)
+        if lease.admitted and lease.pages:
+            eid = (
+                int(lease.extent_id)
+                if lease.single_run
+                else decode_page_id(lease.pages[0])[0]
+            )
+            self._pool.append_slab_write_deps(
+                self.layer_idx, eid, dep_list, lease_id=lease._holder_key
+            )
+            if lease.single_run:
+                prev_rk = object.__getattribute__(self, "_run_k")
+                prev_rv = object.__getattribute__(self, "_run_v")
+                if isinstance(prev_rk, mx.array):
+                    deps.append(prev_rk)
+                if isinstance(prev_rv, mx.array):
+                    deps.append(prev_rv)
+                object.__setattr__(self, "_run_k", None)
+                object.__setattr__(self, "_run_v", None)
+                object.__setattr__(self, "_run_version", -1)
+        deps.extend(dep_list)
 
     def _ensure_run_views(self) -> tuple[mx.array, mx.array | None]:
         lease: RowLease = self._lease
@@ -519,6 +544,7 @@ class PagedKVCache(KVCache):
 
         if lease.single_run:
             rk, rv = self._ensure_run_views()
+            object.__getattribute__(self, "_split_deps").clear()
             kq = pool._kq
             rk = kq.kv_append_strided(rk, k_in, prev)
             if is_single:
@@ -1755,6 +1781,7 @@ class PagedBatchKVCache(_BaseCache):
             and self._right_padding is None
         ):
             r0 = self.rows[0]
+            object.__getattribute__(self, "_batch_deps").clear()
             object.__setattr__(self, "_last_step_query_pads", None)
             object.__setattr__(self, "_last_step_query_right_pads", None)
             object.__setattr__(self, "_last_step_len", n)
@@ -1820,6 +1847,7 @@ class PagedBatchKVCache(_BaseCache):
 
         # Per-row path: cold left-padded prefill chunk, right-padded warm rows
         # capped by _valid_ends, or mixed dense-fallback rows.
+        object.__getattribute__(self, "_batch_deps").clear()
         step_pads = [min(n, qp) for qp in self._query_left_pad]
         step_rpads = [0] * len(self.rows)
         object.__setattr__(self, "_last_step_query_pads", step_pads if any(step_pads) else None)
@@ -2405,10 +2433,24 @@ class PagedBatchKVCache(_BaseCache):
         return out
 
     def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
-        deps = object.__getattribute__(self, "_batch_deps")
-        for a in arrs:
-            if isinstance(a, mx.array):
-                deps.append(a)
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
+        attached = False
+        for r in self.rows:
+            if not r._dense_fallback and r.lease.admitted and r.lease.pages:
+                r.note_extra_deps(dep_list)
+                attached = True
+        if not attached:
+            if self.rows and all(r._dense_fallback for r in self.rows):
+                from gmlx.cache.kv_append import depends_keys
+
+                for r in self.rows:
+                    if getattr(r._dense, "keys", None) is not None:
+                        depends_keys(r._dense, dep_list)
+                        attached = True
+            if not attached:
+                object.__getattribute__(self, "_batch_deps").extend(dep_list)
 
     def lazy_arrays(self) -> list[mx.array]:
         return self.pool_eval_arrays()
@@ -2688,12 +2730,36 @@ class PagedWindowKVCache(RotatingKVCache):
         )
 
     def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
-        if self._dense_fallback:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
             return
+        if self._dense_fallback:
+            from gmlx.cache.kv_append import depends_keys
+
+            depends_keys(self._dense, dep_list)
+            return
+        lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
-        for a in arrs:
-            if isinstance(a, mx.array):
-                deps.append(a)
+        if lease.admitted and lease.pages:
+            eid = (
+                int(lease.extent_id)
+                if lease.single_run
+                else decode_page_id(lease.pages[0])[0]
+            )
+            self._pool.append_slab_write_deps(
+                self.layer_idx, eid, dep_list, lease_id=lease._holder_key
+            )
+            if lease.single_run:
+                prev_rk = object.__getattribute__(self, "_run_k")
+                prev_rv = object.__getattribute__(self, "_run_v")
+                if isinstance(prev_rk, mx.array):
+                    deps.append(prev_rk)
+                if isinstance(prev_rv, mx.array):
+                    deps.append(prev_rv)
+                object.__setattr__(self, "_run_k", None)
+                object.__setattr__(self, "_run_v", None)
+                object.__setattr__(self, "_run_version", -1)
+        deps.extend(dep_list)
 
     def _ensure_run_views(self) -> tuple[mx.array, mx.array | None]:
         lease: RowLease = self._lease
@@ -3163,6 +3229,7 @@ class PagedWindowKVCache(RotatingKVCache):
 
         if lease.single_run:
             rk, rv = self._ensure_run_views()
+            object.__getattribute__(self, "_split_deps").clear()
             kq = pool._kq
             rk = kq.kv_append_strided(rk, k_in, prev_local)
             if is_single:
@@ -4527,6 +4594,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             and self._right_padding is None
         ):
             r0 = self.rows[0]
+            object.__getattribute__(self, "_batch_deps").clear()
             object.__setattr__(self, "_last_step_query_pads", None)
             object.__setattr__(self, "_last_step_query_right_pads", None)
             object.__setattr__(self, "_last_step_len", n)
@@ -4611,6 +4679,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
 
         # Per-row path: cold left-padded prefill chunk, right-padded warm rows
         # capped by _valid_ends, or mixed dense-fallback rows.
+        object.__getattribute__(self, "_batch_deps").clear()
         step_pads = [min(n, qp) for qp in self._query_left_pad]
         step_rpads = [0] * len(self.rows)
         object.__setattr__(
@@ -6730,11 +6799,9 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
     # and demote cleanly to dense BatchKVCache when a 2nd row joins.
     force_dense = (
         ca_paged
-        and not getattr(ca, "holds_row_caches", False)
         and not getattr(getattr(ca, "pool", None), "supports_paged_view", True)
     ) or (
         cb_paged
-        and not getattr(cb, "holds_row_caches", False)
         and not getattr(getattr(cb, "pool", None), "supports_paged_view", True)
     )
     if force_dense or ca_paged != cb_paged:

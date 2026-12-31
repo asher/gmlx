@@ -23,6 +23,7 @@ from gmlx.cache.page_pool import (
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
+    decode_page_id,
     owned_copy,
 )
 from gmlx.cache.paged_kv import (
@@ -234,12 +235,30 @@ class PagedMSAKVCache(MSAKVCache):
         return rk, rv, rik
 
     def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
         if self._dense_fallback:
             return
+        lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
-        for a in arrs:
-            if isinstance(a, mx.array):
-                deps.append(a)
+        if lease.admitted and lease.pages:
+            eid = (
+                int(lease.extent_id)
+                if lease.single_run
+                else decode_page_id(lease.pages[0])[0]
+            )
+            self._pool.append_slab_write_deps(
+                self.layer_idx, eid, dep_list, lease_id=lease._holder_key
+            )
+            if lease.single_run:
+                for attr in ("_run_k", "_run_v", "_run_ik"):
+                    prev_a = object.__getattribute__(self, attr)
+                    if isinstance(prev_a, mx.array):
+                        deps.append(prev_a)
+                    object.__setattr__(self, attr, None)
+                object.__setattr__(self, "_run_version", -1)
+        deps.extend(dep_list)
 
     def _fall_back_dense(self) -> MSAKVCache:
         if not self._dense_fallback:
@@ -423,6 +442,7 @@ class PagedMSAKVCache(MSAKVCache):
 
         if lease.single_run:
             rk, rv, rik = self._ensure_run_views()
+            object.__getattribute__(self, "_split_deps").clear()
             kq = pool._kq
             rk = kq.kv_append_strided(rk, k_in, prev)
             rv = kq.kv_append_strided(rv, v_in, prev)
@@ -1170,12 +1190,30 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         return rk, rv, rik
 
     def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
+        dep_list = [a for a in arrs if isinstance(a, mx.array)]
+        if not dep_list:
+            return
         if self._dense_fallback:
             return
+        lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
-        for a in arrs:
-            if isinstance(a, mx.array):
-                deps.append(a)
+        if lease.admitted and lease.pages:
+            eid = (
+                int(lease.extent_id)
+                if lease.single_run
+                else decode_page_id(lease.pages[0])[0]
+            )
+            self._pool.append_slab_write_deps(
+                self.layer_idx, eid, dep_list, lease_id=lease._holder_key
+            )
+            if lease.single_run:
+                for attr in ("_run_k", "_run_v", "_run_ik"):
+                    prev_a = object.__getattribute__(self, attr)
+                    if isinstance(prev_a, mx.array):
+                        deps.append(prev_a)
+                    object.__setattr__(self, attr, None)
+                object.__setattr__(self, "_run_version", -1)
+        deps.extend(dep_list)
 
     def _fall_back_dense(self) -> NemochonkAttnCache:
         if not self._dense_fallback:
@@ -1368,6 +1406,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
         if lease.single_run:
             rk, rv, rik = self._ensure_run_views()
+            object.__getattribute__(self, "_split_deps").clear()
             kq = pool._kq
             rk = kq.kv_append_strided(rk, k_in, prev)
             rv = kq.kv_append_strided(rv, v_in, prev)
