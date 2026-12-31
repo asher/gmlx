@@ -99,6 +99,8 @@ class PagedKVView:
                     vdt = getattr(self.cache, "_v_dtype", None)
                     return vdt if vdt is not None else streams[0].dtype
                 return streams[0].dtype
+            if self.side == "ik" and len(streams) >= 3:
+                return streams[2].dtype
             idx = 0 if self.side == "k" else 1
             return streams[idx].dtype
         return mx.float16
@@ -116,6 +118,9 @@ class PagedKVView:
         elif streams and len(streams) == 1:
             heads = int(streams[0].heads)
             width = int(streams[0].width) if self.side == "k" else 0
+        elif streams and self.side == "ik" and len(streams) >= 3:
+            heads = int(streams[2].heads)
+            width = int(streams[2].width)
         else:
             idx = 0 if self.side == "k" else 1
             heads = int(streams[idx].heads) if streams else 0
@@ -156,6 +161,8 @@ class PagedKVView:
                     rk, rv = rd(extra_tail=extra)
                     if rk is not None and rv is not None:
                         return rk if self.side == "k" else rv
+        if self.side == "ik":
+            return c.ik
         return c.keys if self.side == "k" else c.values
 
     def _bypass(self, what: str) -> None:

@@ -7,8 +7,8 @@ idle budget). A live request holds a RowLease over pages in one contiguous run
 counted PageSpan and PagedBlockHandle holders over the same physical pages with
 zero copy.
 
-Gated behind GMLX_KV_PAGED=dense|window|kv8|kvarn|all. When unset or off, no
-PagePool is created and dense cache paths run unchanged.
+Gated behind GMLX_KV_PAGED=dense|window|kv8|kvarn|latent|qsa|all. When unset or
+off, no PagePool is created and dense cache paths run unchanged.
 """
 
 from __future__ import annotations
@@ -2111,6 +2111,8 @@ class PagePool:
         ext.region_offsets[layer_idx] = offsets
         ext.slab_bytes[layer_idx] = total
         ext.total_bytes = sum(ext.slab_bytes)
+        with self._lock:
+            self._invalidate_slab_history_locked(layer_idx, ext.extent_id)
 
     def _allocate_extent(
         self, need_pages: int, *, allow_floor: bool = False
@@ -2206,6 +2208,8 @@ class PagePool:
                 self.pool_evicted_extents += 1
                 for key in [k for k in self._last_write_deps if k[1] == eid]:
                     del self._last_write_deps[key]
+                for li in range(len(ext.slabs)):
+                    self._invalidate_slab_history_locked(li, eid)
                 # Scrub any remaining page_hash_index entries referencing this extent.
                 for slot in range(ext.num_pages):
                     self._index_remove_page(encode_page_id(eid, slot))
@@ -3160,14 +3164,32 @@ class PagePool:
     def clear_bound_session(self, sid: int) -> None:
         self._bound_sessions.discard(int(sid))
 
+    def _invalidate_slab_history_locked(
+        self, layer_idx: int, extent_id: int
+    ) -> None:
+        key = (int(layer_idx), int(extent_id))
+        seq = self._slab_write_seq.get(key, 0) + 1
+        self._slab_write_seq[key] = seq
+        self._slab_write_trunc[key] = seq
+        self._slab_write_log.pop(key, None)
+
     def note_slab_write(
         self, layer_idx: int, extent_id: int, arr: Any, lease_id: int = 0
     ) -> None:
         deps = tuple(arr) if isinstance(arr, (tuple, list)) else (arr,)
+        key = (int(layer_idx), int(extent_id))
+        lid = int(lease_id)
         with self._lock:
             self._bind_owner_thread()
-            bucket = self._last_write_deps.setdefault((int(layer_idx), int(extent_id)), {})
-            bucket[int(lease_id)] = deps
+            bucket = self._last_write_deps.setdefault(key, {})
+            bucket[lid] = deps
+            seq = self._slab_write_seq.get(key, 0) + 1
+            self._slab_write_seq[key] = seq
+            log = self._slab_write_log.setdefault(key, [])
+            log.append((seq, frozenset((lid,)) if lid != 0 else None))
+            if len(log) > 64:
+                drop_seq, _ = log.pop(0)
+                self._slab_write_trunc[key] = drop_seq
 
     def get_slab_write_dep(
         self, layer_idx: int, extent_id: int, lease_id: int
@@ -3240,12 +3262,18 @@ class PagePool:
 
     def snapshot_layer_slabs(
         self, layer_idx: int
-    ) -> list[tuple[int, mx.array | None, int]]:
-        """Capture per-extent slab handles and write sequence numbers for rollback."""
+    ) -> list[tuple[int, mx.array | None, int, dict[int, tuple[mx.array, ...]]]]:
+        """Capture per-extent slab handles, write sequence numbers, and pending
+        write dependencies for rollback."""
         li = int(layer_idx)
         with self._lock:
             return [
-                (i, ext.slabs[li], self._slab_write_seq.get((li, i), 0))
+                (
+                    i,
+                    ext.slabs[li],
+                    self._slab_write_seq.get((li, i), 0),
+                    dict(self._last_write_deps.get((li, i)) or ()),
+                )
                 for i, ext in enumerate(self._extents)
                 if ext is not None and li < len(ext.slabs)
             ]
@@ -3253,7 +3281,7 @@ class PagePool:
     def restore_layer_slabs(
         self,
         layer_idx: int,
-        snap: Sequence[tuple[int, Any, int]] | None,
+        snap: Sequence[tuple[Any, ...]] | None,
         lease_ids: frozenset[int],
     ) -> None:
         """Restore captured slab handles unless another lease wrote to the extent."""
@@ -3263,8 +3291,16 @@ class PagePool:
         with self._lock:
             for item in snap:
                 eid, old_slab, snap_seq = int(item[0]), item[1], int(item[2])
+                saved_deps = item[3] if len(item) >= 4 else None
                 ext = self._extents[eid] if 0 <= eid < len(self._extents) else None
                 if ext is None or li >= len(ext.slabs):
+                    continue
+                cur_slab = ext.slabs[li]
+                if (
+                    old_slab is None
+                    or cur_slab is None
+                    or old_slab.shape != cur_slab.shape
+                ):
                     continue
                 key = (li, eid)
                 if snap_seq < self._slab_write_trunc.get(key, 0):
@@ -3277,6 +3313,13 @@ class PagePool:
                 ):
                     continue
                 ext.slabs[li] = old_slab
+                if saved_deps:
+                    bucket = self._last_write_deps.setdefault(key, {})
+                    for fk, fdep in saved_deps.items():
+                        if fk not in lease_ids and fk not in bucket:
+                            bucket[fk] = fdep
+                    if not bucket:
+                        self._last_write_deps.pop(key, None)
 
     def _kq_slabs_for_layer(
         self, layer_idx: int
@@ -5383,7 +5426,7 @@ class PagePool:
             # Drop unevaluated lazy slab write deps for an unretired abort so
             # drain() / _drop_engine never evaluates an aborted or failed graph.
             if not lease.retired:
-                lid = id(lease)
+                lid = lease._holder_key
                 for key in list(self._last_write_deps.keys()):
                     bucket = self._last_write_deps.get(key)
                     if bucket is not None:
@@ -6465,7 +6508,9 @@ class PagePool:
             for x, s in zip(xs, streams)
         ]
         res = self._kq.kv_pool_scatter(ref, cast_xs, s_i, stream=cur_stream)
-        self.update_layer_slabs(li, res, writer_leases=frozenset((id(lease),)))
+        self.update_layer_slabs(
+            li, res, writer_leases=frozenset((lease._holder_key,))
+        )
         return list(res)
 
     def append_leases_layer(
@@ -6560,7 +6605,7 @@ class PagePool:
         ]
         res = self._kq.kv_pool_append(ref, cast_xs, stream=cur_stream)
         self.update_layer_slabs(
-            li, res, writer_leases=frozenset(id(ls) for ls in leases)
+            li, res, writer_leases=frozenset(ls._holder_key for ls in leases)
         )
         return list(res)
 
@@ -7063,7 +7108,15 @@ class PagePool:
                 if not mod.startswith("gmlx.models."):
                     return False
                 if cls.__name__ == "BatchQSAKVCache":
-                    return bool(c.empty()) and len(getattr(c, "rows", ())) == len(pads)
+                    rows_q = getattr(c, "rows", ())
+                    if not (
+                        bool(c.empty())
+                        and len(rows_q) == len(pads)
+                        and len(rows_q) > 0
+                    ):
+                        return False
+                    ratios = {int(getattr(r, "ratio", 0) or 0) for r in rows_q}
+                    return len(ratios) == 1 and next(iter(ratios)) > 0
                 if one_row_unpadded and cls.__name__ == "QSAKVCache":
                     return bool(c.empty())
                 return False
@@ -7081,49 +7134,58 @@ class PagePool:
                     for lease in leases:
                         lease.set_hit_route("batch")
                 wrapped_any_q = False
-                for paged_li, path in enumerate(eligible_qsa):
-                    if self.is_layer_refused(paged_li):
-                        continue
-                    orig = _get_cache_at_path(out, path)
-                    if type(orig).__name__ == "QSAKVCache":
-                        _set_cache_at_path(
-                            out,
-                            path,
-                            PagedQSAKVCache.create(
-                                self,
-                                leases[0],
-                                paged_li,
-                                ratio=int(orig.ratio),
-                                template=orig,
-                            ),
-                        )
-                    else:
-                        ratio_i = int(orig.ratio)
-                        plp = getattr(orig, "_prefill_left_pad", None)
-                        eff_pads = list(plp) if plp is not None else list(pads)
-                        q_rows = [
-                            PagedQSAKVCache.create(
-                                self,
-                                lease,
-                                paged_li,
-                                ratio=ratio_i,
-                                template=orig.rows[bi]
-                                if bi < len(orig.rows)
-                                else None,
+                try:
+                    for paged_li, path in enumerate(eligible_qsa):
+                        if self.is_layer_refused(paged_li):
+                            continue
+                        orig = _get_cache_at_path(out, path)
+                        if type(orig).__name__ == "QSAKVCache":
+                            _set_cache_at_path(
+                                out,
+                                path,
+                                PagedQSAKVCache.create(
+                                    self,
+                                    leases[0],
+                                    paged_li,
+                                    ratio=int(orig.ratio),
+                                    template=orig,
+                                ),
                             )
-                            for bi, lease in enumerate(leases)
-                        ]
-                        _set_cache_at_path(
-                            out,
-                            path,
-                            PagedBatchQSAKVCache(
-                                self,
-                                paged_li,
-                                q_rows,
-                                prefill_left_pad=eff_pads,
-                            ),
-                        )
-                    wrapped_any_q = True
+                        else:
+                            ratio_i = (
+                                int(orig.ratio)
+                                if hasattr(orig, "ratio")
+                                else int(orig.rows[0].ratio)
+                            )
+                            plp = getattr(orig, "_prefill_left_pad", None)
+                            eff_pads = list(plp) if plp is not None else list(pads)
+                            q_rows = [
+                                PagedQSAKVCache.create(
+                                    self,
+                                    lease,
+                                    paged_li,
+                                    ratio=ratio_i,
+                                    template=orig.rows[bi]
+                                    if bi < len(orig.rows)
+                                    else None,
+                                )
+                                for bi, lease in enumerate(leases)
+                            ]
+                            _set_cache_at_path(
+                                out,
+                                path,
+                                PagedBatchQSAKVCache(
+                                    self,
+                                    paged_li,
+                                    q_rows,
+                                    prefill_left_pad=eff_pads,
+                                ),
+                            )
+                        wrapped_any_q = True
+                except BaseException:
+                    for lease in leases:
+                        lease.release()
+                    raise
                 if not wrapped_any_q:
                     for lease in leases:
                         lease.release()

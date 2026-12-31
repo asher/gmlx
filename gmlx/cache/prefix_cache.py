@@ -247,7 +247,11 @@ def _restore_entry(c: Any, snap: Any) -> None:
                 c.state = (None, None, None)
                 return
             k_m, v_m = arrs[0], arrs[1]
-            ik_m = arrs[2].reshape(1, int(off), -1)
+            ik_m = (
+                arrs[2]
+                if span_kind == "msa"
+                else arrs[2].reshape(1, int(off), -1)
+            )
             if span_kind == "qsa":
                 if has_pos and len(arrs) >= 4:
                     pos_m = arrs[3][0, :, : int(off), 0][:, None, :]

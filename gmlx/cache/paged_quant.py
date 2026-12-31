@@ -379,7 +379,10 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             )
             object.__setattr__(self, "_run_views", new_views)
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, new_views, lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                new_views,
+                lease_id=lease._holder_key,
             )
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
@@ -811,7 +814,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         pool: PagePool = self._pool
         eid = int(lease.extent_id)
         slab_dep = (
-            pool.get_slab_write_dep(self.layer_idx, eid, id(lease))
+            pool.get_slab_write_dep(self.layer_idx, eid, lease._holder_key)
             if lease.single_run and eid >= 0
             else None
         )
@@ -849,12 +852,12 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
             pool.restore_slab_write_dep(
-                self.layer_idx, eid, id(lease), snap.get("slab_dep")
+                self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
             pool.restore_layer_slabs(
-                self.layer_idx, split_slabs, frozenset((id(lease),))
+                self.layer_idx, split_slabs, frozenset((lease._holder_key,))
             )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
@@ -1025,7 +1028,10 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             )
             object.__setattr__(self, "_run_views", new_views)
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, new_views, lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                new_views,
+                lease_id=lease._holder_key,
             )
             mx.async_eval(*new_views)
         else:
@@ -2480,7 +2486,9 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         self.pool.restore_layer_slabs(
             self.layer_idx,
             snap.get("layer_slabs"),
-            frozenset(id(r.lease) for r in self.rows if hasattr(r, "lease")),
+            frozenset(
+                r.lease._holder_key for r in self.rows if hasattr(r, "lease")
+            ),
         )
         object.__setattr__(self, "_idx", int(snap["idx"]))
         object.__setattr__(self, "_query_left_pad", list(snap["query_left_pad"]))

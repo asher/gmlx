@@ -472,19 +472,19 @@ class GmlxAPCManager(_apc.APCManager):
         budget = getattr(self, "_exact_budget_bytes", None)
         if not budget:
             return
-        from gmlx.serve.memtrace import _arrays, _leaf_caches
+        from gmlx.serve.memtrace import _arrays
 
         has_pool = getattr(self, "kv_pool", None) is not None
 
         def entry_bytes(e):
-            # _leaf_caches unwraps CacheList layers (deepseek_v4 wraps
-            # local + pools per layer); walking the wrapper's vars sees
+            # _iter_cache_leaves unwraps nested CacheList layers (deepseek_v4
+            # wraps local + pools per layer); walking the wrapper's vars sees
             # cache objects, not arrays, and counts zero. When kv_pool is
             # attached, paged PageSpans are governed by PagePool's unified
             # 0.65 idle budget rather than this legacy exact-tier cap.
             total = 0
             seen = set()
-            for c in _leaf_caches(e.prompt_cache):
+            for c in _iter_cache_leaves(e.prompt_cache):
                 if getattr(c, "is_kvarn_span", False):
                     total += int(getattr(c, "side_nbytes", 0) or 0)
                     if not has_pool:
@@ -1904,8 +1904,7 @@ class GmlxAPCManager(_apc.APCManager):
                                 )
                                 mc = MSAKVCache()
                                 if off > 0 and len(arrs) >= 3:
-                                    k_m, v_m = arrs[0], arrs[1]
-                                    ik_m = arrs[2].reshape(1, int(off), -1)
+                                    k_m, v_m, ik_m = arrs[0], arrs[1], arrs[2]
                                     disk_eval.extend((k_m, v_m, ik_m))
                                     mc.state = (k_m, v_m, ik_m)
                                 return mc

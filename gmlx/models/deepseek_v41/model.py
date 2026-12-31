@@ -1247,8 +1247,15 @@ def _batch_left_padding(local_cache, B: int) -> Optional[mx.array]:
     if getattr(local_cache, "is_paged_window", False) and getattr(
         local_cache, "is_paged_batch", False
     ):
-        if int(getattr(local_cache, "_idx", 0)) > int(
-            getattr(local_cache, "max_size", 0)
+        if (
+            getattr(local_cache, "_right_padding", None) is not None
+            or getattr(local_cache, "_row_ends", None) is not None
+            or int(getattr(local_cache, "_idx", 0))
+            > int(getattr(local_cache, "max_size", 0))
+            or any(
+                int(r.size()) < int(r.offset)
+                for r in getattr(local_cache, "rows", ())
+            )
         ):
             return None
     lp = getattr(local_cache, "left_padding", None)

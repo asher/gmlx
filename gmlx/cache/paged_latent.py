@@ -434,7 +434,7 @@ class PagedMSAKVCache(MSAKVCache):
                 self.layer_idx,
                 lease.extent_id,
                 (rk, rv, rik),
-                lease_id=id(lease),
+                lease_id=lease._holder_key,
             )
         elif kq_has_paged_batch_ops(pool._kq):
             res = pool.append_leases_layer(
@@ -726,7 +726,7 @@ class PagedMSAKVCache(MSAKVCache):
         pool: PagePool = self._pool
         eid = int(lease.extent_id)
         slab_dep = (
-            pool.get_slab_write_dep(self.layer_idx, eid, id(lease))
+            pool.get_slab_write_dep(self.layer_idx, eid, lease._holder_key)
             if lease.single_run and eid >= 0
             else None
         )
@@ -769,12 +769,12 @@ class PagedMSAKVCache(MSAKVCache):
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
             pool.restore_slab_write_dep(
-                self.layer_idx, eid, id(lease), snap.get("slab_dep")
+                self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
             pool.restore_layer_slabs(
-                self.layer_idx, split_slabs, frozenset((id(lease),))
+                self.layer_idx, split_slabs, frozenset((lease._holder_key,))
             )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
@@ -1379,7 +1379,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
                 self.layer_idx,
                 lease.extent_id,
                 (rk, rv, rik),
-                lease_id=id(lease),
+                lease_id=lease._holder_key,
             )
         elif kq_has_paged_batch_ops(pool._kq):
             res = pool.append_leases_layer(
@@ -1706,7 +1706,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         pool: PagePool = self._pool
         eid = int(lease.extent_id)
         slab_dep = (
-            pool.get_slab_write_dep(self.layer_idx, eid, id(lease))
+            pool.get_slab_write_dep(self.layer_idx, eid, lease._holder_key)
             if lease.single_run and eid >= 0
             else None
         )
@@ -1752,12 +1752,12 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
             pool.restore_slab_write_dep(
-                self.layer_idx, eid, id(lease), snap.get("slab_dep")
+                self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
             pool.restore_layer_slabs(
-                self.layer_idx, split_slabs, frozenset((id(lease),))
+                self.layer_idx, split_slabs, frozenset((lease._holder_key,))
             )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
@@ -2237,6 +2237,46 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         for b, r in enumerate(self.rows):
             r.append(keys[b : b + 1], values[b : b + 1], ik[b : b + 1])
 
+    @classmethod
+    def ingest_dense_nemochonk_for_batch(
+        cls,
+        pool: PagePool,
+        leases: Sequence[RowLease],
+        layer_idx: int,
+        cb: Any,
+    ) -> "PagedBatchNemochonkAttnCache":
+        """Ingest dense ``BatchNemochonkAttnCache`` or single-row
+        ``NemochonkAttnCache`` into ``pool`` using pre-created shared ``leases``."""
+        if isinstance(cb, BatchNemochonkAttnCache):
+            src_rows = list(cb.rows)
+        else:
+            src_rows = [cb]
+        if len(src_rows) != len(leases):
+            raise ValueError(
+                f"ingest_dense_nemochonk_for_batch row count {len(src_rows)} "
+                f"!= leases {len(leases)}"
+            )
+        out_rows: list[PagedNemochonkAttnCache] = []
+        for src, lease in zip(src_rows, leases):
+            if isinstance(src, PagedNemochonkAttnCache) and src._dense_fallback:
+                src = src._dense
+            rc = PagedNemochonkAttnCache.create(
+                pool,
+                lease,
+                layer_idx,
+                template=src,
+            )
+            if int(src.offset) > 0:
+                k, v = src.kv_full()
+                ik = src.ik_full()
+                rc.restore_dense_nemochonk(k, v, ik, int(src.offset))
+                if rc._dense_fallback:
+                    raise PagePoolOutOfMemoryError(
+                        "Nemochonk PagePool exhausted while ingesting dense row"
+                    )
+            out_rows.append(rc)
+        return cls(pool, layer_idx, out_rows)
+
     def extend(self, other: Any) -> None:
         if isinstance(other, BatchNemochonkAttnCache):
             self.rows.extend(other.rows)
@@ -2324,14 +2364,16 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         return per_tok, max_depth, 0.0
 
     def snapshot_cursor(self) -> dict[str, Any]:
+        if any(
+            not isinstance(r, PagedNemochonkAttnCache) or r._dense_fallback
+            for r in self.rows
+        ):
+            raise TypeError(
+                "PagedBatchNemochonkAttnCache.snapshot_cursor requires all active paged rows"
+            )
         layer_slabs = self.pool.snapshot_layer_slabs(self.layer_idx)
         return {
-            "rows": [
-                r.snapshot_cursor()
-                if isinstance(r, PagedNemochonkAttnCache)
-                else None
-                for r in self.rows
-            ],
+            "rows": [r.snapshot_cursor() for r in self.rows],
             "batch_deps": list(self._batch_deps),
             "layer_slabs": layer_slabs,
         }
@@ -2344,7 +2386,7 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
             self.layer_idx,
             snap.get("layer_slabs"),
             frozenset(
-                id(r.lease)
+                r.lease._holder_key
                 for r in self.rows
                 if isinstance(r, PagedNemochonkAttnCache)
             ),

@@ -525,7 +525,10 @@ class PagedKVCache(KVCache):
                 object.__setattr__(self, "_run_k", rk)
                 object.__setattr__(self, "_run_v", None)
                 pool.note_slab_write(
-                    self.layer_idx, lease.extent_id, (rk,), lease_id=id(lease)
+                    self.layer_idx,
+                    lease.extent_id,
+                    (rk,),
+                    lease_id=lease._holder_key,
                 )
                 object.__setattr__(self, "_offset", new_off)
                 pool.note_layer_appended(
@@ -542,7 +545,10 @@ class PagedKVCache(KVCache):
             object.__setattr__(self, "_run_k", rk)
             object.__setattr__(self, "_run_v", rv)
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, (rk, rv), lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                (rk, rv),
+                lease_id=lease._holder_key,
             )
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
@@ -854,7 +860,7 @@ class PagedKVCache(KVCache):
         pool: PagePool = self._pool
         eid = int(lease.extent_id)
         slab_dep = (
-            pool.get_slab_write_dep(self.layer_idx, eid, id(lease))
+            pool.get_slab_write_dep(self.layer_idx, eid, lease._holder_key)
             if lease.single_run and eid >= 0
             else None
         )
@@ -894,12 +900,12 @@ class PagedKVCache(KVCache):
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
             pool.restore_slab_write_dep(
-                self.layer_idx, eid, id(lease), snap.get("slab_dep")
+                self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
             pool.restore_layer_slabs(
-                self.layer_idx, split_slabs, frozenset((id(lease),))
+                self.layer_idx, split_slabs, frozenset((lease._holder_key,))
             )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
@@ -1222,7 +1228,7 @@ class PagedKVCache(KVCache):
                         self.layer_idx,
                         lease.extent_id,
                         (rk_new,),
-                        lease_id=id(lease),
+                        lease_id=lease._holder_key,
                     )
                     mx.async_eval(rk_new)
                 else:
@@ -1249,7 +1255,7 @@ class PagedKVCache(KVCache):
                         self.layer_idx,
                         lease.extent_id,
                         (rk_new, rv_new),
-                        lease_id=id(lease),
+                        lease_id=lease._holder_key,
                     )
                     mx.async_eval(rk_new, rv_new)
                 else:
@@ -2493,7 +2499,9 @@ class PagedBatchKVCache(_BaseCache):
         self.pool.restore_layer_slabs(
             self.layer_idx,
             snap.get("layer_slabs"),
-            frozenset(id(r.lease) for r in self.rows if hasattr(r, "lease")),
+            frozenset(
+                r.lease._holder_key for r in self.rows if hasattr(r, "lease")
+            ),
         )
         object.__setattr__(self, "_idx", int(snap["idx"]))
         object.__setattr__(self, "_query_left_pad", list(snap["query_left_pad"]))
@@ -3153,7 +3161,10 @@ class PagedWindowKVCache(RotatingKVCache):
                 object.__setattr__(self, "_run_k", rk)
                 object.__setattr__(self, "_run_v", None)
                 pool.note_slab_write(
-                    self.layer_idx, lease.extent_id, (rk,), lease_id=id(lease)
+                    self.layer_idx,
+                    lease.extent_id,
+                    (rk,),
+                    lease_id=lease._holder_key,
                 )
                 object.__setattr__(self, "_offset", new_off)
                 pool.note_layer_appended(
@@ -3170,7 +3181,10 @@ class PagedWindowKVCache(RotatingKVCache):
             object.__setattr__(self, "_run_k", rk)
             object.__setattr__(self, "_run_v", rv)
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, (rk, rv), lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                (rk, rv),
+                lease_id=lease._holder_key,
             )
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
@@ -3571,7 +3585,7 @@ class PagedWindowKVCache(RotatingKVCache):
         pool: PagePool = self._pool
         eid = int(lease.extent_id)
         slab_dep = (
-            pool.get_slab_write_dep(self.layer_idx, eid, id(lease))
+            pool.get_slab_write_dep(self.layer_idx, eid, lease._holder_key)
             if lease.single_run and eid >= 0
             else None
         )
@@ -3628,12 +3642,12 @@ class PagedWindowKVCache(RotatingKVCache):
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
             pool.restore_slab_write_dep(
-                self.layer_idx, eid, id(lease), snap.get("slab_dep")
+                self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
             pool.restore_layer_slabs(
-                self.layer_idx, split_slabs, frozenset((id(lease),))
+                self.layer_idx, split_slabs, frozenset((lease._holder_key,))
             )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
@@ -3992,7 +4006,10 @@ class PagedWindowKVCache(RotatingKVCache):
                 object.__setattr__(self, "_run_k", rk)
                 object.__setattr__(self, "_run_v", None)
                 pool.note_slab_write(
-                    self.layer_idx, lease.extent_id, (rk,), lease_id=id(lease)
+                    self.layer_idx,
+                    lease.extent_id,
+                    (rk,),
+                    lease_id=lease._holder_key,
                 )
             else:
                 res = pool.scatter_lease_layer(
@@ -4013,7 +4030,10 @@ class PagedWindowKVCache(RotatingKVCache):
                 object.__setattr__(self, "_run_k", rk)
                 object.__setattr__(self, "_run_v", rv)
                 pool.note_slab_write(
-                    self.layer_idx, lease.extent_id, (rk, rv), lease_id=id(lease)
+                    self.layer_idx,
+                    lease.extent_id,
+                    (rk, rv),
+                    lease_id=lease._holder_key,
                 )
             else:
                 res = pool.scatter_lease_layer(
@@ -5424,6 +5444,18 @@ def prepare_paged_capacity(
                     if min_sib is not None
                     else int(lease.offset)
                 )
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and not getattr(sib, "_dense_fallback", False)
+                        and getattr(sib, "is_paged_qsa", False)
+                    ):
+                        blk_tok = int(getattr(sib, "_n_blocks", 0) or 0) * int(
+                            getattr(sib, "ratio", 1) or 1
+                        )
+                        if blk_tok < cow_start:
+                            cow_start = blk_tok
                 is_rollback = bool(
                     lease.trimmed
                     and int(lease.start_pos) < int(lease.max_written)
@@ -6031,9 +6063,19 @@ def ingest_dense_stack_for_paged_batch(
             )
             if not (is_dense_batch or is_dense_single):
                 return None
-            if int(getattr(cb, "ratio", 0) or 0) != int(getattr(ca, "ratio", 0) or 0):
-                return None
-            b_cur = len(getattr(cb, "rows", ())) if is_dense_batch else 1
+            ca_ratio = int(getattr(ca, "ratio", 0) or 0)
+            if is_dense_batch:
+                cb_rows = getattr(cb, "rows", ())
+                if not cb_rows or not all(
+                    int(getattr(r, "ratio", 0) or 0) == ca_ratio
+                    for r in cb_rows
+                ):
+                    return None
+                b_cur = len(cb_rows)
+            else:
+                if int(getattr(cb, "ratio", 0) or 0) != ca_ratio:
+                    return None
+                b_cur = 1
         elif getattr(ca, "is_paged_window", False):
             kind = "window"
             is_dense_batch = type(cb) is BatchRotatingKVCache
@@ -6088,11 +6130,31 @@ def ingest_dense_stack_for_paged_batch(
                 if is_dense_batch
                 else 1
             )
-        elif getattr(ca, "is_paged_msa", False) or getattr(
-            ca, "is_paged_nemochonk", False
-        ):
-            # MSA and Nemochonk use RowBatchCache / BatchNemochonkAttnCache
-            # whose extend() keeps mixed rows cleanly without copying.
+        elif getattr(ca, "is_paged_nemochonk", False):
+            kind = "nemochonk"
+            cb_cls = type(cb).__name__
+            is_dense_batch = cb_cls == "BatchNemochonkAttnCache" or (
+                getattr(cb, "is_paged_nemochonk", False)
+                and getattr(cb, "is_paged_batch", False)
+                and getattr(cb, "_dense_fallback", False)
+            )
+            is_dense_single = cb_cls == "NemochonkAttnCache" or (
+                getattr(cb, "is_paged_nemochonk", False)
+                and not getattr(cb, "is_paged_batch", False)
+                and getattr(cb, "_dense_fallback", False)
+            )
+            if not (is_dense_batch or is_dense_single):
+                return None
+            if is_dense_batch:
+                cb_rows = getattr(cb, "rows", ())
+                if not cb_rows:
+                    return None
+                b_cur = len(cb_rows)
+            else:
+                b_cur = 1
+        elif getattr(ca, "is_paged_msa", False):
+            # MSA uses RowBatchCache whose extend() keeps mixed rows cleanly
+            # without copying.
             continue
         else:
             kind = "dense"
@@ -6148,12 +6210,23 @@ def ingest_dense_stack_for_paged_batch(
                 cb = _get_cache_at_path(dense_stack, path)
                 li = int(ca.layer_idx)
                 if kind == "qsa":
-                    ingest_fn = getattr(ca, "ingest_dense_qsa_for_batch", None)
-                    if not callable(ingest_fn):
-                        raise PagePoolOutOfMemoryError(
-                            "paged QSA cache lacks ingest_dense_qsa_for_batch"
+                    from gmlx.cache.paged_qsa import PagedBatchQSAKVCache
+
+                    wrapped = PagedBatchQSAKVCache.ingest_dense_qsa_for_batch(
+                        pool, leases, li, cb
+                    )
+                    _set_cache_at_path(out, path, wrapped)
+                    continue
+                if kind == "nemochonk":
+                    from gmlx.cache.paged_latent import (
+                        PagedBatchNemochonkAttnCache,
+                    )
+
+                    wrapped = (
+                        PagedBatchNemochonkAttnCache.ingest_dense_nemochonk_for_batch(
+                            pool, leases, li, cb
                         )
-                    wrapped = ingest_fn(pool, leases, li, cb)
+                    )
                     _set_cache_at_path(out, path, wrapped)
                     continue
                 if kind == "window":

@@ -1567,9 +1567,10 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
         monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
         model = tf.build("hy_v4_flash")
 
-        # Tiny hy_v4_flash uses index_topk=2, index_kpool=2 -> prompts of 18/16
-        # tokens are well past index_topk so _batch_step takes the paged
-        # gather_rows_layer + mla_sparse_decode_pool path.
+        # Tiny fp32 hy_v4_flash uses index_topk=2, index_kpool=2 -> prompts of
+        # 18/16 tokens exercise the sparse batch_step path (the half-precision
+        # width-512 gather_rows_layer + sdpa_sparse_decode_pool path is tested
+        # separately on GPU).
         p0 = [(i * 3 + 1) % 60 + 1 for i in range(18)]
         p1 = [(i * 7 + 2) % 60 + 1 for i in range(16)]
         dc0 = make_prompt_cache(model)
@@ -2030,5 +2031,962 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             assert _max_abs_diff(gb_v, mx.concatenate([v_init, v_b], axis=2)) == 0.0
             release_prompt_cache([ca, cb])
             assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_wrap_batch_prompt_cache_qsa_cold_b2_and_exception_cleanup(self):
+        """Cold B=2 BatchQSAKVCache wraps into PagedBatchQSAKVCache via
+        wrap_batch_prompt_cache without AttributeError on .ratio, matches
+        dense forward parity, and releases leases if wrapping fails."""
+        model, _ = _build_tiny_qwen4(num_layers=2, indexer_budget=16)
+        pool = build_page_pool_for_model(
+            model, env={"GMLX_KV_PAGED": "qsa"}, context_length=512
+        )
+        assert pool is not None
+        try:
+            # Cold B=2 batch via production helper (_ar._make_cache).
+            batch_c = _ar._make_cache(model, [0, 0], kv_pool=pool)
+            assert any(isinstance(c, PagedBatchQSAKVCache) for c in batch_c)
+            ref_c = _ar._make_cache(model, [0, 0])
+
+            mx.random.seed(19)
+            p_ids = mx.array(
+                [
+                    [(i * 3 + 1) % 60 + 1 for i in range(12)],
+                    [(i * 5 + 2) % 60 + 1 for i in range(12)],
+                ],
+                dtype=mx.int32,
+            )
+            out_p = model(p_ids, cache=batch_c)[:, -1, :]
+            out_d = model(p_ids, cache=ref_c)[:, -1, :]
+            mx.eval(out_p, out_d)
+            assert _max_abs_diff(out_p, out_d) < 2e-2
+
+            step = mx.array([[7], [11]], dtype=mx.int32)
+            out_p2 = model(step, cache=batch_c)[:, -1, :]
+            out_d2 = model(step, cache=ref_c)[:, -1, :]
+            mx.eval(out_p2, out_d2)
+            assert _max_abs_diff(out_p2, out_d2) < 2e-2
+
+            release_prompt_cache(batch_c)
+            assert pool.pool_unclosed_leases == 0
+
+            # Exception during wrap_batch_prompt_cache releases all leases.
+            bad_rows = [QSAKVCache(4), QSAKVCache(4)]
+            bad_batch = [
+                BatchQSAKVCache(bad_rows),
+                BatchQSAKVCache([QSAKVCache(4), QSAKVCache(4)]),
+            ]
+            orig_create = PagedQSAKVCache.create
+            calls = [0]
+
+            def _boom(*args, **kwargs):
+                calls[0] += 1
+                if calls[0] == 3:
+                    raise RuntimeError("injected wrap failure")
+                return orig_create(*args, **kwargs)
+
+            PagedQSAKVCache.create = classmethod(
+                lambda cls, *a, **kw: _boom(*a, **kw)
+            )
+            try:
+                with pytest.raises(RuntimeError, match="injected wrap failure"):
+                    pool.wrap_batch_prompt_cache(bad_batch, [0, 0], model=model)
+            finally:
+                PagedQSAKVCache.create = orig_create
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_drop_empty_extents_reuse_does_not_corrupt_on_restore_cursor(self):
+        """Dropping an empty extent and allocating a new extent in the same
+        slot invalidates slab rollback history so restore_cursor on another
+        lease never replaces the new extent's slab with the dropped one."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=128,
+            budget_bytes=32 << 20,
+        )
+        try:
+            # Force 1-page extents via _configure_pool_geometry so Lease A sits
+            # strictly on extent 0 and Lease C sits strictly on extent 1.
+            _configure_pool_geometry(pool, 1)
+            la = pool.create_lease()
+            lc = pool.create_lease()
+            ca = PagedKVCache.create(pool, la, 0)
+            cc = PagedKVCache.create(pool, lc, 0)
+            k_a = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            v_a = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            k_c = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            v_c = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            mx.eval(k_a, v_a, k_c, v_c)
+            ca.update_and_fetch(k_a, v_a)
+            cc.update_and_fetch(k_c, v_c)
+            assert not ca._dense_fallback and not cc._dense_fallback
+            assert la.extent_id == 0
+            assert lc.extent_id == 1
+
+            la.single_run = False
+            snap_a = ca.snapshot_cursor()
+
+            # Drop extent 1 after releasing Lease C.
+            cc.release()
+            pool.drain()
+            assert pool.drop_empty_extents() > 0
+            assert pool._extents[1] is None
+
+            # Reallocate extent 1 with a different page count and write via
+            # single-run kv_append_strided (note_slab_write).
+            pool.extent_schedule = lambda: [2] * 16
+            pool._headroom_fn = lambda: max(1, int(pool.bytes_per_page) * 4)
+            ld = pool.create_lease()
+            cd = PagedKVCache.create(pool, ld, 0)
+            k_d = mx.random.normal((1, 2, 20, 16)).astype(mx.float16)
+            v_d = mx.random.normal((1, 2, 20, 16)).astype(mx.float16)
+            mx.eval(k_d, v_d)
+            cd.update_and_fetch(k_d, v_d)
+            assert ld.extent_id == 1
+            slab_d = pool._extents[1].slabs[0]
+            assert slab_d is not None
+
+            ca.restore_cursor(snap_a)
+            assert pool._extents[1].slabs[0] is slab_d
+            dk, dv = cd.keys, cd.values
+            mx.eval(dk, dv)
+            assert _max_abs_diff(dk, k_d) == 0.0
+            assert _max_abs_diff(dv, v_d) == 0.0
+            release_prompt_cache([ca, cd])
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_restore_cursor_single_run_interleaving_and_preexisting_deps(self):
+        """restore_layer_slabs respects intervening single-run note_slab_write
+        entries, restores pre-existing foreign _last_write_deps popped by
+        update_layer_slabs, and keys slab tracking by monotonic _holder_key."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+        )
+        try:
+            # Case A: intervening single-run write by Lease D after snap_a.
+            la = pool.create_lease()
+            ld = pool.create_lease()
+            assert la._holder_key < 0 and ld._holder_key < 0
+            assert la._holder_key != ld._holder_key
+            ca = PagedKVCache.create(pool, la, 0)
+            cd = PagedKVCache.create(pool, ld, 0)
+            k0 = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            v0 = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            mx.eval(k0, v0)
+            ca.update_and_fetch(k0, v0)
+            cd.update_and_fetch(k0, v0)
+            assert la.extent_id == ld.extent_id >= 0
+            eid = la.extent_id
+            la.single_run = False
+            assert ld.single_run is True
+
+            snap_a = ca.snapshot_cursor()
+            k_d = mx.random.normal((1, 2, 8, 16)).astype(mx.float16)
+            v_d = mx.random.normal((1, 2, 8, 16)).astype(mx.float16)
+            k_a = mx.random.normal((1, 2, 8, 16)).astype(mx.float16)
+            v_a = mx.random.normal((1, 2, 8, 16)).astype(mx.float16)
+            mx.eval(k_d, v_d, k_a, v_a)
+            # Single-run Lease D writes (note_slab_write), then split-row Lease A
+            # writes (update_layer_slabs pops _last_write_deps).
+            cd.update_and_fetch(k_d, v_d)
+            ca.update_and_fetch(k_a, v_a)
+            slab_after = pool._extents[eid].slabs[0]
+            ca.restore_cursor(snap_a)
+            assert pool._extents[eid].slabs[0] is slab_after
+            gd_k, gd_v = cd.keys, cd.values
+            mx.eval(gd_k, gd_v)
+            assert _max_abs_diff(gd_k, mx.concatenate([k0, k_d], axis=2)) == 0.0
+            assert _max_abs_diff(gd_v, mx.concatenate([v0, v_d], axis=2)) == 0.0
+
+            # Case B: pre-existing single-run dep on Lease D BEFORE snap_a is
+            # restored into _last_write_deps when Lease A rolls back its own write.
+            k_d2 = mx.random.normal((1, 2, 4, 16)).astype(mx.float16)
+            v_d2 = mx.random.normal((1, 2, 4, 16)).astype(mx.float16)
+            mx.eval(k_d2, v_d2)
+            cd.update_and_fetch(k_d2, v_d2)
+            assert ld._holder_key in pool._last_write_deps.get((0, eid), {})
+            dep_d2 = pool._last_write_deps[(0, eid)][ld._holder_key]
+
+            slab_before = pool._extents[eid].slabs[0]
+            snap_a2 = ca.snapshot_cursor()
+            ca.update_and_fetch(k_a, v_a)
+            assert (0, eid) not in pool._last_write_deps
+            ca.restore_cursor(snap_a2)
+            assert pool._extents[eid].slabs[0] is slab_before
+            assert pool._last_write_deps.get((0, eid), {}).get(ld._holder_key) == dep_d2
+
+            release_prompt_cache([ca, cd])
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_msa_exact_disk_save_and_l0_dense_restore_preserve_4d_ik(
+        self, tmp_path
+    ):
+        """Paged MSA exact-tier disk persistence and L0 SpecPrefixCache restore
+        into a dense MSAKVCache preserve 4-D ik [1, 1, T, D_idx] without
+        crashing or refusing the pool layer."""
+        from tests.cluster import tiny_families as tf
+
+        model = tf.build("minimax_m3")
+        pool = build_page_pool_for_model(
+            model, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+        )
+        assert pool is not None
+        disk = _apc.DiskBlockStore(str(tmp_path / "msa_disk"), max_bytes=32 << 20)
+        mgr = GmlxAPCManager(
+            num_blocks=64,
+            block_size=16,
+            disk=disk,
+        )
+        mgr._disk_min_free_ram_bytes = 0
+        mgr.kv_pool = pool
+        try:
+            prompt = [(i * 5 + 3) % 60 + 1 for i in range(20)]
+            next_tok = mx.array([[13]], dtype=mx.int32)
+            # Dense reference for 20-token prompt + 1-token continuation.
+            ref_c = make_prompt_cache(model)
+            mx.eval(model(mx.array([prompt], dtype=mx.int32), cache=ref_c))
+            ref_out = model(next_tok, cache=ref_c)[:, -1, :]
+            mx.eval(ref_out)
+
+            # 1. Exact-tier paged store -> disk flush -> RAM clear -> restore
+            #    into both dense MSAKVCache and paged PagedMSAKVCache.
+            pc = make_prompt_cache(model, kv_pool=pool)
+            mx.eval(model(mx.array([prompt], dtype=mx.int32), cache=pc))
+            # Capture L0 SpecPrefixCache while pc is live (before retirement).
+            prompt_arr = mx.array([prompt], dtype=mx.int32)
+            l0 = SpecPrefixCache(max_entries=2, min_prefix=8)
+            l0.store(prompt_arr, pc, mx.zeros((1, 1, 1)))
+            mgr.store_exact_cache(prompt, pc, extra_hash=0)
+            disk.flush()
+
+            # Clear RAM exact tier so lookup reloads from disk (query has +1
+            # token so max_prefix_tokens covers the full 20-token entry).
+            mgr._exact_cache.clear()
+            query = prompt + [13]
+            warm_disk, hit_len = mgr.lookup_exact_cache(query, extra_hash=0)
+            assert hit_len == len(prompt)
+            assert warm_disk is not None
+            msa_disk = [x for x in warm_disk if isinstance(x, MSAKVCache)]
+            assert msa_disk
+            assert all(x.ik is not None and x.ik.ndim == 4 for x in msa_disk)
+
+            # Continuing on the disk-restored dense MSAKVCache must match ref.
+            out_disk_dense = model(next_tok, cache=warm_disk)[:, -1, :]
+            mx.eval(out_disk_dense)
+            assert _max_abs_diff(out_disk_dense, ref_out) < 1e-3
+
+            # Reload from disk into fresh PagedMSAKVCache via prefix_cache_restore.
+            mgr._exact_cache.clear()
+            warm_disk2, hit_len2 = mgr.lookup_exact_cache(query, extra_hash=0)
+            assert hit_len2 == len(prompt) and warm_disk2 is not None
+            pc_restored = make_prompt_cache(model, kv_pool=pool)
+            for dst, src in zip(pc_restored, warm_disk2):
+                if hasattr(dst, "prefix_cache_restore") and hasattr(
+                    src, "prefix_cache_snapshot"
+                ):
+                    dst.prefix_cache_restore(src.prefix_cache_snapshot())
+            assert not any(
+                pool.is_layer_refused(c.layer_idx)
+                for c in pc_restored
+                if isinstance(c, PagedMSAKVCache)
+            )
+            out_disk_paged = model(next_tok, cache=pc_restored)[:, -1, :]
+            mx.eval(out_disk_paged)
+            assert _max_abs_diff(out_disk_paged, ref_out) < 1e-3
+
+            # 2. L0 SpecPrefixCache restore of PagedMSAKVCache span into dense MSAKVCache.
+            dense_target = make_prompt_cache(model)
+            l0_hit = l0.lookup(mx.array([query], dtype=mx.int32))
+            assert l0_hit is not None
+            hit_n, l0_entry = l0_hit
+            assert hit_n == len(prompt)
+            l0.restore(l0_entry, dense_target)
+            msa_l0 = [x for x in dense_target if isinstance(x, MSAKVCache)]
+            assert msa_l0
+            assert all(x.ik is not None and x.ik.ndim == 4 for x in msa_l0)
+            out_l0_dense = model(next_tok, cache=dense_target)[:, -1, :]
+            mx.eval(out_l0_dense)
+            assert _max_abs_diff(out_l0_dense, ref_out) < 1e-3
+
+            release_prompt_cache(pc)
+            release_prompt_cache(pc_restored)
+            l0.clear()
+            mgr.clear()
+            for pp in iter_pools(pool):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            disk.close()
+            pool.close()
+
+    def test_prepare_paged_capacity_qsa_shared_stream3_cow_before_no_grow(self):
+        """prepare_paged_capacity CoWs shared prefix pages when a warm
+        PagedQSAKVCache still has unfinished stream-3 blocks (_n_blocks == 0),
+        so ensure_blocks_finished succeeds inside _paged_no_grow."""
+        from gmlx.cache.paged_kv import paged_no_grow, prepare_paged_capacity
+
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            pool_kind="qsa",
+        )
+        try:
+            l1 = pool.create_lease()
+            c1 = PagedQSAKVCache.create(pool, l1, 0, ratio=4)
+            mx.random.seed(23)
+            k = mx.random.normal((1, 2, 32, 32)).astype(mx.float16)
+            v = mx.random.normal((1, 2, 32, 32)).astype(mx.float16)
+            ik = mx.random.normal((1, 32, 16)).astype(mx.float16)
+            mx.eval(k, v, ik)
+            c1.append_qsa(k, v, ik)
+            assert c1._n_blocks == 0
+            span = pool.capture_span(l1, 32, retire=True)
+            assert span is not None
+            c1.release()
+
+            # Warm hit on shared span with _n_blocks == 0.
+            l2 = pool.create_lease()
+            c2 = PagedQSAKVCache.create(pool, l2, 0, ratio=4)
+            c2.set_pending_span(span, 32, has_pos=False, n_blocks=0)
+            # Admit and prepare for a 4-token verify step before paged_no_grow.
+            prepare_paged_capacity([c2], 4)
+            assert not pool.would_overwrite_shared(l2, 0, 36)
+
+            def _finish(raw: mx.array, b0: int) -> mx.array:
+                del b0
+                return raw.reshape(1, -1, 4, raw.shape[-1]).mean(axis=2)
+
+            with paged_no_grow([c2]):
+                c2.ensure_blocks_finished(8, _finish)
+            assert c2._n_blocks == 8
+            c2.release()
+            span.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_ingest_dense_qsa_and_nemochonk_batches_stay_paged_and_cursor_guard(
+        self,
+    ):
+        """Joining dense BatchQSAKVCache or BatchNemochonkAttnCache into live
+        paged caches via _extend_cache ingests them into PagePool without
+        demoting to dense, and snapshot_cursor rejects mixed dense fallback rows."""
+        from tests.cluster import tiny_families as tf
+
+        # 1. Qwen4Exp QSA: live PagedBatchQSAKVCache (and single-row PagedQSAKVCache)
+        #    joined with dense BatchQSAKVCache stays paged and matches dense parity.
+        q_model, _ = _build_tiny_qwen4(num_layers=2, indexer_budget=16)
+        q_pool = build_page_pool_for_model(
+            q_model, env={"GMLX_KV_PAGED": "qsa"}, context_length=512
+        )
+        assert q_pool is not None
+        try:
+            p0 = [(i * 3 + 1) % 60 + 1 for i in range(10)]
+            p1 = [(i * 5 + 2) % 60 + 1 for i in range(12)]
+            p2 = [(i * 7 + 4) % 60 + 1 for i in range(14)]
+            # Dense reference.
+            d0 = make_prompt_cache(q_model)
+            d1 = make_prompt_cache(q_model)
+            d2 = make_prompt_cache(q_model)
+            mx.eval(q_model(mx.array([p0], dtype=mx.int32), cache=d0))
+            mx.eval(q_model(mx.array([p1], dtype=mx.int32), cache=d1))
+            mx.eval(q_model(mx.array([p2], dtype=mx.int32), cache=d2))
+            d_b12 = _ar._extend_cache(d1, d2)
+            d_all = _ar._extend_cache(d0, d_b12)
+            step3 = mx.array([[5], [9], [14]], dtype=mx.int32)
+            ref_q = q_model(step3, cache=d_all)[:, -1, :]
+            mx.eval(ref_q)
+
+            # Paged single-row + dense BatchQSAKVCache (2 rows) via _extend_cache.
+            pc0 = make_prompt_cache(q_model, kv_pool=q_pool)
+            mx.eval(q_model(mx.array([p0], dtype=mx.int32), cache=pc0))
+            db1 = make_prompt_cache(q_model)
+            db2 = make_prompt_cache(q_model)
+            mx.eval(q_model(mx.array([p1], dtype=mx.int32), cache=db1))
+            mx.eval(q_model(mx.array([p2], dtype=mx.int32), cache=db2))
+            dense_b = _ar._extend_cache(db1, db2)
+            assert any(type(c) is BatchQSAKVCache for c in dense_b)
+
+            joined_q = _ar._extend_cache(pc0, dense_b)
+            p_qsa = [c for c in joined_q if isinstance(c, PagedBatchQSAKVCache)]
+            assert p_qsa
+            assert all(c.all_rows_active_paged() for c in p_qsa)
+            got_q = q_model(step3, cache=joined_q)[:, -1, :]
+            mx.eval(got_q)
+            assert _max_abs_diff(got_q, ref_q) < 2e-2
+
+            # snapshot_cursor must raise TypeError if a row is dense fallback.
+            saved_row = p_qsa[0].rows[1]
+            p_qsa[0].rows[1] = QSAKVCache(4)
+            with pytest.raises(TypeError):
+                p_qsa[0].snapshot_cursor()
+            p_qsa[0].rows[1] = saved_row
+            release_prompt_cache(joined_q)
+            assert q_pool.pool_unclosed_leases == 0
+        finally:
+            q_pool.close()
+
+        # 2. Nemochonk: live PagedBatchNemochonkAttnCache joined with dense
+        #    BatchNemochonkAttnCache stays paged and matches dense parity.
+        n_model = tf.build("nemochonk")
+        n_pool = build_page_pool_for_model(
+            n_model, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+        )
+        assert n_pool is not None
+        try:
+            p0 = [(i * 3 + 1) % 60 + 1 for i in range(9)]
+            p1 = [(i * 5 + 2) % 60 + 1 for i in range(11)]
+            p2 = [(i * 7 + 4) % 60 + 1 for i in range(10)]
+            d0 = make_prompt_cache(n_model)
+            d1 = make_prompt_cache(n_model)
+            d2 = make_prompt_cache(n_model)
+            mx.eval(n_model(mx.array([p0], dtype=mx.int32), cache=d0))
+            mx.eval(n_model(mx.array([p1], dtype=mx.int32), cache=d1))
+            mx.eval(n_model(mx.array([p2], dtype=mx.int32), cache=d2))
+            d_all = _ar._extend_cache(d0, _ar._extend_cache(d1, d2))
+            step3 = mx.array([[4], [8], [12]], dtype=mx.int32)
+            ref_n = n_model(step3, cache=d_all)[:, -1, :]
+            mx.eval(ref_n)
+
+            pc0 = make_prompt_cache(n_model, kv_pool=n_pool)
+            mx.eval(n_model(mx.array([p0], dtype=mx.int32), cache=pc0))
+            db1 = make_prompt_cache(n_model)
+            db2 = make_prompt_cache(n_model)
+            mx.eval(n_model(mx.array([p1], dtype=mx.int32), cache=db1))
+            mx.eval(n_model(mx.array([p2], dtype=mx.int32), cache=db2))
+            dense_nb = _ar._extend_cache(db1, db2)
+
+            joined_n = _ar._extend_cache(pc0, dense_nb)
+            p_nemo = [
+                c for c in joined_n if isinstance(c, PagedBatchNemochonkAttnCache)
+            ]
+            assert p_nemo
+            assert all(c.all_rows_active_paged() for c in p_nemo)
+            got_n = n_model(step3, cache=joined_n)[:, -1, :]
+            mx.eval(got_n)
+            assert _max_abs_diff(got_n, ref_n) < 2e-2
+
+            # snapshot_cursor must raise TypeError if a row is dense fallback.
+            saved_nr = p_nemo[0].rows[1]
+            p_nemo[0].rows[1] = NemochonkAttnCache()
+            with pytest.raises(TypeError):
+                p_nemo[0].snapshot_cursor()
+            p_nemo[0].rows[1] = saved_nr
+            release_prompt_cache(joined_n)
+            for pp in iter_pools(n_pool):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            n_pool.close()
+
+    def test_paged_kv_view_ik_side_and_deepseek_v41_batch_left_padding_guards(
+        self,
+    ):
+        """PagedKVView(cache, 'ik') reports stream-2 dtype/shape/materialize,
+        and deepseek_v41._batch_left_padding declines PagedBatchWindowKVCache
+        when right-padding, _row_ends, or partial-window rows are active."""
+        from gmlx.cache.paged_kv import PagedBatchWindowKVCache
+        from gmlx.cache.paged_sdpa import PagedKVView
+        from gmlx.models.deepseek_v41 import model as dsv41
+
+        # 1. PagedKVView("ik") on 3-stream PagedMSAKVCache.
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            allow_latent=True,
+        )
+        try:
+            lease = pool.create_lease()
+            mc = PagedMSAKVCache.create(pool, lease, 0)
+            k = mx.random.normal((1, 2, 10, 16)).astype(mx.float16)
+            v = mx.random.normal((1, 2, 10, 16)).astype(mx.float16)
+            ik = mx.random.normal((1, 1, 10, 8)).astype(mx.bfloat16)
+            mx.eval(k, v, ik)
+            mc.update_and_fetch_msa(k[:, :, :4, :], v[:, :, :4, :], ik[:, :, :4, :])
+            # Split-row view path returns PagedKVView for k, v, and ik.
+            lease.single_run = False
+            kv_v, vv_v, ik_v = mc.update_and_fetch_msa_views(
+                k[:, :, 4:, :], v[:, :, 4:, :], ik[:, :, 4:, :]
+            )
+            assert isinstance(ik_v, PagedKVView) and ik_v.side == "ik"
+            assert ik_v.dtype == mx.bfloat16
+            assert ik_v.shape == (1, 1, 10, 8)
+            mat_ik = ik_v.materialize()
+            mx.eval(mat_ik)
+            assert _max_abs_diff(mat_ik, ik) == 0.0
+            del kv_v, vv_v
+            mc.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+        # 2. deepseek_v41._batch_left_padding guards on PagedBatchWindowKVCache.
+        wpool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            pool_kind="window",
+        )
+        try:
+            l0 = wpool.create_lease(window_size=16)
+            l1 = wpool.create_lease(window_size=16)
+            r0 = PagedWindowKVCache.create(wpool, l0, 0, max_size=16)
+            r1 = PagedWindowKVCache.create(wpool, l1, 0, max_size=16)
+            bc = PagedBatchWindowKVCache(wpool, 0, [r0, r1], max_size=16, left_padding=[0, 2])
+            k_in = mx.random.normal((2, 2, 6, 16)).astype(mx.float16)
+            v_in = mx.random.normal((2, 2, 6, 16)).astype(mx.float16)
+            mx.eval(k_in, v_in)
+            bc.update_and_fetch(k_in, v_in)
+            lp = dsv41._batch_left_padding(bc, 2)
+            assert lp is not None and lp.tolist() == [0, 2]
+
+            # _right_padding active -> None.
+            bc._right_padding = mx.array([0, 1], dtype=mx.int32)
+            assert dsv41._batch_left_padding(bc, 2) is None
+            bc._right_padding = None
+
+            # _row_ends active -> None.
+            bc._set_row_ends([6, 4])
+            assert dsv41._batch_left_padding(bc, 2) is None
+            bc._clear_row_ends()
+
+            # Partial-window row (r.size() < r.offset) -> None.
+            object.__setattr__(r0, "_offset", 12)
+            object.__setattr__(r0, "_valid_start_pos", 6)
+            assert r0.size() < r0.offset
+            assert dsv41._batch_left_padding(bc, 2) is None
+
+            release_prompt_cache([bc])
+            assert wpool.pool_unclosed_leases == 0
+        finally:
+            wpool.close()
+
+
+class TestPagedLatentRealWidthPoolKernelsGPU:
+    """Real-width bfloat16 GPU parity tests that verify each MLA / indexer
+    kq.*_pool kernel actually fires (no silent fallback to materialize)."""
+
+    @staticmethod
+    def _skip_unless_metal_gpu() -> None:
+        if not _real_apple_gpu() or mx.default_device().type != mx.DeviceType.gpu:
+            pytest.skip("needs a real Apple GPU")
+
+    def test_hy_v4_flash_real_width_pool_kernels_gpu_parity(self, monkeypatch):
+        """Width-512 bfloat16 hy_v4_flash fires sdpa_sparse_prefill_pool,
+        sdpa_sparse_decode_pool (_step_raw), and B=2 gather_rows_layer +
+        sdpa_sparse_decode_pool (_batch_step) without materializing KV."""
+        self._skip_unless_metal_gpu()
+        if not (
+            hasattr(kq, "sdpa_sparse_prefill_pool")
+            and hasattr(kq, "sdpa_sparse_decode_pool")
+        ):
+            pytest.skip("mlx-kquant lacks hy_v4_flash sparse pool kernels")
+        from gmlx.models.hy_v4_flash import model as hvf_m
+        from tests.cluster import tiny_families as tf
+
+        cfg = dict(tf.CONFIGS["hy_v4_flash"])
+        cfg.update(
+            num_hidden_layers=4,
+            num_attention_heads=[4, 4, 4, 4],
+            kv_lora_rank=512,
+            qk_nope_head_dim=64,
+            qk_rope_head_dim=64,
+            v_head_dim=64,
+            index_head_dim=64,
+            index_topk=2,
+            index_kpool=2,
+            first_k_dense_replace=4,
+        )
+        mx.random.seed(31)
+        model, _ = tf.build_model(cfg)
+        model.set_dtype(mx.bfloat16)
+        tf._fill_zeros(model)
+        model.eval()
+        mx.eval(model.parameters())
+
+        # Spy on _kq_tail_kernel to confirm pool kernels fire.
+        counts = {"prefill_pool": 0, "decode_pool": 0}
+        orig_tail = hvf_m._kq_tail_kernel
+
+        def _spy_tail(name: str):
+            fn = orig_tail(name)
+            if fn is None:
+                return None
+            if name == "sdpa_sparse_prefill_pool":
+                def _wrap_p(*a, **kw):
+                    counts["prefill_pool"] += 1
+                    return fn(*a, **kw)
+                return _wrap_p
+            if name == "sdpa_sparse_decode_pool":
+                def _wrap_d(*a, **kw):
+                    counts["decode_pool"] += 1
+                    return fn(*a, **kw)
+                return _wrap_d
+            return fn
+
+        monkeypatch.setattr(hvf_m, "_kq_tail_kernel", _spy_tail)
+
+        # Prompt > 128 tokens with 1-page (128-tok) extents puts the B=1 row
+        # onto 2 extents (single_run=False -> PagedKVView -> *_pool kernels).
+        p0 = [(i * 3 + 1) % 60 + 1 for i in range(140)]
+        p1 = [(i * 7 + 2) % 60 + 1 for i in range(136)]
+        # Dense references: B=1 prefill + decode, then B=2 batch decode.
+        dc0 = make_prompt_cache(model)
+        dc1 = make_prompt_cache(model)
+        ref_pre0 = model(mx.array([p0], dtype=mx.int32), cache=dc0)[:, -1, :]
+        ref_dec0 = model(mx.array([[5]], dtype=mx.int32), cache=dc0)[:, -1, :]
+        mx.eval(ref_pre0, ref_dec0)
+        mx.eval(model(mx.array([p1], dtype=mx.int32), cache=dc1))
+        dc_b = _ar._extend_cache(dc0, dc1)
+        step_b = mx.array([[9], [13]], dtype=mx.int32)
+        ref_b = model(step_b, cache=dc_b)[:, -1, :]
+        mx.eval(ref_b)
+
+        pool = build_page_pool_for_model(
+            model,
+            env={"GMLX_KV_PAGED": "latent", "GMLX_KV_PAGE_SIZE": "128"},
+            context_length=512,
+        )
+        assert pool is not None
+        _configure_pool_geometry(pool, 1)
+        try:
+            pc0 = make_prompt_cache(model, kv_pool=pool)
+            pc1 = make_prompt_cache(model, kv_pool=pool)
+            got_pre0 = model(mx.array([p0], dtype=mx.int32), cache=pc0)[:, -1, :]
+            mx.eval(got_pre0)
+            assert counts["prefill_pool"] > 0
+            assert _max_abs_diff(got_pre0, ref_pre0) < 5e-2
+
+            dec_before = counts["decode_pool"]
+            got_dec0 = model(mx.array([[5]], dtype=mx.int32), cache=pc0)[:, -1, :]
+            mx.eval(got_dec0)
+            assert counts["decode_pool"] > dec_before
+            assert _max_abs_diff(got_dec0, ref_dec0) < 5e-2
+
+            mx.eval(model(mx.array([p1], dtype=mx.int32), cache=pc1))
+            pc_b = _ar._extend_cache(pc0, pc1)
+            batch_before = counts["decode_pool"]
+            got_b = model(step_b, cache=pc_b)[:, -1, :]
+            mx.eval(got_b)
+            assert counts["decode_pool"] > batch_before
+            assert _max_abs_diff(got_b, ref_b) < 5e-2
+
+            release_prompt_cache(pc_b)
+            for pp in iter_pools(pool):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_hy_v4_real_width_pool_kernels_gpu_parity(self, monkeypatch):
+        """Width-512 / index_head_dim=128 / topk=512 bfloat16 hy_v4 fires
+        both dsa_indexer_score_decode_pool and sdpa_sparse_decode_pool."""
+        self._skip_unless_metal_gpu()
+        if not (
+            hasattr(kq, "dsa_indexer_score_decode_pool")
+            and hasattr(kq, "sdpa_sparse_decode_pool")
+        ):
+            pytest.skip("mlx-kquant lacks hy_v4 sparse/indexer pool kernels")
+        from gmlx.models.hy_v4 import idx_kernels as hv_idx
+        from gmlx.models.hy_v4 import model as hv_m
+        from tests.cluster import tiny_families as tf
+
+        cfg = dict(tf.CONFIGS["hy_v4"])
+        cfg.update(
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            kv_lora_rank=512,
+            qk_nope_head_dim=64,
+            qk_rope_head_dim=64,
+            v_head_dim=64,
+            index_n_heads=32,
+            index_head_dim=128,
+            index_topk=512,
+            index_is_full=[1],
+            first_k_dense_replace=1,
+        )
+        mx.random.seed(37)
+        model, _ = tf.build_model(cfg)
+        model.set_dtype(mx.bfloat16)
+        tf._fill_zeros(model)
+        model.eval()
+        mx.eval(model.parameters())
+
+        counts = {"idx_pool": 0, "sdpa_pool": 0}
+        orig_tail = hv_m._kq_tail_kernel
+
+        def _spy_tail(name: str):
+            fn = orig_tail(name)
+            if fn is not None and name == "sdpa_sparse_decode_pool":
+                def _wrap(*a, **kw):
+                    counts["sdpa_pool"] += 1
+                    return fn(*a, **kw)
+                return _wrap
+            return fn
+
+        orig_idx_fn = hv_idx._kq.dsa_indexer_score_decode_pool
+
+        def _spy_idx(*a, **kw):
+            counts["idx_pool"] += 1
+            return orig_idx_fn(*a, **kw)
+
+        monkeypatch.setattr(hv_m, "_kq_tail_kernel", _spy_tail)
+        monkeypatch.setattr(hv_idx._kq, "dsa_indexer_score_decode_pool", _spy_idx)
+
+        prompt = [(i * 5 + 3) % 60 + 1 for i in range(520)]
+        dc = make_prompt_cache(model)
+        mx.eval(model(mx.array([prompt], dtype=mx.int32), cache=dc))
+        ref_dec = model(mx.array([[11]], dtype=mx.int32), cache=dc)[:, -1, :]
+        mx.eval(ref_dec)
+
+        pool = build_page_pool_for_model(
+            model, env={"GMLX_KV_PAGED": "latent"}, context_length=1024
+        )
+        assert pool is not None
+        # 1-page extents (256 tokens) put the 520-token row onto 3 extents
+        # (single_run=False -> PagedKVView -> dsa_indexer_score_decode_pool
+        # and sdpa_sparse_decode_pool).
+        _configure_pool_geometry(pool, 1)
+        try:
+            pc = make_prompt_cache(model, kv_pool=pool)
+            mx.eval(model(mx.array([prompt], dtype=mx.int32), cache=pc))
+            got_dec = model(mx.array([[11]], dtype=mx.int32), cache=pc)[:, -1, :]
+            mx.eval(got_dec)
+            assert counts["idx_pool"] > 0
+            assert counts["sdpa_pool"] > 0
+            assert _max_abs_diff(got_dec, ref_dec) < 5e-2
+            release_prompt_cache(pc)
+            for pp in iter_pools(pool):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_glm5_next_real_width_indexed_pool_kernel_gpu_parity(
+        self, monkeypatch
+    ):
+        """Width-512 bfloat16 glm5_next fires sdpa_fa_indexed_pool on sparse
+        decode and matches dense parity."""
+        self._skip_unless_metal_gpu()
+        if not hasattr(kq, "sdpa_fa_indexed_pool"):
+            pytest.skip("mlx-kquant lacks sdpa_fa_indexed_pool")
+        from tests.cluster import tiny_families as tf
+
+        cfg = dict(tf.CONFIGS["glm5_next"])
+        cfg.update(
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            num_attention_heads=4,
+            kv_lora_rank=512,
+            qk_nope_head_dim=64,
+            v_head_dim=64,
+            index_topk=2,
+            index_kpool=2,
+            first_k_dense_replace=2,
+        )
+        mx.random.seed(41)
+        model, _ = tf.build_model(cfg)
+        model.set_dtype(mx.bfloat16)
+        tf._fill_zeros(model)
+        model.eval()
+        mx.eval(model.parameters())
+
+        # Exercise Glm5NextMLAAttention directly (layer 1) with build_page_pool_for_model
+        # and make_prompt_cache so KDA layer-0 float16 decay noise does not mask
+        # attention parity. Prompt > 128 tokens with 1-page (128-tok) extents
+        # spans 2 extents (single_run=False -> PagedKVView -> sdpa_fa_indexed_pool).
+        mla = model.layers[1].self_attn
+        hidden = int(cfg["hidden_size"])
+        x_pre = (mx.random.normal((1, 140, hidden)) * 0.2).astype(mx.bfloat16)
+        x_dec = (mx.random.normal((1, 1, hidden)) * 0.2).astype(mx.bfloat16)
+        mx.eval(x_pre, x_dec)
+
+        dc = make_prompt_cache(model)
+        mx.eval(mla(x_pre, mask="causal", cache=dc[1]))
+        ref_dec = mla(x_dec, mask=None, cache=dc[1])
+        mx.eval(ref_dec)
+
+        pool = build_page_pool_for_model(
+            model,
+            env={"GMLX_KV_PAGED": "latent", "GMLX_KV_PAGE_SIZE": "128"},
+            context_length=512,
+        )
+        assert pool is not None
+        _configure_pool_geometry(pool, 1)
+        counts = {"fa_indexed_pool": 0}
+        orig_op = kq.sdpa_fa_indexed_pool
+
+        def _spy_fa(*a, **kw):
+            counts["fa_indexed_pool"] += 1
+            return orig_op(*a, **kw)
+
+        monkeypatch.setattr(kq, "sdpa_fa_indexed_pool", _spy_fa)
+        try:
+            pc = make_prompt_cache(model, kv_pool=pool)
+            mx.eval(mla(x_pre, mask="causal", cache=pc[1]))
+            got_dec = mla(x_dec, mask=None, cache=pc[1])
+            mx.eval(got_dec)
+            assert counts["fa_indexed_pool"] > 0
+            assert _max_abs_diff(got_dec, ref_dec) < 1e-2
+            release_prompt_cache(pc)
+            for pp in iter_pools(pool):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_nemochonk_real_width_pool_kernels_gpu_parity(self, monkeypatch):
+        """Real-width (head_dim=128, indexer_head_dim=128, top_k=512) bfloat16
+        nemochonk fires dsa_indexer_score_decode_pool (split-row B=1),
+        qsa_batch_dense_attend_pool (B=2 dense), qsa_batch_sparse_select_pool
+        and qsa_batch_sparse_attend_pool (B=2 sparse), all matching dense."""
+        self._skip_unless_metal_gpu()
+        required = (
+            "dsa_indexer_score_decode_pool",
+            "qsa_batch_dense_attend_pool",
+            "qsa_batch_sparse_select_pool",
+            "qsa_batch_sparse_attend_pool",
+        )
+        if not all(hasattr(kq, op) for op in required):
+            pytest.skip("mlx-kquant lacks nemochonk pool kernels")
+        from gmlx.models.nemochonk import model as nc_m
+        from tests.cluster import tiny_families as tf
+
+        cfg = dict(tf.CONFIGS["nemochonk"])
+        cfg.update(
+            num_hidden_layers=2,
+            num_key_value_heads=[0, 1],
+            head_dim=128,
+            v_head_dim=128,
+            intermediate_size=[64, 0],
+            moe_intermediate_size=[0, 0],
+            indexer_n_heads=4,
+            indexer_head_dim=128,
+            indexer_top_k=512,
+        )
+        mx.random.seed(43)
+        model, _ = tf.build_model(cfg)
+        model.set_dtype(mx.bfloat16)
+        tf._fill_zeros(model)
+        model.eval()
+        mx.eval(model.parameters())
+
+        counts = {k: 0 for k in required}
+        orig_kq_op = nc_m._kq_op
+
+        def _spy_op(name: str):
+            fn = orig_kq_op(name)
+            if fn is not None and name in counts:
+                def _wrap(*a, **kw):
+                    counts[name] += 1
+                    return fn(*a, **kw)
+                return _wrap
+            return fn
+
+        monkeypatch.setattr(nc_m, "_kq_op", _spy_op)
+
+        # 1. B=2 dense-regime decode (S < 512) -> qsa_batch_dense_attend_pool.
+        p_s0 = [(i * 3 + 1) % 60 + 1 for i in range(20)]
+        p_s1 = [(i * 5 + 2) % 60 + 1 for i in range(18)]
+        dc0 = make_prompt_cache(model)
+        dc1 = make_prompt_cache(model)
+        mx.eval(model(mx.array([p_s0], dtype=mx.int32), cache=dc0))
+        mx.eval(model(mx.array([p_s1], dtype=mx.int32), cache=dc1))
+        dc_d = _ar._extend_cache(dc0, dc1)
+        step2 = mx.array([[7], [11]], dtype=mx.int32)
+        ref_d = model(step2, cache=dc_d)[:, -1, :]
+        mx.eval(ref_d)
+
+        pool = build_page_pool_for_model(
+            model, env={"GMLX_KV_PAGED": "latent"}, context_length=1024
+        )
+        assert pool is not None
+        # 1-page extents (256 tokens) put the 520-token row onto 3 extents
+        # (single_run=False -> PagedKVView -> dsa_indexer_score_decode_pool
+        # and sdpa_sparse_decode_pool).
+        _configure_pool_geometry(pool, 1)
+        try:
+            pc0 = make_prompt_cache(model, kv_pool=pool)
+            pc1 = make_prompt_cache(model, kv_pool=pool)
+            mx.eval(model(mx.array([p_s0], dtype=mx.int32), cache=pc0))
+            mx.eval(model(mx.array([p_s1], dtype=mx.int32), cache=pc1))
+            pc_d = _ar._extend_cache(pc0, pc1)
+            got_d = model(step2, cache=pc_d)[:, -1, :]
+            mx.eval(got_d)
+            assert counts["qsa_batch_dense_attend_pool"] > 0
+            assert _max_abs_diff(got_d, ref_d) < 5e-2
+            release_prompt_cache(pc_d)
+
+            # 2. B=1 split-row sparse decode (S=520 > 512) ->
+            #    dsa_indexer_score_decode_pool + qsa_batch_sparse_attend_pool.
+            p_l0 = [(i * 3 + 1) % 60 + 1 for i in range(520)]
+            p_l1 = [(i * 5 + 2) % 60 + 1 for i in range(516)]
+            dl0 = make_prompt_cache(model)
+            dl1 = make_prompt_cache(model)
+            mx.eval(model(mx.array([p_l0], dtype=mx.int32), cache=dl0))
+            ref_b1 = model(mx.array([[9]], dtype=mx.int32), cache=dl0)[:, -1, :]
+            mx.eval(ref_b1)
+            mx.eval(model(mx.array([p_l1], dtype=mx.int32), cache=dl1))
+            dl_b = _ar._extend_cache(dl0, dl1)
+            ref_b2 = model(step2, cache=dl_b)[:, -1, :]
+            mx.eval(ref_b2)
+
+            # Force split-row extents for the B=1 sparse decode test.
+            pool_split = PagePool(
+                num_layers=1,
+                page_size=256,
+                context_length=1024,
+                budget_bytes=64 << 20,
+                allow_latent=True,
+            )
+            pool_split.extent_schedule = lambda: [1] * 16
+            pool_split._headroom_fn = lambda: max(
+                1, int(pool_split.bytes_per_page)
+            )
+            try:
+                pl0 = make_prompt_cache(model, kv_pool=pool_split)
+                mx.eval(model(mx.array([p_l0], dtype=mx.int32), cache=pl0))
+                nemo_c = [
+                    c for c in pl0 if isinstance(c, PagedNemochonkAttnCache)
+                ]
+                assert nemo_c and not nemo_c[0].lease.single_run
+                got_b1 = model(mx.array([[9]], dtype=mx.int32), cache=pl0)[
+                    :, -1, :
+                ]
+                mx.eval(got_b1)
+                assert counts["dsa_indexer_score_decode_pool"] > 0
+                assert counts["qsa_batch_sparse_attend_pool"] > 0
+                assert _max_abs_diff(got_b1, ref_b1) < 5e-2
+
+                # 3. B=2 sparse-regime decode -> qsa_batch_sparse_select_pool
+                #    + qsa_batch_sparse_attend_pool.
+                pl1 = make_prompt_cache(model, kv_pool=pool_split)
+                mx.eval(model(mx.array([p_l1], dtype=mx.int32), cache=pl1))
+                pl_b = _ar._extend_cache(pl0, pl1)
+                sel_before = counts["qsa_batch_sparse_select_pool"]
+                att_before = counts["qsa_batch_sparse_attend_pool"]
+                got_b2 = model(step2, cache=pl_b)[:, -1, :]
+                mx.eval(got_b2)
+                assert counts["qsa_batch_sparse_select_pool"] > sel_before
+                assert counts["qsa_batch_sparse_attend_pool"] > att_before
+                assert _max_abs_diff(got_b2, ref_b2) < 5e-2
+                release_prompt_cache(pl_b)
+                assert pool_split.pool_unclosed_leases == 0
+            finally:
+                pool_split.close()
+
+            for pp in iter_pools(pool):
+                assert pp.pool_unclosed_leases == 0
         finally:
             pool.close()

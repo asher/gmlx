@@ -380,7 +380,10 @@ class PagedQSAKVCache(QSAKVCache):
             views = (rk, rv, rik, rblk, rpos)
             object.__setattr__(self, "_run_views", views)
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, views, lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                views,
+                lease_id=lease._holder_key,
             )
         elif kq_has_paged_batch_ops(pool._kq):
             res = pool.append_leases_layer(
@@ -461,7 +464,10 @@ class PagedQSAKVCache(QSAKVCache):
             views = (rk, rv, rik, rblk, rpos)
             object.__setattr__(self, "_run_views", views)
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, views, lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                views,
+                lease_id=lease._holder_key,
             )
         else:
             xs = [k_in, v_in, ik_in] if pos_in is None else [k_in, v_in, ik_in, pos_in]
@@ -544,7 +550,10 @@ class PagedQSAKVCache(QSAKVCache):
             views = (rk, rv, rik, rblk, rpos)
             object.__setattr__(self, "_run_views", views)
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, views, lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                views,
+                lease_id=lease._holder_key,
             )
         elif kq_has_paged_batch_ops(pool._kq):
             res = pool.append_leases_layer(
@@ -1069,7 +1078,7 @@ class PagedQSAKVCache(QSAKVCache):
         pool: PagePool = self._pool
         eid = int(lease.extent_id)
         slab_dep = (
-            pool.get_slab_write_dep(self.layer_idx, eid, id(lease))
+            pool.get_slab_write_dep(self.layer_idx, eid, lease._holder_key)
             if lease.single_run and eid >= 0
             else None
         )
@@ -1119,12 +1128,12 @@ class PagedQSAKVCache(QSAKVCache):
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
             pool.restore_slab_write_dep(
-                self.layer_idx, eid, id(lease), snap.get("slab_dep")
+                self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
             pool.restore_layer_slabs(
-                self.layer_idx, split_slabs, frozenset((id(lease),))
+                self.layer_idx, split_slabs, frozenset((lease._holder_key,))
             )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
@@ -1424,7 +1433,10 @@ class PagedQSAKVCache(QSAKVCache):
                 views = (rk, rv, rik, rblk, rpos)
                 object.__setattr__(self, "_run_views", views)
                 pool.note_slab_write(
-                    self.layer_idx, lease.extent_id, views, lease_id=id(lease)
+                    self.layer_idx,
+                    lease.extent_id,
+                    views,
+                    lease_id=lease._holder_key,
                 )
                 mx.async_eval(*views)
             else:
@@ -1853,12 +1865,16 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         return per_tok, max_depth, 0.0
 
     def snapshot_cursor(self) -> dict[str, Any]:
+        if any(
+            not isinstance(r, PagedQSAKVCache) or r._dense_fallback
+            for r in self.rows
+        ):
+            raise TypeError(
+                "PagedBatchQSAKVCache.snapshot_cursor requires all active paged rows"
+            )
         layer_slabs = self.pool.snapshot_layer_slabs(self.layer_idx)
         return {
-            "rows": [
-                r.snapshot_cursor() if isinstance(r, PagedQSAKVCache) else None
-                for r in self.rows
-            ],
+            "rows": [r.snapshot_cursor() for r in self.rows],
             "prefill_left_pad": (
                 list(self._prefill_left_pad)
                 if self._prefill_left_pad is not None
@@ -1876,7 +1892,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
             self.layer_idx,
             snap.get("layer_slabs"),
             frozenset(
-                id(r.lease)
+                r.lease._holder_key
                 for r in self.rows
                 if isinstance(r, PagedQSAKVCache)
             ),

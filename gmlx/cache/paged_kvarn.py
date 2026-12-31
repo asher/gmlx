@@ -568,7 +568,10 @@ class PagedKVarNKVCache(KVarNKVCache):
             )
             self._run_views = new_views
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, new_views, lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                new_views,
+                lease_id=lease._holder_key,
             )
         else:
             res = pool.scatter_lease_layer(
@@ -780,7 +783,7 @@ class PagedKVarNKVCache(KVarNKVCache):
         pool = self._pool
         eid = int(lease.extent_id)
         slab_dep = (
-            pool.get_slab_write_dep(self.layer_idx, eid, id(lease))
+            pool.get_slab_write_dep(self.layer_idx, eid, lease._holder_key)
             if lease.single_run and eid >= 0
             else None
         )
@@ -835,12 +838,12 @@ class PagedKVarNKVCache(KVarNKVCache):
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
             pool.restore_slab_write_dep(
-                self.layer_idx, eid, id(lease), snap.get("slab_dep")
+                self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
             pool.restore_layer_slabs(
-                self.layer_idx, split_slabs, frozenset((id(lease),))
+                self.layer_idx, split_slabs, frozenset((lease._holder_key,))
             )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
@@ -1281,7 +1284,10 @@ class PagedKVarNKVCache(KVarNKVCache):
             )
             self._run_views = new_views
             pool.note_slab_write(
-                self.layer_idx, lease.extent_id, new_views, lease_id=id(lease)
+                self.layer_idx,
+                lease.extent_id,
+                new_views,
+                lease_id=lease._holder_key,
             )
             mx.async_eval(*new_views)
         else:
@@ -1899,7 +1905,7 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                 self.layer_idx,
                 self.leases[0].extent_id,
                 new_views,
-                lease_id=id(self.leases[0]),
+                lease_id=self.leases[0]._holder_key,
             )
         else:
             res = self.pool.append_leases_layer(
