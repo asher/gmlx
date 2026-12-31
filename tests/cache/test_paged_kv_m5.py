@@ -8054,3 +8054,128 @@ class TestPagedQuantAndKVarNRegressions:
                 kp_f.drain()
             finally:
                 kp_f.close()
+
+    def test_decode_ckpt_tick_paged_kvarn_capture_assemble_retire_and_cleanup(
+        self, monkeypatch
+    ):
+        _need_kvarn_pool_ops()
+        from gmlx.cache import retire_key as _rk
+        from gmlx.cache.apc_manager import GmlxAPCManager
+        from gmlx.cache.kv_cache import ArraysCache
+        from gmlx.cache.page_pool import KVarNPageSpan
+        from gmlx.cache.snapshot import (
+            _ckpt_records,
+            _ckpt_retirement,
+            _snap_assemble,
+            decode_ckpt_tick,
+            evict_snapshot_rings,
+        )
+        from gmlx.eval_guard import guard
+
+        monkeypatch.setenv("GMLX_APC_DECODE_CKPT", "1")
+        monkeypatch.setattr(_rk, "next_turn_lcp", lambda *a, **kw: 512)
+
+        kp = _make_kvarn_pool(
+            num_layers=1, page_size=512, k_bits=6, v_bits=6, tail_tokens=128
+        )
+        mgr = GmlxAPCManager(num_blocks=64, block_size=16)
+        mgr.kv_pool = kp
+        try:
+            k416, v416 = _rand_kv(1, 2, 416, 128, seed=1570)
+            seq_full = [((i * 5 + 3) % 97) + 1 for i in range(416)]
+            ls = kp.create_lease()
+            kc = PagedKVarNKVCache.create(kp, ls, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            kc.update_and_fetch(k416[:, :, :400, :], v416[:, :, :400, :])
+            arr_c = ArraysCache(1)
+            arr_c[0] = mx.ones((1, 4), dtype=mx.float16)
+            mx.eval(*kc.pool_eval_arrays(), arr_c[0])
+            ref_k, ref_v = kc.materialize()
+            mx.eval(ref_k, ref_v)
+
+            stash: dict = {
+                "snap_next": 128,
+                "snap_ok": True,
+                "snap_grid": 16,
+                "render_ctx": object(),
+                "full_ids": seq_full[:300],
+            }
+            decode_ckpt_tick(stash, [kc, arr_c], seq_full[300:400], row=None)
+            assert stash["snap_ok"] is True
+            assert len(stash.get("snaps", [])) == 1
+            snap0 = stash["snaps"][0]
+            assert isinstance(snap0[1][0], KVarNPageSpan)
+            assert snap0[1][0].span is not None
+
+            # Assemble after advancing live cache: restored KVarN matches 400-token snapshot.
+            kc.update_and_fetch(k416[:, :, 400:, :], v416[:, :, 400:, :])
+            mx.eval(*kc.pool_eval_arrays())
+            assembled = _snap_assemble([kc, arr_c], snap0[1], snap0[0])
+            assert assembled is not None
+            assert isinstance(assembled[0], PagedKVarNKVCache)
+            assert assembled[0].offset == 400
+            ak, av = assembled[0].materialize()
+            mx.eval(ak, av)
+            assert _max_abs_diff(ak, ref_k) == 0.0
+            assert _max_abs_diff(av, ref_v) == 0.0
+            release_prompt_cache(assembled)
+
+            stored = _ckpt_retirement(
+                mgr,
+                seq_full,
+                [kc, arr_c],
+                extra_hash=0,
+                max_len=405,
+                decode_snaps=stash["snaps"],
+                layout=("kvarn:6:6:128", "arr"),
+            )
+            assert stored == 400
+            recs = list(_ckpt_records(mgr).values())
+            assert len(recs) == 1 and recs[0].kvarn_span is not None
+            for s in list(stash["snaps"]):
+                s.release()
+            stash["snaps"].clear()
+            release_prompt_cache([kc])
+            mgr.clear()
+
+            # 1-row PagedBatchKVarNKVCache with row=None captures KVarNPageSpan and evicts cleanly.
+            lsb = kp.create_lease()
+            pbk = PagedBatchKVarNKVCache(
+                kp, 0, [lsb], [0], k_bits=6, v_bits=6, tail_tokens=128
+            )
+            pbk.update_and_fetch(k416[:, :, :400, :], v416[:, :, :400, :])
+            mx.eval(*pbk.pool_eval_arrays())
+            stash_b: dict = {
+                "snap_next": 128,
+                "snap_ok": True,
+                "snap_grid": 16,
+                "render_ctx": object(),
+                "full_ids": seq_full[:300],
+            }
+            decode_ckpt_tick(stash_b, [pbk, arr_c], seq_full[300:400], row=None)
+            assert stash_b["snap_ok"] is True
+            assert len(stash_b.get("snaps", [])) == 1
+            assert isinstance(stash_b["snaps"][0][1][0], KVarNPageSpan)
+            evict_snapshot_rings(0.5)
+            assert len(stash_b.get("snaps", [])) == 0
+
+            # Failure during guard.eval releases captured KVarNPageSpan cleanly.
+            def _boom(*a, **kw):
+                raise RuntimeError("injected eval failure")
+
+            monkeypatch.setattr(guard, "eval", _boom)
+            stash_e: dict = {
+                "snap_next": 128,
+                "snap_ok": True,
+                "snap_grid": 16,
+                "render_ctx": object(),
+                "full_ids": seq_full[:300],
+            }
+            decode_ckpt_tick(stash_e, [pbk, arr_c], seq_full[300:400], row=None)
+            assert stash_e["snap_ok"] is False
+            release_prompt_cache([pbk])
+            kp.drain()
+            assert kp.live_page_count() == 0
+            assert kp.pool_unclosed_leases == 0
+        finally:
+            mgr.clear()
+            kp.close()
