@@ -1714,7 +1714,7 @@ class HyV4FlashAttention(nn.Module):
                 leases = [row_c.lease for row_c in p_rows]
                 row_lens = [int(row_c.offset) for row_c in p_rows]
                 (win,) = kv_cache.pool.gather_rows_layer(
-                    leases, kv_cache.layer_idx, g_idx, stream_indices=(0,)
+                    leases, kv_cache.layer_idx, g_idx, row_lens, stream_indices=(0,)
                 )
                 idx = self._batch_picked(sel, positions, binds, (0,) * B)
                 ref, max_rows = kv_cache.pool.make_sdpa_pool_ref(

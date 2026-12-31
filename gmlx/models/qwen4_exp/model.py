@@ -4888,6 +4888,8 @@ class Attention(nn.Module):
             q_offs.append(int(r.offset))
         if not cache.append_batch_qsa(k, v, ik):
             return None
+        q_offs = [int(r.offset) - L for r in rows]
+        offs = mx.array(q_offs, dtype=mx.int32)
         if L <= 16 and q.dtype == mx.float32 and _attn_q16():
             q = q.astype(kdt)
         if not cache.finish_batch_blocks(idx.finish_blocks):

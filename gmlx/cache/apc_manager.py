@@ -682,7 +682,7 @@ class GmlxAPCManager(_apc.APCManager):
                 if not self._exact_cache:
                     break
                 _, e = self._exact_cache.popitem(last=False)
-                for c in e.prompt_cache:
+                for c in _iter_cache_leaves(e.prompt_cache):
                     if has_pool and isinstance(c, LayerPageSpan):
                         continue
                     if has_pool and isinstance(c, KVarNPageSpan):
@@ -1196,7 +1196,8 @@ class GmlxAPCManager(_apc.APCManager):
                         continue
                     trimmable = all(
                         isinstance(c, LayerPageSpan)
-                        and not getattr(c, "kind", "")
+                        and getattr(c, "kind", "kv")
+                        in ("", "kv", "hy_v4", "hy_v4_flash", "msa", "nemochonk")
                         and not (
                             c.span.window_size > 0
                             and (
@@ -1206,7 +1207,7 @@ class GmlxAPCManager(_apc.APCManager):
                                 or int(c.span.layer_valid_start_pos(c.layer_idx)) > 0
                             )
                         )
-                        for c in entry.prompt_cache
+                        for c in _iter_cache_leaves(entry.prompt_cache)
                     )
                     cand_len = _apc._checkpoint_match_len(
                         token_tuple,
@@ -2032,6 +2033,7 @@ class GmlxAPCManager(_apc.APCManager):
             or getattr(c, "is_paged_qsa", False)
             or getattr(c, "is_paged_msa", False)
             or getattr(c, "is_paged_hy_v4", False)
+            or getattr(c, "is_paged_hy_v4_flash", False)
             or getattr(c, "is_paged_nemochonk", False)
             or getattr(c, "preserve_auxiliary_kv_state", False)
             or getattr(c, "is_paged_batch", False)

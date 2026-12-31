@@ -2805,7 +2805,8 @@ class DiskBlockStore:
                         elif len(gathered) == 1:  # gmlx: 1-stream width-0 V latent pool
                             gk = gathered[0]  # gmlx: 1-stream width-0 V latent pool
                             gv = mx.zeros(  # gmlx: 1-stream width-0 V latent pool
-                                (1, 0, int(gk.shape[2]), 0), dtype=gk.dtype  # gmlx: 1-stream width-0 V latent pool
+                                (int(gk.shape[0]), int(gk.shape[1]), int(gk.shape[2]), 0),  # gmlx: 1-stream width-0 V latent pool
+                                dtype=gk.dtype,  # gmlx: 1-stream width-0 V latent pool
                             )  # gmlx: 1-stream width-0 V latent pool
                         else:
                             gk, gv = gathered[0], gathered[1]
@@ -5432,6 +5433,13 @@ def extract_prompt_cache_from_batch(
                     rc, "_dense_fallback", False
                 ):
                     return rc
+                # gmlx: also borrow CacheList row views holding active paged
+                # children (e.g. BatchHyV4KVCache full+indexer layers).
+                if isinstance(rc, CacheList):
+                    from gmlx.cache.paged_kv import _entry_has_active_paged
+
+                    if _entry_has_active_paged(rc):
+                        return rc
                 # gmlx: reuse detached dense KVarN extraction instead of calling
                 # extract(batch_idx) a second time on shifted rows.
                 if getattr(c, "is_paged_kvarn", False) and rc is not None:
@@ -5601,6 +5609,7 @@ def harvest_blocks_from_batch_cache(
         or getattr(c, "is_paged_qsa", False)
         or getattr(c, "is_paged_msa", False)
         or getattr(c, "is_paged_hy_v4", False)
+        or getattr(c, "is_paged_hy_v4_flash", False)
         or getattr(c, "is_paged_nemochonk", False)
         or getattr(c, "preserve_auxiliary_kv_state", False)
         or isinstance(c, (RotatingKVCache, BatchRotatingKVCache, CacheList))

@@ -817,11 +817,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         )
         split_slabs = None
         if lease.admitted and not lease.single_run:
-            split_slabs = [
-                (i, ext.slabs[self.layer_idx])
-                for i, ext in enumerate(pool._extents)
-                if ext is not None and self.layer_idx < len(ext.slabs)
-            ]
+            split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -857,10 +853,9 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
-            for i, old_slab in split_slabs:
-                ext = pool._extents[i]
-                if ext is not None and self.layer_idx < len(ext.slabs):
-                    ext.slabs[self.layer_idx] = old_slab
+            pool.restore_layer_slabs(
+                self.layer_idx, split_slabs, frozenset((id(lease),))
+            )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
@@ -2461,11 +2456,7 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         return per_tok_sum, max_depth, 0.0
 
     def snapshot_cursor(self) -> dict[str, Any]:
-        layer_slabs = [
-            (i, ext.slabs[self.layer_idx])
-            for i, ext in enumerate(self.pool._extents)
-            if ext is not None and self.layer_idx < len(ext.slabs)
-        ]
+        layer_slabs = self.pool.snapshot_layer_slabs(self.layer_idx)
         ve = object.__getattribute__(self, "_valid_ends")
         sk = object.__getattribute__(self, "_skipped_right_pad")
         qrp = object.__getattribute__(self, "_last_step_query_right_pads")
@@ -2486,10 +2477,11 @@ class PagedBatchQuantizedKVCache(_BaseCache):
     def restore_cursor(self, snap: dict[str, Any]) -> None:
         for r, rsnap in zip(self.rows, snap["rows"]):
             r.restore_cursor(rsnap)
-        for i, old_slab in snap.get("layer_slabs") or ():
-            ext = self.pool._extents[i]
-            if ext is not None and self.layer_idx < len(ext.slabs):
-                ext.slabs[self.layer_idx] = old_slab
+        self.pool.restore_layer_slabs(
+            self.layer_idx,
+            snap.get("layer_slabs"),
+            frozenset(id(r.lease) for r in self.rows if hasattr(r, "lease")),
+        )
         object.__setattr__(self, "_idx", int(snap["idx"]))
         object.__setattr__(self, "_query_left_pad", list(snap["query_left_pad"]))
         self._set_pads(list(snap["pads"]))

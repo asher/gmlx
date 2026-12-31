@@ -4764,15 +4764,24 @@ def evict_snapshot_rings(fraction: float) -> int:
 
 
 def _cache_offset_max(prompt_cache) -> int:
-    p = 0
-    for c in prompt_cache or ():
+    from .apc_manager import _iter_cache_leaves
+    from .kv_cache import KVCache, QuantizedKVCache, RotatingKVCache
+
+    kv_max = 0
+    any_max = 0
+    for c in _iter_cache_leaves(prompt_cache or ()):
         off = getattr(c, "offset", None)
         if off is not None:
             try:
-                p = max(p, int(off))
+                val = int(off)
             except (TypeError, ValueError):
                 return 0
-    return p
+            any_max = max(any_max, val)
+            if getattr(c, "is_paged", False) or isinstance(
+                c, (KVCache, RotatingKVCache, QuantizedKVCache)
+            ):
+                kv_max = max(kv_max, val)
+    return kv_max if kv_max > 0 else any_max
 
 
 def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
@@ -5427,57 +5436,79 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
 
     # Zero-copy paged exact retirement: store a PageSpan directly for a lone
     # PagedKVCache stack (row == 0) or a batch stack containing PagedBatchKVCache
-    # layers (pure or hybrid with RotatingKVCache / ArraysCache / SwitchRouter).
+    # layers (pure or hybrid with RotatingKVCache / ArraysCache / CacheList /
+    # RowBatchCache).
+    from .apc_manager import _iter_cache_leaves
+    from .kv_cache import CacheList, KVCache, QuantizedKVCache, RotatingKVCache
+    from .paged_kv import _entry_has_active_paged
+
+    def _has_batch_entry(caches: Any) -> bool:
+        for leaf in _iter_cache_leaves(caches or ()):
+            if getattr(leaf, "is_paged_batch", False) or getattr(
+                leaf, "holds_row_caches", False
+            ):
+                return True
+        return _apc._prompt_cache_is_batch_shaped(caches or ())
+
+    def _borrow_paged_row(entry: Any, row_idx: int) -> tuple[Any, bool]:
+        if isinstance(entry, CacheList):
+            subs: list[Any] = []
+            for sub in entry.caches:
+                got, ok = _borrow_paged_row(sub, row_idx)
+                if not ok:
+                    return None, False
+                subs.append(got)
+            return CacheList(*subs), True
+        if getattr(entry, "is_paged_batch", False) or getattr(
+            entry, "holds_row_caches", False
+        ):
+            bsz_c = (
+                int(getattr(entry, "batch_size", 0))
+                if hasattr(entry, "batch_size")
+                else len(getattr(entry, "rows", ()))
+            )
+            if not (0 <= row_idx < bsz_c):
+                return None, False
+            rc = entry.row_cache(row_idx)
+            if (
+                getattr(rc, "is_paged", False)
+                and not getattr(rc, "_dense_fallback", False)
+            ) or (isinstance(rc, CacheList) and _entry_has_active_paged(rc)):
+                return rc, True
+            one = _row_snapshot([entry], row_idx, lazy=True)
+            if one is None or len(one) != 1:
+                return None, False
+            return one[0], True
+        if getattr(entry, "is_paged", False) and not getattr(
+            entry, "_dense_fallback", False
+        ):
+            if row_idx != 0:
+                return None, False
+            return entry, True
+        one = _row_snapshot([entry], row_idx, lazy=True)
+        if one is None or len(one) != 1:
+            return None, False
+        return one[0], True
+
     paged_target = None
+    has_batch_any = _has_batch_entry(prompt_cache)
     if (
         row == 0
         and prompt_cache
-        and any(
-            getattr(c, "is_paged", False)
-            and not getattr(c, "is_paged_batch", False)
-            and not getattr(c, "_dense_fallback", False)
-            for c in prompt_cache
-        )
-        and not any(getattr(c, "is_paged_batch", False) for c in prompt_cache)
+        and not has_batch_any
+        and _entry_has_active_paged(prompt_cache)
     ):
         paged_target = prompt_cache
-    elif (
-        prompt_cache
-        and any(
-            getattr(c, "is_paged_batch", False)
-            and 0
-            <= row
-            < (
-                int(getattr(c, "batch_size", 0))
-                if hasattr(c, "batch_size")
-                else len(getattr(c, "rows", ()))
-            )
-            for c in prompt_cache
-        )
-    ):
+    elif prompt_cache and has_batch_any and _entry_has_active_paged(prompt_cache):
         cand: list[Any] = []
         ok_hybrid = True
         for c in prompt_cache:
-            if getattr(c, "is_paged_batch", False):
-                bsz_c = (
-                    int(getattr(c, "batch_size", 0))
-                    if hasattr(c, "batch_size")
-                    else len(getattr(c, "rows", ()))
-                )
-                if not (0 <= row < bsz_c):
-                    ok_hybrid = False
-                    break
-                cand.append(c.row_cache(row))
-            else:
-                one = _row_snapshot([c], row, lazy=True)
-                if one is None or len(one) != 1:
-                    ok_hybrid = False
-                    break
-                cand.append(one[0])
-        if ok_hybrid and any(
-            getattr(r, "is_paged", False) and not getattr(r, "_dense_fallback", False)
-            for r in cand
-        ):
+            got, ok = _borrow_paged_row(c, row)
+            if not ok:
+                ok_hybrid = False
+                break
+            cand.append(got)
+        if ok_hybrid and _entry_has_active_paged(cand):
             paged_target = cand
 
     if paged_target is not None:
@@ -5488,7 +5519,12 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
             _log.warning("APC retirement skipped: row covers %d tokens, key %d",
                          covered, len(ids))
             return 0
-        for c in paged_target:
+        for c in _iter_cache_leaves(paged_target):
+            if not (
+                getattr(c, "is_paged", False)
+                or isinstance(c, (KVCache, RotatingKVCache, QuantizedKVCache))
+            ):
+                continue
             off = getattr(c, "offset", None)
             if isinstance(off, int) and off != len(ids):
                 _log.warning(

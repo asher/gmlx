@@ -797,8 +797,6 @@ def paged_graph(
         scale=1.0,
         offset=p_off,
     )
-    if q.dtype == mx.float32 and M._attn_q16() and rk0.dtype in half:
-        q = q.astype(rk0.dtype)
     k_in = k if k.dtype == rk0.dtype else k.astype(rk0.dtype)
     v_in = v if v.dtype == rv0.dtype else v.astype(rv0.dtype)
     ik_in = ik if ik.dtype == rik0.dtype else ik.astype(rik0.dtype)

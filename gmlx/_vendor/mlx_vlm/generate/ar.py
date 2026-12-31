@@ -3391,10 +3391,23 @@ class PromptProcessingBatch:
         )
         max_toks = getattr(self, "max_tokens", None)
         max_tokens = int(max_toks[0]) if max_toks else 0
-        for c in caches:
+        # gmlx: walk nested CacheList and row-batch containers so MLA stacks
+        # (deepseek_v32, glm_moe_dsa, glm5_next, hy_v4) also stamp their hints.
+        stack = list(caches)
+        while stack:
+            c = stack.pop()
+            if c is None:
+                continue
             stamp = getattr(c, "set_admission_hint", None)
             if callable(stamp):
                 stamp(prompt_tokens, max_tokens)
+            subs = getattr(c, "caches", None)
+            if isinstance(subs, (list, tuple)):
+                stack.extend(subs)
+            elif getattr(c, "holds_row_caches", False):
+                rows = getattr(c, "rows", None)
+                if isinstance(rows, (list, tuple)):
+                    stack.extend(rows)
 
     @staticmethod
     def _detach_meta_apc_blocks(meta: dict) -> list:

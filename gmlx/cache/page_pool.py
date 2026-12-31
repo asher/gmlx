@@ -1577,6 +1577,13 @@ class PagePool:
         # Per-lease same-graph slab write dependencies:
         # (layer_idx, extent_id) -> {lease_id: tuple[mx.array, ...]}.
         self._last_write_deps: dict[tuple[int, int], dict[int, tuple[mx.array, ...]]] = {}
+        # Per-(layer_idx, extent_id) slab mutation history so cursor rollback
+        # never clobbers another lease's intervening write to a shared extent.
+        self._slab_write_seq: dict[tuple[int, int], int] = {}
+        self._slab_write_log: dict[
+            tuple[int, int], list[tuple[int, frozenset[int] | None]]
+        ] = {}
+        self._slab_write_trunc: dict[tuple[int, int], int] = {}
 
         # Optional idle-entry eviction callbacks (APC manager, L0 SpecPrefixCache).
         self._evict_callbacks: list[Callable[[int], int]] = []
@@ -1731,6 +1738,9 @@ class PagePool:
             self.page_hash_index.clear()
             self._page_to_hash_keys.clear()
             self._last_write_deps.clear()
+            self._slab_write_seq.clear()
+            self._slab_write_log.clear()
+            self._slab_write_trunc.clear()
             self._writer_streams.clear()
             self._bound_sessions.clear()
             self._evict_callbacks.clear()
@@ -1799,6 +1809,9 @@ class PagePool:
                     _log.debug("[paged-kv] close bound_wait skipped", exc_info=True)
         self._bound_sessions.clear()
         self._last_write_deps.clear()
+        self._slab_write_seq.clear()
+        self._slab_write_log.clear()
+        self._slab_write_trunc.clear()
 
     def __del__(self) -> None:
         try:
@@ -3202,7 +3215,11 @@ class PagePool:
             return slab
 
     def update_layer_slabs(
-        self, layer_idx: int, new_slabs: Sequence[mx.array]
+        self,
+        layer_idx: int,
+        new_slabs: Sequence[mx.array],
+        *,
+        writer_leases: frozenset[int] | None = None,
     ) -> None:
         """Chain returned slab handles from kv_pool_scatter/copy_rows/fill."""
         li = int(layer_idx)
@@ -3211,7 +3228,55 @@ class PagePool:
                 ext = self._extents[eid]
                 if ext is not None and ext.slabs[li] is not None:
                     ext.slabs[li] = s
-                    self._last_write_deps.pop((li, eid), None)
+                    key = (li, eid)
+                    self._last_write_deps.pop(key, None)
+                    seq = self._slab_write_seq.get(key, 0) + 1
+                    self._slab_write_seq[key] = seq
+                    log = self._slab_write_log.setdefault(key, [])
+                    log.append((seq, writer_leases))
+                    if len(log) > 64:
+                        drop_seq, _ = log.pop(0)
+                        self._slab_write_trunc[key] = drop_seq
+
+    def snapshot_layer_slabs(
+        self, layer_idx: int
+    ) -> list[tuple[int, mx.array | None, int]]:
+        """Capture per-extent slab handles and write sequence numbers for rollback."""
+        li = int(layer_idx)
+        with self._lock:
+            return [
+                (i, ext.slabs[li], self._slab_write_seq.get((li, i), 0))
+                for i, ext in enumerate(self._extents)
+                if ext is not None and li < len(ext.slabs)
+            ]
+
+    def restore_layer_slabs(
+        self,
+        layer_idx: int,
+        snap: Sequence[tuple[int, Any, int]] | None,
+        lease_ids: frozenset[int],
+    ) -> None:
+        """Restore captured slab handles unless another lease wrote to the extent."""
+        if not snap:
+            return
+        li = int(layer_idx)
+        with self._lock:
+            for item in snap:
+                eid, old_slab, snap_seq = int(item[0]), item[1], int(item[2])
+                ext = self._extents[eid] if 0 <= eid < len(self._extents) else None
+                if ext is None or li >= len(ext.slabs):
+                    continue
+                key = (li, eid)
+                if snap_seq < self._slab_write_trunc.get(key, 0):
+                    continue
+                log = self._slab_write_log.get(key)
+                if log is not None and any(
+                    w_lids is None or not w_lids.issubset(lease_ids)
+                    for s_num, w_lids in log
+                    if s_num > snap_seq
+                ):
+                    continue
+                ext.slabs[li] = old_slab
 
     def _kq_slabs_for_layer(
         self, layer_idx: int
@@ -5606,8 +5671,9 @@ class PagePool:
 
         # Register tip hashes and dedup only the superseded prior turn of this
         # conversation (lease.adopted_from), never sibling chats that happen to
-        # share a system prompt while RAM is free.
-        if span.salted_page_hashes:
+        # share a system prompt while RAM is free. Skip QSA pools because lazy
+        # stream 3 (blocks) and stream 4 (pos) vary independently of token prefix.
+        if span.salted_page_hashes and self.pool_kind != "qsa":
             self._dedup_candidates[id(span)] = span
             self.register_tip_hashes(span)
             prev_ref = lease.adopted_from
@@ -5710,7 +5776,11 @@ class PagePool:
         """Register full-page salted chain hashes of a chat's newest tip without
         altering its contiguous pages."""
         with self._lock:
-            if span.is_released or not span.salted_page_hashes:
+            if (
+                self.pool_kind == "qsa"
+                or span.is_released
+                or not span.salted_page_hashes
+            ):
                 return
             for i, h in enumerate(span.salted_page_hashes):
                 if i >= len(span.pages):
@@ -5729,7 +5799,11 @@ class PagePool:
         quarantines old pages only when refcount reaches 0.
         """
         with self._lock:
-            if span.is_released or not span.salted_page_hashes:
+            if (
+                self.pool_kind == "qsa"
+                or span.is_released
+                or not span.salted_page_hashes
+            ):
                 return 0
             deduped = 0
             p = self.page_size
@@ -6391,7 +6465,7 @@ class PagePool:
             for x, s in zip(xs, streams)
         ]
         res = self._kq.kv_pool_scatter(ref, cast_xs, s_i, stream=cur_stream)
-        self.update_layer_slabs(li, res)
+        self.update_layer_slabs(li, res, writer_leases=frozenset((id(lease),)))
         return list(res)
 
     def append_leases_layer(
@@ -6485,7 +6559,9 @@ class PagePool:
             for x, s in zip(xs, streams)
         ]
         res = self._kq.kv_pool_append(ref, cast_xs, stream=cur_stream)
-        self.update_layer_slabs(li, res)
+        self.update_layer_slabs(
+            li, res, writer_leases=frozenset(id(ls) for ls in leases)
+        )
         return list(res)
 
     def make_sdpa_pool_ref(

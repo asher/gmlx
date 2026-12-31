@@ -732,11 +732,7 @@ class PagedMSAKVCache(MSAKVCache):
         )
         split_slabs = None
         if lease.admitted and not lease.single_run:
-            split_slabs = [
-                (i, ext.slabs[self.layer_idx])
-                for i, ext in enumerate(pool._extents)
-                if ext is not None and self.layer_idx < len(ext.slabs)
-            ]
+            split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -777,10 +773,9 @@ class PagedMSAKVCache(MSAKVCache):
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
-            for i, old_slab in split_slabs:
-                ext = pool._extents[i]
-                if ext is not None and self.layer_idx < len(ext.slabs):
-                    ext.slabs[self.layer_idx] = old_slab
+            pool.restore_layer_slabs(
+                self.layer_idx, split_slabs, frozenset((id(lease),))
+            )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
@@ -1464,13 +1459,25 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
     def _kb(self) -> mx.array | None:
         if self._dense_fallback:
             return self._dense._kb
+        if self.offset <= 0:
+            return None
         return self.kv_full()[0]
 
     @property
     def _vb(self) -> mx.array | None:
         if self._dense_fallback:
             return self._dense._vb
+        if self.offset <= 0:
+            return None
         return self.kv_full()[1]
+
+    @property
+    def _ib(self) -> mx.array | None:
+        if self._dense_fallback:
+            return self._dense._ib
+        if self.offset <= 0:
+            return None
+        return self.ik_full()
 
     def _ensure_admitted_for_read(self) -> bool:
         lease: RowLease = self._lease
@@ -1705,11 +1712,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         )
         split_slabs = None
         if lease.admitted and not lease.single_run:
-            split_slabs = [
-                (i, ext.slabs[self.layer_idx])
-                for i, ext in enumerate(pool._extents)
-                if ext is not None and self.layer_idx < len(ext.slabs)
-            ]
+            split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -1753,10 +1756,9 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
-            for i, old_slab in split_slabs:
-                ext = pool._extents[i]
-                if ext is not None and self.layer_idx < len(ext.slabs):
-                    ext.slabs[self.layer_idx] = old_slab
+            pool.restore_layer_slabs(
+                self.layer_idx, split_slabs, frozenset((id(lease),))
+            )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
@@ -2322,11 +2324,7 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         return per_tok, max_depth, 0.0
 
     def snapshot_cursor(self) -> dict[str, Any]:
-        layer_slabs = [
-            (i, ext.slabs[self.layer_idx])
-            for i, ext in enumerate(self.pool._extents)
-            if ext is not None and self.layer_idx < len(ext.slabs)
-        ]
+        layer_slabs = self.pool.snapshot_layer_slabs(self.layer_idx)
         return {
             "rows": [
                 r.snapshot_cursor()
@@ -2342,10 +2340,15 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         for r, rsnap in zip(self.rows, snap["rows"]):
             if rsnap is not None and isinstance(r, PagedNemochonkAttnCache):
                 r.restore_cursor(rsnap)
-        for i, old_slab in snap.get("layer_slabs") or ():
-            ext = self.pool._extents[i]
-            if ext is not None and self.layer_idx < len(ext.slabs):
-                ext.slabs[self.layer_idx] = old_slab
+        self.pool.restore_layer_slabs(
+            self.layer_idx,
+            snap.get("layer_slabs"),
+            frozenset(
+                id(r.lease)
+                for r in self.rows
+                if isinstance(r, PagedNemochonkAttnCache)
+            ),
+        )
         self._batch_deps = list(snap.get("batch_deps") or ())
 
     def __reduce__(self):

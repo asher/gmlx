@@ -786,11 +786,7 @@ class PagedKVarNKVCache(KVarNKVCache):
         )
         split_slabs = None
         if lease.admitted and not lease.single_run:
-            split_slabs = [
-                (i, ext.slabs[self.layer_idx])
-                for i, ext in enumerate(pool._extents)
-                if ext is not None and self.layer_idx < len(ext.slabs)
-            ]
+            split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
         side_copies = {
             f: mx.contiguous(getattr(self, f))
             if isinstance(getattr(self, f, None), mx.array)
@@ -843,10 +839,9 @@ class PagedKVarNKVCache(KVarNKVCache):
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
-            for i, old_slab in split_slabs:
-                ext = pool._extents[i]
-                if ext is not None and self.layer_idx < len(ext.slabs):
-                    ext.slabs[self.layer_idx] = old_slab
+            pool.restore_layer_slabs(
+                self.layer_idx, split_slabs, frozenset((id(lease),))
+            )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])

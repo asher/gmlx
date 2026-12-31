@@ -1153,7 +1153,10 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
             if isinstance(cache_item, CacheList):
                 cache_item = cache_item[0]
             if cache_item is not None:
-                cache_item.keys = mx.depends(cache_item.keys, h)
+                # gmlx: keep paged KVCache dependency without writing .keys
+                from gmlx.cache.kv_append import depends_keys
+
+                depends_keys(cache_item, [h])
 
         if pipeline_size > 1:
             h = mx.distributed.all_gather(h)[: h.shape[0]]

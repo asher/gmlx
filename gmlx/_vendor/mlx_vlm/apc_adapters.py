@@ -327,6 +327,7 @@ def resolve_capability(
         or getattr(cache, "is_paged_qsa", False)
         or getattr(cache, "is_paged_msa", False)
         or getattr(cache, "is_paged_hy_v4", False)
+        or getattr(cache, "is_paged_hy_v4_flash", False)
         or getattr(cache, "is_paged_nemochonk", False)
         or getattr(cache, "preserve_auxiliary_kv_state", False)
     ):
@@ -388,6 +389,7 @@ def apc_block_eligible(cache: Any) -> bool:
         or getattr(cache, "is_paged_qsa", False)
         or getattr(cache, "is_paged_msa", False)
         or getattr(cache, "is_paged_hy_v4", False)
+        or getattr(cache, "is_paged_hy_v4_flash", False)
         or getattr(cache, "is_paged_nemochonk", False)
         or getattr(cache, "preserve_auxiliary_kv_state", False)
     ):

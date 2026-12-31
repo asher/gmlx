@@ -2398,6 +2398,15 @@ def _sparse_prefill_half_precision(model, prompt_cache) -> bool:
 
     for c in prefill_decay._walk_caches(prompt_cache):
         if isinstance(c, NemochonkAttnCache):
+            if getattr(c, "is_paged_nemochonk", False) and not getattr(
+                c, "_dense_fallback", False
+            ):
+                streams = c.pool.layer_streams(c.layer_idx)
+                if streams is not None and any(
+                    st.dtype not in _HALF_DTYPES for st in streams
+                ):
+                    return False
+                continue
             for arr in (c._kb, c._vb, c._ib):
                 if arr is not None and arr.dtype not in _HALF_DTYPES:
                     return False

@@ -1126,6 +1126,7 @@ class TestPagedQsaModelParity:
         from gmlx.models.qwen4_exp import qsa_whole as W
         from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecLM
 
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
         monkeypatch.setattr(q4, "_VERIFY_BLOCKED", False)
         monkeypatch.setattr(q4, "_VERIFY_FUSED", True)
         monkeypatch.setattr(q4, "_VERIFY_FUSED_QSA", True)
@@ -1421,4 +1422,613 @@ class TestPagedM6PromptCacheIntegration:
         finally:
             if mgr.disk is not None:
                 mgr.disk.close()
+            pool.close()
+
+
+class TestPagedM6GuardsAndIntegrationEdgeCases:
+    def test_qsa_dedup_does_not_corrupt_lazy_blocks_or_vlm_pos(self, monkeypatch):
+        """QSA pools never dedup spans via page_hash_index because stream 3
+        (blocks) and stream 4 (pos) populate lazily independently of prefix hash."""
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=64 << 20,
+            pool_kind="qsa",
+        )
+        try:
+            # 1. Stream 3 (blocks): span A has n_blocks=0 (unwritten stream 3),
+            # span B shares identical K/V/ik prefix hash but finishes blocks.
+            k = mx.random.normal((1, 2, 128, 32)).astype(mx.float16)
+            v = mx.random.normal((1, 2, 128, 32)).astype(mx.float16)
+            ik = mx.random.normal((1, 128, 128)).astype(mx.float16)
+            mx.eval(k, v, ik)
+
+            la = pool.create_lease()
+            ca = PagedQSAKVCache.create(pool, la, 0, ratio=4)
+            ca.append_qsa(k, v, ik, pos=None)
+            sp_a = pool.capture_span(
+                la, 128, retire=True, salted_page_hashes=(0x1234,), holder_refs=1
+            )
+            assert sp_a is not None
+            release_prompt_cache([ca])
+
+            lb = pool.create_lease()
+            cb = PagedQSAKVCache.create(pool, lb, 0, ratio=4)
+            cb.append_qsa(k, v, ik, pos=None)
+            def _finish(raw, start_blk):
+                m = raw.shape[1] // 4
+                return raw[:, : m * 4].reshape(1, m, 4, -1).mean(axis=2)
+            ref_blk, _ = cb.block_segments(32, _finish)
+            mx.eval(ref_blk)
+            sp_b = pool.capture_span(
+                lb, 128, retire=True, salted_page_hashes=(0x1234,), holder_refs=1
+            )
+            assert sp_b is not None
+            pages_b_before = list(sp_b.pages)
+            release_prompt_cache([cb])
+
+            assert pool.dedup_idle_entries() == 0
+            assert pool.dedup_span(sp_b) == 0
+            assert sp_b.pages == pages_b_before
+
+            # Restoring span B with n_blocks=32 must read finite exact blocks.
+            lr = pool.create_lease()
+            cr = PagedQSAKVCache.create(pool, lr, 0, ratio=4)
+            cr.set_pending_span(sp_b, 128, has_pos=False, n_blocks=32)
+            got_blk, _ = cr.block_segments(32, _finish)
+            mx.eval(got_blk)
+            assert not bool(mx.any(mx.isnan(got_blk)).item())
+            assert _max_abs_diff(got_blk, ref_blk) == 0.0
+            release_prompt_cache([cr])
+
+            # 2. Stream 4 (pos): span C shares prefix hash with text-only span A
+            # but carries explicit VLM positions.
+            pos_vlm = mx.stack(
+                [
+                    mx.arange(10, 138, dtype=mx.int32),
+                    mx.arange(20, 148, dtype=mx.int32),
+                    mx.arange(30, 158, dtype=mx.int32),
+                ],
+                axis=0,
+            )[:, None, :]
+            mx.eval(pos_vlm)
+            lc = pool.create_lease()
+            cc = PagedQSAKVCache.create(pool, lc, 0, ratio=4)
+            cc.append_qsa(k, v, ik, pos=pos_vlm)
+            sp_c = pool.capture_span(
+                lc, 128, retire=True, salted_page_hashes=(0x1234,), holder_refs=1
+            )
+            assert sp_c is not None
+            pages_c_before = list(sp_c.pages)
+            release_prompt_cache([cc])
+
+            assert pool.dedup_idle_entries() == 0
+            assert pool.dedup_span(sp_c) == 0
+            assert sp_c.pages == pages_c_before
+
+            lrc = pool.create_lease()
+            crc = PagedQSAKVCache.create(pool, lrc, 0, ratio=4)
+            crc.set_pending_span(sp_c, 128, has_pos=True, n_blocks=0)
+            assert crc.pos is not None
+            assert _max_abs_diff(crc.pos, pos_vlm) == 0.0
+            release_prompt_cache([crc])
+            sp_a.release()
+            sp_b.release()
+            sp_c.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_hy_v4_dfly2_target_rows_split_row_parity(self, monkeypatch):
+        """Split-row PagedHyV4KVCache passes explicit lengths to gather_rows_layer
+        in hy_v4 dfly2.target_rows and matches dense HyV4KVCache bit for bit."""
+        from gmlx.models.hy_v4 import dfly2 as _dfly2
+        from tests.cluster import tiny_families as tf
+
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        model = tf.build("hy_v4")
+        prompt = [(i * 5 + 1) % 31 + 1 for i in range(136)]
+        dc = make_prompt_cache(model)
+        mx.eval(model(mx.array([prompt], dtype=mx.int32), cache=dc))
+
+        pool = build_page_pool_for_model(
+            model, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+        )
+        assert pool is not None
+        _configure_pool_geometry(pool, 1)
+        try:
+            pc = make_prompt_cache(model, kv_pool=pool)
+            mx.eval(model(mx.array([prompt], dtype=mx.int32), cache=pc))
+            kv_p = pc[0].caches[0] if isinstance(pc[0], CacheList) else pc[0]
+            assert getattr(kv_p, "is_active_paged", False)
+            assert not kv_p.lease.single_run
+
+            idx = mx.array([0, 3, 127, 128, 135], dtype=mx.int32)
+            rank = int(model.args.kv_lora_rank)
+            ref_lat, ref_pe = _dfly2.target_rows(dc[0], idx, rank)
+            got_lat, got_pe = _dfly2.target_rows(pc[0], idx, rank)
+            mx.eval(ref_lat, ref_pe, got_lat, got_pe)
+            assert _max_abs_diff(got_lat, ref_lat) < 1e-4
+            assert _max_abs_diff(got_pe, ref_pe) < 1e-4
+            release_prompt_cache(pc)
+            for pp in iter_pools(pool):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    @f32_exact
+    def test_hy_v4_flash_b2_sparse_batch_step_gather_rows_parity(self, monkeypatch):
+        """Batched paged hy_v4_flash sparse decode past index_topk exercises
+        gather_rows_layer with row_lens and matches dense batch decode."""
+        from tests.cluster import tiny_families as tf
+
+        monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+        model = tf.build("hy_v4_flash")
+
+        # Tiny hy_v4_flash uses index_topk=2, index_kpool=2 -> prompts of 18/16
+        # tokens are well past index_topk so _batch_step takes the paged
+        # gather_rows_layer + mla_sparse_decode_pool path.
+        p0 = [(i * 3 + 1) % 60 + 1 for i in range(18)]
+        p1 = [(i * 7 + 2) % 60 + 1 for i in range(16)]
+        dc0 = make_prompt_cache(model)
+        dc1 = make_prompt_cache(model)
+        r0 = model(mx.array([p0], dtype=mx.int32), cache=dc0)[:, -1, :]
+        r1 = model(mx.array([p1], dtype=mx.int32), cache=dc1)[:, -1, :]
+        mx.eval(r0, r1)
+        dc_b = _ar._extend_cache(dc0, dc1)
+        step1 = mx.array([[4], [9]], dtype=mx.int32)
+        step2 = mx.array([[12], [15]], dtype=mx.int32)
+        ref1 = model(step1, cache=dc_b)[:, -1, :]
+        ref2 = model(step2, cache=dc_b)[:, -1, :]
+        mx.eval(ref1, ref2)
+
+        pool = build_page_pool_for_model(
+            model, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+        )
+        assert pool is not None
+        try:
+            pc0 = make_prompt_cache(model, kv_pool=pool)
+            pc1 = make_prompt_cache(model, kv_pool=pool)
+            mx.eval(model(mx.array([p0], dtype=mx.int32), cache=pc0))
+            mx.eval(model(mx.array([p1], dtype=mx.int32), cache=pc1))
+            pc_b = _ar._extend_cache(pc0, pc1)
+            got1 = model(step1, cache=pc_b)[:, -1, :]
+            got2 = model(step2, cache=pc_b)[:, -1, :]
+            mx.eval(got1, got2)
+            assert _max_abs_diff(got1, ref1) < 2e-2
+            assert _max_abs_diff(got2, ref2) < 2e-2
+            release_prompt_cache(pc_b)
+            for pp in iter_pools(pool):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_depends_keys_hy_v4_flash_capabilities_and_cachelist_hints(self):
+        """depends_keys works on active PagedKVCache, PagedHyV4FlashKVCache is
+        classified CHECKPOINT / non-block-eligible, and _stamp_paged_hint walks
+        nested CacheLists and row batches."""
+        from gmlx.cache.kv_append import depends_keys
+        from gmlx.cache.paged_latent import PagedHyV4FlashKVCache
+
+        pool = PagePool(
+            num_layers=2,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+            allow_latent=True,
+        )
+        try:
+            l0 = pool.create_lease()
+            pk = PagedKVCache.create(pool, l0, 0)
+            k = mx.random.normal((1, 1, 8, 32)).astype(mx.float16)
+            v = mx.zeros((1, 0, 8, 0), dtype=mx.float16)
+            h = mx.zeros((1, 1, 16), dtype=mx.float16)
+            mx.eval(k, v, h)
+            pk.update_and_fetch(k, v)
+            depends_keys(pk, [h])  # must not raise on PagedKVCache
+
+            # PagedHyV4FlashKVCache capabilities and block-mode rejection.
+            l1 = pool.create_lease()
+            pf = PagedHyV4FlashKVCache.create(pool, l1, 1)
+            assert _adapters.resolve_capability(pf) == _adapters.Capability.CHECKPOINT
+            assert _adapters.apc_block_eligible(pf) is False
+            mgr = GmlxAPCManager(num_blocks=16, block_size=16)
+            assert mgr.store_paged_kv_blocks([1] * 16, [pf]) == []
+            assert _apc.harvest_blocks_from_batch_cache(mgr, [pf], [1] * 16) == []
+
+            # _stamp_paged_hint recurses into CacheList and holds_row_caches.
+            l2 = pool.create_lease()
+            c_in_cl = PagedKVCache.create(pool, l2, 0)
+            l3 = pool.create_lease()
+            c_in_rb = PagedMSAKVCache.create(pool, l3, 1)
+            rb = BatchMSAKVCache([c_in_rb])
+            stub = types.SimpleNamespace(
+                _prompt_tokens_per_row=[300], max_tokens=[64]
+            )
+            _ar.PromptProcessingBatch._stamp_paged_hint(
+                stub, [CacheList(c_in_cl), rb]
+            )
+            assert l2.prompt_tokens_hint == 300
+            assert l2.max_tokens_hint == 64
+            assert l3.prompt_tokens_hint == 300
+            assert l3.max_tokens_hint == 64
+
+            release_prompt_cache([pk, pf, c_in_cl, rb])
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_exact_paged_prefix_truncation_and_governor_evict_cachelist(self):
+        """_lookup_exact_paged truncates diverging prefixes on dense and
+        CacheList-wrapped LayerPageSpans, and governor_evict counts 0 OS bytes
+        for CacheList-wrapped LayerPageSpans."""
+        pool = PagePool(
+            num_layers=2,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+            allow_latent=True,
+        )
+        mgr = GmlxAPCManager(num_blocks=32, block_size=16)
+        mgr.memory_reserve_bytes = 0
+        mgr._exact_cache_max = 4
+        mgr.kv_pool = pool
+        try:
+            # 1. Plain dense PagedKVCache partial-prefix truncation.
+            l0 = pool.create_lease()
+            c0 = PagedKVCache.create(pool, l0, 0)
+            k = mx.random.normal((1, 2, 32, 16)).astype(mx.float16)
+            v = mx.random.normal((1, 2, 32, 16)).astype(mx.float16)
+            mx.eval(k, v)
+            c0.update_and_fetch(k, v)
+            toks = list(range(1, 33))
+            assert mgr.store_exact_cache(toks, [c0], retire=False) is True
+            warm, matched = mgr.lookup_exact_cache(toks[:16] + [99, 98, 97, 96])
+            assert matched == 16
+            assert warm is not None
+            assert isinstance(warm[0], PagedKVCache)
+            assert warm[0].offset == 16
+            release_prompt_cache(warm)
+            release_prompt_cache([c0])
+            mgr.clear()
+
+            # 2. CacheList-wrapped LayerPageSpans: truncation + governor_evict == 0 OS bytes.
+            l1 = pool.create_lease()
+            cl_k = PagedKVCache.create(pool, l1, 0)
+            cl_i = PagedKVCache.create(pool, l1, 1)
+            k1 = mx.random.normal((1, 1, 32, 16)).astype(mx.float16)
+            v1 = mx.zeros((1, 0, 32, 0), dtype=mx.float16)
+            mx.eval(k1, v1)
+            cl_k.update_and_fetch(k, v)
+            cl_i.update_and_fetch(k1, v1)
+            assert (
+                mgr.store_exact_cache(toks, [CacheList(cl_k, cl_i)], retire=False)
+                is True
+            )
+            warm_cl, matched_cl = mgr.lookup_exact_cache(
+                toks[:16] + [88, 87, 86, 85]
+            )
+            assert matched_cl == 16
+            assert warm_cl is not None and isinstance(warm_cl[0], CacheList)
+            release_prompt_cache(warm_cl)
+            release_prompt_cache([cl_k, cl_i])
+
+            # governor_evict(1.0) evicts the CacheList entry but returns 0 OS bytes
+            # because its leaves are PagePool-owned LayerPageSpans.
+            assert mgr.governor_evict(1.0) == 0
+            assert len(mgr._exact_cache) == 0
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_nemochonk_score_profile_empty_and_split_row_paged(self):
+        """NemochonkModel score_profile works on empty and populated split-row
+        PagedNemochonkAttnCache without raising or triggering slab gathers."""
+        from gmlx.gen import prefill_decay
+        from gmlx.models.nemochonk import model as nm
+
+        nm.ensure_registered()
+        mx.random.seed(23)
+        args = nm.ModelArgs(
+            model_type="nemochonk",
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=128,
+            v_head_dim=128,
+            rms_norm_eps=1e-5,
+            rope_theta=10000.0,
+            max_position_embeddings=512,
+            indexer_n_heads=4,
+            indexer_head_dim=128,
+            indexer_top_k=512,
+            layer_types=["attention", "attention"],
+        )
+        m = nm.Model(args)
+        dt = mx.float16 if mx.default_device() == mx.gpu else mx.float32
+        m.set_dtype(dt)
+        mx.eval(m.parameters())
+        m.eval()
+
+        pool = build_page_pool_for_model(
+            m, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+        )
+        assert pool is not None
+        _configure_pool_geometry(pool, 1)
+        try:
+            pc = make_prompt_cache(m, kv_pool=pool)
+            assert isinstance(pc[0], PagedNemochonkAttnCache)
+            # Empty cache: _kb/_vb/_ib return None without raising.
+            assert pc[0]._kb is None
+            assert pc[0]._vb is None
+            assert pc[0]._ib is None
+            g_before = pool.pool_gathers
+            prof_empty = prefill_decay.resolve_score_profile(m, pc)
+            assert pool.pool_gathers == g_before
+            if mx.default_device() == mx.gpu:
+                assert prof_empty is not None
+
+            # Populated split-row cache: score_profile inspects layer_streams with 0 gathers.
+            prompt = [(i * 5 + 1) % 60 + 1 for i in range(136)]
+            mx.eval(m(mx.array([prompt], dtype=mx.int32), cache=pc))
+            assert not pc[0].lease.single_run
+            g_after = pool.pool_gathers
+            prof_pop = prefill_decay.resolve_score_profile(m, pc)
+            assert pool.pool_gathers == g_after
+            if mx.default_device() == mx.gpu:
+                assert prof_pop is not None
+
+            release_prompt_cache(pc)
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_disk_layer_major_blocks_one_stream_width0_v_restore(self, tmp_path):
+        """DiskBlockStore.save_layer_major_blocks writes 1-stream width-0 V with
+        shape (1, H, L, 0) so dense KVCache restores and appends cleanly."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+            allow_latent=True,
+        )
+        disk = _apc.DiskBlockStore(str(tmp_path / "one_stream_disk"))
+        try:
+            lease = pool.create_lease()
+            c = PagedKVCache.create(pool, lease, 0)
+            k = mx.random.normal((1, 1, 16, 32)).astype(mx.float16)
+            v = mx.zeros((1, 1, 16, 0), dtype=mx.float16)
+            mx.eval(k, v)
+            c.update_and_fetch(k, v)
+            sp = pool.capture_span(lease, 16, retire=False, holder_refs=1)
+            assert sp is not None
+            blk_hash = _apc._hash_tokens(_apc.SEED_PARENT_HASH, tuple(range(16)), 0)
+            disk_blk = _apc._DiskLayerMajorBlock(
+                block_hash=int(blk_hash),
+                parent_hash=int(_apc.SEED_PARENT_HASH),
+                extra_hash=0,
+                token_ids=tuple(range(16)),
+                source_block_idx=0,
+            )
+            disk.save_layer_major_blocks(
+                [disk_blk], [], [], 16, paged=True, page_span=sp, layer_indices=[0]
+            )
+            disk.flush()
+            loaded = disk.load_layer_major_prefix(
+                [int(blk_hash)], preserve_capacity=False
+            )
+            assert loaded is not None
+            lk, lv, _ = loaded
+            assert lk[0].shape == (1, 1, 16, 32)
+            assert lv[0].shape == (1, 1, 16, 0)
+            # Restoring into a dense KVCache and appending 1-stream width-0 V succeeds.
+            dc = KVCache()
+            dc.state = (lk[0], lv[0])
+            k_next = mx.random.normal((1, 1, 4, 32)).astype(mx.float16)
+            v_next = mx.zeros((1, 1, 4, 0), dtype=mx.float16)
+            mx.eval(k_next, v_next)
+            ok, ov = dc.update_and_fetch(k_next, v_next)
+            assert ok.shape == (1, 1, 20, 32)
+            assert ov.shape == (1, 1, 20, 0)
+            assert _max_abs_diff(ok, mx.concatenate([k, k_next], axis=2)) == 0.0
+            sp.release()
+            release_prompt_cache([c])
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            disk.close()
+            pool.close()
+
+    def test_exact_retirement_and_lazy_extract_cachelist_and_row_batches(
+        self, monkeypatch
+    ):
+        """retirement_store(mode='exact') and extract_prompt_cache_from_batch(lazy=True)
+        preserve zero-copy paged retirement on all-CacheList stacks (glm5_next),
+        RowBatchCache stacks (minimax_m3, hy_v4), and batched deepseek_v41."""
+        from gmlx.cache.apc_pooling import install_pooling_apc_support
+        from gmlx.cache.snapshot import retirement_store
+        from tests.cluster import tiny_families as tf
+
+        pin_apc_arms(monkeypatch)
+        monkeypatch.setattr(_apc, "_kq_pooling_apc", False, raising=False)
+        install_pooling_apc_support()
+
+        # 1. Single-row all-CacheList (glm5_next).
+        g5 = tf.build("glm5_next")
+        p_g5 = build_page_pool_for_model(
+            g5, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+        )
+        assert p_g5 is not None
+        mgr_g5 = GmlxAPCManager(num_blocks=32, block_size=16)
+        mgr_g5.memory_reserve_bytes = 0
+        mgr_g5._exact_cache_max = 4
+        mgr_g5.kv_pool = p_g5
+        try:
+            toks = list(range(1, 21))
+            c_g5 = make_prompt_cache(g5, kv_pool=p_g5)
+            mx.eval(g5(mx.array([toks], dtype=mx.int32), cache=c_g5))
+            ret_n = retirement_store(mgr_g5, "exact", toks, c_g5, row=0)
+            assert ret_n == len(toks)
+            assert len(mgr_g5._exact_cache) == 1
+            ent = next(iter(mgr_g5._exact_cache.values()))
+            leaves = [
+                sub
+                for item in ent.prompt_cache
+                for sub in (item.caches if isinstance(item, CacheList) else (item,))
+            ]
+            assert any(isinstance(x, LayerPageSpan) for x in leaves)
+            release_prompt_cache(c_g5)
+            mgr_g5.clear()
+            for pp in iter_pools(p_g5):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            p_g5.close()
+
+        # 2. Batched RowBatchCache (minimax_m3 and hy_v4) + batched CacheList (deepseek_v41).
+        for fam in ("minimax_m3", "hy_v4", "deepseek_v41"):
+            m = tf.build(fam)
+            p = build_page_pool_for_model(
+                m, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+            )
+            assert p is not None
+            mgr = GmlxAPCManager(num_blocks=32, block_size=16)
+            mgr.memory_reserve_bytes = 0
+            mgr._exact_cache_max = 4
+            mgr.kv_pool = p
+            try:
+                t0 = list(range(1, 17))
+                t1 = list(range(2, 18))
+                c0 = make_prompt_cache(m, kv_pool=p)
+                c1 = make_prompt_cache(m, kv_pool=p)
+                mx.eval(m(mx.array([t0], dtype=mx.int32), cache=c0))
+                mx.eval(m(mx.array([t1], dtype=mx.int32), cache=c1))
+                cb = _ar._extend_cache(c0, c1)
+                # Lazy batch extraction borrows paged row views (including nested CacheList).
+                lazy_row = _apc.extract_prompt_cache_from_batch(cb, 0, lazy=True)
+                assert lazy_row is not None
+                lazy_leaves = [
+                    sub
+                    for item in lazy_row
+                    for sub in (
+                        item.caches if isinstance(item, CacheList) else (item,)
+                    )
+                ]
+                assert any(getattr(x, "is_active_paged", False) for x in lazy_leaves), fam
+
+                if fam in ("minimax_m3", "hy_v4"):
+                    ret_n = retirement_store(mgr, "exact", t0, cb, row=0)
+                    assert ret_n == len(t0), fam
+                    ent = next(iter(mgr._exact_cache.values()))
+                    ent_leaves = [
+                        sub
+                        for item in ent.prompt_cache
+                        for sub in (
+                            item.caches if isinstance(item, CacheList) else (item,)
+                        )
+                    ]
+                    assert any(isinstance(x, LayerPageSpan) for x in ent_leaves), fam
+                release_prompt_cache(cb)
+                mgr.clear()
+                for pp in iter_pools(p):
+                    assert pp.pool_unclosed_leases == 0
+            finally:
+                p.close()
+
+    def test_qsa_ckpt_replay_stands_in_with_disk(self, tmp_path, monkeypatch):
+        """ckpt_replay_stands_in promotes a paged QSA replay record to boundary
+        and persists its disk skeleton cleanly."""
+        from gmlx.cache.apc_pooling import install_pooling_apc_support
+        from gmlx.cache.apc_qsa import install_qsa_apc_support
+        from gmlx.cache.snapshot import ckpt_replay_stands_in
+
+        pin_apc_arms(monkeypatch)
+        monkeypatch.setattr(_apc, "_kq_pooling_apc", False, raising=False)
+        monkeypatch.setattr(_apc, "_kq_qsa_apc", False, raising=False)
+        install_pooling_apc_support()
+        install_qsa_apc_support()
+
+        model, _ = _build_tiny_qwen4(head_dim=32, indexer_budget=16, ratio=4)
+        pool = build_page_pool_for_model(
+            model, env={"GMLX_KV_PAGED": "qsa"}, context_length=512
+        )
+        assert pool is not None
+        disk_q = _apc.DiskBlockStore(str(tmp_path / "qsa_replay_disk"))
+        mgr = GmlxAPCManager(num_blocks=64, block_size=16, disk=disk_q)
+        mgr.memory_reserve_bytes = 0
+        mgr._disk_min_free_ram_bytes = 0
+        mgr._exact_cache_max = 4
+        mgr.kv_pool = pool
+        try:
+            prompt = [(i * 5 + 3) % 60 + 1 for i in range(25)]
+            c = make_prompt_cache(model, kv_pool=pool)
+            layout = ckpt_layout(c, block_size=16)
+            assert layout is not None
+            mx.eval(model(mx.array([prompt[:-1]], dtype=mx.int32), cache=c))
+            assert ckpt_store(mgr, prompt[:-1], c, extra_hash=0, kind="replay") == 24
+            # Replay at N-1 stands in for p=N and writes disk skeleton.
+            assert ckpt_replay_stands_in(mgr, prompt, c, extra_hash=0) is True
+            disk_q.flush()
+            mgr.clear()
+            warm_d, hit_d = ckpt_lookup(mgr, prompt, layout=tuple(layout))
+            assert hit_d == 24
+            assert warm_d is not None
+            assert any(isinstance(x, PagedQSAKVCache) for x in warm_d)
+            release_prompt_cache(warm_d)
+            release_prompt_cache(c)
+            mgr.clear()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            disk_q.close()
+            pool.close()
+
+    def test_restore_cursor_preserves_concurrent_lease_slab_write(self):
+        """Rolling back Lease A's cursor never clobbers an intervening slab
+        update written by Lease B to a shared extent."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+        )
+        try:
+            # Put both leases in the same extent and force split-row so
+            # snapshot_cursor captures ext.slabs[0] and Lease B writes via
+            # kv_pool_append / kv_pool_scatter.
+            la = pool.create_lease()
+            lb = pool.create_lease()
+            ca = PagedKVCache.create(pool, la, 0)
+            cb = PagedKVCache.create(pool, lb, 0)
+            k_init = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            v_init = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            mx.eval(k_init, v_init)
+            ca.update_and_fetch(k_init, v_init)
+            cb.update_and_fetch(k_init, v_init)
+            assert la.extent_id == lb.extent_id >= 0
+            eid = la.extent_id
+            # Mark both split-row so snapshot_cursor captures layer slabs and
+            # appends route through update_layer_slabs.
+            la.single_run = False
+            lb.single_run = False
+
+            snap_a = ca.snapshot_cursor()
+            k_b = mx.random.normal((1, 2, 8, 16)).astype(mx.float16)
+            v_b = mx.random.normal((1, 2, 8, 16)).astype(mx.float16)
+            mx.eval(k_b, v_b)
+            cb.update_and_fetch(k_b, v_b)
+            slab_after_b = pool._extents[eid].slabs[0]
+
+            ca.restore_cursor(snap_a)
+            assert pool._extents[eid].slabs[0] is slab_after_b
+            gb_k, gb_v = cb.keys, cb.values
+            mx.eval(gb_k, gb_v)
+            assert _max_abs_diff(gb_k, mx.concatenate([k_init, k_b], axis=2)) == 0.0
+            assert _max_abs_diff(gb_v, mx.concatenate([v_init, v_b], axis=2)) == 0.0
+            release_prompt_cache([ca, cb])
+            assert pool.pool_unclosed_leases == 0
+        finally:
             pool.close()

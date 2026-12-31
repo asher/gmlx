@@ -587,6 +587,10 @@ class PagedQSAKVCache(QSAKVCache):
         self.ensure_blocks_finished(n_blocks, finish)
         if self._dense_fallback:
             return self._dense.block_segments(n_blocks, finish)
+        if not self._ensure_admitted_for_read():
+            if self._dense_fallback:
+                return self._dense.block_segments(n_blocks, finish)
+            raise RuntimeError("PagedQSAKVCache.block_segments on empty cache")
         nb = int(n_blocks)
         if self._lease.single_run:
             _, _, _, rblk, _ = self._ensure_run_views()
@@ -1071,11 +1075,7 @@ class PagedQSAKVCache(QSAKVCache):
         )
         split_slabs = None
         if lease.admitted and not lease.single_run:
-            split_slabs = [
-                (i, ext.slabs[self.layer_idx])
-                for i, ext in enumerate(pool._extents)
-                if ext is not None and self.layer_idx < len(ext.slabs)
-            ]
+            split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -1123,10 +1123,9 @@ class PagedQSAKVCache(QSAKVCache):
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
-            for i, old_slab in split_slabs:
-                ext = pool._extents[i]
-                if ext is not None and self.layer_idx < len(ext.slabs):
-                    ext.slabs[self.layer_idx] = old_slab
+            pool.restore_layer_slabs(
+                self.layer_idx, split_slabs, frozenset((id(lease),))
+            )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
@@ -1854,11 +1853,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         return per_tok, max_depth, 0.0
 
     def snapshot_cursor(self) -> dict[str, Any]:
-        layer_slabs = [
-            (i, ext.slabs[self.layer_idx])
-            for i, ext in enumerate(self.pool._extents)
-            if ext is not None and self.layer_idx < len(ext.slabs)
-        ]
+        layer_slabs = self.pool.snapshot_layer_slabs(self.layer_idx)
         return {
             "rows": [
                 r.snapshot_cursor() if isinstance(r, PagedQSAKVCache) else None
@@ -1877,10 +1872,15 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         for r, rsnap in zip(self.rows, snap["rows"]):
             if rsnap is not None and isinstance(r, PagedQSAKVCache):
                 r.restore_cursor(rsnap)
-        for i, old_slab in snap.get("layer_slabs") or ():
-            ext = self.pool._extents[i]
-            if ext is not None and self.layer_idx < len(ext.slabs):
-                ext.slabs[self.layer_idx] = old_slab
+        self.pool.restore_layer_slabs(
+            self.layer_idx,
+            snap.get("layer_slabs"),
+            frozenset(
+                id(r.lease)
+                for r in self.rows
+                if isinstance(r, PagedQSAKVCache)
+            ),
+        )
         plp = snap.get("prefill_left_pad")
         self._prefill_left_pad = list(plp) if plp is not None else None
         self._batch_deps = list(snap.get("batch_deps") or ())

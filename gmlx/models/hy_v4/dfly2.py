@@ -88,7 +88,11 @@ def target_rows(entry, idx: mx.array, rank: int):
         and hasattr(cache.pool, "gather_rows_layer")
     ):
         (rows,) = cache.pool.gather_rows_layer(
-            [cache.lease], cache.layer_idx, idx, stream_indices=(0,)
+            [cache.lease],
+            cache.layer_idx,
+            idx,
+            [int(cache.offset)],
+            stream_indices=(0,),
         )
         return hy.split_rows(rows, rank)
     return hy.split_rows(mx.take(cache.keys, idx, axis=2), rank)

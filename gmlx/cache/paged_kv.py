@@ -860,11 +860,7 @@ class PagedKVCache(KVCache):
         )
         split_slabs = None
         if lease.admitted and not lease.single_run:
-            split_slabs = [
-                (i, ext.slabs[self.layer_idx])
-                for i, ext in enumerate(pool._extents)
-                if ext is not None and self.layer_idx < len(ext.slabs)
-            ]
+            split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -902,10 +898,9 @@ class PagedKVCache(KVCache):
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
-            for i, old_slab in split_slabs:
-                ext = pool._extents[i]
-                if ext is not None and self.layer_idx < len(ext.slabs):
-                    ext.slabs[self.layer_idx] = old_slab
+            pool.restore_layer_slabs(
+                self.layer_idx, split_slabs, frozenset((id(lease),))
+            )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
@@ -2474,11 +2469,7 @@ class PagedBatchKVCache(_BaseCache):
     def snapshot_cursor(self) -> dict[str, Any]:
         # Unconditionally save ext.slabs[layer_idx] because Fast Path B calls
         # kv_pool_append -> update_layer_slabs even on single_run=True rows.
-        layer_slabs = [
-            (i, ext.slabs[self.layer_idx])
-            for i, ext in enumerate(self.pool._extents)
-            if ext is not None and self.layer_idx < len(ext.slabs)
-        ]
+        layer_slabs = self.pool.snapshot_layer_slabs(self.layer_idx)
         ve = object.__getattribute__(self, "_valid_ends")
         sk = object.__getattribute__(self, "_skipped_right_pad")
         qrp = object.__getattribute__(self, "_last_step_query_right_pads")
@@ -2499,10 +2490,11 @@ class PagedBatchKVCache(_BaseCache):
     def restore_cursor(self, snap: dict[str, Any]) -> None:
         for r, rsnap in zip(self.rows, snap["rows"]):
             r.restore_cursor(rsnap)
-        for i, old_slab in snap.get("layer_slabs") or ():
-            ext = self.pool._extents[i]
-            if ext is not None and self.layer_idx < len(ext.slabs):
-                ext.slabs[self.layer_idx] = old_slab
+        self.pool.restore_layer_slabs(
+            self.layer_idx,
+            snap.get("layer_slabs"),
+            frozenset(id(r.lease) for r in self.rows if hasattr(r, "lease")),
+        )
         object.__setattr__(self, "_idx", int(snap["idx"]))
         object.__setattr__(self, "_query_left_pad", list(snap["query_left_pad"]))
         self._set_pads(list(snap["pads"]))
@@ -3585,11 +3577,7 @@ class PagedWindowKVCache(RotatingKVCache):
         )
         split_slabs = None
         if lease.admitted and not lease.single_run:
-            split_slabs = [
-                (i, ext.slabs[self.layer_idx])
-                for i, ext in enumerate(pool._extents)
-                if ext is not None and self.layer_idx < len(ext.slabs)
-            ]
+            split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -3644,10 +3632,9 @@ class PagedWindowKVCache(RotatingKVCache):
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
-            for i, old_slab in split_slabs:
-                ext = pool._extents[i]
-                if ext is not None and self.layer_idx < len(ext.slabs):
-                    ext.slabs[self.layer_idx] = old_slab
+            pool.restore_layer_slabs(
+                self.layer_idx, split_slabs, frozenset((id(lease),))
+            )
         lease.offset = int(snap["lease_offset"])
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
@@ -6536,10 +6523,12 @@ def ingest_dense_stack_for_paged_batch(
 
 
 def _entry_has_active_paged(entry: Any) -> bool:
-    """True when ``entry`` (or any nested CacheList/row child) holds an active
-    non-fallback paged cache."""
+    """True when ``entry`` (or any nested list/CacheList/row child) holds an
+    active non-fallback paged cache."""
     if entry is None:
         return False
+    if isinstance(entry, (list, tuple)):
+        return any(_entry_has_active_paged(sub) for sub in entry)
     if (
         getattr(entry, "is_paged_batch", False)
         or getattr(entry, "is_paged", False)
@@ -6547,20 +6536,12 @@ def _entry_has_active_paged(entry: Any) -> bool:
         if getattr(entry, "holds_row_caches", False):
             rows = getattr(entry, "rows", None)
             if isinstance(rows, (list, tuple)) and rows:
-                return any(
-                    getattr(r, "is_paged", False)
-                    and not getattr(r, "_dense_fallback", False)
-                    for r in rows
-                )
+                return any(_entry_has_active_paged(r) for r in rows)
         return True
     if getattr(entry, "holds_row_caches", False):
         rows = getattr(entry, "rows", None)
         if isinstance(rows, (list, tuple)):
-            return any(
-                getattr(r, "is_paged", False)
-                and not getattr(r, "_dense_fallback", False)
-                for r in rows
-            )
+            return any(_entry_has_active_paged(r) for r in rows)
     caches = getattr(entry, "caches", None)
     if isinstance(caches, (list, tuple)):
         return any(_entry_has_active_paged(sub) for sub in caches)
