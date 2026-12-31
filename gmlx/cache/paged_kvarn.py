@@ -342,6 +342,7 @@ class PagedKVarNKVCache(KVarNKVCache):
             if self._pool.layer_streams(self.layer_idx) is None:
                 self._pool.refuse_layer(self.layer_idx)
             lease = self._lease
+            lease.invalidate_sibling_offset_cache()
             if (
                 not lease.live_batch_owners()
                 and all(
@@ -665,7 +666,9 @@ class PagedKVarNKVCache(KVarNKVCache):
         self.tail_end = max(self.tail_start, self.tail_end - n)
         self.offset = new_off
         if self.n_sealed < old_sealed:
-            self._pool.note_layer_trimmed(self._lease, self.n_sealed * GROUP)
+            self._pool.note_layer_trimmed(
+                self._lease, self.n_sealed * GROUP, caller_key=(id(self), -1)
+            )
         if self.offset == 0 and self.n_sealed == 0:
             lease = self._lease
             other_pop = any(
@@ -848,6 +851,7 @@ class PagedKVarNKVCache(KVarNKVCache):
         lease.max_written = int(snap["lease_max_written"])
         lease.trimmed = bool(snap["lease_trimmed"])
         lease._l0_capture_group = None
+        lease.invalidate_sibling_offset_cache()
         if lease.admitted:
             p = pool.page_size
             for i, pid in enumerate(lease.pages):
@@ -1050,6 +1054,7 @@ class PagedKVarNKVCache(KVarNKVCache):
                         and hasattr(sib, "n_sealed")
                     ):
                         _reset_kvarn_sibling(sib)
+                lease.invalidate_sibling_offset_cache()
                 reset_sibs_now = True
             if allocated and kspan.stage_k is not None:
                 from gmlx.eval_guard import guard
@@ -1095,9 +1100,11 @@ class PagedKVarNKVCache(KVarNKVCache):
                     lease.pending_len = max(
                         int(lease.pending_len), int(n_sealed * GROUP)
                     )
+                lease.invalidate_sibling_offset_cache()
                 lease._sync_leak_box()
             elif offset > 0:
                 lease._pending_attached_layers = {self.layer_idx}
+                lease.invalidate_sibling_offset_cache()
         except BaseException:
             if pinned_now and sp is not None:
                 sp.unpin()
@@ -1644,6 +1651,7 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         while queue:
             cur = queue.pop()
             for lease in cur.leases:
+                lease.invalidate_sibling_offset_cache()
                 lid = id(lease)
                 if lid not in seen_leases:
                     seen_leases[lid] = lease
@@ -2154,7 +2162,9 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         self.ends[b] = new_end
         new_sealed = self.n_sealed_row(b)
         if new_sealed < old_sealed:
-            self.pool.note_layer_trimmed(self.leases[b], new_sealed * GROUP)
+            self.pool.note_layer_trimmed(
+                self.leases[b], new_sealed * GROUP, caller_key=(id(self), b)
+            )
         self._top_up_tail(b)
 
     def prepare(self, *, left_padding=None, lengths=None, right_padding=None):
@@ -2217,6 +2227,8 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                 lease.unregister_batch_owner(self)
                 lease.release()
         self.leases = [self.leases[i] for i in idx]
+        for lease in self.leases:
+            lease.invalidate_sibling_offset_cache()
         self._batch_deps = []
         self._invalidate_run_view()
         if not idx:

@@ -279,6 +279,7 @@ class PagedKVCache(KVCache):
                 dense = KVCache()
             object.__setattr__(self, "_dense", dense)
             object.__setattr__(self, "_dense_fallback", True)
+            lease.invalidate_sibling_offset_cache()
             self._invalidate_run_view()
             if streams is None:
                 self._pool.refuse_layer(self.layer_idx)
@@ -611,7 +612,9 @@ class PagedKVCache(KVCache):
             return 0
         new_off = cur - drop
         object.__setattr__(self, "_offset", new_off)
-        self._pool.note_layer_trimmed(self._lease, new_off)
+        self._pool.note_layer_trimmed(
+            self._lease, new_off, caller_key=(id(self), -1)
+        )
         return drop
 
     def commit(self, *, stream: Any = None) -> None:
@@ -772,6 +775,7 @@ class PagedKVCache(KVCache):
         object.__setattr__(self, "_run_version", int(snap["run_version"]))
         object.__setattr__(self, "_split_deps", list(snap.get("split_deps") or ()))
         lease: RowLease = self._lease
+        lease.invalidate_sibling_offset_cache()
         pool: PagePool = self._pool
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
@@ -901,6 +905,7 @@ class PagedKVCache(KVCache):
                     ):
                         object.__setattr__(sib, "_offset", 0)
                         sib._invalidate_run_view()
+                lease.invalidate_sibling_offset_cache()
                 lease._pending_attached_layers = {self.layer_idx}
                 new_plen = int(match_len)
             else:
@@ -909,6 +914,7 @@ class PagedKVCache(KVCache):
             if int(lease.pending_len) != new_plen:
                 lease.pending_len = new_plen
                 lease._sync_leak_box()
+        lease.invalidate_sibling_offset_cache()
         object.__setattr__(self, "_offset", int(match_len))
 
     def set_pending_blocks(
@@ -952,6 +958,7 @@ class PagedKVCache(KVCache):
                     ):
                         object.__setattr__(sib, "_offset", 0)
                         sib._invalidate_run_view()
+                lease.invalidate_sibling_offset_cache()
                 lease._pending_attached_layers = {self.layer_idx}
                 new_plen = int(match_len)
             else:
@@ -960,6 +967,7 @@ class PagedKVCache(KVCache):
             if int(lease.pending_len) != new_plen:
                 lease.pending_len = new_plen
                 lease._sync_leak_box()
+        lease.invalidate_sibling_offset_cache()
         object.__setattr__(self, "_offset", int(match_len))
 
     def restore_dense_kv(
@@ -2563,6 +2571,7 @@ class PagedWindowKVCache(RotatingKVCache):
                 dense = RotatingKVCache(max_size=self.max_size, keep=0)
             object.__setattr__(self, "_dense", dense)
             object.__setattr__(self, "_dense_fallback", True)
+            lease.invalidate_sibling_offset_cache()
             self._invalidate_run_view()
             if streams is None:
                 self._pool.refuse_layer(self.layer_idx)
@@ -3132,7 +3141,9 @@ class PagedWindowKVCache(RotatingKVCache):
             return 0
         new_off = cur - drop
         object.__setattr__(self, "_offset", new_off)
-        self._pool.note_layer_trimmed(self._lease, new_off)
+        self._pool.note_layer_trimmed(
+            self._lease, new_off, caller_key=(id(self), -1)
+        )
         return drop
 
     def commit(self, *, stream: Any = None) -> None:
@@ -3309,6 +3320,7 @@ class PagedWindowKVCache(RotatingKVCache):
         object.__setattr__(self, "_run_version", int(snap["run_version"]))
         object.__setattr__(self, "_split_deps", list(snap.get("split_deps") or ()))
         lease: RowLease = self._lease
+        lease.invalidate_sibling_offset_cache()
         pool: PagePool = self._pool
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
@@ -3434,6 +3446,7 @@ class PagedWindowKVCache(RotatingKVCache):
                         object.__setattr__(sib, "_offset", 0)
                         object.__setattr__(sib, "_valid_start_pos", 0)
                         sib._invalidate_run_view()
+                lease.invalidate_sibling_offset_cache()
                 lease._pending_attached_layers = {self.layer_idx}
                 new_plen = int(match_len)
             else:
@@ -3452,6 +3465,7 @@ class PagedWindowKVCache(RotatingKVCache):
                 lease.dropped_pages = new_dropped
                 lease.valid_start_pos = new_vsp
                 lease._sync_leak_box()
+        lease.invalidate_sibling_offset_cache()
         object.__setattr__(
             self,
             "_valid_start_pos",
@@ -6270,59 +6284,74 @@ def build_page_pool_for_model(
             if want_kv8 and dense_layers > 0:
                 q_bits = int(single_pol.bits)
                 q_group = int(single_pol.group_size or 64)
-                from gmlx.cache.kv_policy import FP16_BPE, packed_bytes_per_element
-
-                packed_bpe = packed_bytes_per_element(q_bits, q_group)
-                n_q = min(dense_layers, int(single_pol.n_quant))
-                n_fp = max(0, dense_layers - n_q)
-                eff_ratio = (
-                    (n_q * packed_bpe + n_fp * FP16_BPE)
-                    / (dense_layers * FP16_BPE)
-                )
-                q_per_tok = dense_per_tok * eff_ratio
-                p_dense = choose_page_size(q_per_tok)
-                from gmlx.cache.kv_cache import kv_policy_flags
-
-                p_flags = kv_policy_flags(probe)
-                plain_pairs = [
-                    (idx, c) for idx, c in enumerate(probe) if type(c) is KVCache
-                ]
-                unsup_mask = tuple(
-                    bool(getattr(c, "kv_quant_unsupported", False))
-                    for _, c in plain_pairs
-                )
-                quant_mask = tuple(
-                    bool(
-                        p_flags[idx]
-                        and not getattr(c, "kv_quant_unsupported", False)
-                    )
-                    for idx, c in plain_pairs
-                )
-                qcfg_u = {
-                    "scheme": "uniform",
-                    "bits": q_bits,
-                    "group_size": q_group,
-                    "unsupported_mask": unsup_mask,
-                    "quant_mask": quant_mask,
-                }
-                dense_pool = PagePool(
-                    num_layers=dense_layers,
-                    page_size=p_dense,
-                    context_length=max(p_dense, ctx),
-                    boot_per_token_bytes=q_per_tok,
-                    layout_sig=(
+                if q_bits != 8 or q_group != 64:
+                    _log.info(
+                        "[paged-kv] skipping uniform dense PagePool for %s "
+                        "(bits=%d, group_size=%d); paged batch kernel only "
+                        "supports bits=8, group_size=64",
                         model_type,
-                        "kv8",
-                        p_dense,
-                        dense_layers,
                         q_bits,
                         q_group,
-                    ),
-                    name=f"kvpool-q{q_bits}:{model_type}",
-                    supports_paged_view=supports_view,
-                    pool_kind="dense",
-                    kv_quant_config=qcfg_u,
-                )
+                    )
+                else:
+                    from gmlx.cache.kv_policy import (
+                        FP16_BPE,
+                        packed_bytes_per_element,
+                    )
+
+                    packed_bpe = packed_bytes_per_element(q_bits, q_group)
+                    n_q = min(dense_layers, int(single_pol.n_quant))
+                    n_fp = max(0, dense_layers - n_q)
+                    eff_ratio = (
+                        (n_q * packed_bpe + n_fp * FP16_BPE)
+                        / (dense_layers * FP16_BPE)
+                    )
+                    q_per_tok = dense_per_tok * eff_ratio
+                    p_dense = choose_page_size(q_per_tok)
+                    from gmlx.cache.kv_cache import kv_policy_flags
+
+                    p_flags = kv_policy_flags(probe)
+                    plain_pairs = [
+                        (idx, c)
+                        for idx, c in enumerate(probe)
+                        if type(c) is KVCache
+                    ]
+                    unsup_mask = tuple(
+                        bool(getattr(c, "kv_quant_unsupported", False))
+                        for _, c in plain_pairs
+                    )
+                    quant_mask = tuple(
+                        bool(
+                            p_flags[idx]
+                            and not getattr(c, "kv_quant_unsupported", False)
+                        )
+                        for idx, c in plain_pairs
+                    )
+                    qcfg_u = {
+                        "scheme": "uniform",
+                        "bits": q_bits,
+                        "group_size": q_group,
+                        "unsupported_mask": unsup_mask,
+                        "quant_mask": quant_mask,
+                    }
+                    dense_pool = PagePool(
+                        num_layers=dense_layers,
+                        page_size=p_dense,
+                        context_length=max(p_dense, ctx),
+                        boot_per_token_bytes=q_per_tok,
+                        layout_sig=(
+                            model_type,
+                            "kv8",
+                            p_dense,
+                            dense_layers,
+                            q_bits,
+                            q_group,
+                        ),
+                        name=f"kvpool-q{q_bits}:{model_type}",
+                        supports_paged_view=supports_view,
+                        pool_kind="dense",
+                        kv_quant_config=qcfg_u,
+                    )
         elif pol_scheme == "kvarn" and single_pol is not None:
             n_kvarn = min(dense_layers, int(single_pol.n_quant))
             n_held_fp16 = max(0, dense_layers - n_kvarn)

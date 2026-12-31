@@ -3238,7 +3238,11 @@ class PromptProcessingBatch:
                     kv_quant_scheme=kv_quant_scheme,
                     quantized_kv_start=quantized_kv_start,
                     prefill_length=max_length,
-                    kv_pool=active_kv_pool,
+                    kv_pool=(
+                        None
+                        if (kv_bits is not None or kv_quant_scheme == "kvarn")
+                        else active_kv_pool
+                    ),  # gmlx: spec kv quant wraps after make_cache decides
                 ),
             )
         elif (

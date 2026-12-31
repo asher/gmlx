@@ -200,6 +200,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                 )
             object.__setattr__(self, "_dense", dense)
             object.__setattr__(self, "_dense_fallback", True)
+            lease.invalidate_sibling_offset_cache()
             self._invalidate_run_view()
             if streams is None:
                 self._pool.refuse_layer(self.layer_idx)
@@ -605,7 +606,9 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             return 0
         new_off = cur - dropped
         object.__setattr__(self, "_offset", new_off)
-        self._pool.note_layer_trimmed(lease, new_off)
+        self._pool.note_layer_trimmed(
+            lease, new_off, caller_key=(id(self), -1)
+        )
         return dropped
 
     def commit(self, *, stream: Any = None) -> None:
@@ -658,6 +661,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                     ):
                         object.__setattr__(sib, "_offset", 0)
                         sib._invalidate_run_view()
+                lease.invalidate_sibling_offset_cache()
                 lease._pending_attached_layers = {self.layer_idx}
                 new_plen = int(match_len)
             else:
@@ -666,6 +670,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             if int(lease.pending_len) != new_plen:
                 lease.pending_len = new_plen
                 lease._sync_leak_box()
+        lease.invalidate_sibling_offset_cache()
         object.__setattr__(self, "_offset", int(match_len))
 
     def set_pending_blocks(
@@ -709,6 +714,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                     ):
                         object.__setattr__(sib, "_offset", 0)
                         sib._invalidate_run_view()
+                lease.invalidate_sibling_offset_cache()
                 lease._pending_attached_layers = {self.layer_idx}
                 new_plen = int(match_len)
             else:
@@ -717,6 +723,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             if int(lease.pending_len) != new_plen:
                 lease.pending_len = new_plen
                 lease._sync_leak_box()
+        lease.invalidate_sibling_offset_cache()
         object.__setattr__(self, "_offset", int(match_len))
 
     # ---- Eval, accounting, and cursor snapshots -----------------------------
@@ -837,6 +844,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             d.offset = int(snap["offset"])
             return
         lease: RowLease = self._lease
+        lease.invalidate_sibling_offset_cache()
         pool: PagePool = self._pool
         object.__setattr__(self, "_offset", int(snap["offset"]))
         object.__setattr__(self, "_run_views", snap["run_views"])

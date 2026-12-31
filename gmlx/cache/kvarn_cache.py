@@ -179,7 +179,17 @@ def kvarn_mtp_window_decline(caches) -> str | None:
     from gmlx.cache.kv_cache import BatchRotatingKVCache, RotatingKVCache
 
     rotating = (RotatingKVCache, BatchRotatingKVCache)
-    if any(isinstance(c, rotating) for c in caches):
+
+    def _has_rotating(items) -> bool:
+        for c in items:
+            if isinstance(c, rotating) or getattr(c, "is_paged_window", False):
+                return True
+            inner = getattr(c, "caches", None)
+            if inner is not None and _has_rotating(inner):
+                return True
+        return False
+
+    if _has_rotating(caches):
         return "sliding-window cache stack cannot quantize"
     return None
 

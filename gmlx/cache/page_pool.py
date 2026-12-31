@@ -994,6 +994,10 @@ class RowLease:
         # Batch-owner weakrefs (for multi-layer PagedBatchKVarNKVCache sibling
         # OOM fallback so every layer materializes before the shared lease releases).
         self._batch_owners: list[Any] = []
+        # Cached max live sibling offset and (obj_id, row_idx) holders so
+        # trimming all L layers in a rollback scans siblings O(1) times.
+        self._sib_max_val: int = 0
+        self._sib_max_holders: dict[tuple[int, int], tuple[Any, int]] | None = None
         # Generation counter bumped whenever pages/run change (invalidates cached run views).
         self.layout_version: int = 0
         # Safety-net finalizer: never primary release, only detects leaked leases.
@@ -1058,6 +1062,7 @@ class RowLease:
         self._layers = alive
         if li not in self.layer_indices:
             self.layer_indices.append(li)
+        self._sib_max_holders = None
 
     def register_batch_owner(self, owner: Any) -> None:
         oid = id(owner)
@@ -1077,6 +1082,7 @@ class RowLease:
         self._batch_owners = alive
         if li_i is not None and li_i not in self.layer_indices:
             self.layer_indices.append(li_i)
+        self._sib_max_holders = None
 
     def unregister_batch_owner(self, owner: Any) -> None:
         oid = id(owner)
@@ -1085,6 +1091,7 @@ class RowLease:
             for ref in self._batch_owners
             if (o := ref()) is not None and id(o) != oid
         ]
+        self._sib_max_holders = None
 
     def live_batch_owners(self) -> list[Any]:
         out: list[Any] = []
@@ -1144,10 +1151,38 @@ class RowLease:
                         return True
         return False
 
-    def max_live_sibling_offset(self) -> int:
-        """Highest live offset (or sealed-record token count for KVarN) across
-        active non-fallback layers and batch owners sharing this lease."""
+    def invalidate_sibling_offset_cache(self) -> None:
+        self._sib_max_holders = None
+
+    def _sib_holder_matches(
+        self, bi: int, ref: Any, kind: int, expected: int
+    ) -> bool:
+        obj = ref()
+        if obj is None or getattr(obj, "_dense_fallback", False):
+            return False
+        if kind == 0:
+            return int(getattr(obj, "_offset", 0)) == expected
+        if kind == 1:
+            return int(obj.n_sealed) * 128 == expected
+        leases = getattr(obj, "leases", None)
+        if not isinstance(leases, (list, tuple)) or bi < 0 or bi >= len(leases):
+            return False
+        if leases[bi] is not self:
+            return False
+        ends = getattr(obj, "ends", None)
+        if kind == 2:
+            if not isinstance(ends, (list, tuple)) or bi >= len(ends):
+                return False
+            return int(obj.n_sealed_row(bi)) * 128 == expected
+        if ends is None or bi >= len(ends):
+            return False
+        return int(ends[bi]) == expected
+
+    def _scan_max_live_sibling_offset(
+        self,
+    ) -> tuple[int, dict[tuple[int, int], tuple[Any, int]]]:
         best = 0
+        holders: dict[tuple[int, int], tuple[Any, int]] = {}
         kvarn_group = 128
         batch_kvarn_layers: set[int] = set()
         for owner in self.live_batch_owners():
@@ -1164,12 +1199,21 @@ class RowLease:
                     n_ends = len(ends) if isinstance(ends, (list, tuple)) else 0
                     for bi, ls in enumerate(leases):
                         if ls is self and bi < n_ends:
-                            best = max(best, int(ns_fn(bi)) * kvarn_group)
-                else:
-                    if ends is not None:
-                        for bi, ls in enumerate(leases):
-                            if ls is self and bi < len(ends):
-                                best = max(best, int(ends[bi]))
+                            val = int(ns_fn(bi)) * kvarn_group
+                            if val > best:
+                                best = val
+                                holders = {(id(owner), bi): (weakref.ref(owner), 2)}
+                            elif val == best and val > 0:
+                                holders[(id(owner), bi)] = (weakref.ref(owner), 2)
+                elif ends is not None:
+                    for bi, ls in enumerate(leases):
+                        if ls is self and bi < len(ends):
+                            val = int(ends[bi])
+                            if val > best:
+                                best = val
+                                holders = {(id(owner), bi): (weakref.ref(owner), 3)}
+                            elif val == best and val > 0:
+                                holders[(id(owner), bi)] = (weakref.ref(owner), 3)
                 continue
             rows = getattr(owner, "rows", None)
             if isinstance(rows, (list, tuple)):
@@ -1178,7 +1222,12 @@ class RowLease:
                         getattr(r, "_lease", None) is self
                         and not getattr(r, "_dense_fallback", False)
                     ):
-                        best = max(best, int(getattr(r, "_offset", 0)))
+                        val = int(getattr(r, "_offset", 0))
+                        if val > best:
+                            best = val
+                            holders = {(id(r), -1): (weakref.ref(r), 0)}
+                        elif val == best and val > 0:
+                            holders[(id(r), -1)] = (weakref.ref(r), 0)
         for ref in list(self._layers):
             sib = ref()
             if sib is None or getattr(sib, "_dense_fallback", False):
@@ -1187,10 +1236,25 @@ class RowLease:
                 sib_li = getattr(sib, "layer_idx", None)
                 if sib_li is not None and int(sib_li) in batch_kvarn_layers:
                     continue
-                best = max(best, int(sib.n_sealed) * kvarn_group)
+                val = int(sib.n_sealed) * kvarn_group
+                if val > best:
+                    best = val
+                    holders = {(id(sib), -1): (ref, 1)}
+                elif val == best and val > 0:
+                    holders[(id(sib), -1)] = (ref, 1)
             else:
-                best = max(best, int(getattr(sib, "_offset", 0)))
-        return best
+                val = int(getattr(sib, "_offset", 0))
+                if val > best:
+                    best = val
+                    holders = {(id(sib), -1): (ref, 0)}
+                elif val == best and val > 0:
+                    holders[(id(sib), -1)] = (ref, 0)
+        return best, holders
+
+    def max_live_sibling_offset(self) -> int:
+        """Highest live offset (or sealed-record token count for KVarN) across
+        active non-fallback layers and batch owners sharing this lease."""
+        return self._scan_max_live_sibling_offset()[0]
 
     def min_live_sibling_offset(self) -> int | None:
         """Lowest live offset (or sealed-record token count for KVarN) across
@@ -1275,6 +1339,7 @@ class RowLease:
 
     def _clear_pending_hit(self) -> None:
         self._l0_capture_group = None
+        self._sib_max_holders = None
         if self.pending_span is not None:
             span, self.pending_span = self.pending_span, None
             span.unpin()
@@ -3635,6 +3700,7 @@ class PagePool:
         """
         with self._lock:
             self._bind_owner_thread()
+            lease._sib_max_holders = None
         if lease.admitted:
             return
         if lease.released:
@@ -4510,6 +4576,7 @@ class PagePool:
         """
         with self._lock:
             self._bind_owner_thread()
+            lease._sib_max_holders = None
         if lease.no_grow == 0:
             self._flush_pending_evict_if_owner()
         if not lease.admitted:
@@ -4930,6 +4997,7 @@ class PagePool:
             )
             self.note_writer_stream(cur_stream)
             no = int(new_offset)
+            lease._sib_max_holders = None
             if layer_idx is not None:
                 lease._touched_layers.add(int(layer_idx))
             lease._l0_capture_group = None
@@ -4954,12 +5022,38 @@ class PagePool:
                         ext.fill_mark[slot] = rows_here
                     ext.last_stream[slot] = cur_stream
 
-    def note_layer_trimmed(self, lease: RowLease, target_offset: int) -> None:
+    def note_layer_trimmed(
+        self,
+        lease: RowLease,
+        target_offset: int,
+        *,
+        caller_key: tuple[int, int] | None = None,
+    ) -> None:
         """Idempotently record a layer trim to ``target_offset`` across sibling layers."""
         with self._lock:
             lease._l0_capture_group = None
             raw_target = max(lease.start_pos, int(target_offset))
-            sib_max = lease.max_live_sibling_offset()
+            holders = lease._sib_max_holders
+            sib_max: int | None = None
+            if caller_key is not None and holders is not None:
+                if raw_target > lease._sib_max_val:
+                    lease._sib_max_holders = None
+                else:
+                    if raw_target < lease._sib_max_val:
+                        holders.pop(caller_key, None)
+                    expected = lease._sib_max_val
+                    while holders:
+                        k_w, (ref_w, kind_w) = next(iter(holders.items()))
+                        if lease._sib_holder_matches(
+                            k_w[1], ref_w, kind_w, expected
+                        ):
+                            sib_max = expected
+                            break
+                        holders.pop(k_w, None)
+            if sib_max is None:
+                sib_max, new_holders = lease._scan_max_live_sibling_offset()
+                lease._sib_max_val = sib_max
+                lease._sib_max_holders = new_holders if sib_max > 0 else None
             new_off = max(raw_target, sib_max)
             if not lease.admitted:
                 if lease.pending_len > new_off:
@@ -4990,6 +5084,7 @@ class PagePool:
         """Trim ``n`` tokens off ``lease`` (unadmitted pending hit or admitted row)."""
         with self._lock:
             lease._l0_capture_group = None
+            lease._sib_max_holders = None
             drop = max(0, int(n))
             if not lease.admitted:
                 if lease.pending_len > 0:
@@ -5108,6 +5203,7 @@ class PagePool:
     def _release_lease_now(self, lease: RowLease) -> None:
         with self._lock:
             lease._l0_capture_group = None
+            lease._sib_max_holders = None
             lease._clear_pending_hit()
             lease._touched_layers.clear()
             if not lease.admitted:
@@ -6416,8 +6512,6 @@ class PagePool:
                 lease = self.create_lease()
                 wrapped_any = False
                 for paged_li, list_idx in enumerate(eligible_q):
-                    if self.is_layer_refused(paged_li):
-                        continue
                     orig = out[list_idx]
                     want_q = (
                         type(orig) is QuantizedKVCache
@@ -6428,6 +6522,12 @@ class PagePool:
                             and not getattr(orig, "kv_quant_unsupported", False)
                         )
                     )
+                    if self.is_layer_refused(paged_li):
+                        if want_q and type(orig) is KVCache:
+                            out[list_idx] = orig.to_quantized(
+                                group_size=q_group, bits=q_bits
+                            )
+                        continue
                     if want_q:
                         orig_bits = int(getattr(orig, "bits", q_bits))
                         orig_group = int(getattr(orig, "group_size", q_group))
