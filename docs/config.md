@@ -537,21 +537,21 @@ for a model whose reasoning text gmlx does not detect.
 In `bias_rules`, a rule object takes `{preset, bias, scope}` or
 `{text, bias, scope, match}`. In `text_bias`, each key is the text string and
 its value is a bias number or `{bias, scope, match}`. `scope` is `all`
-(default), `thinking`, or `answer`. For text rules, `match` is `auto` (default,
-expanding lowercase, uppercase, first-letter-lowercase such as `"As an AI"` ->
-`"as an AI"`, and sentence-case variants) or `exact` (literal text only).
-Negative text rules match the decoded byte stream across any tokenization split
-(such as `J` + `up` + `iter` or punctuation-prefixed tokens like `(Jupiter)`)
-by biasing the completing token once at runtime. Both modes enforce word
-boundaries so `"part"` survives a ban on `"art"`, while scripts without word
-spaces or with unspaced particles (such as CJK, Thai, and Hangul) count as
-boundaries so mid-sentence bans still fire. Negative `auto` rules strip outer
-whitespace, while `exact` keeps it. A hard ban on a word the model strongly
-favors blocks that exact spelling, though the model can still emit a near-miss
-misspelling. Positive text rules use canonical token matching (expanding
-leading space and newline prefixes in `auto` mode) so partial suffixes are not
-boosted. The `no_emoji` preset blocks Unicode emoji, pictograph, and dingbat
-blocks, including symbols such as check marks, stars, and checkboxes.
+(default), `thinking`, or `answer`. The `no_emoji` preset blocks Unicode emoji,
+pictograph, and dingbat blocks, including symbols such as check marks, stars,
+and checkboxes.
+
+| `match` | Negative text rules | Positive text rules |
+|---|---|---|
+| `auto` (default) | Matches any tokenization split across case variants (such as `"As an AI"` -> `"as an AI"`), strips outer whitespace, and enforces word boundaries. | Canonical token match with case variants plus leading space and newline prefixes, so partial suffixes are not boosted. |
+| `exact` | Matches any tokenization split of the literal text (keeping outer whitespace) and enforces word boundaries. | Canonical token match of the literal text only. |
+
+Word boundaries keep `"part"` safe from a ban on `"art"`, while scripts without
+word spaces or with unspaced particles (such as CJK, Thai, and Hangul) count as
+boundaries so mid-sentence bans still fire. Because `_` counts as a word
+character, `my_art` survives a ban on `"art"`, and `_Jupiter_` survives a ban
+on `"Jupiter"`. A hard ban on a strongly favored word blocks that exact
+spelling, though the model can still emit a near-miss misspelling.
 
 ```yaml
 profiles:
