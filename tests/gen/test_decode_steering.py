@@ -2884,11 +2884,11 @@ def test_apply_sampling_clears_profile_text_bias_and_blocked_match(capsys):
 
 
 def test_negative_text_bias_byte_suffix_splits_boundaries_and_mtp(capsys):
-    """Negative text rules block any split at the completing token, respect
-    boundaries in auto mode, skip case/bounds in exact mode, reset across
-    special tokens, count overlaps once, preserve positive biases and loop
-    damping tables, match MTP rollback, and report completion guards in
-    preview."""
+    """Negative text rules block any split at the completing token, enforce
+    word boundaries in both auto and exact modes (skipping case variants and
+    whitespace stripping in exact mode), reset across special tokens, count
+    overlaps once, preserve positive biases and loop damping tables, match MTP
+    rollback, and report completion guards in preview."""
     from types import SimpleNamespace
 
     from gmlx.commands import tokenize as tok_mod
@@ -3012,22 +3012,99 @@ def test_negative_text_bias_byte_suffix_splits_boundaries_and_mtp(capsys):
     assert _run_logits(art_procs, [0, t["p"], t["a"]])[t["rt"]].item() == 0.0
     # Accented letter before "art" is a word character, not a boundary.
     assert _run_logits(art_procs, [0, t["\u00e9"]])[t["art"]].item() == 0.0
-    # Self-overlapping exact pattern "aa" after "aa" matches both k=0 and k=1
-    # prefixes on token "aa" and must count once per token.
-    aa_procs = make_bias_rule_processors(
-        tok, bias_rules=[{"text": "aa", "bias": -10.0, "match": "exact"}]
+    # Self-overlapping non-word exact pattern "--" after "--" matches both
+    # k=0 and k=1 prefixes on token "--" and must count once per token.
+    vocab_sym = {0: "<eos>", 1: "--", 2: "-"}
+    tok_sym = _FakeTokenizer(vocab_sym, special_ids={0}, eos_token_ids={0})
+    sym_procs = make_bias_rule_processors(
+        tok_sym, bias_rules=[{"text": "--", "bias": -10.0, "match": "exact"}]
     )
-    assert _run_logits(aa_procs, [0, t["aa"]])[t["aa"]].item() == pytest.approx(-10.0)
+    assert sym_procs[0](mx.array([0, 1]), mx.zeros((1, 3)))[0, 1].item() == pytest.approx(-10.0)
 
-    # exact mode skips case variants and boundary checks.
+    # exact mode skips case variants and keeps word boundaries.
     exact_procs = make_bias_rule_processors(
         tok,
         bias_rules=[{"text": "Jupiter", "bias": -40.0, "match": "exact"}],
     )
-    v_ex = _run_logits(exact_procs, [0, t["my"]])
+    v_ex_mid = _run_logits(exact_procs, [0, t["my"]])
+    assert v_ex_mid[t["Jupiter"]].item() == 0.0
+    v_ex = _run_logits(exact_procs, [0, t["**"]])
     assert v_ex[t["Jupiter"]].item() == pytest.approx(-40.0)
     assert v_ex[t["jupiter"]].item() == 0.0
     assert _run_logits(exact_procs, [0, t["J"], t["up"]])[t["iter"]].item() == pytest.approx(-40.0)
+    assert _run_logits(exact_procs, [0, t["J"], t["up"]])[t["iterate"]].item() == 0.0
+
+    # Unspaced scripts and Hangul act as word boundaries, fullwidth Latin stays
+    # a word char, and Latin words survive "art" bans.
+    cjk_vocab = {
+        0: "<eos>",
+        1: "\u4f5c\u4e3a",            # "as"
+        2: "\u4eba\u5de5",            # "artificial"
+        3: "\u667a\u80fd",            # "intelligence"
+        4: "\uff21art",               # fullwidth A + "art"
+        5: "AI",
+        6: "\u5df4\u9ece",            # "Paris"
+        7: "\u5728",                  # "in"
+        8: "\u0e17\u0e35\u0e48",      # Thai "at"
+        9: "\u0e1b\u0e32\u0e23\u0e35\u0e2a",  # Thai "Paris"
+        10: "cart",
+        11: "article",
+        12: "art",
+        13: "x\x00foo",               # token containing NUL separator
+        14: "foo",
+        15: "yfoo",
+        16: "z\x00a",
+        17: "\x00a",
+        18: "\u314b",                 # Hangul Compatibility Jamo
+    }
+    tok_cjk = _FakeTokenizer(cjk_vocab, special_ids={0}, eos_token_ids={0})
+    ct = {v: k for k, v in cjk_vocab.items()}
+    Vc = len(cjk_vocab)
+    # Chinese multi-token phrase caught after preceding CJK characters.
+    ai_zh = make_bias_rule_processors(
+        tok_cjk, text_bias={"\u4eba\u5de5\u667a\u80fd": -100.0}
+    )
+    assert ai_zh[0](mx.array([0, ct["\u4f5c\u4e3a"], ct["\u4eba\u5de5"]]), mx.zeros((1, Vc)))[0, ct["\u667a\u80fd"]].item() == pytest.approx(-100.0)
+    # "AI" caught between CJK tokens.
+    ai_en = make_bias_rule_processors(tok_cjk, text_bias={"AI": -100.0})
+    assert ai_en[0](mx.array([0, ct["\u4eba\u5de5"], ct["\u667a\u80fd"]]), mx.zeros((1, Vc)))[0, ct["AI"]].item() == pytest.approx(-100.0)
+    # Chinese and Thai "Paris" caught mid-sentence.
+    paris_zh = make_bias_rule_processors(tok_cjk, text_bias={"\u5df4\u9ece": -100.0})
+    assert paris_zh[0](mx.array([0, ct["\u5728"]]), mx.zeros((1, Vc)))[0, ct["\u5df4\u9ece"]].item() == pytest.approx(-100.0)
+    paris_th = make_bias_rule_processors(
+        tok_cjk, text_bias={"\u0e1b\u0e32\u0e23\u0e35\u0e2a": -100.0}
+    )
+    assert paris_th[0](mx.array([0, ct["\u0e17\u0e35\u0e48"]]), mx.zeros((1, Vc)))[0, ct["\u0e1b\u0e32\u0e23\u0e35\u0e2a"]].item() == pytest.approx(-100.0)
+    # "cart", "article", and fullwidth "Aart" survive "art" ban. Hangul
+    # Compatibility Jamo is a boundary.
+    art_c = make_bias_rule_processors(tok_cjk, text_bias={"art": -50.0})
+    zc = art_c[0](mx.array([0]), mx.zeros((1, Vc)))[0]
+    assert zc[ct["art"]].item() == pytest.approx(-50.0)
+    assert zc[ct["cart"]].item() == 0.0
+    assert zc[ct["article"]].item() == 0.0
+    assert zc[ct["\uff21art"]].item() == 0.0
+    assert art_c[0](mx.array([0, ct["\u314b"]]), mx.zeros((1, Vc)))[0, ct["art"]].item() == pytest.approx(-50.0)
+    # Haystack handles NUL bytes in tokens and rules (exact mode).
+    nul_tok_p = make_bias_rule_processors(
+        tok_cjk, bias_rules=[{"text": "foo", "bias": -20.0, "match": "exact"}]
+    )
+    zn = nul_tok_p[0](mx.array([0]), mx.zeros((1, Vc)))[0]
+    assert zn[ct["x\x00foo"]].item() == pytest.approx(-20.0)
+    assert zn[ct["yfoo"]].item() == 0.0
+    nul_rule_p = make_bias_rule_processors(
+        tok_cjk, bias_rules=[{"text": "\x00a", "bias": -20.0, "match": "exact"}]
+    )
+    zr = nul_rule_p[0](mx.array([0]), mx.zeros((1, Vc)))[0]
+    assert zr[ct["z\x00a"]].item() == pytest.approx(-20.0)
+    assert zr[ct["\x00a"]].item() == pytest.approx(-20.0)
+
+    # Rule cache holds more than 512 entries without thrashing.
+    from gmlx.gen.bias_rules import _compile_byte_suffix_rule, vocab_table
+
+    tbl_cjk = vocab_table(tok_cjk)
+    for i in range(600):
+        _compile_byte_suffix_rule(tok_cjk, f"w{i}", match="exact", table=tbl_cjk)
+    assert len(tbl_cjk._byte_rule_cache) >= 600
 
     # Positive bias stays canonical and does not boost "iter" or "iterate".
     pos_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": 5.0})
@@ -3086,7 +3163,7 @@ def test_negative_text_bias_byte_suffix_splits_boundaries_and_mtp(capsys):
     )
     assert tok_mod._cmd_preview(ns_exp, tok) == 0
     captured = capsys.readouterr()
-    assert "byte-suffix guard" in captured.err
+    assert "multi-token phrase and split-completion guard omitted" in captured.err
     assert str(t["\u2581Jupiter"]) in captured.out
 
     # 1-byte auto rule reports boundary-only guard. JSON exposes guard fields.

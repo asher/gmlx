@@ -10,10 +10,10 @@ serving, and MTP speculative verification (``gmlx.spec.row_procs``):
   so byte-level BPE and SentencePiece tokenizers cannot spell blocked
   characters out of raw UTF-8 continuation bytes without collateral damage to
   normal punctuation or math symbols.
-- ``text_bias`` / text rules expand single words across common leading-space
-  and case variants into a static bias vector, and compile multi-token phrases
-  into a stateless suffix-matched prefix trie so earlier subwords are never
-  penalized out of context.
+- ``text_bias`` / text rules use a stateless byte-suffix completion matcher
+  for negative biases (catching any tokenization split with word boundaries)
+  and canonical token/prefix-trie matching for positive biases so earlier
+  subwords and partial suffixes are never perturbed out of context.
 - ``scope`` (``"all"``, ``"thinking"``, ``"answer"``) gates any compiled rule
   against the model's resolved thinking delimiters from
   ``gmlx.gen.thinking_budget``.
@@ -21,6 +21,7 @@ serving, and MTP speculative verification (``gmlx.spec.row_procs``):
 
 from __future__ import annotations
 
+import array
 import bisect
 import json
 import logging
@@ -632,6 +633,10 @@ class VocabTable:
         self._preset_cache: dict[str, tuple[tuple[int, ...], dict[bytes, tuple[int, ...]]]] = {}
         self._word_index: dict[str, tuple[int, ...]] | None = None
         self._sorted_bytes: tuple[tuple[bytes, ...], tuple[int, ...]] | None = None
+        self._bytes_haystack: (
+            tuple[bytes, array.array, array.array, tuple[tuple[bytes, int], ...]]
+            | None
+        ) = None
         self._text_rule_cache: OrderedDict[
             tuple[str, str],
             tuple[tuple[int, ...], tuple[tuple[tuple[int, ...], int], ...]],
@@ -661,6 +666,39 @@ class VocabTable:
             if self._sorted_bytes is None:
                 self._sorted_bytes = built
             return self._sorted_bytes
+
+    def bytes_haystack_index(
+        self,
+    ) -> tuple[bytes, array.array, array.array, tuple[tuple[bytes, int], ...]]:
+        """Lazy NUL-separated haystack of non-special tokens with length >= 2
+        for fast C-level ``bytes.find`` substring scans across the vocab."""
+        with _VOCAB_LOCK:
+            if self._bytes_haystack is not None:
+                return self._bytes_haystack
+        keys, tids = self.sorted_bytes_index()
+        parts: list[bytes] = []
+        starts = array.array("Q")
+        htids = array.array("I")
+        sep_tokens: list[tuple[bytes, int]] = []
+        offset = 0
+        for rb, tid in zip(keys, tids):
+            if len(rb) < 2:
+                continue
+            if b"\x00" in rb:
+                sep_tokens.append((rb, tid))
+                continue
+            starts.append(offset)
+            htids.append(tid)
+            parts.append(rb)
+            offset += len(rb) + 1
+        haystack = b"\x00".join(parts)
+        # Sentinel makes tok_end == starts[i + 1] - 1 exact for the last token.
+        starts.append(len(haystack) + 1)
+        built = (haystack, starts, htids, tuple(sep_tokens))
+        with _VOCAB_LOCK:
+            if self._bytes_haystack is None:
+                self._bytes_haystack = built
+            return self._bytes_haystack
 
     def word_index(self) -> dict[str, tuple[int, ...]]:
         """Lazy index mapping whitespace-stripped token text -> sorted non-special
@@ -970,6 +1008,45 @@ def _is_ascii_word_byte(b: int) -> bool:
     return (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122) or b == 95
 
 
+_BYTE_RULE_CACHE_MAX = 4096
+
+
+def _is_unspaced_script(cp: int) -> bool:
+    """True for scripts written without spaces between words (CJK, Kana,
+    Hangul, Bopomofo, Thai, Lao, Tibetan, Myanmar, Khmer, Tai, Yi)."""
+    if (
+        0xFF10 <= cp <= 0xFF19
+        or 0xFF21 <= cp <= 0xFF3A
+        or 0xFF41 <= cp <= 0xFF5A
+    ):
+        return False
+    if is_cjk_codepoint(cp):
+        return True
+    return (
+        0x0E00 <= cp <= 0x109F
+        or 0x1100 <= cp <= 0x11FF
+        or 0x1780 <= cp <= 0x17FF
+        or 0x1950 <= cp <= 0x19FF
+        or 0x1A20 <= cp <= 0x1AAF
+        or 0x3100 <= cp <= 0x318F
+        or 0x31A0 <= cp <= 0x31BF
+        or 0x31F0 <= cp <= 0x31FF
+        or 0xA000 <= cp <= 0xA4CF
+        or 0xA960 <= cp <= 0xA97F
+        or 0xA9E0 <= cp <= 0xA9FF
+        or 0xAA60 <= cp <= 0xAADF
+        or 0xD7B0 <= cp <= 0xD7FF
+        or 0x1AFF0 <= cp <= 0x1B16F
+        or 0x30000 <= cp <= 0x323AF
+    )
+
+
+def _is_word_char(ch: str) -> bool:
+    if ch == "_":
+        return True
+    return ch.isalnum() and not _is_unspaced_script(ord(ch))
+
+
 def _is_word_byte_before(buf: bytes, pos: int) -> bool:
     if pos <= 0:
         return False
@@ -983,7 +1060,7 @@ def _is_word_byte_before(buf: bytes, pos: int) -> bool:
         ch = buf[start:pos].decode("utf-8")
     except UnicodeDecodeError:
         return True
-    return len(ch) == 1 and (ch.isalnum() or ch == "_")
+    return len(ch) == 1 and _is_word_char(ch)
 
 
 def _is_word_byte_after(buf: bytes, pos: int) -> bool:
@@ -1008,7 +1085,27 @@ def _is_word_byte_after(buf: bytes, pos: int) -> bool:
         ch = buf[pos:end].decode("utf-8")
     except UnicodeDecodeError:
         return True
-    return len(ch) == 1 and (ch.isalnum() or ch == "_")
+    return len(ch) == 1 and _is_word_char(ch)
+
+
+def _scan_token_interior(
+    wb: bytes,
+    wlen: int,
+    b: bytes,
+    lead_b: bool,
+    trail_b: bool,
+) -> bool:
+    """True when ``wb`` occurs at offset >= 1 inside ``b`` with valid bounds."""
+    pos = 1
+    while True:
+        j = b.find(wb, pos)
+        if j < 0:
+            return False
+        if (not lead_b or not _is_word_byte_before(b, j)) and (
+            not trail_b or not _is_word_byte_after(b, j + wlen)
+        ):
+            return True
+        pos = j + 1
 
 
 @dataclass(frozen=True)
@@ -1028,9 +1125,9 @@ def _compile_byte_suffix_rule(
     table: VocabTable | None = None,
 ) -> _CompiledByteRule:
     """Compile a negative text rule into byte-suffix completion tables cached
-    on ``table``. In ``auto`` mode, expands case variants and checks word
-    boundaries. In ``exact`` mode, matches literal UTF-8 bytes without case
-    expansion or boundary checks."""
+    on ``table``. Both ``auto`` and ``exact`` enforce word boundaries (treating
+    unspaced scripts such as CJK and Thai as boundaries). ``auto`` expands case
+    variants and strips outer whitespace, while ``exact`` matches literal text."""
     tbl = table or vocab_table(tokenizer)
     cache_key = (text, match)
     with _VOCAB_LOCK:
@@ -1044,20 +1141,16 @@ def _compile_byte_suffix_rule(
         with _VOCAB_LOCK:
             tbl._byte_rule_cache[cache_key] = empty
             tbl._byte_rule_cache.move_to_end(cache_key)
+            while len(tbl._byte_rule_cache) > _BYTE_RULE_CACHE_MAX:
+                tbl._byte_rule_cache.popitem(last=False)
         return empty
     if match == "exact":
         raw_words = [text]
-        use_bounds = False
     else:
         stripped_variants = [
             v.strip() for v in expand_text_variants(text, match=match) if v.strip()
         ]
-        if stripped_variants:
-            raw_words = stripped_variants
-            use_bounds = True
-        else:
-            raw_words = [text] if text else []
-            use_bounds = False
+        raw_words = stripped_variants if stripped_variants else [text]
 
     word_entries: list[tuple[bytes, bool, bool]] = []
     seen_words: set[bytes] = set()
@@ -1066,8 +1159,8 @@ def _compile_byte_suffix_rule(
         if not wb or wb in seen_words:
             continue
         seen_words.add(wb)
-        lead_b = use_bounds and _is_word_byte_after(wb, 0)
-        trail_b = use_bounds and _is_word_byte_before(wb, len(wb))
+        lead_b = _is_word_byte_after(wb, 0)
+        trail_b = _is_word_byte_before(wb, len(wb))
         word_entries.append((wb, lead_b, trail_b))
 
     if not word_entries:
@@ -1075,9 +1168,12 @@ def _compile_byte_suffix_rule(
         with _VOCAB_LOCK:
             tbl._byte_rule_cache[cache_key] = empty
             tbl._byte_rule_cache.move_to_end(cache_key)
+            while len(tbl._byte_rule_cache) > _BYTE_RULE_CACHE_MAX:
+                tbl._byte_rule_cache.popitem(last=False)
         return empty
 
     keys, tids = tbl.sorted_bytes_index()
+    haystack, starts, htids, sep_tokens = tbl.bytes_haystack_index()
     prefix_sets: dict[tuple[bytes, bool], set[int]] = {}
     static_set: set[int] = set()
 
@@ -1104,20 +1200,30 @@ def _compile_byte_suffix_rule(
                         slot.add(tids[i])
 
         # Also catch full occurrences starting inside a single token (j >= 1).
-        for b, tid in zip(keys, tids):
-            if len(b) <= wlen:
-                continue
-            pos = 1
-            while True:
-                j = b.find(wb, pos)
-                if j < 0:
-                    break
-                if (not lead_b or not _is_word_byte_before(b, j)) and (
-                    not trail_b or not _is_word_byte_after(b, j + wlen)
-                ):
+        if b"\x00" in wb:
+            for b, tid in zip(keys, tids):
+                if len(b) > wlen and _scan_token_interior(wb, wlen, b, lead_b, trail_b):
                     static_set.add(tid)
+        else:
+            cur = 0
+            while True:
+                pos = haystack.find(wb, cur)
+                if pos < 0:
                     break
-                pos = j + 1
+                ti = bisect.bisect_right(starts, pos) - 1
+                tok_start = starts[ti]
+                tok_end = starts[ti + 1] - 1
+                if pos > tok_start:
+                    if (not lead_b or not _is_word_byte_before(haystack, pos)) and (
+                        not trail_b or not _is_word_byte_after(haystack, pos + wlen)
+                    ):
+                        static_set.add(htids[ti])
+                        cur = tok_end + 1
+                        continue
+                cur = pos + 1
+            for b, tid in sep_tokens:
+                if len(b) > wlen and _scan_token_interior(wb, wlen, b, lead_b, trail_b):
+                    static_set.add(tid)
 
     compiled = _CompiledByteRule(
         by_prefix={pk: tuple(sorted(ids)) for pk, ids in prefix_sets.items() if ids},
@@ -1127,7 +1233,7 @@ def _compile_byte_suffix_rule(
     with _VOCAB_LOCK:
         tbl._byte_rule_cache[cache_key] = compiled
         tbl._byte_rule_cache.move_to_end(cache_key)
-        while len(tbl._byte_rule_cache) > _TEXT_RULE_CACHE_MAX:
+        while len(tbl._byte_rule_cache) > _BYTE_RULE_CACHE_MAX:
             tbl._byte_rule_cache.popitem(last=False)
     return compiled
 

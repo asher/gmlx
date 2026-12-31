@@ -242,7 +242,8 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
         dropped_phrases = 0
         dropped_scopes: list[str] = []
         dropped_guards = 0
-        dropped_completion_guards = 0
+        dropped_completion_phrases = 0
+        dropped_completion_bounds = 0
         for pv in previews:
             is_preset = pv.rule.preset is not None
             if pv.rule.scope != "all":
@@ -252,7 +253,10 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
             if pv.has_utf8_guard:
                 dropped_guards += 1
             if pv.has_completion_guard:
-                dropped_completion_guards += 1
+                if pv.completion_prefixes:
+                    dropped_completion_phrases += 1
+                else:
+                    dropped_completion_bounds += 1
             for tid, _piece, bias in pv.static_tokens:
                 key = str(tid)
                 if is_preset:
@@ -271,8 +275,10 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
             )
         if dropped_guards:
             notes.append("UTF-8 byte-fallback continuation guard omitted")
-        if dropped_completion_guards:
-            notes.append("byte-suffix guard omitted")
+        if dropped_completion_phrases:
+            notes.append("multi-token phrase and split-completion guard omitted")
+        elif dropped_completion_bounds:
+            notes.append("byte-suffix boundary guard omitted")
         if notes:
             print(
                 "note: --export-logit-bias writes a static token-id map only ("
