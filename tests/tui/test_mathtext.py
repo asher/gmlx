@@ -21,6 +21,15 @@ from gmlx.tui.mathtext import render_display, render_inline, text_width
     (r"\frac{\partial f}{\partial x}", "∂f/∂x"),
     (r"\frac{a+b}{2a}", "(a + b)/(2a)"),
     (r"\frac{\sin x}{x}", "(sin x)/x"),
+    (r"\frac{1}{(x-1)(x+1)}", "1/((x − 1)(x + 1))"),
+    (r"\frac{1}{n(n+1)}+\frac{1}{f(x)}", "1/(n(n + 1)) + 1/f(x)"),
+    (r"a/\frac{b}{c}, \frac{a}{b}^2", "a/(b/c), (a/b)²"),
+    (r"x^{2\frac{1}{3}}", "x^(2 1/3)"),
+    (r"2\sqrt[5]{x}", "2 ⁵√x"),
+    (r"e^{Cx}", "e^(Cx)"),
+    (r"\overbrace{1+1}^{n}", "1 + 1 (n)"),
+    (r"\begin{aligned}e&=f&g&=h\end{aligned}", "e = f  g = h"),
+    (r"\ket{0}, \norm{x}_2, \R", "|0⟩, ‖x‖₂, ℝ"),
     (r"\frac12", "1/2"),
     (r"\sum_{i=1}^{n} x_i^2", "∑ᵢ₌₁ⁿ xᵢ²"),
     (r"\lim_{x\to 0} f(x)", "lim_(x→0) f(x)"),
@@ -104,6 +113,11 @@ def test_display_breaks_a_long_equation_at_a_relation():
     lines = render_display(left + "=" + left.replace("a", "b"), 44)
     assert len(lines) == 2
     assert lines[1].startswith("    = b₀")
+
+
+def test_display_too_narrow_for_columns_gives_each_equation_a_line():
+    assert render_display(r"\begin{align}e&=f+a&g&=h+b\end{align}", 12) == (
+        "e = f + a", "g = h + b")
 
 
 def test_streaming_prefixes_render():

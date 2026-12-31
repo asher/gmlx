@@ -51,7 +51,7 @@ class _Screen:
         return "\n".join(r.rstrip() for r in self.rows).strip("\n")
 
 
-def _stream(mode: str, src: str, chunk: int, each=None) -> str:
+def _stream(mode: str, src: str, chunk: int, each=None, size=_Size) -> str:
     screen = _Screen()
     now = [0.0]
 
@@ -60,7 +60,7 @@ def _stream(mode: str, src: str, chunk: int, each=None) -> str:
         return now[0]
 
     r = rd.StreamRenderer(mode, _THEME, write=screen.write,
-                          size_fn=lambda: _Size, clock=clock)
+                          size_fn=lambda: size, clock=clock)
     for i in range(0, len(src), chunk):
         r.feed(src[i:i + chunk])
         if each:
@@ -77,7 +77,7 @@ def _render(mode: str, src: str) -> str:
 
 
 @pytest.mark.parametrize("src, found", [
-    (r"a \(x\) b \[y\] c $z$ d $$w$$", ["x", "y", "z", "w"]),
+    (r"a \(x\) b \[y=1\] c $z$ d $$w$$", ["x", "y=1", "z", "w"]),
     ("the $n$th and $x^2$s", ["n", "x^2"]),
     ("`$x$` and ``\\(y\\)`` stay code", []),
     ("it costs $5 or $10, or US$6", []),
@@ -88,9 +88,32 @@ def _render(mode: str, src: str) -> str:
     (r"\begin{align}a&=b\end{align}", [r"\begin{align}a&=b\end{align}"]),
     (r"\begin{document}x\end{document}", []),
     (r"row \\(x\\) escaped", []),
+    ("\u51fd\u6570$f(x)$\u5728$[0,1]$\u4e0a", ["f(x)", "[0,1]"]),
+    (r"3$\times$3 at 10$^\circ$C", [r"\times", r"^\circ"]),
+    (r"\[ 42 \]", [" 42 "]),
 ])
 def test_iter_math(src, found):
     assert [m.tex for m in iter_math(src)] == found
+
+
+@pytest.mark.parametrize("src", [
+    "It is 100$, not 200$, or 5$/kg vs 6$/kg.",
+    "Oil is US$/bbl and C$/t. Between $5 and 10$ more.",
+    "Price range: $$-$$$ per person, up to $$$$.",
+    "$$ expands to the PID, and $! to the last. Use $$ in names.",
+    "write $$HOME instead of $HOME, and $$(date)",
+    "$$ is the PID (`echo $$`). The $1 capture (`$`) matters.",
+    "- **Joe's** - $$\n- **Bern** - $$$$\n- **Katz** - $$\n",
+    "| Joe's | $$ |\n| Katz | $$$ |\n| Bob | $$ |\n| a | $$ | b | $$ |",
+    "${HOST}:${PORT} or ${FOO}/${BAR}, PATH=$PATH:$(pwd)/bin, list$a$b",
+    "^foo$|^bar$",
+    r"I work at \[Company/Org\] as \[Role?\] \[Smith & Co\] \[1, 2\] \[A\]",
+    r"file\(s\), Program Files \(x86\), the regex \(\d+\)",
+    r"Use \[ to open, \[^abc\] to match, and \(optional\) parts.",
+    "\\[!NOTE\\]\nText",
+])
+def test_plain_text_is_not_math(src):
+    assert list(iter_math(src)) == []
 
 
 # -- both backends ---------------------------------------------------------------
@@ -111,16 +134,34 @@ def test_display_inside_a_paragraph_gets_its_own_lines(mode):
     assert out == "The root\n\n     a\n    ───.\n     b\n\nof x."
 
 
+def test_display_opened_after_text_on_its_line(mode):
+    out = _render(mode, "The formula is: $$\nx=1\n$$\nwhere x is one.\n")
+    assert out == "The formula is:\n\n    x = 1\n\nwhere x is one."
+
+
+def test_price_lines_keep_their_blocks(mode):
+    out = _render(mode, "**Joe's**\n\nPrice: $$\n\nCuisine: Italian\n\n---\n\n"
+                        "**Bob's**\n\n$$\n\nCuisine: Pies\n")
+    lines = [ln for ln in out.split("\n") if ln]
+    assert [ln for ln in lines if set(ln) - {"\u2500", "-"}] == [
+        "Joe's", "Price: $$", "Cuisine: Italian", "Bob's", "$$", "Cuisine: Pies"]
+    assert len(lines) == 7
+
+
+def test_quoted_display_keeps_its_gutter(mode):
+    out = _render(mode, "> so\n> $$\n> x = 1\n> $$\n")
+    row = next(ln for ln in out.split("\n") if "x = 1" in ln)
+    assert row[0] in "│▌"
+
+
 def test_display_keeps_blank_and_dashed_lines(mode):
     out = _render(mode, "$$\na\n\n- b\n\n= c\n$$\n\nafter\n")
     assert out == "    a − b = c\n\nafter"
 
 
 def test_unclosed_display_does_not_swallow_the_reply(mode):
-    src = "\\[ x = 1\n\nHere is a plain sentence of text.\n\n# Heading\n"
-    out = _render(mode, src)
-    assert "Here is a plain sentence of text." in out
-    assert "Heading" in out
+    out = _render(mode, "\\[ x = 1\n\nHere is a plain sentence.\n\nAnother one.\n")
+    assert out.endswith("Here is a plain sentence.\n\nAnother one.")
 
 
 def test_code_fences_keep_tex_and_math_fences_render(mode):
@@ -177,3 +218,14 @@ def test_streaming_never_shows_source_and_ends_like_one_shot(mode):
         assert "\\" not in text and "$" not in text, text
 
     assert _stream(mode, _REPLY, 1, no_source) == _render(mode, _REPLY)
+
+
+def test_streaming_a_block_taller_than_the_terminal(mode):
+    class Short(_Size):
+        lines = 10
+
+    src = "".join(f"- **Joe {k}** - $$\n  - take $x_{{{k}}}$ and $\\frac{{1}}{{{k}}}$\n"
+                  for k in range(1, 15))
+    rows = "".join(f"{k} & x = {k} \\\\\n" for k in range(100, 120))
+    src += "\n$$\\begin{pmatrix}" + rows + "\\dfrac{1}{2} & y\\end{pmatrix}$$\n"
+    assert _stream(mode, src, 3, size=Short) == _render(mode, src)

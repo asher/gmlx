@@ -82,6 +82,7 @@ class BlockBuffer:
         self._partial = ""           # text after the last newline
         self._fence: str | None = None  # opening fence marker inside a fence
         self._math = mathmd.DisplayTracker()
+        self._tracking = True
 
     @property
     def current(self) -> str:
@@ -120,7 +121,12 @@ class BlockBuffer:
             return
         if self._math.open:
             if _HEADING_RE.match(line) or self._math.abandons(line):
-                self._complete(done)
+                held, self._lines = self._lines, []
+                self._math.reset()
+                self._tracking = False
+                for old in held:        # the blocks it held together
+                    self._line(old, done)
+                self._tracking = True
             else:
                 self._lines.append(line)
                 self._math.feed(line)
@@ -136,7 +142,8 @@ class BlockBuffer:
             self._complete(done)  # single-line block
             return
         self._lines.append(line)
-        self._math.feed(line)
+        if self._tracking:
+            self._math.feed(line)
 
     def _complete(self, done: list[str]) -> None:
         if self._lines:

@@ -174,6 +174,10 @@ _ARROWS = {
     "xleftrightarrow": ("←", "→"), "xRightarrow": ("", "⇒"),
     "xmapsto": ("├", "→"), "xrightleftharpoons": ("", "⇌"),
 }
+# The physics, braket and mathtools shorthands.
+_PAIRS = {"ket": ("|", "⟩"), "bra": ("⟨", "|"), "braket": ("⟨", "⟩"),
+          "abs": ("|", "|"), "norm": ("‖", "‖"), "set": ("{", "}")}
+_NUMBER_SETS = frozenset("RNZQC")
 _BIG_RE = re.compile(r"(?:big|Big|bigg|Bigg)([lrm]?)$")
 _MATRIX_DELIMS = {
     "matrix": ("", ""), "smallmatrix": ("", ""), "array": ("", ""),
@@ -440,6 +444,11 @@ class _Parser:
         if name in ("|", "vert", "Vert", "lvert", "rvert", "lVert", "rVert"):
             cls = {"l": "open", "r": "close"}.get(name[0], "bar")
             return _sym(_SYMBOLS[name][0], cls)
+        if name in _PAIRS:
+            left, right = _PAIRS[name]
+            return _Node("delim", "inner", items=self.arg(), left=left, right=right)
+        if name in _NUMBER_SETS:
+            return _sym(_styled(name, "DOUBLE-STRUCK"))
         if name in _SYMBOLS:
             text, cls = _SYMBOLS[name]
             return _sym(_styled(text, self.font), cls)
@@ -466,7 +475,8 @@ class _Parser:
             save, self.font = self.font, font
             body = self.arg()
             self.font = save
-            return body[0] if len(body) == 1 else _Node("group", items=body)
+            return body[0] if len(body) == 1 else _Node(
+                "group", items=body, n=int(name in ("mathrm", "mathsf", "mathtt")))
         if name in ("frac", "dfrac", "tfrac", "cfrac"):
             if name == "cfrac":
                 self.opt_arg()
@@ -730,7 +740,8 @@ def _vcat(boxes: list[_Box], base: int, align: str = "c") -> _Box:
 
 def _gap(a: str, b: str, tight: bool) -> int:
     if tight:
-        return int(a in ("op", "inner") and b in ("ord", "op", "inner"))
+        return int(a in ("op", "inner") and b in ("ord", "op", "inner")
+                   or b == "inner" and a in ("ord", "close"))
     if a == "open" or b in ("close", "punct"):
         return 0
     if a == "punct":
@@ -744,6 +755,10 @@ def _gap(a: str, b: str, tight: bool) -> int:
     if "op" in (a, b) or "inner" in (a, b):
         return 1
     return 0
+
+
+def _is_slash(items: list, k: int) -> bool:
+    return 0 <= k < len(items) and items[k].text == "/"
 
 
 _NO_LEFT_OPERAND = (None, "bin", "rel", "open", "punct", "op")
@@ -761,6 +776,9 @@ def _entries(items: list, ctx: _Ctx, prev: str | None = None) -> list[_Entry]:
             pending = max(pending, node.n)
             continue
         box, left, right = _layout(node, ctx)
+        if node.kind == "frac" and box.h == 1 and not node.left and (
+                _is_slash(items, k - 1) or _is_slash(items, k + 1)):
+            box, left, right = _Box([f"({box.rows[0]})"]), "ord", "ord"
         if left == "bar":
             left = right = "open" if prev in _NO_LEFT_OPERAND else "close"
         if left == "bin":
@@ -890,9 +908,13 @@ def _compact(items: list | None, table: dict[str, str]) -> str | None:
 _SMALL = frozenset(_SUP.values()) | frozenset(_SUB.values())
 
 
-def _is_word(text: str) -> bool:
-    """Whether a script reads as one unit: ``n``, ``k₁``, ``12`` or ``new``."""
-    return text.isdigit() or (text.isascii() and text.isalpha()) or all(
+def _is_word(text: str, items: list | None = None) -> bool:
+    """Whether a script reads as one unit: ``n``, ``k₁``, ``12``, or the name
+    in ``\\text{new}``, but not the product ``Cx``."""
+    if items and len(items) == 1 and (
+            items[0].kind in ("sym", "text") or items[0].n) and text.isalpha():
+        return True
+    return text.isdigit() or all(
         c in _SMALL or not char_width(c) for c in text[1:])
 
 
@@ -908,8 +930,8 @@ def _enclosed(text: str) -> bool:
     return False
 
 
-def _wrap_parens(text: str) -> str:
-    return text if _is_word(text) or _enclosed(text) else f"({text})"
+def _wrap_parens(text: str, items: list) -> str:
+    return text if _is_word(text, items) or _enclosed(text) else f"({text})"
 
 
 def _script(node: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
@@ -923,12 +945,14 @@ def _script(node: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
         for mark, small, items in (("_", sub, node.sub), ("^", sup, node.sup)):
             if small is None:
                 inner = _flat(items or [], True).strip()
-                text += mark + _wrap_parens(inner) if inner else ""
+                text += mark + _wrap_parens(inner, items or []) if inner else ""
                 right = "inner"
             else:
                 text += small
-        if base.kind == "brace" and node.sub:
-            text = f" ({_flat(node.sub)})"
+        if base.kind == "brace" and (node.sub or node.sup):
+            text = f" ({_flat(node.sub or node.sup or [])})"
+        if node.sup and base.kind in ("frac", "sqrt") and not base.left:
+            box = _Box([f"({box.rows[0]})"])
         return _hcat([box, _Box([text])]), left, right
     if base.text == "∫" and None in (sup, sub):
         hi = _flat(node.sup or [], True)
@@ -969,6 +993,21 @@ def _limits(node: _Node, base: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
     return _vcat(parts, at), left, right
 
 
+def _is_call(items: list, k: int) -> bool:
+    """Whether the bracket at ``k`` holds arguments, as in ``f(x)``. In
+    ``n(n+1)`` and ``(a)(b)`` it is a factor."""
+    if not k or items[k - 1].cls not in ("ord", "op"):
+        return False
+    if items[k - 1].cls == "op":
+        return True
+    if items[k - 1].text.isdigit():
+        return False
+    for node in items[k + 1:]:
+        if node.cls in ("close", "bin", "rel"):
+            return node.cls == "close"
+    return True
+
+
 def _needs_parens(items: list, den: bool) -> bool:
     items = [n for n in items if n.kind != "space"]
     while len(items) == 1 and items[0].kind == "group":
@@ -991,7 +1030,7 @@ def _needs_parens(items: list, den: bool) -> bool:
                 return True
             if inner.cls == "op" and not den:
                 return True
-            atoms += inner.cls != "open" or k == 0
+            atoms += inner.cls != "open" or not _is_call(items, k)
         if inner.cls == "open":
             depth += 1
     if not den:
@@ -1032,23 +1071,24 @@ def _sqrt(node: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
     if index is None:
         index = _flat(node.sup or [], True)
     sign = {"³": "∛", "⁴": "∜"}.get(index, index + "√")
+    left = "inner" if len(sign) > 1 else "ord"     # 2 ⁵√x, not 2⁵√x
     body = _row(node.items, ctx)
     text = body.rows[0]
     if body.h == 1:
         if text_width(text) <= 1 or text.isdigit() or _enclosed(text) or (
                 len(node.items) == 1 and node.items[0].kind in ("sym", "script")
                 and " " not in text and "^" not in text and "_" not in text):
-            return _Box([sign + text]), "ord", "inner"
+            return _Box([sign + text]), left, "inner"
         if ctx.mode != "D":
-            return _Box([f"{sign}({text})"]), "ord", "inner"
+            return _Box([f"{sign}({text})"]), left, "inner"
         pad = " " * text_width(sign)
-        return _Box([pad + "_" * body.w, sign + text], 1), "ord", "inner"
+        return _Box([pad + "_" * body.w, sign + text], 1), left, "inner"
     pad = text_width(sign)
     rows = [" " * pad + "┌" + "─" * (body.w + 1)]
     for k, r in enumerate(body.rows):
         head = sign if k == body.h - 1 else " " * pad
         rows.append(head + "│" + r + " ")
-    return _Box(rows, body.base + 1), "ord", "inner"
+    return _Box(rows, body.base + 1), left, "inner"
 
 
 def _accent(node: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
@@ -1060,8 +1100,9 @@ def _accent(node: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
     text = body.rows[0]
     per_char = mark in "\u0305\u0332\u0336"
     if body.h == 1 and (ctx.mode != "D" or body.w <= 1 or mark in "\u0332\u0336"):
-        if mark == "\u0305" and body.w == 1:
-            mark = "\u0304"
+        if mark in "\u0304\u0305":
+            mark = "\u0304" if body.w == 1 else "\u0305"
+            per_char = True
         if per_char and body.w > 1:
             text = "".join(c if c == " " else c + mark for c in text)
         elif text:
@@ -1175,7 +1216,6 @@ def _grid(cells: list[list[_Box]], cols: list[str], seps: list[str],
     rule = "".join(before(j).replace(" ", "─").replace("│", "┼") + "─" * w
                    for j, w in enumerate(widths))
     rule += tail.replace(" ", "─").replace("│", "┤")
-    tall = any(b.h > 1 for r in cells for b in r)
     at = last = 0
     seen = False                        # the last line is a row, not a rule
     for mark in marks if marks is not None else cells:
@@ -1194,7 +1234,7 @@ def _grid(cells: list[list[_Box]], cols: list[str], seps: list[str],
         if tail:
             boxes.append(_Box([tail]))
         line = _hcat(boxes)
-        if seen and (tall if marks is not None else max(line.h, last) > 1):
+        if seen and max(line.h, last) > 1:
             lines.append(" " * text_width(rule))
         lines += line.rows
         seen, last = True, line.h
@@ -1334,6 +1374,13 @@ def _stack_lines(boxes: list[_Box]) -> list[str]:
     return rows
 
 
+def _equations(row: list) -> list[list]:
+    """The equations of an aligned row, each from a pair of its cells."""
+    pairs = [[n for cell in row[j:j + 2] for n in cell if n.kind != "tag"]
+             for j in range(0, len(row), 2)]
+    return [p for p in pairs if p] or [[]]
+
+
 def _display_rows(src: str) -> list:
     """The rows of a display formula, with an outer environment removed."""
     rows = _Parser(src).table()
@@ -1360,10 +1407,12 @@ def render_display(src: str, width: int) -> tuple[str, ...]:
     if lines is None:
         boxes: list[_Box] = []
         for row in rows:
-            items = [n for cell in row for n in cell if n.kind != "tag"]
+            equations = _equations(row)
             if _tag(row):
-                items += [_Node("space", n=4), _Node("text", text=f"({_tag(row)})")]
-            boxes += _broken(items, width)
+                equations[-1] += [_Node("space", n=4),
+                                  _Node("text", text=f"({_tag(row)})")]
+            for items in equations:
+                boxes += _broken(items, width)
         lines = _stack_lines(boxes)
     lines = [ln.rstrip() for ln in lines]
     while lines and not lines[-1]:
@@ -1378,7 +1427,5 @@ def render_inline(src: str) -> str:
     """Write a formula on one line."""
     parts = []
     for row in _display_rows(src):
-        text = "".join(_row(c, _LINE, "ord" if j % 2 else None).rows[0]
-                       for j, c in enumerate(row))
-        parts.append(text.strip())
+        parts.append("  ".join(_flat(e).strip() for e in _equations(row)))
     return "; ".join(p for p in parts if p)
