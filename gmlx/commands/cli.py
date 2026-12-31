@@ -2612,66 +2612,64 @@ def _apply_sampling_to_args(args, sampling, explicit: set,
     the overlay's load/companion/speculative handling (which would clobber the
     bare-path MTP auto sentinel). Returns the applied labels."""
     applied: list[str] = []
+    sampling = sampling or {}
+    skip_keys: set[str] = set()
+
+    # Zero-bias --bias-rule entries clear matching rules from profile
+    # bias_rules and profile text_bias (when --text-bias was not passed).
+    use_profile_tb = (
+        bool(sampling.get("text_bias"))
+        and hasattr(args, "text_bias")
+        and "text_bias" not in explicit
+    )
+    if (
+        "bias_rules" in explicit
+        and hasattr(args, "bias_rules")
+        and getattr(args, "bias_rules", None)
+        and (sampling.get("bias_rules") or use_profile_tb)
+    ):
+        from gmlx.gen.bias_rules import (
+            blocked_scoped_clears,
+            merge_bias_rule_overrides,
+            normalize_bias_rules,
+            parse_bias_rule,
+        )
+
+        try:
+            parsed_ov = [parse_bias_rule(item) for item in args.bias_rules]
+            has_clear = any(item.bias == 0.0 for item in parsed_ov)
+        except ValueError:
+            has_clear = False
+        if has_clear:
+            profile_tb = sampling.get("text_bias") if use_profile_tb else None
+            base_specs = list(
+                normalize_bias_rules(sampling.get("bias_rules"), profile_tb)
+            )
+            merged = merge_bias_rule_overrides(base_specs, args.bias_rules)
+            if merged != [r.to_dict() for r in base_specs]:
+                applied.append("bias_rules")
+            elif profile_tb:
+                applied.append("text_bias")
+            for target, sc in blocked_scoped_clears(merged, args.bias_rules):
+                print(
+                    f"note: --bias-rule cannot clear scope {sc!r} "
+                    f"from all-scope rule {target}. Clear with scope 'all' "
+                    "or replace the rule.",
+                    file=sys.stderr,
+                )
+            args.bias_rules = merged
+            if profile_tb:
+                skip_keys.add("text_bias")
 
     def _set(attr, value, label):
-        if value is None or not hasattr(args, attr):
-            return
-        if attr in explicit:
-            if attr == "bias_rules" and value and getattr(args, "bias_rules", None):
-                from gmlx.gen.bias_rules import (
-                    merge_bias_rule_overrides,
-                    parse_bias_rule,
-                )
-
-                try:
-                    has_clear = any(
-                        parse_bias_rule(item).bias == 0.0
-                        for item in args.bias_rules
-                    )
-                except ValueError:
-                    has_clear = False
-                if has_clear:
-                    from gmlx.gen.bias_rules import normalize_bias_rules
-
-                    base_specs = list(normalize_bias_rules(value))
-                    merged = merge_bias_rule_overrides(value, args.bias_rules)
-                    if merged != [r.to_dict() for r in base_specs]:
-                        applied.append(label)
-                    merged_specs = list(normalize_bias_rules(merged))
-                    for raw_ov in args.bias_rules:
-                        ov = parse_bias_rule(raw_ov)
-                        if (
-                            ov.bias == 0.0
-                            and ov.scope != "all"
-                            and any(
-                                r.scope == "all"
-                                and (
-                                    (ov.preset is not None and r.preset == ov.preset)
-                                    or (
-                                        ov.text is not None
-                                        and r.text == ov.text
-                                        and r.match == ov.match
-                                    )
-                                )
-                                for r in merged_specs
-                            )
-                        ):
-                            target = ov.preset if ov.preset is not None else repr(ov.text)
-                            print(
-                                f"note: --bias-rule cannot clear scope {ov.scope!r} "
-                                f"from all-scope rule {target}. Clear with scope 'all' "
-                                "or replace the rule.",
-                                file=sys.stderr,
-                            )
-                    args.bias_rules = merged
+        if value is None or attr in explicit or not hasattr(args, attr):
             return
         setattr(args, attr, value)
         applied.append(label)
 
-    sampling = sampling or {}
     for k, v in sampling.items():
-        if k == "enable_thinking":
-            continue                       # folded into chat-template kwargs below
+        if k == "enable_thinking" or k in skip_keys:
+            continue                       # folded or already merged above
         attr = _CFG_SAMPLING_TO_ARG.get(k)
         if attr:
             _set(attr, v, k)

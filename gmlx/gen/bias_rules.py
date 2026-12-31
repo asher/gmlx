@@ -295,6 +295,38 @@ def merge_bias_rule_overrides(
     return [r.to_dict() for r in result]
 
 
+def blocked_scoped_clears(
+    base_rules: Any,
+    override_rules: Any,
+    *,
+    where_base: str = "bias_rules",
+    where_override: str = "bias_rules",
+) -> list[tuple[str, str]]:
+    """Return ``(target_label, scope)`` pairs for scoped zero-bias overrides
+    that cannot clear a matching ``scope="all"`` entry in ``base_rules``."""
+    base_specs = list(normalize_bias_rules(base_rules, where_rules=where_base))
+    over_specs = list(normalize_bias_rules(override_rules, where_rules=where_override))
+    out: list[tuple[str, str]] = []
+    for ov in over_specs:
+        if ov.bias != 0.0 or ov.scope == "all":
+            continue
+        if any(
+            r.scope == "all"
+            and (
+                (ov.preset is not None and r.preset == ov.preset)
+                or (
+                    ov.text is not None
+                    and r.text == ov.text
+                    and r.match == ov.match
+                )
+            )
+            for r in base_specs
+        ):
+            target = ov.preset if ov.preset is not None else repr(ov.text)
+            out.append((target, ov.scope))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Unicode classifiers (pure ASCII source via hex ranges)
 # ---------------------------------------------------------------------------

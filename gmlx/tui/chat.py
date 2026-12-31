@@ -488,7 +488,7 @@ class ChatState:
     dry_base: float = 1.75
     dry_alen: int = 2
     dry_last_n: int = -1
-    dry_breakers: tuple = ()
+    dry_breakers: tuple = ("\n", ":", '"', "*")
     loop_damping: float = 0.0
     soft_budget: int | None = None
     template_kwargs: dict | None = None  # live per-turn render kwargs (/thinking)
@@ -1656,6 +1656,7 @@ def _slash_thinking_budget(cmd, arg, state):
 
 def _slash_bias_rule(cmd, arg, state):
     from gmlx.gen.bias_rules import (
+        blocked_scoped_clears,
         merge_bias_rule_overrides,
         normalize_bias_rules,
         parse_bias_rule,
@@ -1705,27 +1706,22 @@ def _slash_bias_rule(cmd, arg, state):
             return None
         prev_rules = [r.to_dict() for r in state.bias_rules]
         merged = merge_bias_rule_overrides(state.bias_rules, [spec], where_override="/bias-rule")
-        if (
-            spec.bias == 0.0
-            and spec.scope != "all"
-            and merged == prev_rules
-            and any(
-                r.scope == "all"
-                and (
-                    (spec.preset is not None and r.preset == spec.preset)
-                    or (spec.text is not None and r.text == spec.text)
-                )
-                for r in state.bias_rules
-            )
-        ):
-            target = spec.preset if spec.preset is not None else repr(spec.text)
+        blocked = blocked_scoped_clears(merged, [spec], where_override="/bias-rule")
+        if blocked and merged == prev_rules:
+            target, sc = blocked[0]
             print(
                 f"[chat] /bias-rule: {target} has scope 'all', so clearing "
-                f"scope {spec.scope!r} had no effect. Clear with scope 'all' "
+                f"scope {sc!r} had no effect. Clear with scope 'all' "
                 "or replace the rule"
             )
             return None
         state.bias_rules = normalize_bias_rules(merged)
+        if blocked:
+            target, sc = blocked[0]
+            print(
+                f"[chat] /bias-rule: removed scope {sc!r} entry for {target}, "
+                "but scope 'all' remains active"
+            )
     except ValueError as e:
         print(f"[chat] /bias-rule: {e}")
         return None
@@ -1749,11 +1745,11 @@ def _slash_dry(cmd, arg, state):
     from gmlx.gen.penalties import validate_dry_params
 
     if not arg:
-        if (
-            state.assistant_brain is not None
-            and "dry_multiplier" not in (state.assistant_extra or {})
-        ):
-            print("[chat] dry = not set locally (server profile applies)")
+        if state.assistant_brain is not None:
+            if "dry_multiplier" not in (state.assistant_extra or {}):
+                print("[chat] dry = not set locally (server profile applies)")
+            else:
+                print(f"[chat] dry = {state.dry_mult:g}")
         else:
             print(
                 f"[chat] dry = {state.dry_mult:g} "
@@ -1771,7 +1767,7 @@ def _slash_dry(cmd, arg, state):
             dry_base=state.dry_base,
             dry_allowed_length=state.dry_alen,
             dry_penalty_last_n=state.dry_last_n,
-            dry_sequence_breakers=state.dry_breakers or None,
+            dry_sequence_breakers=state.dry_breakers,
         )
     except ValueError as e:
         print(f"[chat] /dry needs a finite number >= 0 or 'off': {e}")
@@ -2832,7 +2828,7 @@ def _spoken_reply(state: ChatState, model, processor, prompt, images, audios,
             dry_base=state.dry_base,
             dry_allowed_length=state.dry_alen,
             dry_penalty_last_n=state.dry_last_n,
-            dry_sequence_breakers=state.dry_breakers or None,
+            dry_sequence_breakers=state.dry_breakers,
             thinking_loop_damping=state.loop_damping,
             thinking_soft_budget=state.soft_budget,
             thinking_budget=state.thinking_budget,
@@ -5072,7 +5068,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                         dry_base=state.dry_base,
                         dry_allowed_length=state.dry_alen,
                         dry_penalty_last_n=state.dry_last_n,
-                        dry_sequence_breakers=state.dry_breakers or None,
+                        dry_sequence_breakers=state.dry_breakers,
                         thinking_loop_damping=state.loop_damping,
                         thinking_soft_budget=state.soft_budget,
                         draft_block_size=args.draft_block_size,
@@ -5218,7 +5214,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 dry_base=state.dry_base,
                 dry_allowed_length=state.dry_alen,
                 dry_penalty_last_n=state.dry_last_n,
-                dry_sequence_breakers=state.dry_breakers or None,
+                dry_sequence_breakers=state.dry_breakers,
                 thinking_loop_damping=state.loop_damping,
                 thinking_soft_budget=state.soft_budget,
                 thinking_budget=state.thinking_budget,
@@ -5327,7 +5323,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     dry_base=state.dry_base,
                     dry_allowed_length=state.dry_alen,
                     dry_penalty_last_n=state.dry_last_n,
-                    dry_sequence_breakers=state.dry_breakers or None,
+                    dry_sequence_breakers=state.dry_breakers,
                     thinking_loop_damping=state.loop_damping,
                     thinking_soft_budget=state.soft_budget,
                     draft_block_size=args.draft_block_size,
@@ -5464,7 +5460,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             dry_base=state.dry_base,
             dry_allowed_length=state.dry_alen,
             dry_penalty_last_n=state.dry_last_n,
-            dry_sequence_breakers=state.dry_breakers or None,
+            dry_sequence_breakers=state.dry_breakers,
             thinking_loop_damping=state.loop_damping,
             thinking_soft_budget=state.soft_budget,
             thinking_budget=state.thinking_budget,

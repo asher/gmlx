@@ -1713,11 +1713,12 @@ def _compile_thinking_steering_tables(
 class ThinkingSteeringProcessor:
     """Thinking-scoped loop damping and soft thinking-budget wrap-up ramp.
 
-    Runs only while inside an open thinking block (via
+    Runs inside an open thinking block (via
     :class:`gmlx.gen.bias_rules.ThinkingStateTracker`). Outside thinking it is
-    a no-op so final answers are never perturbed. Purely history-based over
-    ``tokens``, so it works identically on plain decode, batched serve, and MTP
-    speculative verify rounds.
+    a no-op except when completing ``answer_steer_seq`` after a block closed
+    at or past ``soft_budget``. Purely history-based over ``tokens``, so it
+    works identically on plain decode, batched serve, and MTP speculative
+    verify rounds.
     """
 
     def __init__(

@@ -2628,3 +2628,234 @@ def test_server_chat_status_and_scoped_all_clear_messages(capsys):
     cli_mod._apply_sampling_to_args(ns, {"bias_rules": ["no_emoji"]}, explicit={"bias_rules"})
     assert "cannot clear scope 'thinking'" in capsys.readouterr().err
 
+    # In server mode, /dry after an override prints only the multiplier.
+    chat_mod._handle_slash("/dry 0.8", st)
+    _ = capsys.readouterr()
+    chat_mod._handle_slash("/dry", st)
+    dry_status = capsys.readouterr().out
+    assert "dry = 0.8" in dry_status
+    assert "base=" not in dry_status
+
+
+def test_chat_preserves_empty_dry_sequence_breakers(tmp_path, monkeypatch):
+    """Chat keeps dry_sequence_breakers: [] as 'no breakers' across turns and
+    /dry updates, and ChatState defaults to the real DRY default breakers."""
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.gen import generation as gen_mod
+    from gmlx.gen import thinking_budget as tb_mod
+    from gmlx.gen.penalties import DEFAULT_DRY_SEQUENCE_BREAKERS, DRYPenalty
+    from gmlx.tui import chat as chat_mod
+
+    assert chat_mod.ChatState().dry_breakers == DEFAULT_DRY_SEQUENCE_BREAKERS
+
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    pieces = ["<eos>", "hi", "\n", ":", '"', "*", " "]
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)}, eos_token_ids={0})
+    id_of = {p: i for i, p in enumerate(pieces)}
+    tok.encode = lambda text, add_special_tokens=False: [
+        id_of[p] for p in text.split() if p in id_of
+    ]
+
+    seen_breakers: list[tuple[tuple[str, ...] | None, frozenset[int]]] = []
+    orig_build = gen_mod.build_steering_processors
+
+    def _spy_build(*args, **kwargs):
+        procs = orig_build(*args, **kwargs)
+        dry_p = next(p for p in procs if isinstance(p, DRYPenalty))
+        seen_breakers.append((kwargs.get("dry_sequence_breakers"), dry_p.breaker_ids))
+        return procs
+
+    def _fake_apply_defaults(args, *_a, **_kw):
+        args.dry_multiplier = 1.0
+        args.dry_sequence_breakers = []
+
+    lm_gen = importlib.import_module("gmlx._vendor.mlx_lm.generate")
+
+    def _fake_stream(_model, _tok, _prompt, **kwargs):
+        pc = kwargs.get("prompt_cache")
+        if isinstance(pc, list):
+            pc.extend([1, 2])
+        yield SimpleNamespace(
+            text="hi", prompt_tokens=1, prompt_tps=10.0,
+            generation_tokens=1, generation_tps=10.0, finish_reason="stop",
+        )
+
+    class _FakeBackend:
+        model = object()
+        config = {}
+        processor = None
+        drafter = None
+        model_type = ""
+        load_pending = False
+
+        def __init__(self):
+            self.tok = tok
+
+        def new_text_cache(self):
+            return []
+
+        def join(self):
+            return False
+
+    monkeypatch.setattr(gen_mod, "build_steering_processors", _spy_build)
+    monkeypatch.setattr(lm_gen, "stream_generate", _fake_stream)
+    monkeypatch.setattr(cli_mod, "pair_speech_encoder", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_decide_table_cap", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "preload_wire_check", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_ensure_stream_cb_caps", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "apply_family_defaults", _fake_apply_defaults)
+    monkeypatch.setattr(cli_mod, "print_family_note", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tb_mod, "install_finish_thinking_key", lambda: None)
+    monkeypatch.setattr(chat_mod, "_build_model_info", lambda *_a, **_kw: {})
+    monkeypatch.setattr(chat_mod, "_load_chat_backend", lambda *_a, **_kw: _FakeBackend())
+    monkeypatch.setattr(chat_mod, "_cache_tokens", lambda c: len(c) if isinstance(c, list) else 0)
+    inputs = iter(["hi", "/dry 1.5", "hi", "/quit"])
+    monkeypatch.setattr(chat_mod, "_read_input", lambda *_a, **_kw: next(inputs))
+
+    rc = chat_mod.cmd_chat([str(gguf), "--no-chat-template"])
+    assert rc == 0
+    assert seen_breakers == [
+        ((), frozenset({0})),
+        ((), frozenset({0})),
+    ]
+
+
+def test_apply_sampling_clears_profile_text_bias_and_blocked_match(capsys):
+    """--bias-rule zero-bias clears matching profile text_bias entries without
+    double-counting them, and blocked_scoped_clears respects match mode."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.gen.bias_rules import blocked_scoped_clears
+    from gmlx.tui import chat as chat_mod
+
+    # Clearing one text_bias entry keeps remaining bias_rules and text_bias once.
+    ns = SimpleNamespace(bias_rules=['{"text":"Wait","bias":0}'], text_bias=None)
+    applied = cli_mod._apply_sampling_to_args(
+        ns,
+        {"bias_rules": ["no_emoji"], "text_bias": {"Wait": -1.5, "Hmm": -2.0}},
+        explicit={"bias_rules"},
+    )
+    assert "bias_rules" in applied
+    assert ns.bias_rules == [
+        {"preset": "no_emoji"},
+        {"text": "Hmm", "bias": -2.0},
+    ]
+    assert ns.text_bias is None
+
+    # Profile with text_bias only still clears cleanly and skips text_bias copy.
+    ns_only = SimpleNamespace(bias_rules=['{"text":"Wait","bias":0}'], text_bias=None)
+    applied_only = cli_mod._apply_sampling_to_args(
+        ns_only,
+        {"text_bias": {"Wait": -1.5}},
+        explicit={"bias_rules"},
+    )
+    assert "bias_rules" in applied_only
+    assert ns_only.bias_rules == []
+    assert ns_only.text_bias is None
+
+    # Clearing a preset while profile also defines text_bias keeps Wait once.
+    ns_preset = SimpleNamespace(
+        bias_rules=['{"preset":"no_emoji","bias":0}'], text_bias=None
+    )
+    cli_mod._apply_sampling_to_args(
+        ns_preset,
+        {"bias_rules": ["no_emoji"], "text_bias": {"Wait": -1.5}},
+        explicit={"bias_rules"},
+    )
+    assert ns_preset.bias_rules == [{"text": "Wait", "bias": -1.5}]
+    assert ns_preset.text_bias is None
+
+    # blocked_scoped_clears matches both text and match mode.
+    assert blocked_scoped_clears(
+        [{"text": "Wait", "bias": -1.5, "match": "auto"}],
+        ['{"text":"Wait","scope":"thinking","match":"exact","bias":0}'],
+    ) == []
+    assert blocked_scoped_clears(
+        [{"text": "Wait", "bias": -1.5, "match": "auto"}],
+        ['{"text":"Wait","scope":"thinking","match":"auto","bias":0}'],
+    ) == [("'Wait'", "thinking")]
+
+    st = chat_mod.ChatState()
+    chat_mod._handle_slash('/bias-rule {"text":"Wait","bias":-1.5}', st)
+    _ = capsys.readouterr()
+    chat_mod._handle_slash(
+        '/bias-rule {"text":"Wait","scope":"thinking","match":"exact","bias":0}', st
+    )
+    assert "had no effect" not in capsys.readouterr().out
+
+    # Clearing a redundant scoped rule while scope 'all' exists removes the
+    # scoped entry and reports that scope 'all' remains active.
+    st_dup = chat_mod.ChatState()
+    chat_mod._handle_slash('/bias-rule {"text":"Wait","bias":-1.5}', st_dup)
+    chat_mod._handle_slash(
+        '/bias-rule {"text":"Wait","scope":"thinking","bias":-3.0}', st_dup
+    )
+    _ = capsys.readouterr()
+    chat_mod._handle_slash(
+        '/bias-rule {"text":"Wait","scope":"thinking","bias":0}', st_dup
+    )
+    dup_out = capsys.readouterr().out
+    assert "removed scope 'thinking'" in dup_out
+    assert "remains active" in dup_out
+    assert [r.to_dict() for r in st_dup.bias_rules] == [
+        {"text": "Wait", "bias": -1.5}
+    ]
+
+    # Explicit --text-bias, missing text_bias attr, and empty text_bias do not
+    # fold profile text_bias into args.bias_rules.
+    ns_exp = SimpleNamespace(
+        bias_rules=['{"preset":"no_emoji","bias":0}'],
+        text_bias='{"Hmm": -2.0}',
+    )
+    cli_mod._apply_sampling_to_args(
+        ns_exp,
+        {"bias_rules": ["no_emoji"], "text_bias": {"Wait": -1.5}},
+        explicit={"bias_rules", "text_bias"},
+    )
+    assert ns_exp.bias_rules == []
+    assert ns_exp.text_bias == '{"Hmm": -2.0}'
+
+    ns_no_attr = SimpleNamespace(bias_rules=['{"text":"Wait","bias":0}'])
+    cli_mod._apply_sampling_to_args(
+        ns_no_attr,
+        {"bias_rules": ["no_emoji"], "text_bias": {"Wait": -1.5}},
+        explicit={"bias_rules"},
+    )
+    assert ns_no_attr.bias_rules == [{"preset": "no_emoji"}]
+
+    ns_empty_tb = SimpleNamespace(
+        bias_rules=['{"text":"Wait","bias":0}'], text_bias=None
+    )
+    cli_mod._apply_sampling_to_args(
+        ns_empty_tb, {"text_bias": {}}, explicit={"bias_rules"}
+    )
+    assert ns_empty_tb.bias_rules == ['{"text":"Wait","bias":0}']
+    assert ns_empty_tb.text_bias == {}
+
+    # No-op clear with profile text_bias still reports text_bias in applied.
+    ns_noop = SimpleNamespace(
+        bias_rules=['{"text":"Other","bias":0}'], text_bias=None
+    )
+    applied_noop = cli_mod._apply_sampling_to_args(
+        ns_noop, {"text_bias": {"Wait": -1.5}}, explicit={"bias_rules"}
+    )
+    assert "text_bias" in applied_noop
+    assert ns_noop.bias_rules == [{"text": "Wait", "bias": -1.5}]
+    assert ns_noop.text_bias is None
+
+    # Mixed valid-clear + invalid JSON behaves identically in either order.
+    for items in (
+        ['{"text":"Wait","bias":0}', "{bad"],
+        ["{bad", '{"text":"Wait","bias":0}'],
+    ):
+        ns_bad = SimpleNamespace(bias_rules=list(items), text_bias=None)
+        cli_mod._apply_sampling_to_args(
+            ns_bad, {"text_bias": {"Wait": -1.5}}, explicit={"bias_rules"}
+        )
+        assert ns_bad.bias_rules == list(items)
+
