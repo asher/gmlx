@@ -5344,11 +5344,7 @@ def _read_cfg_int(cfg: Any, attr: str) -> int | None:
     return None
 
 
-def _resolve_model_context_length(model: Any, base_ctx: int) -> tuple[int, str]:
-    """Resolve maximum context length and model_type across wrapper chains and
-    nested VLM text_config / language_model.{config,args} objects."""
-    ctx = int(base_ctx)
-    model_type = ""
+def _model_config_objs(model: Any) -> tuple[list[Any], list[Any]]:
     candidates: list[Any] = []
     seen: set[int] = set()
     cur = model
@@ -5373,9 +5369,22 @@ def _resolve_model_context_length(model: Any, base_ctx: int) -> tuple[int, str]:
             if c is None:
                 continue
             cfg_objs.append(c)
-            tc = c.get("text_config") if isinstance(c, dict) else getattr(c, "text_config", None)
+            tc = (
+                c.get("text_config")
+                if isinstance(c, dict)
+                else getattr(c, "text_config", None)
+            )
             if tc is not None:
                 cfg_objs.append(tc)
+    return candidates, cfg_objs
+
+
+def _resolve_model_context_length(model: Any, base_ctx: int) -> tuple[int, str]:
+    """Resolve maximum context length and model_type across wrapper chains and
+    nested VLM text_config / language_model.{config,args} objects."""
+    ctx = int(base_ctx)
+    model_type = ""
+    _, cfg_objs = _model_config_objs(model)
 
     for cfg in cfg_objs:
         if not model_type:
@@ -5395,6 +5404,29 @@ def _resolve_model_context_length(model: Any, base_ctx: int) -> tuple[int, str]:
     if not model_type:
         model_type = type(model).__name__
     return ctx, model_type
+
+
+def _resolve_model_dense_head_dim(model: Any) -> int | None:
+    """Resolve the full-attention head dimension across model wrappers and
+    nested VLM text_config objects, or None when unavailable."""
+    _, cfg_objs = _model_config_objs(model)
+    for attr in ("global_head_dim", "head_dim"):
+        for cfg in cfg_objs:
+            v = _read_cfg_int(cfg, attr)
+            if v is not None and v > 0:
+                return v
+    for cfg in cfg_objs:
+        hidden = _read_cfg_int(cfg, "hidden_size")
+        heads = _read_cfg_int(cfg, "num_attention_heads")
+        if (
+            hidden is not None
+            and heads is not None
+            and hidden > 0
+            and heads > 0
+            and hidden % heads == 0
+        ):
+            return hidden // heads
+    return None
 
 
 _REQUIRED_KQ_POOL_OPS = (
@@ -6282,16 +6314,29 @@ def build_page_pool_for_model(
     try:
         if pol_scheme == "uniform" and single_pol is not None:
             if want_kv8 and dense_layers > 0:
+                from gmlx.cache.paged_sdpa import _POOL_HEAD_DIMS
+
                 q_bits = int(single_pol.bits)
                 q_group = int(single_pol.group_size or 64)
-                if q_bits != 8 or q_group != 64:
+                q_head_dim = _resolve_model_dense_head_dim(model)
+                if (
+                    q_bits != 8
+                    or q_group != 64
+                    or (
+                        q_head_dim is not None
+                        and q_head_dim not in _POOL_HEAD_DIMS
+                    )
+                ):
                     _log.info(
                         "[paged-kv] skipping uniform dense PagePool for %s "
-                        "(bits=%d, group_size=%d); paged batch kernel only "
-                        "supports bits=8, group_size=64",
+                        "(bits=%d, group_size=%d, head_dim=%s); paged batch "
+                        "kernel only supports bits=8, group_size=64, head_dim "
+                        "in %s",
                         model_type,
                         q_bits,
                         q_group,
+                        q_head_dim,
+                        _POOL_HEAD_DIMS,
                     )
                 else:
                     from gmlx.cache.kv_policy import (

@@ -7701,10 +7701,27 @@ class TestPagedQuantAndKVarNRegressions:
             k16, v16 = _rand_kv(1, 2, 8, 64, seed=1551)
             for c in ppb2.prompt_cache:
                 c.update_and_fetch(k32, v32)
-            inj = [KVCache() for _ in range(3)]
-            for c in inj:
+            ppb_inj = _ar.PromptProcessingBatch(
+                lm_u,
+                [10],
+                [[1, 2, 3, 4]],
+                [8],
+                None,
+                {},
+                prefill_step_size=16,
+                kv_bits=8,
+                kv_group_size=64,
+                kv_quant_scheme="uniform",
+                draft_model=object(),
+                draft_kind="mtp",
+                kv_pool=p_u,
+            )
+            assert isinstance(ppb_inj.prompt_cache[0], PagedQuantizedKVCache)
+            assert isinstance(ppb_inj.prompt_cache[1], PagedQuantizedKVCache)
+            assert type(ppb_inj.prompt_cache[2]) is PagedKVCache
+            for c in ppb_inj.prompt_cache:
                 c.update_and_fetch(k16, v16)
-            _sp._join_injected_caches(ppb2.prompt_cache, inj)
+            _sp._join_injected_caches(ppb2.prompt_cache, ppb_inj.prompt_cache)
             assert all(type(c) is BatchKVCache for c in ppb2.prompt_cache)
             release_prompt_cache(ppb2.prompt_cache)
 
@@ -7729,16 +7746,23 @@ class TestPagedQuantAndKVarNRegressions:
         finally:
             p_u.close()
 
-        # 2. build_page_pool_for_model only builds uniform dense pools for bits=8, group_size=64.
-        for bad_bits, bad_gs in ((4, 64), (8, 32), (8, 128)):
-            lm_b = _make_stub_lm(num_layers=3, head_dim=128)
+        # 2. build_page_pool_for_model only builds uniform dense pools for
+        # bits=8, group_size=64, head_dim in (64, 128, 256, 512).
+        for bad_bits, bad_gs, bad_hd in (
+            (4, 64, 128),
+            (8, 32, 128),
+            (8, 128, 128),
+            (8, 64, 192),
+            (8, 64, 320),
+        ):
+            lm_b = _make_stub_lm(num_layers=3, head_dim=bad_hd)
             pol_b = resolve_kv_quant_policy(
                 lm_b.make_cache(),
                 kv_bits=bad_bits,
                 kv_group_size=bad_gs,
                 scheme="uniform",
                 mode="single",
-                head_dim=128,
+                head_dim=bad_hd,
             )
             lm_b._gmlx_kv_policy = ServeKvPolicy(pol_b, pol_b)
             assert (
@@ -7750,6 +7774,48 @@ class TestPagedQuantAndKVarNRegressions:
                 )
                 is None
             )
+
+        lm_g192 = _make_stub_lm(num_layers=3, head_dim=128)
+        lm_g192.args.global_head_dim = 192
+        pol_g192 = resolve_kv_quant_policy(
+            lm_g192.make_cache(),
+            kv_bits=8,
+            kv_group_size=64,
+            scheme="uniform",
+            mode="single",
+            head_dim=192,
+        )
+        assert (
+            build_page_pool_for_model(
+                lm_g192,
+                env={"GMLX_KV_PAGED": "kv8"},
+                context_length=1024,
+                kv_policy=ServeKvPolicy(pol_g192, pol_g192),
+            )
+            is None
+        )
+
+        lm_h192 = _make_stub_lm(num_layers=4, head_dim=192, hybrid_win=128)
+        pol_h192 = resolve_kv_quant_policy(
+            lm_h192.make_cache(),
+            kv_bits=8,
+            kv_group_size=64,
+            scheme="uniform",
+            mode="single",
+            head_dim=192,
+        )
+        p_h192 = build_page_pool_for_model(
+            lm_h192,
+            env={"GMLX_KV_PAGED": "all"},
+            context_length=1024,
+            kv_policy=ServeKvPolicy(pol_h192, pol_h192),
+        )
+        assert p_h192 is not None
+        try:
+            assert p_h192.pool_kind == "window"
+            assert pool_for_kind(p_h192, "dense") is None
+        finally:
+            p_h192.close()
 
         lm_h4 = _make_stub_lm(num_layers=4, head_dim=128, hybrid_win=128)
         pol_h4 = resolve_kv_quant_policy(
