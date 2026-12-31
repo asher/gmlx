@@ -166,7 +166,7 @@ _INLINE_RE = re.compile(
 
 _BULLET_RE = re.compile(r"^(\s*)([-*+])\s+(.*)$")
 _ORDERED_RE = re.compile(r"^(\s*)(\d{1,3}[.)])\s+(.*)$")
-_QUOTE_RE = re.compile(r"^ {0,3}>\s?(.*)$")
+_QUOTE_RE = re.compile(r"^ {0,3}((?:>\s?)+)(.*)$")
 
 
 def _inline_runs(
@@ -289,8 +289,7 @@ def _render_lite(
     m = _FENCE_RE.match(raw_lines[0])
     if m:
         if mathmd.is_math_fence(raw_lines[0]):
-            body = [ln for ln in raw_lines[1:] if not _FENCE_RE.match(ln)]
-            tex = "\n".join(body)
+            tex = "\n".join(_fence_body(raw_lines))
             return _lite_math(mathmd.trim_partial(tex) if live else tex, width, theme)
         return _render_lite_fence(raw_lines, m.group(3).strip(), width, theme)
 
@@ -309,12 +308,12 @@ def _render_lite(
         return [theme.paint("hr", "─" * max(4, width // 2))]
 
     out: list[str] = []
-    quoted = False
+    quoted = 0
     for part in mathmd.split_display(src, live):
         if part.math and part.quoted:
-            gutter = theme.paint("blockquote", "│ ")
-            lines = [gutter + ln
-                     for ln in _lite_math(part.text, width - 2, theme)]
+            gutter = theme.paint("blockquote", "│ " * part.quoted)
+            lines = [gutter + ln for ln in _lite_math(
+                part.text, width - 2 * part.quoted, theme)]
         elif part.math:
             lines = _lite_math(part.text, width, theme)
         else:
@@ -352,13 +351,14 @@ def _render_lite_text(
         q = _QUOTE_RE.match(line)
         if q:
             flush_para()
+            gutter = "│ " * q.group(1).count(">")
             out.extend(
                 _wrap_runs(
-                    _inline_runs(q.group(1), theme, math),
+                    _inline_runs(q.group(2), theme, math),
                     width,
                     theme,
-                    first_prefix="│ ",
-                    prefix="│ ",
+                    first_prefix=gutter,
+                    prefix=gutter,
                     prefix_sgr=theme.blockquote,
                 )
             )
@@ -403,15 +403,17 @@ def _render_lite_text(
     return out
 
 
+def _fence_body(raw_lines: list[str]) -> list[str]:
+    """The lines inside a fence. One that still streams has no closing line."""
+    body = raw_lines[1:]
+    close = _FENCE_RE.match(body[-1]) if body else None
+    return body[:-1] if close and not close.group(3).strip() else body
+
+
 def _render_lite_fence(
     raw_lines: list[str], lang: str, width: int, theme: Theme
 ) -> list[str]:
-    body = raw_lines[1:]
-    # Drop the closing fence when present (an unterminated fence streams live).
-    if body:
-        close = _FENCE_RE.match(body[-1])
-        if close and not close.group(3).strip():
-            body = body[:-1]
+    body = _fence_body(raw_lines)
     tag = f"─ {lang} " if lang else "─"
     head = "┌" + tag + "─" * max(0, width - 1 - _visible_width(tag))
     out = [theme.paint("code_border", head)]

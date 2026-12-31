@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 # -- display width --------------------------------------------------------------
@@ -168,7 +168,7 @@ _IGNORED = frozenset("""
 _DROP_ARG = frozenset("label hspace vspace vphantom color ref eqref cite".split())
 _KEEP_ARG = frozenset("""
     mathop mathord mathrel mathbin mathopen mathclose mathpunct mathinner
-    ensuremath smash mathstrut hphantom underbar mathchoice
+    ensuremath smash hphantom underbar mathchoice
 """.split())
 _ARROWS = {
     "xrightarrow": ("", "→"), "xleftarrow": ("←", ""),
@@ -234,6 +234,7 @@ class _Node:
     left: str = ""
     right: str = ""
     n: int = 0
+    base: int = 0              # a grown \\big delimiter: n rows around this one
     limits: bool = False
     style: str = ""            # fractions: "d" always stacks, "t" never does
     rows: list = field(default_factory=list)
@@ -250,7 +251,12 @@ def _source(text: str) -> _Node:
 
 
 _MAX_DEPTH = 24
+_MAX_BIG = 4
 _THOUSANDS_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+# The optional arguments that are not a first cell in brackets.
+_COLUMN_ARG_RE = re.compile(r"\s*\[[lcr]\]")
+_POSITION_ARG_RE = re.compile(r"\s*\[[tbc]\]")
+_ROW_SPACE_RE = re.compile(r"\[\s*(?:-?[\d.]+\s*[a-z]{2}|\\[a-z]+)\s*\]")
 _COMMAND_RE = re.compile(r"\\([A-Za-z]+|.|$)", re.S)
 _CE_RULES = (
     (re.compile(r"(?<=[A-Za-z)\]])(\d+)"), r"_{\1}"),
@@ -352,9 +358,11 @@ class _Parser:
         """Atoms up to a closer that belongs to the caller."""
         out: list = []
         while True:
+            start = self.i
             self._ws()
             if self.i >= len(self.s) or self.s[self.i] in "}&":
                 return out
+            newline = "\n" in self.s[start:self.i]
             c = self.s[self.i]
             if c == "\\":
                 name = self._peek_command()
@@ -363,7 +371,11 @@ class _Parser:
                     return out
                 if name in ("over", "choose", "atop"):
                     self.i += len(name) + 1
+                    if self.depth >= _MAX_DEPTH:
+                        return [*out, _source(name + self.s[self.i:])]
+                    self.depth += 1
                     den = self.items()
+                    self.depth -= 1
                     paren = name == "choose"
                     return [_Node("frac", "inner", sup=out, sub=den,
                                   left="(" if paren else "",
@@ -379,6 +391,8 @@ class _Parser:
                 continue
             node = self.atom()
             if node is not None:
+                if newline and out:
+                    out.append(_Node("space", spec="newline"))
                 out.append(node)
 
     def script(self, out: list) -> None:
@@ -617,7 +631,10 @@ class _Parser:
             spec = self.raw_arg()
         elif base in ("alignat", "alignedat"):
             self.raw_arg()
-        elif base.endswith("matrix") or base in ("aligned", "gathered"):
+        elif name.endswith("matrix*") and _COLUMN_ARG_RE.match(self.s, self.i):
+            spec = (self.opt_arg() or "") * 64      # one letter for all columns
+        elif base in ("aligned", "gathered") \
+                and _POSITION_ARG_RE.match(self.s, self.i):
             self.opt_arg()
         if self.depth >= _MAX_DEPTH:
             return None
@@ -631,8 +648,9 @@ class _Parser:
         return _Node("matrix", rows=rows, spec=spec, left=left, right=right,
                      text=base)
 
-    def table(self) -> list:
-        """Rows of cells up to ``\\end``; an ``\\hline`` is a None row."""
+    def table(self, top: bool = False) -> list:
+        """Rows of cells up to ``\\end``; an ``\\hline`` is a None row. At the
+        ``top`` level no environment is open, so an ``\\end`` is skipped."""
         rows: list = []
         row: list = [self.items()]
         font = self.font
@@ -646,9 +664,13 @@ class _Parser:
                 row[-1] += self.items()
                 continue
             name = self._peek_command() or ""
-            if name == "end":
+            if name == "end" and not top:
                 break
             self.i += len(name) + 1
+            if name == "end":
+                self.raw_arg()
+                row[-1] += self.items()
+                continue
             self.font = font
             if name == "hline":
                 if any(row):
@@ -657,7 +679,7 @@ class _Parser:
                 row = [self.items()]
             elif name in ("\\", "cr", "newline"):
                 self.i += self.s.startswith("*", self.i)
-                if self.s.startswith("[", self.i):
+                if _ROW_SPACE_RE.match(self.s, self.i):
                     self.opt_arg()
                 rows.append(row)
                 row = [self.items()]
@@ -771,10 +793,12 @@ def _entries(items: list, ctx: _Ctx, prev: str | None = None) -> list[_Entry]:
     row_h = 0
     out: list[_Entry] = []
     pending = 0
+    newline = False
     grow: list[tuple[int, _Node]] = []
     for k, node in enumerate(items):
         if node.kind in ("space", "tag"):
             pending = max(pending, node.n)
+            newline |= node.spec == "newline"
             continue
         box, left, right = _layout(node, ctx)
         if node.kind == "frac" and box.h == 1 and not node.left and (
@@ -787,11 +811,15 @@ def _entries(items: list, ctx: _Ctx, prev: str | None = None) -> list[_Entry]:
             if prev in _NO_LEFT_OPERAND or after in ("rel", "close", "punct"):
                 left = right = "ord"
         gap = 0 if prev is None else _gap(prev, left, ctx.tight)
+        if newline and prev in ("ord", "close") and left == "ord":
+            gap = 1                     # terms on separate lines stay apart
+        newline = False
         if out or prev is not None:
             gap = max(gap, pending)
         pending = 0
         prev = right
-        if node.kind == "big":
+        if node.kind == "big" or (
+                node.kind == "script" and node.items[0].kind == "big"):
             grow.append((len(out), node))
         if box.w:
             out.append(_Entry(box, left, right, gap))
@@ -801,8 +829,13 @@ def _entries(items: list, ctx: _Ctx, prev: str | None = None) -> list[_Entry]:
     if row_h > 1 and grow:              # an unpaired \big| spans the row
         ref = _hcat([e.box for e in out])
         for k, node in grow:
-            if k < len(out):
-                out[k].box = _tall(node.text, ref.h, ref.base)
+            if k >= len(out):
+                continue
+            big = node.items[0] if node.kind == "script" else node
+            tall = replace(big, n=ref.h, base=ref.base)
+            if big is not node:
+                tall = replace(node, items=[tall])
+            out[k].box = _layout(tall, ctx)[0]
     return out
 
 
@@ -824,7 +857,8 @@ def _flat(items: list, tight: bool = False) -> str:
 
 
 def _pair_big(items: list) -> list:
-    """Turn a matched ``\\big( ... \\big)`` into one growing pair."""
+    """Turn a matched ``\\big( ... \\big)`` into one growing pair. TeX has four
+    big sizes, so a deeper pair stays as it is."""
     if not any(n.kind == "big" for n in items):
         return items
     out: list = []
@@ -833,12 +867,16 @@ def _pair_big(items: list) -> list:
         base = node.items[0] if node.kind == "script" and node.items else node
         if base.kind == "big" and base.cls == "close" and stack:
             at = stack.pop()
+            depth = 1 + max((n.n for n in out[at + 1:]
+                             if n.kind in ("delim", "script")), default=0)
+            if depth > _MAX_BIG:
+                out.append(node)
+                continue
             pair = _Node("delim", "inner", left=out[at].text, right=base.text,
-                         items=out[at + 1:])
+                         items=out[at + 1:], n=depth)
             del out[at:]
             if base is not node:
-                node.items[0] = pair
-                pair = node
+                pair = replace(node, items=[pair], n=depth)
             out.append(pair)
             continue
         if node.kind == "big" and node.cls == "open":
@@ -1050,8 +1088,8 @@ def _frac(node: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
         node.style == "d" or (ctx.mode == "D" and node.style != "t"))
     if not stacked:
         n, d = _flat(num, ctx.tight), _flat(den, ctx.tight)
-        if node.left and node.n:
-            return _Box([f"C({n}, {d})"]), "ord", "close"
+        if node.n:
+            return _Box([f"C({n}, {d})" if node.left else f"({n}; {d})"]), "ord", "close"
         if _needs_parens(num, False):
             n = f"({n})"
         if _needs_parens(den, True):
@@ -1268,6 +1306,8 @@ def _align(rows: list, ctx: _Ctx) -> _Box:
 def _layout(node: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
     """A node's box and the classes its left and right neighbours see."""
     kind = node.kind
+    if kind == "big" and node.n:
+        return _tall(node.text, node.n, node.base), node.cls, node.cls
     if kind in ("sym", "text", "big"):
         return _Box([node.text]), node.cls, node.cls
     if kind == "group":
@@ -1297,7 +1337,7 @@ def _layout(node: _Node, ctx: _Ctx) -> tuple[_Box, str, str]:
         return _enclose(node.left, body, node.right), left, "close"
     if kind == "boxed":
         body = _row(node.items, ctx)
-        if ctx.mode != "D":
+        if ctx.mode != "D" and body.h == 1:
             return _Box([f"[{body.rows[0]}]"], 0), "ord", "ord"
         line = "─" * (body.w + 2)
         rows = [f"┌{line}┐", *(f"│ {r} │" for r in body.rows), f"└{line}┘"]
@@ -1386,7 +1426,7 @@ def _equations(row: list) -> list[list]:
 
 def _display_rows(src: str) -> list:
     """The rows of a display formula, with an outer environment removed."""
-    rows = _Parser(src).table()
+    rows = _Parser(src).table(top=True)
     while len(rows) == 1 and rows[0] is not None and len(rows[0]) == 1:
         cell = [n for n in rows[0][0] if n.kind not in ("space",)]
         if len(cell) != 1 or cell[0].kind != "matrix" \

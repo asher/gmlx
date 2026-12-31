@@ -29,15 +29,23 @@ _WORD_RE = re.compile(
 _MARK_RE = re.compile(r"\\[A-Za-z,;:!|{}\\]|[\^=+<>&]|(?<![A-Za-z]{2})_")
 _CALL_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]'?\(")
 _ENV_BODY_RE = re.compile(r"(?s)\\begin\{\w+\*?\}.*?(?:\\end\{\w+\*?\}|$)")
-_REGEX_CLASS_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[dDwWsSbB](?![A-Za-z])")
+_REGEX_CLASS_RE = re.compile(
+    r"(?<!\\)(?:\\\\)*\\(?:[dDwWsbB]|S(?!\s*\d))(?![A-Za-z])")
+_NOT_MATH = frozenset(["", "and", "or", "to", "PATH", "HOME", "USER", "PID", "PWD",
+                       "SHELL"])
+_LIST_LINE_RE = re.compile(r"\n[ \t]*(?:[-*+]|\d+[.)])[ \t]")
+_TABLE_RULE_RE = re.compile(
+    r"[ \t>]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*")
 _LITERAL_PAREN_RE = re.compile(
     r"\s*(?:[A-Za-z][a-z]+(?:[\s,]+[a-z]{2,})+[.\s]*|[a-z]{4,}|x86|x64)\s*")
 _QUOTE_MARK_RE = re.compile(r"(?m)^[ \t]*(?:>[ \t]?)+")
+# The containers before a formula that starts its line.
+_QUOTE_PREFIX_RE = re.compile(r"[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:>[ \t]*)+")
 # An even run of backslashes before the last command is row separators.
 _PARTIAL_TAIL_RE = re.compile(
     r"(?<!\\)((?:\\\\)*)(?:\\(?:begin\{\w*\*?|[A-Za-z]*)|[\^_])$")
 _PARTIAL_OPENER_RE = re.compile(
-    r"\$*(?:\\(?:b|be|beg|begi|begin(?:\{\w*\*?)?)?)?$")
+    r"(?<!\\)((?:\\\\)*)\$*(?:\\(?:b|be|beg|begi|begin(?:\{\w*\*?)?)?)?$")
 # What may follow a `$` for it to look like math before its closer arrives.
 _LIVE_DOLLAR_RE = re.compile(r"[A-Za-z](?![A-Za-z])|[|({\[]|[^\s$]{0,12}[\\^]")
 _TRAILING_PUNCT_RE = re.compile(r"[ \t]*([.,;:])(?=\s|$)")
@@ -58,19 +66,39 @@ def trim_partial(tex: str) -> str:
 
 def hold_back(src: str) -> str:
     """A live block without the start of a math delimiter at its end."""
-    return _PARTIAL_OPENER_RE.sub("", src, count=1)
+    return _PARTIAL_OPENER_RE.sub(r"\1", src, count=1)
+
+
+def strip_quotes(tex: str, depth: int) -> str:
+    """``tex`` without the ``>`` marks of the quote it is in. One more ``>`` is
+    a greater-than sign."""
+    return re.sub(rf"(?m)^[ \t]*(?:>[ \t]?){{1,{depth}}}", "", tex)
 
 
 def _is_prose(tex: str) -> bool:
     return bool(_PROSE_RE.search(_TEXT_ARG_RE.sub(" ", tex)))
 
 
-def find_closer(s: str, i: int, closer: str) -> int:
-    """Index of ``closer`` at or after ``i``, not counting escaped ones."""
-    while i < len(s):
-        if s.startswith(closer, i):
-            return i
-        i += 2 if s[i] == "\\" else 1
+@lru_cache(maxsize=64)
+def _closer_re(closer: str, opener: str) -> re.Pattern:
+    nested = f"|({re.escape(opener)})" if opener else ""
+    return re.compile(rf"({re.escape(closer)}){nested}|\\.", re.S)
+
+
+def find_closer(s: str, i: int, closer: str, opener: str = "") -> int:
+    """Index of ``closer`` at or after ``i``, not counting escaped ones, or -1.
+    A second ``opener`` before it must be closed first, or gives -2 for the
+    bracket forms, which cannot nest."""
+    depth = 0
+    for m in _closer_re(closer, opener).finditer(s, i):
+        if m.lastindex == 1:
+            if not depth:
+                return m.start()
+            depth -= 1
+        elif m.lastindex == 2:
+            if not opener.startswith("\\begin"):
+                return -2
+            depth += 1
     return -1
 
 
@@ -113,6 +141,8 @@ def _dollar_ok(s: str, end: int, tex: str) -> bool:
         return False
     if after.isascii() and after.isdigit():
         return bool(re.fullmatch(r"\\[A-Za-z]+", tex))      # 3$\times$3
+    if tex.startswith("|^"):
+        return False                    # the regex ^a$|^b$
     marked = "\\" in tex or "^" in tex or (tex[0] == "_" and len(tex) > 1)
     if len(tex) > 1 and not marked and after.isascii() and after.isalpha():
         return False
@@ -131,7 +161,7 @@ def _dollar_opens(s: str, i: int) -> bool:
 def _display_dollar_ok(s: str, i: int, tex: str, alone: bool) -> bool:
     """``$$`` is also a price range, a process id and a Makefile escape."""
     line = s[s.rfind("\n", 0, i) + 1:i]
-    if "\n\n" in tex and line.strip(" \t>"):
+    if line.strip(" \t>") and ("\n\n" in tex or _LIST_LINE_RE.search(tex)):
         return False
     if line.lstrip().startswith("|") and ("\n" in tex or " | " in tex):
         return False
@@ -152,7 +182,7 @@ def _bracket_ok(tex: str, alone: bool) -> bool:
     """``\\[1\\]`` and ``\\[note\\]`` are escaped brackets. A formula has a math
     sign, has spaces inside its brackets, or stands alone on its lines.
     ``\\[^a\\]`` is a regex."""
-    if re.match(r"!|\^[^{\\]", tex):
+    if re.match(r"!|\^[^{\\]", tex) or re.fullmatch(r"\d+|[xX]", tex):
         return False
     if _MARK_RE.search(tex.replace("&", " ")) or _CALL_RE.search(tex):
         return True
@@ -172,21 +202,21 @@ def match_math(s: str, i: int, live: bool = False) -> Math | None:
         return None                     # a run of three or more
     env = opener.startswith("\\begin")
     body = i + len(opener)
-    at = find_closer(s, body, closer)
+    at = find_closer(s, body, closer, "" if opener[0] == "$" else opener)
+    if at == -2:
+        return None                     # the closer belongs to a later opener
     while opener == "$$" and at >= 0 and s.startswith("$", at + 2):
         run = len(s) - at - len(s[at:].lstrip("$"))
         at = find_closer(s, at + run, closer)
     if at < 0:
         return _match_open(s, i, body, opener, live)
     tex, end = s[body:at], at + len(closer)
-    if tex.strip() in ("", "and", "or", "to") or _REGEX_CLASS_RE.search(tex):
+    if tex.strip() in _NOT_MATH or _REGEX_CLASS_RE.search(tex):
         return None
     if opener == "$$" and not re.search(r"[^\W_]|\\", tex):
         return None                     # the price range $$-$$
     if opener[0] == "$" and ("`" in tex or _is_prose(tex)):
         return None
-    if opener in ("\\(", "\\[") and find_closer(tex, 0, opener) >= 0:
-        return None                     # the closer belongs to a later opener
     if opener == "$" and not _dollar_ok(s, end, tex):
         return None
     alone = (_at_line_start(s, i) or tex[0] == "\n") and not s[end:].partition(
@@ -280,7 +310,8 @@ class DisplayTracker:
         i = 0
         if self._closer is not None:
             at = find_closer(line, 0, self._closer)
-            self._envs += line.count("\\begin{") - line.count("\\end{")
+            self._envs = max(
+                0, self._envs + line.count("\\begin{") - line.count("\\end{"))
             if at < 0:
                 return
             i = at + len(self._closer)
@@ -306,7 +337,8 @@ class DisplayTracker:
             if display and (opener != "$$" or (edge and run == 2)):
                 self._closer = closer
                 self._inline = bool(line[:i].strip(" \t>"))
-                self._envs = line.count("\\begin{", i + 2) - line.count("\\end{", i)
+                self._envs = max(
+                    0, line.count("\\begin{", i + 2) - line.count("\\end{", i))
                 return
             i += max(run, len(opener))
 
@@ -330,11 +362,11 @@ def display_lines(tex: str, width: int) -> list[str]:
 
 @dataclass(frozen=True)
 class Segment:
-    """Markdown text, or a display formula (``quoted`` inside a blockquote)."""
+    """Markdown text, or a display formula inside ``quoted`` blockquotes."""
 
     text: str
     math: bool = False
-    quoted: bool = False
+    quoted: int = 0
 
 
 def _with_punct(s: str, m: Math) -> tuple[str, int]:
@@ -347,28 +379,39 @@ def split_display(src: str, live: bool = False) -> list[Segment]:
     """Cut a block at its display formulas."""
     out: list[Segment] = []
     pos = 0
+    again = ""                          # markup that the text after repeats
     for m in iter_math(src, live):
-        line = src[src.rfind("\n", 0, m.start) + 1:m.start].lstrip()
-        if not m.display or m.start < pos or line.startswith(("|", "#")):
+        line = src[src.rfind("\n", 0, m.start) + 1:m.start]
+        if not m.display or m.start < pos \
+                or line.lstrip(" \t>").startswith(("|", "#")):
             continue
-        quoted = line.startswith(">")
-        head = src[pos:m.start].rstrip(" \t")
-        strong = head.endswith("**") and src.startswith("**", m.end)
-        if strong:
-            head = head[:-2]
-        if quoted:
-            head = re.sub(r"(?:^|\n)[ \t]*>\s*$", "\n", head)
-        if head.strip():
-            out.append(Segment(head))
+        marks = _QUOTE_PREFIX_RE.match(line)
+        quoted = marks.group().count(">") if marks else 0
+        head = again + src[pos:m.start].rstrip(" \t")
         tex, pos = _with_punct(src, m)
-        pos += 2 * strong
+        again = ""
+        if head.count("**") % 2 and "**" in src[m.end:].partition("\n\n")[0]:
+            # A bold run spans the formula: close it before, reopen it after.
+            head = head[:-2] if head.endswith("**") else head + "**"
+            if src.startswith("**", pos):
+                p = _TRAILING_PUNCT_RE.match(src, pos + 2)
+                tex += p.group(1) if p else ""
+                pos = p.end() if p else pos + 2
+            else:
+                again = "**"
         if quoted:
-            tex = _QUOTE_MARK_RE.sub("", tex)
+            head = re.sub(r"[ \t]*(?:>[ \t]*)+$", "", head)
+            tex = strip_quotes(tex, quoted)
+        if head.strip():
+            # A lone list marker needs its space to stay one.
+            out.append(Segment(head.rstrip("\n") + " "))
         out.append(Segment(tex, True, quoted))
         rest = re.compile(r"[ \t]*\n?").match(src, pos)
         pos = rest.end() if rest else pos
+        if quoted and src[pos - 1] != "\n":
+            again = "> " * quoted + again
     if src[pos:].strip() or not out:
-        out.append(Segment(src[pos:]))
+        out.append(Segment(again + src[pos:]))
     return out
 
 
@@ -420,7 +463,7 @@ def _block_rule(state, start: int, end: int, silent: bool) -> bool:
         return True
     token = state.push("math_block", "", 0)
     line = state.src[state.src.rfind("\n", 0, m.start) + 1:m.start]
-    token.content = _QUOTE_MARK_RE.sub("", tex) if ">" in line else tex
+    token.content = strip_quotes(tex, line.count(">")) if ">" in line else tex
     state.line = min(end, start + state.src.count("\n", m.start, at) + 1)
     token.map = [start, state.line]
     return True
@@ -524,19 +567,32 @@ def _rich_classes():
 def _escape_table_bars(src: str) -> str:
     """A ``|`` inside a formula in a table row would end the cell."""
     lines = src.split("\n")
+    in_table = False
     for k, line in enumerate(lines):
-        if not line.lstrip().startswith("|"):
-            continue
-        out, pos = [], 0
-        for m in iter_math(line):
-            body = line[m.start:m.end]
-            for bar, name in ((r"\\\|", r"\\Vert"), (r"\|", r"\\vert")):
-                body = re.sub(bar + r"(?=[A-Za-z])", name + " ", body)
-                body = re.sub(bar, name, body)
-            out += [line[pos:m.start], body]
-            pos = m.end
-        lines[k] = "".join(out) + line[pos:]
+        if "|" in line and _TABLE_RULE_RE.fullmatch(line):
+            in_table = True
+            if k:
+                lines[k - 1] = _escape_bars(lines[k - 1])
+        elif not line.strip(" \t>"):
+            in_table = False
+        elif in_table:
+            lines[k] = _escape_bars(line)
     return "\n".join(lines)
+
+
+def _escape_bars(line: str) -> str:
+    def name(m: re.Match) -> str:
+        if m.group() == "\\\\":
+            return m.group()            # a row break, not half of \\|
+        space = " " if m.string[m.end():m.end() + 1].isalpha() else ""
+        return ("\\vert" if m.group() == "|" else "\\Vert") + space
+
+    out, pos = [], 0
+    for m in iter_math(line):
+        out += [line[pos:m.start],
+                re.sub(r"\\\\|\\\||\|", name, line[m.start:m.end])]
+        pos = m.end
+    return "".join(out) + line[pos:]
 
 
 def rich_markdown(src: str, code_theme: str, live: bool = False):

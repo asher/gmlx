@@ -43,6 +43,10 @@ from gmlx.tui.mathtext import render_display, render_inline, text_width
     (r"\hat{x}, \overline{AB}", "x\u0302, A\u0305B\u0305"),
     (r"\ce{2H2 + O2 -> 2H2O}", "2H₂ + O₂ → 2H₂O"),
     (r"\foo{x}+1", r"\foo{x} + 1"),
+    (r"a \mathstrut + b", "a + b"),
+    (r"{a \atop b}", "(a; b)"),
+    (r"x = 1 \end{align} + y", "x = 1 + y"),
+    ("x = 1\ny = f\n(z)", "x = 1 y = f(z)"),
 ])
 def test_inline(tex, want):
     assert render_inline(tex) == want
@@ -116,6 +120,30 @@ def test_display_breaks_a_long_equation_at_a_relation():
     assert lines[1].startswith("    = b₀")
 
 
+def test_display_unpaired_big_grows_with_its_script():
+    want = """
+ a  │
+─── │
+ b  │ₓ₌₀
+"""
+    assert _show(r"\frac{a}{b}\big|_{x=0}") == want
+
+
+def test_display_box_in_a_fraction_keeps_its_rows():
+    text = _show(r"\frac{\boxed{\dfrac{a}{b}}}{c}")
+    assert [c for c in text if c.isalpha()] == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("tex, rows", [
+    (r"\begin{pmatrix}[1, 2] \\[3, 4]\end{pmatrix}", ("⎛[1, 2]⎞", "⎝[3, 4]⎠")),
+    (r"\begin{aligned}[x] &= 1 \\ [y] &= 2\end{aligned}", ("[x] = 1", "[y] = 2")),
+    (r"\begin{aligned}[t]x &= 1 \\[4pt] y &= 2\end{aligned}", ("x = 1", "y = 2")),
+    (r"\begin{pmatrix*}[r]1\\-2\end{pmatrix*}", ("⎛ 1⎞", "⎝−2⎠")),
+])
+def test_bracketed_cells_are_not_optional_arguments(tex, rows):
+    assert render_display(tex, 40) == rows
+
+
 def test_display_too_narrow_for_columns_gives_each_equation_a_line():
     assert render_display(r"\begin{align}e&=f+a&g&=h+b\end{align}", 12) == (
         "e = f + a", "g = h + b")
@@ -129,10 +157,17 @@ def test_streaming_prefixes_render():
 
 
 def test_nesting_past_the_depth_limit_renders():
-    for piece in ("{", r"\left(", r"\frac{", "x^", r"\hat", r"\not",
-                  r"\begin{pmatrix}", r"\text{$"):
-        render_inline(piece * 2000)
-        render_display(piece * 2000, 40)
+    sources = [piece * 2000 for piece in (
+        "{", r"\left(", r"\frac{", "x^", r"\hat", r"\not", r"\begin{pmatrix}",
+        r"\text{$", r"a \over ", r"a \choose ", r"a \atop ")]
+    sources += [
+        r"\big(" * 500 + "x" + r"\big)" * 500,
+        r"\bigl(" * 500 + "x" + r"\bigr)^2" * 500,
+        ("{" + r"\big(" * 30) * 24 + "x" + (r"\big)" * 30 + "}") * 24,
+    ]
+    for tex in sources:
+        render_inline(tex)
+        render_display(tex, 40)
 
 
 def test_malformed_tex_never_fails_and_fits_the_width():

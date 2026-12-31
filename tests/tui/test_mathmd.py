@@ -8,7 +8,7 @@ import re
 import pytest
 
 import gmlx.tui.render as rd
-from gmlx.tui.mathmd import iter_math
+from gmlx.tui.mathmd import DisplayTracker, find_closer, hold_back, iter_math
 from gmlx.tui.theme import resolve_theme
 
 _THEME = resolve_theme("dark", depth=1 << 24)
@@ -96,11 +96,34 @@ def _render(mode: str, src: str) -> str:
     (r"\(\begin{pmatrix}a\\b\end{pmatrix}\)", [r"\begin{pmatrix}a\\b\end{pmatrix}"]),
     ("$$\nmax(a, b)\n$$", ["\nmax(a, b)\n"]),
     ("so $$ABCD$$", ["ABCD"]),
+    (r"see $\S 1$", [r"\S 1"]),
     (r"The answer is: \[ 42 \], or \[f(x)\]", [" 42 ", "f(x)"]),
     ("H$_2$O, \u6570$f(x)$(\u5b9a)", ["_2", "f(x)"]),
 ])
 def test_iter_math(src, found):
     assert [m.tex for m in iter_math(src)] == found
+
+
+def test_find_closer_stops_at_a_second_opener():
+    # Unclosed openers would otherwise each scan to the end of the block.
+    assert find_closer(r"a \( b \)", 0, r"\)", r"\(") == -2
+    nested = r"\begin{cases}\end{cases}\end{cases}"
+    assert find_closer(nested, 0, r"\end{cases}", r"\begin{cases}") == 24
+
+
+def test_tracker_abandons_text_after_a_stray_end():
+    tracker = DisplayTracker()
+    tracker.feed("$$\n")
+    tracker.feed("\\end{foo}\n")
+    assert tracker.abandons("Cuisine: Italian\n")
+
+
+@pytest.mark.parametrize("src, shown", [
+    ("a\\", "a"), ("a\\be", "a"), ("a $$", "a "),
+    ("a\\\\", "a\\\\"), ("a\\$", "a\\$"),
+])
+def test_hold_back_only_a_delimiter(src, shown):
+    assert hold_back(src) == shown
 
 
 @pytest.mark.parametrize("src", [
@@ -114,6 +137,10 @@ def test_iter_math(src, found):
     "| Joe's | $$ |\n| Katz | $$$ |\n| Bob | $$ |\n| a | $$ | b | $$ |",
     "${HOST}:${PORT} or ${FOO}/${BAR}, PATH=$PATH:$(pwd)/bin, list$a$b",
     "^foo$|^bar$",
+    "regex ^[a-z]$|^[0-9]$",
+    "- **Joe's** - $$\n- A - $$",
+    "$$PATH$$",
+    r"\[1\]",
     "$USER-$(date)",
     r"Use \( and \) inline, \[ or \] for display, and $$ to $$.",
     r"I work at \[Company/Org\] as \[Role?\] \[Smith & Co\] \[1, 2\] \[A\]",
@@ -199,6 +226,43 @@ def test_rich_table_cell_with_bars():
     out = _render("rich", "| a | b |\n|---|---|\n| $|x|$ | \\(P(A|B)\\) |\n")
     row = next(ln for ln in out.split("\n") if "P(" in ln)
     assert row.split() == ["|x|", "P(A|B)"]
+
+
+@pytest.mark.parametrize("src", [
+    "> | a | b |\n> |---|---|\n> | $|x|$ | $y$ |\n",
+    "a | b\n---|---\n$|x|$ | $y$\n",
+])
+def test_rich_quoted_and_bare_table_bars(src):
+    pytest.importorskip("rich")
+    row = next(ln for ln in _render("rich", src).split("\n") if "x" in ln)
+    assert row.strip("▌ ").split() == ["|x|", "y"]
+
+
+def test_rich_table_keeps_a_row_break_before_a_bar():
+    pytest.importorskip("rich")
+    out = _render("rich", "| a |\n|---|\n| $a\\\\|b$ |\n")
+    assert "a; |b" in out
+
+
+@pytest.mark.parametrize("src, want", [
+    ("**foo**$$x=1$$**bar**\n", "foo\n\n    x = 1\n\nbar"),
+    ("**foo $$x=1$$ bar**\n", "foo\n\n    x = 1\n\nbar"),
+    ("**$$x=1$$**.\n", "    x = 1."),
+    ("> text $$x = 1$$ more\n", "│ text\n│     x = 1\n│ more"),
+    ("> > so\n> > $$\n> > x = 1\n> > $$\n", "│ │ so\n│ │     x = 1"),
+    ("- $$x = 1$$\n", "•\n\n    x = 1"),
+])
+def test_lite_markup_around_a_display_formula(src, want):
+    assert _render("lite", src) == want
+
+
+def test_quoted_formula_line_may_start_with_greater_than(mode):
+    out = _render(mode, "> $$\n> x\n> > 0\n> $$\n")
+    assert out.strip("│▌ ") == "x > 0"
+
+
+def test_long_math_fence_keeps_an_inner_fence_line(mode):
+    assert _render(mode, "````math\nx\n```\ny\n````\n").split() == ["x", "```", "y"]
 
 
 def test_lite_wrap_keeps_punctuation_with_its_word():
