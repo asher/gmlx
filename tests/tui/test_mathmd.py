@@ -114,6 +114,8 @@ def test_iter_math(src, found):
     "| Joe's | $$ |\n| Katz | $$$ |\n| Bob | $$ |\n| a | $$ | b | $$ |",
     "${HOST}:${PORT} or ${FOO}/${BAR}, PATH=$PATH:$(pwd)/bin, list$a$b",
     "^foo$|^bar$",
+    "$USER-$(date)",
+    r"Use \( and \) inline, \[ or \] for display, and $$ to $$.",
     r"I work at \[Company/Org\] as \[Role?\] \[Smith & Co\] \[1, 2\] \[A\]",
     r"file\(s\), Program Files \(x86\), the regex \(\d+\)",
     r"Use \[ to open, \[^abc\] to match, and \(optional\) parts.",

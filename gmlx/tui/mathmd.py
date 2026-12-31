@@ -116,7 +116,7 @@ def _dollar_ok(s: str, end: int, tex: str) -> bool:
     marked = "\\" in tex or "^" in tex or (tex[0] == "_" and len(tex) > 1)
     if len(tex) > 1 and not marked and after.isascii() and after.isalpha():
         return False
-    if after == "(" and (tex[-1] in ":/=" or re.fullmatch(r"\w{2,}", tex)):
+    if after == "(" and (tex[-1] in ":/=" or re.fullmatch(r"\w{2,}\W?", tex)):
         return False                    # $PATH:$(pwd)
     return bool(_MARK_RE.search(tex)) or not re.search(r"\s[A-Za-z]{2,}\s", tex)
 
@@ -179,7 +179,7 @@ def match_math(s: str, i: int, live: bool = False) -> Math | None:
     if at < 0:
         return _match_open(s, i, body, opener, live)
     tex, end = s[body:at], at + len(closer)
-    if not tex.strip() or _REGEX_CLASS_RE.search(tex):
+    if tex.strip() in ("", "and", "or", "to") or _REGEX_CLASS_RE.search(tex):
         return None
     if opener == "$$" and not re.search(r"[^\W_]|\\", tex):
         return None                     # the price range $$-$$
