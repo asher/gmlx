@@ -21,6 +21,7 @@ from gmlx.tui.mathtext import render_display, render_inline, text_width
     (r"\frac{\partial f}{\partial x}", "∂f/∂x"),
     (r"\frac{a+b}{2a}", "(a + b)/(2a)"),
     (r"\frac{\sin x}{x}", "(sin x)/x"),
+    (r"\frac{1/2}{3}", "(1/2)/3"),
     (r"\frac{1}{(x-1)(x+1)}", "1/((x − 1)(x + 1))"),
     (r"\frac{1}{n(n+1)}+\frac{1}{f(x)}", "1/(n(n + 1)) + 1/f(x)"),
     (r"a/\frac{b}{c}, \frac{a}{b}^2", "a/(b/c), (a/b)²"),

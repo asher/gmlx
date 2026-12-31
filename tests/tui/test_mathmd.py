@@ -91,6 +91,13 @@ def _render(mode: str, src: str) -> str:
     ("\u51fd\u6570$f(x)$\u5728$[0,1]$\u4e0a", ["f(x)", "[0,1]"]),
     (r"3$\times$3 at 10$^\circ$C", [r"\times", r"^\circ"]),
     (r"\[ 42 \]", [" 42 "]),
+    ("$y = mx + b$, $ax + by = c$", ["y = mx + b", "ax + by = c"]),
+    (r"\(ABCD\) and \(AB, CD\)", ["ABCD", "AB, CD"]),
+    (r"\(\begin{pmatrix}a\\b\end{pmatrix}\)", [r"\begin{pmatrix}a\\b\end{pmatrix}"]),
+    ("$$\nmax(a, b)\n$$", ["\nmax(a, b)\n"]),
+    ("so $$ABCD$$", ["ABCD"]),
+    (r"The answer is: \[ 42 \], or \[f(x)\]", [" 42 ", "f(x)"]),
+    ("H$_2$O, \u6570$f(x)$(\u5b9a)", ["_2", "f(x)"]),
 ])
 def test_iter_math(src, found):
     assert [m.tex for m in iter_math(src)] == found
@@ -99,7 +106,7 @@ def test_iter_math(src, found):
 @pytest.mark.parametrize("src", [
     "It is 100$, not 200$, or 5$/kg vs 6$/kg.",
     "Oil is US$/bbl and C$/t. Between $5 and 10$ more.",
-    "Price range: $$-$$$ per person, up to $$$$.",
+    "Price range: $$-$$$ per person, up to $$$$, or $$-$$.",
     "$$ expands to the PID, and $! to the last. Use $$ in names.",
     "write $$HOME instead of $HOME, and $$(date)",
     "$$ is the PID (`echo $$`). The $1 capture (`$`) matters.",
@@ -151,7 +158,14 @@ def test_price_lines_keep_their_blocks(mode):
 def test_quoted_display_keeps_its_gutter(mode):
     out = _render(mode, "> so\n> $$\n> x = 1\n> $$\n")
     row = next(ln for ln in out.split("\n") if "x = 1" in ln)
-    assert row[0] in "│▌"
+    assert row[0] in "│▌" and row[1:].strip() == "x = 1"
+
+
+def test_display_cases_with_a_plain_word_row(mode):
+    out = _render(mode, "$$\nf = \\begin{cases}\n1, & x > 0 \\\\\n"
+                        "0, & otherwise\n\\end{cases}\n$$\n")
+    assert out == ("        ⎧ 1,  x > 0\n    f = ⎨\n"
+                   "        ⎩ 0,  otherwise")
 
 
 def test_display_keeps_blank_and_dashed_lines(mode):
@@ -208,6 +222,10 @@ x &= \begin{pmatrix}1 & 2\\\alpha & 4\end{pmatrix}
 ```math
 \lim_{x \to 0} \frac{\sin x}{x}
 ```
+
+$$
+Attention(Q, K) = softmax(Q K)
+$$
 
 ### The \(O(n^2)\) case
 """

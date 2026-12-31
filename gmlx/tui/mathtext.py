@@ -126,6 +126,7 @@ _LIMIT_FUNCTIONS = {
     "limsup": "lim sup", "liminf": "lim inf", "injlim": "inj lim",
     "projlim": "proj lim", "varlimsup": "lim sup", "varliminf": "lim inf",
 }
+FUNCTION_NAMES = _FUNCTIONS | frozenset(_LIMIT_FUNCTIONS)
 _CHAR_CLASS = {
     **dict.fromkeys("+-*", "bin"), **dict.fromkeys("=<>:", "rel"),
     **dict.fromkeys("([", "open"), **dict.fromkeys(")]!?", "close"),
@@ -1018,6 +1019,8 @@ def _needs_parens(items: list, den: bool) -> bool:
             or (items[0].kind == "text" and " " in items[0].text.strip()))
     if all(n.kind == "sym" and (n.text.isdigit() or n.text in ".,") for n in items):
         return False
+    if any(n.text == "/" for n in items):
+        return True
     depth = 0
     atoms = 0                           # factors at the top level
     for k, node in enumerate(items):
