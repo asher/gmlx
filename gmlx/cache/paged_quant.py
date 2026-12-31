@@ -910,7 +910,12 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         values: tuple[mx.array, mx.array, mx.array],
         offset: int,
     ) -> None:
-        """Restore packed 6-stream quantized K/V directly into PagePool."""
+        """Restore packed 6-stream quantized K/V directly into PagePool.
+
+        Multi-layer restores must iterate in ascending layer order (0..L-1) so
+        a reset triggered by a trimmed-to-0 layer runs before higher layers are
+        populated rather than wiping them afterward.
+        """
         off = int(offset)
         if self._dense_fallback:
             from gmlx.cache.kv_append import release as _release_kv
@@ -1526,8 +1531,11 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         new_off = prev + n
         try:
             if not lease.admitted:
+                was_pending_attached = (
+                    row_c.layer_idx in lease._pending_attached_layers
+                )
                 pool.admit_lease(lease, new_off, stream=cur_stream)
-                if lease.offset != prev and prev == 0:
+                if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
                     object.__setattr__(row_c, "_offset", prev)
                     new_off = prev + n

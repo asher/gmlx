@@ -173,6 +173,8 @@ def _mtp_verify_without_logits(
                 )
                 if was_view:
                     sk, sv = _unwrap_shared_kv_pair((sk, sv))
+                    if sk is None or sv is None:  # gmlx: skip empty KVarN views
+                        continue
                 if isinstance(sk, mx.array) and isinstance(sv, mx.array):
                     dk = sk if already_fresh else owned_copy(sk)
                     dv = sv if already_fresh else owned_copy(sv)
@@ -760,9 +762,12 @@ def _mtp_rounds(
     if shared_kv_states and any(
         _is_kv_view(v[0]) or _is_kv_view(v[1]) for v in shared_kv_states.values()
     ):
-        shared_kv_states = {
-            k: _unwrap_shared_kv_pair(v) for k, v in shared_kv_states.items()
-        }
+        unwrapped_kv = {}  # gmlx: skip empty KVarN views
+        for k, v in shared_kv_states.items():
+            uk, uv = _unwrap_shared_kv_pair(v)
+            if uk is not None and uv is not None:
+                unwrapped_kv[k] = (uk, uv)
+        shared_kv_states = unwrapped_kv
     _paged_mtp = _has_paged_layers(prompt_cache)
     if _paged_mtp:
         _mark_explicit_commit(prompt_cache, True)
@@ -889,7 +894,9 @@ def _mtp_rounds(
                 for k, kv in v_skv.items():
                     if _is_kv_view(kv[0]) or _is_kv_view(kv[1]):  # gmlx: include KVarNView
                         # Live PagedKVView already reflects post-commit rollback.
-                        next_shared_kv[k] = _unwrap_shared_kv_pair(kv)
+                        uk, uv = _unwrap_shared_kv_pair(kv)  # gmlx: skip empty KVarN views
+                        if uk is not None and uv is not None:
+                            next_shared_kv[k] = (uk, uv)
                     else:
                         next_shared_kv[k] = _slice_shared_kv_after_reject(
                             {k: kv}, rejected_n

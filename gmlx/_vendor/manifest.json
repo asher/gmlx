@@ -1607,7 +1607,7 @@
   "mlx_vlm/speculative/drafters/qwen4_exp_mtp/qwen4_exp_mtp.py": {"status": "excluded", "upstream": "bc7fcf3d769356866c9ec723e3b2abdc9e22686177d3b396c38eb8134f1993cd"},
   "mlx_vlm/speculative/drafters/qwen4_exp_mtp/split.py": {"status": "excluded", "upstream": "1942d0f8a5e748b897e61a1a04d98e3d6b7eecf216e8f7e1af78acbbab137a5d"},
   "mlx_vlm/speculative/eagle3.py": {"status": "verbatim", "upstream": "def8fc04112ae68b7830aa642ce34123f1bd836235cbf0451d8ce9e9471c5d84"},
-  "mlx_vlm/speculative/mtp.py": {"sha256": "d076464d0daf7363e682e245e0ec57c22328c9542a87139b79d7f4020e177dcf", "status": "edited", "upstream": "4ed467918bd24e26c60730d6d3529c6a9e633448b2fc6028829965bb1f4daad1"},
+  "mlx_vlm/speculative/mtp.py": {"sha256": "6cf8ef645dee78391cf1d9041d2ad017a512c7b4d9ea569f9436305930be229e", "status": "edited", "upstream": "4ed467918bd24e26c60730d6d3529c6a9e633448b2fc6028829965bb1f4daad1"},
   "mlx_vlm/speculative/ops/__init__.py": {"status": "verbatim", "upstream": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
   "mlx_vlm/speculative/ops/linear.py": {"status": "verbatim", "upstream": "02a8c23259882c4476e682dd574accd9714450ff5e7a6fdc6819d174f24dedfa"},
   "mlx_vlm/speculative/utils.py": {"sha256": "11fbe5fa9ae3e3e167ffdd184c5bd8e913c1cf394931f8b143df1a83162b02ae", "status": "edited", "upstream": "93d2ed29ac7b7c378536bf09d22eb570d5abb1f2d338dc550e59a84468b6a9ff"},

@@ -1405,6 +1405,19 @@ class RotatingKVCache(_BaseCache):
                     self.start_position = 0
                     self.buffer_size = buf_sz
                 return
+            if keep > 0:
+                # gmlx: keep > 0 BufferedRotatingKVCache uses RotatingKVCache
+                # ring storage, so _idx is the write pointer, not valid length.
+                self.keys = k
+                self.values = v
+                self.keep = keep
+                self.max_size = max_sz
+                self.offset = off
+                self._idx = idx
+                if isinstance(self, BufferedRotatingKVCache):
+                    self.start_position = start_pos
+                    self.buffer_size = buf_sz
+                return
             t_len = int(k.shape[2])
             if idx < t_len:
                 k = k[..., :idx, :]

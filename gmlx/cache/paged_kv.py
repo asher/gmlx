@@ -970,7 +970,10 @@ class PagedKVCache(KVCache):
         If the shared lease was already populated (or trimmed to 0 while
         admitted), releases it once across all sibling layers before writing
         layer 0 so multi-layer restores never overwrite shared pages or
-        NaN-wipe already-restored sibling layers.
+        NaN-wipe already-restored sibling layers. Multi-layer restores must
+        iterate in ascending layer order (0..L-1) so a reset triggered by a
+        trimmed-to-0 layer runs before higher layers are populated rather than
+        wiping them afterward.
         """
         off = int(offset)
         if self._dense_fallback:
@@ -1475,8 +1478,11 @@ class PagedBatchKVCache(_BaseCache):
         new_off = prev + n
         try:
             if not lease.admitted:
+                was_pending_attached = (
+                    row_c.layer_idx in lease._pending_attached_layers
+                )
                 pool.admit_lease(lease, new_off, stream=cur_stream)
-                if lease.offset != prev and prev == 0:
+                if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
                     object.__setattr__(row_c, "_offset", prev)
                     new_off = prev + n
@@ -3460,7 +3466,12 @@ class PagedWindowKVCache(RotatingKVCache):
         self, keys: mx.array | None, values: mx.array | None, offset: int
     ) -> None:
         """Restore dense temporal-order K/V arrays (length L <= offset) into
-        this window layer, aligning start_pos on a page boundary when offset > L."""
+        this window layer, aligning start_pos on a page boundary when offset > L.
+
+        Multi-layer restores must iterate in ascending layer order (0..L-1) so
+        a reset triggered by a trimmed-to-0 layer runs before higher layers are
+        populated rather than wiping them afterward.
+        """
         off = int(offset)
         L = int(keys.shape[2]) if keys is not None else 0
         if off > 0 and keys is not None and values is not None and L > off:
@@ -4006,8 +4017,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                         f"window batch step needs {new_off - lease.start_pos} local rows, "
                         f"exceeds window PagePool table limit {max_win_rows}"
                     )
+                was_pending_attached = (
+                    row_c.layer_idx in lease._pending_attached_layers
+                )
                 pool.admit_lease(lease, new_off, stream=cur_stream)
-                if lease.offset != prev and prev == 0:
+                if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
                     object.__setattr__(row_c, "_offset", prev)
                     new_off = prev + n

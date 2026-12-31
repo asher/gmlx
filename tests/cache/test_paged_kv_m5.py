@@ -7367,3 +7367,258 @@ class TestPagedQuantAndKVarNRegressions:
             _ar._extend_cache([arr_adv, object()], [arr_in2, object()])
         assert arr_adv.cache == [None]
         assert arr_adv.left_padding.tolist() == [4]
+
+    def test_buffered_keep_restore_batch_pending_admit_and_unwrap_empty_kvarn(
+        self, monkeypatch
+    ):
+        from gmlx.cache.kv_cache import BufferedRotatingKVCache, RotatingKVCache
+        from gmlx.cache.paged_kv import PagedBatchWindowKVCache
+        from gmlx.spec import helpers as _sh
+
+        # Wrapped BufferedRotatingKVCache(keep > 0) snapshot/restore keeps ring intact.
+        src = BufferedRotatingKVCache(max_size=64, keep=4, buffer_size=64)
+        k_seq, v_seq = _rand_kv(1, 2, 71, 64, seed=1540)
+        for t in range(70):
+            src.update_and_fetch(k_seq[:, :, t : t + 1, :], v_seq[:, :, t : t + 1, :])
+        assert src.offset == 70 and src._idx == 10 and int(src.keys.shape[2]) == 64
+        snap = src.prefix_cache_snapshot()
+        ref_k, ref_v = src.update_and_fetch(k_seq[:, :, 70:71, :], v_seq[:, :, 70:71, :])
+
+        dst_buf = BufferedRotatingKVCache(max_size=64, keep=4, buffer_size=64)
+        dst_buf.prefix_cache_restore(snap)
+        assert (
+            dst_buf.offset == 70
+            and dst_buf._idx == 10
+            and int(dst_buf.keys.shape[2]) == 64
+            and dst_buf.keep == 4
+            and dst_buf.start_position == src.start_position
+            and dst_buf.buffer_size == 64
+        )
+        got_k, got_v = dst_buf.update_and_fetch(
+            k_seq[:, :, 70:71, :], v_seq[:, :, 70:71, :]
+        )
+        assert _max_abs_diff(got_k, ref_k) == 0.0
+        assert _max_abs_diff(got_v, ref_v) == 0.0
+
+        dst_rot = RotatingKVCache(max_size=64, keep=4)
+        dst_rot.prefix_cache_restore(snap)
+        assert (
+            dst_rot.offset == 70
+            and dst_rot._idx == 10
+            and int(dst_rot.keys.shape[2]) == 64
+        )
+        rk, rv = dst_rot.update_and_fetch(k_seq[:, :, 70:71, :], v_seq[:, :, 70:71, :])
+        assert _max_abs_diff(rk, ref_k) == 0.0
+        assert _max_abs_diff(rv, ref_v) == 0.0
+
+        # Batched pending-span admission preserves a trimmed-to-0 layer offset.
+        k24, v24 = _rand_kv(1, 2, 24, 64, seed=1541)
+        k4, v4 = _rand_kv(1, 2, 4, 64, seed=1542)
+        k4_2, v4_2 = mx.repeat(k4, 2, axis=0), mx.repeat(v4, 2, axis=0)
+        cur_stream = mx.default_stream(mx.default_device())
+
+        dp = _make_dense_pool(num_layers=2, page_size=128)
+        try:
+            ls_s = dp.create_lease()
+            s0, s1 = PagedKVCache.create(dp, ls_s, 0), PagedKVCache.create(dp, ls_s, 1)
+            s0.update_and_fetch(k24, v24)
+            s1.update_and_fetch(k24, v24)
+            mx.eval(*s0.pool_eval_arrays(), *s1.pool_eval_arrays())
+            px0, px1 = s0.capture_l0_span(), s1.capture_l0_span()
+            assert px0 is not None and px1 is not None
+            ls_d = dp.create_lease()
+            d0, d1 = PagedKVCache.create(dp, ls_d, 0), PagedKVCache.create(dp, ls_d, 1)
+            d0.restore_l0_span(px0)
+            d1.restore_l0_span(px1)
+            d0.trim(24)
+            assert not ls_d.admitted and 0 in ls_d._pending_attached_layers
+            d_other = PagedKVCache.create(dp, dp.create_lease(), 0)
+            b_d = PagedBatchKVCache.merge([d0, d_other])
+            if kq_has_paged_batch_ops():
+                orig_prep_d = b_d._prepare_row_for_append
+                prep_calls_d = 0
+
+                def _spy_prep_d(*a, **kw):
+                    nonlocal prep_calls_d
+                    prep_calls_d += 1
+                    return orig_prep_d(*a, **kw)
+
+                monkeypatch.setattr(b_d, "_prepare_row_for_append", _spy_prep_d)
+                b_d.update_and_fetch(k4_2, v4_2)
+                assert prep_calls_d >= 1
+                assert d0.offset == 4 and d1.offset == 24
+            else:
+                assert b_d._prepare_row_for_append(d0, k4, v4, 4, cur_stream) is True
+                assert ls_d.admitted and d0.offset == 0 and d1.offset == 24
+            px0.release()
+            px1.release()
+            release_prompt_cache([s0, s1, b_d, d1])
+            dp.drain()
+        finally:
+            dp.close()
+
+        wp = PagePool(
+            num_layers=2,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=16 * 1024 * 1024,
+            pool_kind="window",
+        )
+        try:
+            ls_ws = wp.create_lease(window_size=64)
+            ws0, ws1 = (
+                PagedWindowKVCache.create(wp, ls_ws, i, 64) for i in range(2)
+            )
+            ws0.update_and_fetch(k24, v24)
+            ws1.update_and_fetch(k24, v24)
+            mx.eval(*ws0.pool_eval_arrays(), *ws1.pool_eval_arrays())
+            wpx0, wpx1 = ws0.capture_l0_span(), ws1.capture_l0_span()
+            assert wpx0 is not None and wpx1 is not None
+            ls_wd = wp.create_lease(window_size=64)
+            wd0, wd1 = (
+                PagedWindowKVCache.create(wp, ls_wd, i, 64) for i in range(2)
+            )
+            wd0.restore_l0_span(wpx0)
+            wd1.restore_l0_span(wpx1)
+            wd0.trim(24)
+            assert not ls_wd.admitted and 0 in ls_wd._pending_attached_layers
+            wd_other = PagedWindowKVCache.create(
+                wp, wp.create_lease(window_size=64), 0, 64
+            )
+            b_wd = PagedBatchWindowKVCache.merge([wd0, wd_other])
+            if kq_has_paged_batch_ops():
+                orig_prep_w = b_wd._prepare_window_row_for_append
+                prep_calls_w = 0
+
+                def _spy_prep_w(*a, **kw):
+                    nonlocal prep_calls_w
+                    prep_calls_w += 1
+                    return orig_prep_w(*a, **kw)
+
+                monkeypatch.setattr(b_wd, "_prepare_window_row_for_append", _spy_prep_w)
+                b_wd.update_and_fetch(k4_2, v4_2)
+                assert prep_calls_w >= 1
+                assert wd0.offset == 4 and wd1.offset == 24
+            else:
+                assert (
+                    b_wd._prepare_window_row_for_append(wd0, k4, v4, 4, cur_stream)
+                    is True
+                )
+                assert ls_wd.admitted and wd0.offset == 0 and wd1.offset == 24
+            wpx0.release()
+            wpx1.release()
+            release_prompt_cache([ws0, ws1, b_wd, wd1])
+            wp.drain()
+        finally:
+            wp.close()
+
+        qp = _make_uniform_pool(num_layers=2, page_size=128, bits=8, group_size=64)
+        try:
+            ls_qs = qp.create_lease()
+            qs0 = PagedQuantizedKVCache.create(qp, ls_qs, 0, group_size=64, bits=8)
+            qs1 = PagedQuantizedKVCache.create(qp, ls_qs, 1, group_size=64, bits=8)
+            qs0.update_and_fetch(k24, v24)
+            qs1.update_and_fetch(k24, v24)
+            mx.eval(*qs0.pool_eval_arrays(), *qs1.pool_eval_arrays())
+            qpx0, qpx1 = qs0.capture_l0_span(), qs1.capture_l0_span()
+            assert qpx0 is not None and qpx1 is not None
+            ls_qd = qp.create_lease()
+            qd0 = PagedQuantizedKVCache.create(qp, ls_qd, 0, group_size=64, bits=8)
+            qd1 = PagedQuantizedKVCache.create(qp, ls_qd, 1, group_size=64, bits=8)
+            qd0.restore_l0_span(qpx0)
+            qd1.restore_l0_span(qpx1)
+            qd0.trim(24)
+            assert not ls_qd.admitted and 0 in ls_qd._pending_attached_layers
+            qd_other = PagedQuantizedKVCache.create(
+                qp, qp.create_lease(), 0, group_size=64, bits=8
+            )
+            b_qd = PagedBatchQuantizedKVCache.merge([qd0, qd_other])
+            if kq_has_paged_batch_ops():
+                orig_prep_q = b_qd._prepare_row_for_append
+                prep_calls_q = 0
+
+                def _spy_prep_q(*a, **kw):
+                    nonlocal prep_calls_q
+                    prep_calls_q += 1
+                    return orig_prep_q(*a, **kw)
+
+                monkeypatch.setattr(b_qd, "_prepare_row_for_append", _spy_prep_q)
+                b_qd.update_and_fetch(k4_2, v4_2)
+                assert prep_calls_q >= 1
+                assert qd0.offset == 4 and qd1.offset == 24
+            else:
+                k4_q = mx.quantize(k4, group_size=64, bits=8)
+                v4_q = mx.quantize(v4, group_size=64, bits=8)
+                assert (
+                    b_qd._prepare_row_for_append(qd0, k4_q, v4_q, 4, cur_stream)
+                    is True
+                )
+                assert ls_qd.admitted and qd0.offset == 0 and qd1.offset == 24
+            qpx0.release()
+            qpx1.release()
+            release_prompt_cache([qs0, qs1, b_qd, qd1])
+            qp.drain()
+        finally:
+            qp.close()
+
+        # _unwrap_shared_kv_pair skips empty KVarN views and async-evals paged ones.
+        class _EmptyKVarN:
+            kv_quant_scheme = "kvarn"
+            is_paged_kvarn = True
+            offset = 0
+
+            def _allocated(self):
+                return False
+
+            def materialize(self):
+                raise AssertionError("empty KVarN cache must not materialize")
+
+        class _View:
+            def __init__(self, cache, side):
+                self.cache = cache
+                self.side = side
+
+        empty_kvarn = _EmptyKVarN()
+        empty_pair = (_View(empty_kvarn, "k"), _View(empty_kvarn, "v"))
+        assert _sh._unwrap_shared_kv_pair(empty_pair) == (None, None)
+        assert (
+            _sh._align_shared_kv_states(
+                {"full_attention": empty_pair}, left_align=False, detach=False
+            )
+            == {}
+        )
+        assert (
+            _sh._slice_shared_kv_batch(
+                {"full_attention": empty_pair},
+                0,
+                [1],
+                1,
+                already_rolled_back=True,
+                prefix_align=False,
+            )
+            == {}
+        )
+        assert _sh._slice_shared_kv_after_reject({"full_attention": empty_pair}, 0) == {}
+        assert _sh._slice_shared_kv_after_reject({"full_attention": empty_pair}, 1) == {}
+
+        kp = _make_kvarn_pool(num_layers=1, page_size=256, k_bits=6, v_bits=6, tail_tokens=128)
+        try:
+            k16, v16 = _rand_kv(1, 2, 16, 128, seed=1543)
+            lsk = kp.create_lease()
+            kc = PagedKVarNKVCache.create(kp, lsk, 0, k_bits=6, v_bits=6, tail_tokens=128)
+            kc.update_and_fetch(k16, v16)
+            async_calls: list[int] = []
+            orig_async = mx.async_eval
+
+            def _spy_async(*arrs):
+                async_calls.append(len(arrs))
+                return orig_async(*arrs)
+
+            monkeypatch.setattr(mx, "async_eval", _spy_async)
+            uk, uv = _sh._unwrap_shared_kv_pair((_View(kc, "k"), _View(kc, "v")))
+            assert uk is not None and uv is not None and int(uk.shape[2]) == 16
+            assert async_calls == [2]
+            release_prompt_cache([kc])
+            kp.drain()
+        finally:
+            kp.close()

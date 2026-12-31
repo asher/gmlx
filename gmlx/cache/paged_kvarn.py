@@ -1105,7 +1105,12 @@ class PagedKVarNKVCache(KVarNKVCache):
 
     def restore_dense_kvarn(self, dense: KVarNKVCache) -> None:
         """Ingest a standalone dense KVarNKVCache (e.g. from disk restore)
-        into this paged layer, scattering its sealed records into ``kvarn_pool``."""
+        into this paged layer, scattering its sealed records into ``kvarn_pool``.
+
+        Multi-layer restores must iterate in ascending layer order (0..L-1) so
+        a reset triggered by a trimmed-to-0 layer runs before higher layers are
+        populated rather than wiping them afterward.
+        """
         if (
             int(dense.k_bits),
             int(dense.v_bits),
