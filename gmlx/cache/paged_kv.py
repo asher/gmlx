@@ -1040,6 +1040,9 @@ class PagedKVCache(KVCache):
             return None
         group = getattr(lease, "_l0_capture_group", None)
         v_dt = object.__getattribute__(self, "_v_dtype")
+        v_h = object.__getattribute__(self, "_v_heads")
+        q_unsup = bool(getattr(self, "kv_quant_unsupported", False))
+        p_exempt = bool(getattr(self, "kv_policy_exempt", False))
         if (
             group is not None
             and group[0] == off
@@ -1049,19 +1052,45 @@ class PagedKVCache(KVCache):
             span = group[1]
             span.add_holder_ref()
             group[2].add(self.layer_idx)
-            return LayerPageSpan(span, self.layer_idx, v_dtype=v_dt)
+            return LayerPageSpan(
+                span,
+                self.layer_idx,
+                v_dtype=v_dt,
+                v_heads=v_h,
+                kv_quant_unsupported=q_unsup,
+                kv_policy_exempt=p_exempt,
+            )
         span = self._pool.capture_span(lease, off, retire=False, holder_refs=1)
         if span is None:
             return None
         lease._l0_capture_group = (off, span, {self.layer_idx})
-        return LayerPageSpan(span, self.layer_idx, v_dtype=v_dt)
+        return LayerPageSpan(
+            span,
+            self.layer_idx,
+            v_dtype=v_dt,
+            v_heads=v_h,
+            kv_quant_unsupported=q_unsup,
+            kv_policy_exempt=p_exempt,
+        )
 
     def restore_l0_span(self, span_ref: Any) -> None:
         """Restore a LayerPageSpan or PageSpan as a pending warm hit."""
+        if isinstance(span_ref, LayerPageSpan):
+            if getattr(span_ref, "v_dtype", None) is not None:
+                object.__setattr__(self, "_v_dtype", span_ref.v_dtype)
+            if getattr(span_ref, "v_heads", None) is not None:
+                object.__setattr__(self, "_v_heads", int(span_ref.v_heads))
+            if getattr(span_ref, "kv_quant_unsupported", False):
+                object.__setattr__(self, "kv_quant_unsupported", True)
+            if getattr(span_ref, "kv_policy_exempt", False):
+                object.__setattr__(self, "kv_policy_exempt", True)
         v_dt = object.__getattribute__(self, "_v_dtype")
+        v_h = object.__getattribute__(self, "_v_heads")
         if self._dense_fallback:
             k, v, off = (
-                span_ref.materialize_layer(self.layer_idx, v_dtype=v_dt)
+                span_ref.materialize_layer(
+                    self.layer_idx, v_dtype=v_dt, v_heads=v_h
+                )
                 if isinstance(span_ref, PageSpan)
                 else span_ref.materialize()
             )
@@ -1070,7 +1099,9 @@ class PagedKVCache(KVCache):
         span = span_ref.span if isinstance(span_ref, LayerPageSpan) else span_ref
         if not isinstance(span, PageSpan) or span.pool is not self._pool:
             k, v, off = (
-                span_ref.materialize_layer(self.layer_idx, v_dtype=v_dt)
+                span_ref.materialize_layer(
+                    self.layer_idx, v_dtype=v_dt, v_heads=v_h
+                )
                 if isinstance(span_ref, PageSpan)
                 else span_ref.materialize()
             )
@@ -1095,7 +1126,9 @@ class PagedKVCache(KVCache):
             # dense KV onto this lease, so materialize into this layer rather
             # than resetting the shared lease and wiping earlier siblings.
             k, v, off = (
-                span_ref.materialize_layer(self.layer_idx, v_dtype=v_dt)
+                span_ref.materialize_layer(
+                    self.layer_idx, v_dtype=v_dt, v_heads=v_h
+                )
                 if isinstance(span_ref, PageSpan)
                 else span_ref.materialize()
             )
@@ -2573,18 +2606,20 @@ class PagedBatchKVCache(_BaseCache):
         dep_list = [a for a in arrs if isinstance(a, mx.array)]
         if not dep_list:
             return
-        attached = False
+        needs_batch_queue = not self.rows
         for r in self.rows:
             if r._dense_fallback:
                 if getattr(r._dense, "keys", None) is not None:
                     from gmlx.cache.kv_append import depends_keys
 
                     depends_keys(r._dense, dep_list)
-                    attached = True
+                else:
+                    needs_batch_queue = True
             elif r.lease.admitted and r.lease.pages:
                 r.note_extra_deps(dep_list)
-                attached = True
-        if not attached:
+            else:
+                needs_batch_queue = True
+        if needs_batch_queue:
             object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
     def lazy_arrays(self) -> list[mx.array]:
@@ -3963,6 +3998,9 @@ class PagedWindowKVCache(RotatingKVCache):
             return None
         group = getattr(lease, "_l0_capture_group", None)
         v_dt = object.__getattribute__(self, "_v_dtype")
+        v_h = object.__getattribute__(self, "_v_heads")
+        q_unsup = bool(getattr(self, "kv_quant_unsupported", False))
+        p_exempt = bool(getattr(self, "kv_policy_exempt", False))
         if (
             group is not None
             and group[0] == off
@@ -3973,22 +4011,47 @@ class PagedWindowKVCache(RotatingKVCache):
             span.add_holder_ref()
             group[2].add(self.layer_idx)
             return LayerPageSpan(
-                span, self.layer_idx, max_size=self.max_size, v_dtype=v_dt
+                span,
+                self.layer_idx,
+                max_size=self.max_size,
+                v_dtype=v_dt,
+                v_heads=v_h,
+                kv_quant_unsupported=q_unsup,
+                kv_policy_exempt=p_exempt,
             )
         span = self._pool.capture_span(lease, off, retire=False, holder_refs=1)
         if span is None:
             return None
         lease._l0_capture_group = (off, span, {self.layer_idx})
         return LayerPageSpan(
-            span, self.layer_idx, max_size=self.max_size, v_dtype=v_dt
+            span,
+            self.layer_idx,
+            max_size=self.max_size,
+            v_dtype=v_dt,
+            v_heads=v_h,
+            kv_quant_unsupported=q_unsup,
+            kv_policy_exempt=p_exempt,
         )
 
     def restore_l0_span(self, span_ref: Any) -> None:
+        if isinstance(span_ref, LayerPageSpan):
+            if getattr(span_ref, "v_dtype", None) is not None:
+                object.__setattr__(self, "_v_dtype", span_ref.v_dtype)
+            if getattr(span_ref, "v_heads", None) is not None:
+                object.__setattr__(self, "_v_heads", int(span_ref.v_heads))
+            if getattr(span_ref, "kv_quant_unsupported", False):
+                object.__setattr__(self, "kv_quant_unsupported", True)
+            if getattr(span_ref, "kv_policy_exempt", False):
+                object.__setattr__(self, "kv_policy_exempt", True)
         v_dt = object.__getattribute__(self, "_v_dtype")
+        v_h = object.__getattribute__(self, "_v_heads")
         if self._dense_fallback:
             k, v, off = (
                 span_ref.materialize_layer(
-                    self.layer_idx, max_size=self.max_size, v_dtype=v_dt
+                    self.layer_idx,
+                    max_size=self.max_size,
+                    v_dtype=v_dt,
+                    v_heads=v_h,
                 )
                 if isinstance(span_ref, PageSpan)
                 else span_ref.materialize()
@@ -3999,7 +4062,10 @@ class PagedWindowKVCache(RotatingKVCache):
         if not isinstance(span, PageSpan) or span.pool is not self._pool:
             k, v, off = (
                 span_ref.materialize_layer(
-                    self.layer_idx, max_size=self.max_size, v_dtype=v_dt
+                    self.layer_idx,
+                    max_size=self.max_size,
+                    v_dtype=v_dt,
+                    v_heads=v_h,
                 )
                 if isinstance(span_ref, PageSpan)
                 else span_ref.materialize()
@@ -4023,7 +4089,10 @@ class PagedWindowKVCache(RotatingKVCache):
         ):
             k, v, off = (
                 span_ref.materialize_layer(
-                    self.layer_idx, max_size=self.max_size, v_dtype=v_dt
+                    self.layer_idx,
+                    max_size=self.max_size,
+                    v_dtype=v_dt,
+                    v_heads=v_h,
                 )
                 if isinstance(span_ref, PageSpan)
                 else span_ref.materialize()

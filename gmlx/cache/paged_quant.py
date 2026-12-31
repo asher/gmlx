@@ -1144,6 +1144,8 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         ) or off <= 0:
             return None
         group = getattr(lease, "_l0_capture_group", None)
+        q_unsup = bool(getattr(self, "kv_quant_unsupported", False))
+        p_exempt = bool(getattr(self, "kv_policy_exempt", False))
         if (
             group is not None
             and group[0] == off
@@ -1158,6 +1160,8 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                 self.layer_idx,
                 bits=self.bits,
                 group_size=self.group_size,
+                kv_quant_unsupported=q_unsup,
+                kv_policy_exempt=p_exempt,
             )
         span = self._pool.capture_span(lease, off, retire=False, holder_refs=1)
         if span is None:
@@ -1168,6 +1172,8 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             self.layer_idx,
             bits=self.bits,
             group_size=self.group_size,
+            kv_quant_unsupported=q_unsup,
+            kv_policy_exempt=p_exempt,
         )
 
     def restore_l0_span(self, span: LayerPageSpan | PageSpan) -> None:
@@ -1192,6 +1198,10 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                 f"PagedQuantizedKVCache.restore_l0_span expects LayerPageSpan, "
                 f"got {type(span).__name__}"
             )
+        if getattr(span, "kv_quant_unsupported", False):
+            object.__setattr__(self, "kv_quant_unsupported", True)
+        if getattr(span, "kv_policy_exempt", False):
+            object.__setattr__(self, "kv_policy_exempt", True)
         span_bits = int(getattr(span, "bits", 0) or 0)
         span_gs = int(getattr(span, "group_size", 0) or 0)
         geom_match = (span_bits == self.bits and span_gs == self.group_size)
@@ -2492,18 +2502,20 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         dep_list = [a for a in arrs if isinstance(a, mx.array)]
         if not dep_list:
             return
-        attached = False
+        needs_batch_queue = not self.rows
         for r in self.rows:
             if r._dense_fallback:
                 if getattr(r._dense, "keys", None) is not None:
                     from gmlx.cache.kv_append import depends_keys
 
                     depends_keys(r._dense, dep_list)
-                    attached = True
+                else:
+                    needs_batch_queue = True
             elif r.lease.admitted and r.lease.pages:
                 r.note_extra_deps(dep_list)
-                attached = True
-        if not attached:
+            else:
+                needs_batch_queue = True
+        if needs_batch_queue:
             object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
     def lazy_arrays(self) -> list[mx.array]:

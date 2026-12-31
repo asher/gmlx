@@ -140,24 +140,40 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
         if (
             len(caches) == 1
             and isinstance(caches[0], PagedBatchKVCache)
-            and not caches[0]._dense_fallback
+            and caches[0].is_active_paged
+            and all(
+                not getattr(r, "_dense_fallback", False)
+                for r in caches[0].rows
+            )
             and caches[0].pool.allow_latent
             and caches[0].pool.supports_paged_view
             and kq_has_paged_batch_ops(caches[0].pool._kq)
         ):
             return caches[0]
         flat: list[Any] = []
+        merged_batch_deps: list[mx.array] = []
+        merged_extra_deps: list[mx.array] = []
         can_flatten_paged = True
         for c in caches:
             if (
                 isinstance(c, PagedBatchKVCache)
-                and not c._dense_fallback
+                and c.is_active_paged
                 and not any(c._pads)
                 and not any(c._query_left_pad)
                 and c._row_ends is None
                 and c._right_padding is None
             ):
                 flat.extend(c.rows)
+                merged_batch_deps.extend(
+                    a
+                    for a in object.__getattribute__(c, "_batch_deps")
+                    if isinstance(a, mx.array)
+                )
+                merged_extra_deps.extend(
+                    a
+                    for a in object.__getattribute__(c, "_extra_deps")
+                    if isinstance(a, mx.array)
+                )
             elif isinstance(c, BatchKVCache):
                 can_flatten_paged = False
                 flat.append(c)
@@ -180,7 +196,17 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
             if len(flat) > 1:
                 for c in flat:
                     c.lease.set_hit_route("batch")
-            return PagedBatchKVCache.merge(flat)
+            out_pb = PagedBatchKVCache.merge(flat)
+            if isinstance(out_pb, PagedBatchKVCache):
+                if merged_batch_deps:
+                    object.__getattribute__(out_pb, "_batch_deps").extend(
+                        merged_batch_deps
+                    )
+                if merged_extra_deps:
+                    object.__getattribute__(out_pb, "_extra_deps").extend(
+                        merged_extra_deps
+                    )
+            return out_pb
 
         dense_list: list[Any] = []
         has_aux = any(
@@ -2376,12 +2402,16 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
             return entries[0]
         flat: list[Any] = []
         merged_deps: list[mx.array] = []
+        merged_extra_deps: list[mx.array] = []
         for e in entries:
             if isinstance(e, BatchNemochonkAttnCache):
                 flat.extend(e.rows)
                 if isinstance(e, PagedBatchNemochonkAttnCache):
                     merged_deps.extend(
                         a for a in e._batch_deps if isinstance(a, mx.array)
+                    )
+                    merged_extra_deps.extend(
+                        a for a in e._extra_deps if isinstance(a, mx.array)
                     )
             else:
                 flat.append(e)
@@ -2404,6 +2434,8 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
             )
             if merged_deps:
                 out_b._batch_deps = merged_deps
+            if merged_extra_deps:
+                out_b._extra_deps = merged_extra_deps
             return out_b
         dense_rows = [
             r._detached_dense_copy()
@@ -2760,16 +2792,18 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
             return
         from gmlx.cache.kv_append import depends_keys
 
-        attached = False
+        needs_batch_queue = not self.rows
         for r in self.rows:
             if isinstance(r, PagedNemochonkAttnCache) and not r._dense_fallback:
                 if r.lease.admitted and r.lease.pages:
                     r.note_extra_deps(dep_list)
-                    attached = True
+                else:
+                    needs_batch_queue = True
             elif int(getattr(r, "offset", 0) or 0) > 0:
                 depends_keys(r, dep_list)
-                attached = True
-        if not attached:
+            else:
+                needs_batch_queue = True
+        if needs_batch_queue:
             self._extra_deps.extend(dep_list)
 
     def lazy_arrays(self) -> list[mx.array]:

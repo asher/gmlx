@@ -4980,6 +4980,14 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
                             sp,
                             c_src.layer_idx,
                             max_size=int(getattr(c_src, "max_size", 0) or 0),
+                            v_dtype=getattr(c_src, "_v_dtype", None),
+                            v_heads=getattr(c_src, "_v_heads", None),
+                            kv_quant_unsupported=bool(
+                                getattr(c_src, "kv_quant_unsupported", False)
+                            ),
+                            kv_policy_exempt=bool(
+                                getattr(c_src, "kv_policy_exempt", False)
+                            ),
                         )
                     )
                     continue
@@ -5305,10 +5313,34 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                         )
                         lease = sp.pool.create_lease(window_size=w)
                         leases_by_span[id(sp)] = lease
-                    w_c = int(getattr(c, "max_size", 0) or sp.window_size)
-                    pw = PagedWindowKVCache.create(
-                        sp.pool, lease, item.layer_idx, w_c
+                    c_rows = getattr(c, "rows", None)
+                    c_tmpl = (
+                        c_rows[0]
+                        if getattr(c, "is_paged_batch", False) and c_rows
+                        else c
                     )
+                    w_c = int(
+                        getattr(item, "max_size", 0)
+                        or getattr(c_tmpl, "max_size", 0)
+                        or sp.window_size
+                    )
+                    pw = PagedWindowKVCache.create(
+                        sp.pool, lease, item.layer_idx, w_c, template=c_tmpl
+                    )
+                    v_dt_w = getattr(item, "v_dtype", None)
+                    if v_dt_w is None:
+                        v_dt_w = getattr(c_tmpl, "_v_dtype", None)
+                    if v_dt_w is not None:
+                        object.__setattr__(pw, "_v_dtype", v_dt_w)
+                    v_h_w = getattr(item, "v_heads", None)
+                    if v_h_w is None:
+                        v_h_w = getattr(c_tmpl, "_v_heads", None)
+                    if v_h_w is not None:
+                        object.__setattr__(pw, "_v_heads", int(v_h_w))
+                    if getattr(item, "kv_quant_unsupported", False):
+                        object.__setattr__(pw, "kv_quant_unsupported", True)
+                    if getattr(item, "kv_policy_exempt", False):
+                        object.__setattr__(pw, "kv_policy_exempt", True)
                     pw.set_pending_span(sp, p)
                     out.append(pw)
                 else:

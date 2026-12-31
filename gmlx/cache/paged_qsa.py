@@ -1800,6 +1800,7 @@ class PagedQSAKVCache(QSAKVCache):
         flat: list[Any] = []
         lpad: list[int] = []
         merged_deps: list[mx.array] = []
+        merged_extra_deps: list[mx.array] = []
         has_lpad = False
         for e in entries:
             if isinstance(e, BatchQSAKVCache):
@@ -1807,6 +1808,9 @@ class PagedQSAKVCache(QSAKVCache):
                 if isinstance(e, PagedBatchQSAKVCache):
                     merged_deps.extend(
                         a for a in e._batch_deps if isinstance(a, mx.array)
+                    )
+                    merged_extra_deps.extend(
+                        a for a in e._extra_deps if isinstance(a, mx.array)
                     )
                 if e._prefill_left_pad is not None:
                     has_lpad = True
@@ -1849,6 +1853,8 @@ class PagedQSAKVCache(QSAKVCache):
             )
             if merged_deps:
                 out_b._batch_deps = merged_deps
+            if merged_extra_deps:
+                out_b._extra_deps = merged_extra_deps
             return out_b
         dense_rows = [
             r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
@@ -2247,16 +2253,18 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
             return
         from gmlx.cache.kv_append import depends_keys
 
-        attached = False
+        needs_batch_queue = not self.rows
         for r in self.rows:
             if isinstance(r, PagedQSAKVCache) and not r._dense_fallback:
                 if r.lease.admitted and r.lease.pages:
                     r.note_extra_deps(dep_list)
-                    attached = True
+                else:
+                    needs_batch_queue = True
             elif int(getattr(r, "offset", 0) or 0) > 0:
                 depends_keys(r, dep_list)
-                attached = True
-        if not attached:
+            else:
+                needs_batch_queue = True
+        if needs_batch_queue:
             self._extra_deps.extend(dep_list)
 
     def commit(self, *, stream: Any = None) -> None:

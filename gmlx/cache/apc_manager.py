@@ -1267,6 +1267,21 @@ class GmlxAPCManager(_apc.APCManager):
             leases_by_span: dict[Any, Any] = {}
             from .kv_cache import CacheList
 
+            def _apply_span_meta(pc: Any, item: Any) -> Any:
+                if getattr(item, "v_dtype", None) is not None and hasattr(
+                    pc, "_v_dtype"
+                ):
+                    object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                if getattr(item, "v_heads", None) is not None and hasattr(
+                    pc, "_v_heads"
+                ):
+                    object.__setattr__(pc, "_v_heads", int(item.v_heads))
+                if getattr(item, "kv_quant_unsupported", False):
+                    object.__setattr__(pc, "kv_quant_unsupported", True)
+                if getattr(item, "kv_policy_exempt", False):
+                    object.__setattr__(pc, "kv_policy_exempt", True)
+                return pc
+
             def _restore_exact_item(item: Any) -> Any:
                 nonlocal retry_stale
                 if isinstance(item, CacheList):
@@ -1293,6 +1308,7 @@ class GmlxAPCManager(_apc.APCManager):
                             item.layer_idx,
                             ratio=int(getattr(item, "ratio", 4) or 4),
                         )
+                        _apply_span_meta(pc, item)
                         pc.set_pending_span(
                             sp,
                             prefix_len,
@@ -1304,8 +1320,7 @@ class GmlxAPCManager(_apc.APCManager):
                         from .paged_latent import PagedHyV4KVCache
 
                         pc = PagedHyV4KVCache.create(sp.pool, lease, item.layer_idx)
-                        if getattr(item, "v_dtype", None) is not None:
-                            object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                        _apply_span_meta(pc, item)
                         pc.set_pending_span(sp, prefix_len)
                         return pc
                     if kind == "hy_v4_flash":
@@ -1314,14 +1329,14 @@ class GmlxAPCManager(_apc.APCManager):
                         pc = PagedHyV4FlashKVCache.create(
                             sp.pool, lease, item.layer_idx
                         )
-                        if getattr(item, "v_dtype", None) is not None:
-                            object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                        _apply_span_meta(pc, item)
                         pc.set_pending_span(sp, prefix_len)
                         return pc
                     if kind == "msa":
                         from .paged_latent import PagedMSAKVCache
 
                         pc = PagedMSAKVCache.create(sp.pool, lease, item.layer_idx)
+                        _apply_span_meta(pc, item)
                         pc.set_pending_span(sp, prefix_len)
                         return pc
                     if kind == "nemochonk":
@@ -1330,6 +1345,7 @@ class GmlxAPCManager(_apc.APCManager):
                         pc = PagedNemochonkAttnCache.create(
                             sp.pool, lease, item.layer_idx
                         )
+                        _apply_span_meta(pc, item)
                         pc.set_pending_span(sp, prefix_len)
                         return pc
                     if sp.window_size > 0:
@@ -1337,8 +1353,7 @@ class GmlxAPCManager(_apc.APCManager):
                         pc = PagedWindowKVCache.create(
                             sp.pool, lease, item.layer_idx, w_c
                         )
-                        if getattr(item, "v_dtype", None) is not None:
-                            object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                        _apply_span_meta(pc, item)
                     elif int(getattr(item, "bits", 0) or 0) > 0:
                         pc = PagedQuantizedKVCache.create(
                             sp.pool,
@@ -1347,10 +1362,10 @@ class GmlxAPCManager(_apc.APCManager):
                             group_size=int(getattr(item, "group_size", 64) or 64),
                             bits=int(item.bits),
                         )
+                        _apply_span_meta(pc, item)
                     else:
                         pc = PagedKVCache.create(sp.pool, lease, item.layer_idx)
-                        if getattr(item, "v_dtype", None) is not None:
-                            object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                        _apply_span_meta(pc, item)
                     pc.set_pending_span(sp, prefix_len)
                     return pc
                 if isinstance(item, KVarNPageSpan):
@@ -1747,6 +1762,13 @@ class GmlxAPCManager(_apc.APCManager):
                         has_pos=has_pos_v,
                         n_blocks=n_blocks_v,
                         v_dtype=getattr(c, "_v_dtype", None),
+                        v_heads=getattr(c, "_v_heads", None),
+                        kv_quant_unsupported=bool(
+                            getattr(c, "kv_quant_unsupported", False)
+                        ),
+                        kv_policy_exempt=bool(
+                            getattr(c, "kv_policy_exempt", False)
+                        ),
                     )
                 miss_flag: list[bool] = []
                 cloned = _apc._clone_cache_entry_for_apc(
@@ -1882,6 +1904,13 @@ class GmlxAPCManager(_apc.APCManager):
 
                     disk_eval: list[Any] = []
 
+                    def _apply_disk_flags(dst: Any, item: Any) -> Any:
+                        if getattr(item, "kv_quant_unsupported", False):
+                            setattr(dst, "kv_quant_unsupported", True)
+                        if getattr(item, "kv_policy_exempt", False):
+                            setattr(dst, "kv_policy_exempt", True)
+                        return dst
+
                     def _to_disk_item(item: Any) -> Any:
                         if isinstance(item, CacheList):
                             return CacheList(
@@ -1912,7 +1941,7 @@ class GmlxAPCManager(_apc.APCManager):
                                     else:
                                         disk_eval.extend((k_q, v_q, ik_q))
                                         qc_q.state = (k_q, v_q, ik_q)
-                                return qc_q
+                                return _apply_disk_flags(qc_q, item)
                             if kind == "msa":
                                 from gmlx.models.minimax_m3 import MSAKVCache
 
@@ -1924,7 +1953,7 @@ class GmlxAPCManager(_apc.APCManager):
                                     k_m, v_m, ik_m = arrs[0], arrs[1], arrs[2]
                                     disk_eval.extend((k_m, v_m, ik_m))
                                     mc.state = (k_m, v_m, ik_m)
-                                return mc
+                                return _apply_disk_flags(mc, item)
                             if kind == "nemochonk":
                                 from gmlx.models.nemochonk.cache import (
                                     NemochonkAttnCache,
@@ -1939,7 +1968,7 @@ class GmlxAPCManager(_apc.APCManager):
                                     ik_n = arrs[2].reshape(1, int(off), -1)
                                     disk_eval.extend((k_n, v_n, ik_n))
                                     nc.state = (k_n, v_n, ik_n)
-                                return nc
+                                return _apply_disk_flags(nc, item)
                             k, v, off = item.materialize()
                             if isinstance(k, tuple):
                                 disk_eval.extend(k)
@@ -1953,7 +1982,7 @@ class GmlxAPCManager(_apc.APCManager):
                                 qc.keys = k
                                 qc.values = v
                                 qc.offset = off
-                                return qc
+                                return _apply_disk_flags(qc, item)
                             disk_eval.extend((k, v))
                             if kind == "hy_v4":
                                 from gmlx.models.hy_v4.model import HyV4KVCache
@@ -1962,7 +1991,7 @@ class GmlxAPCManager(_apc.APCManager):
                                 hc.keys = k
                                 hc.values = v
                                 hc.offset = off
-                                return hc
+                                return _apply_disk_flags(hc, item)
                             if kind == "hy_v4_flash":
                                 from gmlx.models.hy_v4_flash.model import (
                                     HyV4FlashKVCache,
@@ -1972,7 +2001,7 @@ class GmlxAPCManager(_apc.APCManager):
                                 hfc.keys = k
                                 hfc.values = v
                                 hfc.offset = off
-                                return hfc
+                                return _apply_disk_flags(hfc, item)
                             if item.span.window_size > 0:
                                 w_c = int(
                                     getattr(item, "max_size", 0)
@@ -1983,12 +2012,12 @@ class GmlxAPCManager(_apc.APCManager):
                                 rc.values = v
                                 rc.offset = off
                                 rc._idx = int(k.shape[2])
-                                return rc
+                                return _apply_disk_flags(rc, item)
                             kc = KVCache()
                             kc.keys = k
                             kc.values = v
                             kc.offset = off
-                            return kc
+                            return _apply_disk_flags(kc, item)
                         return item
 
                     disk_cache = [_to_disk_item(item) for item in stored_items]

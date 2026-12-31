@@ -7440,3 +7440,195 @@ def test_unadmitted_single_row_and_qsa_nemochonk_batch_extra_deps():
         m_pool.close()
         n_pool.close()
         qs_pool.close()
+
+
+def test_layer_page_span_preserves_policy_flags_and_window_v_shape(tmp_path):
+    """LayerPageSpan preserves kv_quant_unsupported, kv_policy_exempt, _v_dtype,
+    and _v_heads across paged exact-tier RAM hits, disk spills, and tick
+    restore; mixed admitted/unadmitted note_extra_deps and merge() preserve
+    _extra_deps (and _batch_deps on PagedHyV4FlashKVCache)."""
+    from gmlx.cache.paged_kv import PagedBatchKVCache
+    from gmlx.cache.paged_latent import PagedHyV4FlashKVCache
+
+    d_pool = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=512,
+        pool_kind="dense",
+        allow_latent=True,
+    )
+    w_pool = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=512,
+        pool_kind="window",
+        allow_latent=True,
+    )
+    qs_pool = PagePool(
+        num_layers=1, page_size=128, context_length=512, pool_kind="qsa"
+    )
+    n_pool = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=512,
+        pool_kind="dense",
+        allow_latent=True,
+    )
+    try:
+        k16 = mx.ones((1, 1, 16, 32), dtype=mx.float16)
+        v16 = mx.zeros((1, 4, 16, 0), dtype=mx.bfloat16)
+
+        ld = d_pool.create_lease()
+        pd = PagedKVCache.create(d_pool, ld, 0)
+        object.__setattr__(pd, "kv_quant_unsupported", True)
+        object.__setattr__(pd, "kv_policy_exempt", True)
+        pd.update_and_fetch(k16, v16)
+
+        lw = w_pool.create_lease()
+        pw = PagedWindowKVCache.create(w_pool, lw, 0, max_size=64)
+        object.__setattr__(pw, "kv_quant_unsupported", True)
+        object.__setattr__(pw, "kv_policy_exempt", True)
+        pw.update_and_fetch(k16, v16)
+        mx.eval(*pd.pool_eval_arrays(), *pw.pool_eval_arrays())
+
+        disk = _apc.DiskBlockStore(
+            str(tmp_path / "span_flags"), max_bytes=16 * 1024 * 1024
+        )
+        mgr = GmlxAPCManager(num_blocks=4, block_size=16)
+        mgr.exact_cache_max = 4
+        mgr._exact_cache_max = 4
+        mgr.exact_cache_min_tokens = 1
+        mgr._disk_min_free_ram_bytes = 0
+        mgr.disk = disk
+
+        toks = list(range(1, 17))
+        assert mgr.store_exact_cache(toks, [pd, pw], extra_hash=23) is True
+        disk.flush()
+
+        # 1. In-memory paged RAM hit preserves policy flags and latent V meta.
+        ram_hit = mgr.lookup_exact_cache(toks + [99], extra_hash=23)
+        assert ram_hit is not None
+        (rd, rw), rlen = ram_hit
+        assert rlen == 16
+        for rc in (rd, rw):
+            assert getattr(rc, "kv_quant_unsupported", False) is True
+            assert getattr(rc, "kv_policy_exempt", False) is True
+            assert object.__getattribute__(rc, "_v_dtype") == mx.bfloat16
+            assert object.__getattribute__(rc, "_v_heads") == 4
+            assert rc.values is not None
+            assert rc.values.dtype == mx.bfloat16
+            assert tuple(rc.values.shape) == (1, 4, 16, 0)
+        release_prompt_cache([rd, rw])
+
+        # 2. Disk exact-cache reload on a fresh manager preserves policy flags.
+        mgr_disk = GmlxAPCManager(num_blocks=4, block_size=16)
+        mgr_disk.exact_cache_max = 0
+        mgr_disk._exact_cache_max = 0
+        mgr_disk.exact_cache_min_tokens = 1
+        mgr_disk._disk_min_free_ram_bytes = 0
+        mgr_disk.disk = disk
+        disk_hit = mgr_disk.lookup_exact_cache(toks + [99], extra_hash=23)
+        assert disk_hit is not None
+        (dd, dw), dlen = disk_hit
+        assert dlen == 16
+        assert getattr(dd, "kv_quant_unsupported", False) is True
+        assert getattr(dd, "kv_policy_exempt", False) is True
+        assert getattr(dw, "kv_quant_unsupported", False) is True
+        assert getattr(dw, "kv_policy_exempt", False) is True
+        assert dd.offset == 16
+        assert tuple(dd.state[1].shape) == (1, 4, 16, 0)
+        assert dd.state[1].dtype == mx.bfloat16
+        assert dw.offset == 16
+        assert tuple(dw.values.shape) == (1, 4, 16, 0)
+        assert dw.values.dtype == mx.bfloat16
+
+        # 3. _snap_assemble preserves LayerPageSpan window metadata.
+        w_span = pw.capture_l0_span()
+        assert w_span is not None
+        assert w_span.v_dtype == mx.bfloat16
+        assert w_span.v_heads == 4
+        assert w_span.kv_quant_unsupported is True
+        assert w_span.kv_policy_exempt is True
+        assembled = _snap_assemble([pw], [w_span], 16)
+        assert assembled is not None and len(assembled) == 1
+        aw = assembled[0]
+        assert object.__getattribute__(aw, "_v_dtype") == mx.bfloat16
+        assert object.__getattribute__(aw, "_v_heads") == 4
+        assert getattr(aw, "kv_quant_unsupported", False) is True
+        assert getattr(aw, "kv_policy_exempt", False) is True
+        assert tuple(aw.values.shape) == (1, 4, 16, 0)
+        assert aw.values.dtype == mx.bfloat16
+        release_prompt_cache(assembled)
+        w_span.release()
+
+        # 4. Mixed admitted + unadmitted PagedBatchKVCache.note_extra_deps.
+        l_adm = d_pool.create_lease()
+        l_cold = d_pool.create_lease()
+        r_adm = PagedKVCache.create(d_pool, l_adm, 0)
+        r_cold = PagedKVCache.create(d_pool, l_cold, 0)
+        r_adm.update_and_fetch(k16[:, :, :4, :], v16[:, :, :4, :])
+        mx.eval(*r_adm.pool_eval_arrays())
+        pb_mix = PagedBatchKVCache(d_pool, 0, [r_adm, r_cold])
+        h_mix = mx.ones((1, 2), dtype=mx.float32)
+        pb_mix.note_extra_deps([h_mix])
+        assert any(a is h_mix for a in object.__getattribute__(pb_mix, "_extra_deps"))
+        pb_mix.filter([1])
+        assert any(a is h_mix for a in object.__getattribute__(pb_mix, "_extra_deps"))
+        assert any(a is h_mix for a in pb_mix.pool_eval_arrays())
+        pb_mix.release()
+
+        # 5. merge() flattening preserves _extra_deps (and _batch_deps for HyV4Flash).
+        k_q4 = mx.ones((1, 2, 4, 16), dtype=mx.float16)
+        v_q4 = mx.ones((1, 2, 4, 16), dtype=mx.float16)
+        ik_q4 = mx.ones((1, 4, 8), dtype=mx.float16)
+
+        hq_e = mx.ones((1, 2), dtype=mx.float32)
+        bq = PagedBatchQSAKVCache(
+            qs_pool,
+            0,
+            [PagedQSAKVCache.create(qs_pool, qs_pool.create_lease(), 0, ratio=4)],
+        )
+        bq._extra_deps = [hq_e]
+        q_solo = PagedQSAKVCache.create(qs_pool, qs_pool.create_lease(), 0, ratio=4)
+        q_solo.append_qsa(k_q4, v_q4, ik_q4)
+        mx.eval(*q_solo.pool_eval_arrays())
+        bq_m = PagedQSAKVCache.merge([bq, q_solo])
+        assert any(a is hq_e for a in bq_m._extra_deps)
+        bq_m.release()
+
+        hn_e = mx.ones((1, 2), dtype=mx.float32)
+        bn = PagedBatchNemochonkAttnCache(
+            n_pool,
+            0,
+            [PagedNemochonkAttnCache.create(n_pool, n_pool.create_lease(), 0)],
+        )
+        bn._extra_deps = [hn_e]
+        n_solo = PagedNemochonkAttnCache.create(n_pool, n_pool.create_lease(), 0)
+        n_solo.append(k_q4, v_q4, ik_q4)
+        mx.eval(*n_solo.pool_eval_arrays())
+        bn_m = PagedNemochonkAttnCache.merge([bn, n_solo])
+        assert any(a is hn_e for a in bn_m._extra_deps)
+        bn_m.release()
+
+        hf_b = mx.ones((1, 2), dtype=mx.float32)
+        hf_e = mx.ones((1, 2), dtype=mx.float32)
+        fh0 = PagedHyV4FlashKVCache.create(d_pool, d_pool.create_lease(), 0)
+        fh1 = PagedHyV4FlashKVCache.create(d_pool, d_pool.create_lease(), 0)
+        pbf = PagedBatchKVCache(d_pool, 0, [fh0])
+        object.__setattr__(pbf, "_batch_deps", [hf_b])
+        object.__setattr__(pbf, "_extra_deps", [hf_e])
+        pbf_m = PagedHyV4FlashKVCache.merge([pbf, fh1])
+        assert any(a is hf_b for a in object.__getattribute__(pbf_m, "_batch_deps"))
+        assert any(a is hf_e for a in object.__getattribute__(pbf_m, "_extra_deps"))
+        pbf_m.release()
+
+        release_prompt_cache([pd, pw])
+        for p in (d_pool, w_pool, qs_pool, n_pool):
+            p.drain()
+            p.drop_empty_extents()
+            assert p.pool_unclosed_leases == 0
+    finally:
+        d_pool.close()
+        w_pool.close()
+        qs_pool.close()
+        n_pool.close()

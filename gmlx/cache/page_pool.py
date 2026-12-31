@@ -618,6 +618,7 @@ class PageSpan:
         *,
         max_size: int = 0,
         v_dtype: Any = None,
+        v_heads: int | None = None,
     ) -> tuple[Any, Any, int]:
         """Gather (keys, values, offset) for one layer out of this span.
 
@@ -635,8 +636,9 @@ class PageSpan:
         if len(parts) == 1:
             k0 = parts[0]
             vdt = v_dtype if v_dtype is not None else k0.dtype
+            vh = int(v_heads) if v_heads is not None else int(k0.shape[1])
             v0 = mx.zeros(
-                (int(k0.shape[0]), int(k0.shape[1]), int(k0.shape[2]), 0),
+                (int(k0.shape[0]), vh, int(k0.shape[2]), 0),
                 dtype=vdt,
             )
             return k0, v0, off
@@ -666,6 +668,9 @@ class LayerPageSpan:
         "has_pos",
         "n_blocks",
         "v_dtype",
+        "v_heads",
+        "kv_quant_unsupported",
+        "kv_policy_exempt",
         "_released",
     )
 
@@ -682,6 +687,9 @@ class LayerPageSpan:
         has_pos: bool = False,
         n_blocks: int = 0,
         v_dtype: Any = None,
+        v_heads: int | None = None,
+        kv_quant_unsupported: bool = False,
+        kv_policy_exempt: bool = False,
     ) -> None:
         self.span = span
         self.layer_idx = int(layer_idx)
@@ -693,6 +701,9 @@ class LayerPageSpan:
         self.has_pos = bool(has_pos)
         self.n_blocks = max(0, int(n_blocks))
         self.v_dtype = v_dtype
+        self.v_heads = int(v_heads) if v_heads is not None else None
+        self.kv_quant_unsupported = bool(kv_quant_unsupported)
+        self.kv_policy_exempt = bool(kv_policy_exempt)
         self._released = False
 
     @property
@@ -726,7 +737,10 @@ class LayerPageSpan:
 
     def materialize(self) -> tuple[Any, Any, int]:
         return self.span.materialize_layer(
-            self.layer_idx, max_size=self.max_size, v_dtype=self.v_dtype
+            self.layer_idx,
+            max_size=self.max_size,
+            v_dtype=self.v_dtype,
+            v_heads=self.v_heads,
         )
 
 
@@ -7890,9 +7904,6 @@ class PagePool:
                     except BaseException:
                         for lease in leases:
                             lease.release()
-                        from gmlx.cache.kv_cache import release_prompt_cache
-
-                        release_prompt_cache(out)
                         raise
                     if not wrapped_any:
                         for lease in leases:
@@ -8105,9 +8116,6 @@ class PagePool:
             except BaseException:
                 for lease in leases:
                     lease.release()
-                from gmlx.cache.kv_cache import release_prompt_cache
-
-                release_prompt_cache(out)
                 raise
             if not wrapped_any:
                 for lease in leases:
