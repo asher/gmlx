@@ -4334,6 +4334,7 @@ class BufferedRotatingKVCache(RotatingKVCache):
 
     def prefix_cache_snapshot(self):
         if not self.keep and self.keys is not None and self.values is not None:
+            release_ring(self)
             return {
                 "state": (
                     self.keys[..., : self._idx, :],
