@@ -744,11 +744,17 @@ class PagedMSAKVCache(MSAKVCache):
     def snapshot_cursor(self) -> dict[str, Any]:
         if self._dense_fallback:
             d = self._dense
+            ck = owned_copy(d.keys) if d.keys is not None else None
+            cv = owned_copy(d.values) if d.values is not None else None
+            cik = owned_copy(d.ik) if d.ik is not None else None
+            arrs = [a for a in (ck, cv, cik) if a is not None]
+            if arrs:
+                mx.async_eval(*arrs)
             return {
                 "dense": True,
-                "keys": d.keys.astype(d.keys.dtype) if d.keys is not None else None,
-                "values": d.values.astype(d.values.dtype) if d.values is not None else None,
-                "ik": d.ik.astype(d.ik.dtype) if d.ik is not None else None,
+                "keys": ck,
+                "values": cv,
+                "ik": cik,
                 "offset": int(d.offset),
             }
         lease: RowLease = self._lease
@@ -1752,11 +1758,17 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         if self._dense_fallback:
             d = self._dense
             d._fold()
+            ckb = owned_copy(d._kb) if d._kb is not None else None
+            cvb = owned_copy(d._vb) if d._vb is not None else None
+            cib = owned_copy(d._ib) if d._ib is not None else None
+            arrs = [a for a in (ckb, cvb, cib) if a is not None]
+            if arrs:
+                mx.async_eval(*arrs)
             return {
                 "dense": True,
-                "kb": d._kb.astype(d._kb.dtype) if d._kb is not None else None,
-                "vb": d._vb.astype(d._vb.dtype) if d._vb is not None else None,
-                "ib": d._ib.astype(d._ib.dtype) if d._ib is not None else None,
+                "kb": ckb,
+                "vb": cvb,
+                "ib": cib,
                 "offset": int(d.offset),
             }
         lease: RowLease = self._lease

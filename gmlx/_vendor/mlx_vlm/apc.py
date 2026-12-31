@@ -5200,7 +5200,11 @@ def make_warm_batch_kv_cache_multi(
                     c_p, "_dense_fallback", False
                 ):
                     layer_has_paged_warm = True
-            warm_k, warm_v = layer_tensors(pick, layer_idx)
+            warm_k, warm_v = (
+                (sample_k, sample_v)
+                if pick is sample
+                else layer_tensors(pick, layer_idx)
+            )  # gmlx: reuse per-layer sample probe without double gather/dequant
             lp = max_prefix - pick["prefix_len"]
             if lp > 0:
                 pad_k = mx.zeros((1, k_heads, lp, k_dim), dtype=k_dtype)

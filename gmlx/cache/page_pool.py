@@ -3450,13 +3450,21 @@ class PagePool:
                 if ext is not None and ext.slabs[li] is not None:
                     ext.slabs[li] = s
                     key = (li, eid)
-                    self._last_write_deps.pop(key, None)
-                    for rbk in [
-                        k
-                        for k in self._rolled_back_pins
-                        if k[0] == li and k[1] == eid
-                    ]:
-                        self._rolled_back_pins.discard(rbk)
+                    bucket_u = self._last_write_deps.get(key)
+                    if bucket_u is not None:
+                        kept_pins = {
+                            k: v for k, v in bucket_u.items() if k > 0
+                        }
+                        if kept_pins:
+                            self._last_write_deps[key] = kept_pins
+                        else:
+                            self._last_write_deps.pop(key, None)
+                            for rbk in [
+                                k
+                                for k in self._rolled_back_pins
+                                if k[0] == li and k[1] == eid
+                            ]:
+                                self._rolled_back_pins.discard(rbk)
                     seq = self._slab_write_seq.get(key, 0) + 1
                     self._slab_write_seq[key] = seq
                     log = self._slab_write_log.setdefault(key, [])
@@ -7330,7 +7338,7 @@ class PagePool:
                         and len(rows_q) > 0
                     ):
                         return False
-                    if len(rows_q) > 1 and any(
+                    if any(
                         getattr(r, "dense_lift", False) for r in rows_q
                     ):
                         return False

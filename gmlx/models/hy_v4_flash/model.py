@@ -1403,7 +1403,8 @@ class HyV4FlashAttention(nn.Module):
             pool_kernel = _kq_tail_kernel("sdpa_sparse_prefill_pool")
             c = kv.cache
             if (
-                pool_kernel is not None
+                not self.window
+                and pool_kernel is not None
                 and kv_new is not None
                 and getattr(c, "is_paged", False)
                 and not getattr(c, "is_paged_batch", False)
@@ -1682,6 +1683,7 @@ class HyV4FlashAttention(nn.Module):
         is_paged_view = hasattr(kv, "materialize")
         if (
             is_paged_view
+            and not self.window
             and kq
             and sel is not None
             and all(binds)

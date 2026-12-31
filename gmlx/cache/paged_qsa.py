@@ -1109,12 +1109,19 @@ class PagedQSAKVCache(QSAKVCache):
         if self._dense_fallback:
             d = self._dense
             d._fold()
+            ckb = owned_copy(d._kb) if d._kb is not None else None
+            cvb = owned_copy(d._vb) if d._vb is not None else None
+            cib = owned_copy(d._ib) if d._ib is not None else None
+            cpos = owned_copy(d.pos) if d.pos is not None else None
+            arrs = [a for a in (ckb, cvb, cib, cpos) if a is not None]
+            if arrs:
+                mx.async_eval(*arrs)
             return {
                 "dense": True,
-                "kb": d._kb.astype(d._kb.dtype) if d._kb is not None else None,
-                "vb": d._vb.astype(d._vb.dtype) if d._vb is not None else None,
-                "ib": d._ib.astype(d._ib.dtype) if d._ib is not None else None,
-                "pos": d.pos.astype(d.pos.dtype) if d.pos is not None else None,
+                "kb": ckb,
+                "vb": cvb,
+                "ib": cib,
+                "pos": cpos,
                 "offset": int(d.offset),
                 "n_blocks": int(d.n_blocks),
             }

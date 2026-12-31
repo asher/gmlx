@@ -4361,11 +4361,14 @@ class TestPagedM6LifecycleAndMergeRegressions:
             assert type(dense_b) is BatchKVCache
             release_prompt_cache([pbatch])
 
-            # 3. wrap_batch_prompt_cache leaves multi-row dense_lift BatchQSAKVCache dense.
+            # 3. wrap_batch_prompt_cache leaves 1-row and multi-row dense_lift BatchQSAKVCache dense.
             dr0 = q4.QSAKVCache(4)
             dr1 = q4.QSAKVCache(4)
             dr0.dense_lift = True
             dr1.dense_lift = True
+            b_qsa_1 = q4.BatchQSAKVCache([dr0])
+            wrapped_1 = pool.wrap_batch_prompt_cache([b_qsa_1], [0])
+            assert wrapped_1[0] is b_qsa_1
             b_qsa = q4.BatchQSAKVCache([dr0, dr1])
             wrapped = pool.wrap_batch_prompt_cache([b_qsa], [0, 0])
             assert wrapped[0] is b_qsa
@@ -4448,9 +4451,33 @@ class TestPagedM6LifecycleAndMergeRegressions:
             assert any(a is dep_b[0] for a in pinned)
             assert any(a is dep_a[0] for a in pinned)
 
+            # Post-snapshot retire=False pin also survives update_layer_slabs +
+            # restore_layer_slabs rollback + unretired abort.
+            pool.drain()
+            pool.admit_lease(lease, 16)
+            eid2 = lease.extent_id
+            lid2 = lease._holder_key
+            dep_c = (mx.full((1,), 3.0, dtype=mx.float16),)
+            pool.note_slab_write(0, eid2, dep_c, lease_id=lid2)
+            lease.offset = 16
+            lease.committed = 16
+            snap2 = pool.snapshot_layer_slabs(0)
+            sp_c = pool.capture_span(lease, 16, retire=False)
+            assert sp_c is not None
+            pool.update_layer_slabs(
+                0,
+                [pool._extents[eid2].slabs[0]],
+                writer_leases=frozenset((lid2,)),
+            )
+            pool.restore_layer_slabs(0, snap2, frozenset((lid2,)))
+            pool._release_lease_now(lease)
+            pinned2 = pool._last_write_deps.get((0, eid2), {}).get(-lid2, ())
+            assert any(a is dep_c[0] for a in pinned2)
+
             pool.drain()
             assert not pool._last_write_deps
             assert not pool._rolled_back_pins
+            sp_c.release()
             sp_a.release()
             sp_b.release()
             lease.release()
