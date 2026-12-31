@@ -1823,6 +1823,12 @@ def _copied_bytes(c) -> int | None:
         else:
             total = _array_bytes(c.cache)
         return total + _array_bytes(c.left_padding) + _array_bytes(c.lengths)
+    if isinstance(c, kc.BufferedRotatingKVCache) and (
+            type(c).prefix_cache_snapshot is kc.RotatingKVCache.prefix_cache_snapshot
+            and int(getattr(c, "keep", 0) or 0) == 0):
+        if int(getattr(c, "offset", 0) or 0) <= 0 or int(getattr(c, "_idx", 0) or 0) <= 0:
+            return 0
+        return _slice_axis2_bytes(c.keys, c._idx) + _slice_axis2_bytes(c.values, c._idx)
     if isinstance(c, kc.RotatingKVCache) and (
             type(c).prefix_cache_snapshot is kc.RotatingKVCache.prefix_cache_snapshot):
         return _array_bytes((c.keys, c.values))

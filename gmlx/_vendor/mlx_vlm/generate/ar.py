@@ -1184,20 +1184,24 @@ def _extend_cache(cache_a, cache_b):
         return None
 
     def _record_mutated_targets(c_obj):
-        caches_c = getattr(c_obj, "caches", None)
-        if isinstance(caches_c, (list, tuple)):
-            for sub in caches_c:
-                _record_mutated_targets(sub)
-            return
-        is_unalloc = _is_unallocated_arrays_cache(c_obj)
-        mutated_a.append(
-            (
-                c_obj,
-                _leaf_batch_width(c_obj),
-                is_unalloc,
-                c_obj.left_padding if is_unalloc else None,
+        # gmlx: iterative traversal avoids a self-referential closure cycle
+        # that keeps mutated_a and extended BatchKVCaches alive until gc.
+        stack = [c_obj]
+        while stack:
+            cur = stack.pop()
+            caches_c = getattr(cur, "caches", None)
+            if isinstance(caches_c, (list, tuple)):
+                stack.extend(reversed(caches_c))
+                continue
+            is_unalloc = _is_unallocated_arrays_cache(cur)
+            mutated_a.append(
+                (
+                    cur,
+                    _leaf_batch_width(cur),
+                    is_unalloc,
+                    cur.left_padding if is_unalloc else None,
+                )
             )
-        )
 
     def _collect_added_objs(c_obj, prev_b, out):
         rows_m = getattr(c_obj, "rows", None)
@@ -1316,6 +1320,8 @@ def _extend_cache(cache_a, cache_b):
         if ingested_b is not None:
             cache.release_prompt_cache(ingested_b, _seen=set(orig_a_ids))
         raise
+    finally:
+        mutated_a.clear()
     if replaced:
         cache.release_prompt_cache(replaced, exclude=extended)
     return extended
