@@ -6279,53 +6279,55 @@ def ingest_dense_stack_for_paged_batch(
                                     )
                         win_rows.append(rc_w)
                     if is_single_nested and len(win_rows) == 1:
-                        _set_cache_at_path(out, path, win_rows[0])
-                        continue
-                    lp_raw = getattr(cb, "left_padding", None)
-                    lp_list = (
-                        [max(0, int(x)) for x in lp_raw.tolist()]
-                        if isinstance(lp_raw, mx.array)
-                        else None
-                    )
-                    all_cold_w = all(int(r.offset) == 0 for r in win_rows)
-                    cb_offs_w = getattr(cb, "offset", None)
-                    cold_lp_w = lp_list
-                    if all_cold_w and isinstance(cb_offs_w, mx.array):
-                        offs_w = [int(x) for x in cb_offs_w.tolist()]
-                        if len(offs_w) == b_in:
-                            cold_lp_w = [max(0, -x) for x in offs_w]
-                    wrapped: Any = PagedBatchWindowKVCache(
-                        pool,
-                        li,
-                        win_rows,
-                        w,
-                        left_padding=cold_lp_w if all_cold_w else None,
-                    )
-                    if not all_cold_w:
-                        cb_offs = getattr(cb, "offset", None)
-                        if isinstance(cb_offs, mx.array):
-                            offs_list = [int(x) for x in cb_offs.tolist()]
-                            if len(offs_list) == b_in:
-                                q_pads = [
-                                    max(0, -offs_list[bi])
-                                    if int(win_rows[bi].offset) == 0
-                                    else 0
-                                    for bi in range(b_in)
-                                ]
-                                if any(q_pads):
-                                    object.__setattr__(
-                                        wrapped, "_query_left_pad", q_pads
-                                    )
-                                    wrapped._set_pads(
-                                        [
-                                            p + q
-                                            for p, q in zip(wrapped._pads, q_pads)
-                                        ]
-                                    )
-                                    wrapped._rebind_offset()
-                    rp = getattr(cb, "_right_padding", None)
-                    if rp is not None:
-                        wrapped._right_padding = mx.array(rp, dtype=mx.int32)
+                        wrapped = win_rows[0]
+                    else:
+                        lp_raw = getattr(cb, "left_padding", None)
+                        lp_list = (
+                            [max(0, int(x)) for x in lp_raw.tolist()]
+                            if isinstance(lp_raw, mx.array)
+                            else None
+                        )
+                        all_cold_w = all(int(r.offset) == 0 for r in win_rows)
+                        cb_offs_w = getattr(cb, "offset", None)
+                        cold_lp_w = lp_list
+                        if all_cold_w and isinstance(cb_offs_w, mx.array):
+                            offs_w = [int(x) for x in cb_offs_w.tolist()]
+                            if len(offs_w) == b_in:
+                                cold_lp_w = [max(0, -x) for x in offs_w]
+                        wrapped = PagedBatchWindowKVCache(
+                            pool,
+                            li,
+                            win_rows,
+                            w,
+                            left_padding=cold_lp_w if all_cold_w else None,
+                        )
+                        if not all_cold_w:
+                            cb_offs = getattr(cb, "offset", None)
+                            if isinstance(cb_offs, mx.array):
+                                offs_list = [int(x) for x in cb_offs.tolist()]
+                                if len(offs_list) == b_in:
+                                    q_pads = [
+                                        max(0, -offs_list[bi])
+                                        if int(win_rows[bi].offset) == 0
+                                        else 0
+                                        for bi in range(b_in)
+                                    ]
+                                    if any(q_pads):
+                                        object.__setattr__(
+                                            wrapped, "_query_left_pad", q_pads
+                                        )
+                                        wrapped._set_pads(
+                                            [
+                                                p + q
+                                                for p, q in zip(
+                                                    wrapped._pads, q_pads
+                                                )
+                                            ]
+                                        )
+                                        wrapped._rebind_offset()
+                        rp = getattr(cb, "_right_padding", None)
+                        if rp is not None:
+                            wrapped._right_padding = mx.array(rp, dtype=mx.int32)
                 elif kind == "quant":
                     in_qrows: list[_PagedQuantizedKVCache] = []
                     cb_has_keys = getattr(cb, "keys", None) is not None
@@ -6353,53 +6355,55 @@ def ingest_dense_stack_for_paged_batch(
                                     )
                         in_qrows.append(rc_q)
                     if is_single_nested and len(in_qrows) == 1:
-                        _set_cache_at_path(out, path, in_qrows[0])
-                        continue
-                    lp_raw = getattr(cb, "left_padding", None)
-                    lp = (
-                        [int(x) for x in lp_raw.tolist()]
-                        if isinstance(lp_raw, mx.array)
-                        else None
-                    )
-                    all_cold_q = all(int(r.offset) == 0 for r in in_qrows)
-                    q_pads_q: list[int] | None = None
-                    cb_offs_q = getattr(cb, "offset", None)
-                    if all_cold_q and isinstance(cb_offs_q, mx.array):
-                        offs_q = [int(x) for x in cb_offs_q.tolist()]
-                        if len(offs_q) == b_in:
-                            lp = [max(0, -x) for x in offs_q]
-                    elif not all_cold_q and isinstance(cb_offs_q, mx.array):
-                        offs_list = [int(x) for x in cb_offs_q.tolist()]
-                        if len(offs_list) == b_in:
-                            cand_q = [
-                                max(0, -offs_list[bi])
-                                if int(in_qrows[bi].offset) == 0
-                                else 0
-                                for bi in range(b_in)
-                            ]
-                            if any(cand_q):
-                                q_pads_q = cand_q
-                    base_lp_q = (
-                        [max(0, p - q) for p, q in zip(lp, q_pads_q)]
-                        if (lp is not None and q_pads_q is not None)
-                        else lp
-                    )
-                    wrapped = _PagedBatchQuantizedKVCache(
-                        pool,
-                        li,
-                        in_qrows,
-                        group_size=int(ca.group_size),
-                        bits=int(ca.bits),
-                        left_padding=base_lp_q,
-                    )
-                    if q_pads_q is not None:
-                        object.__setattr__(wrapped, "_query_left_pad", q_pads_q)
-                        if lp is not None:
-                            wrapped._set_pads(lp)
-                        wrapped._rebind_offset()
-                    rp = getattr(cb, "_right_padding", None)
-                    if rp is not None:
-                        wrapped._right_padding = mx.array(rp, dtype=mx.int32)
+                        wrapped = in_qrows[0]
+                    else:
+                        lp_raw = getattr(cb, "left_padding", None)
+                        lp = (
+                            [int(x) for x in lp_raw.tolist()]
+                            if isinstance(lp_raw, mx.array)
+                            else None
+                        )
+                        all_cold_q = all(int(r.offset) == 0 for r in in_qrows)
+                        q_pads_q: list[int] | None = None
+                        cb_offs_q = getattr(cb, "offset", None)
+                        if all_cold_q and isinstance(cb_offs_q, mx.array):
+                            offs_q = [int(x) for x in cb_offs_q.tolist()]
+                            if len(offs_q) == b_in:
+                                lp = [max(0, -x) for x in offs_q]
+                        elif not all_cold_q and isinstance(cb_offs_q, mx.array):
+                            offs_list = [int(x) for x in cb_offs_q.tolist()]
+                            if len(offs_list) == b_in:
+                                cand_q = [
+                                    max(0, -offs_list[bi])
+                                    if int(in_qrows[bi].offset) == 0
+                                    else 0
+                                    for bi in range(b_in)
+                                ]
+                                if any(cand_q):
+                                    q_pads_q = cand_q
+                        base_lp_q = (
+                            [max(0, p - q) for p, q in zip(lp, q_pads_q)]
+                            if (lp is not None and q_pads_q is not None)
+                            else lp
+                        )
+                        wrapped = _PagedBatchQuantizedKVCache(
+                            pool,
+                            li,
+                            in_qrows,
+                            group_size=int(ca.group_size),
+                            bits=int(ca.bits),
+                            left_padding=base_lp_q,
+                        )
+                        if q_pads_q is not None:
+                            object.__setattr__(
+                                wrapped, "_query_left_pad", q_pads_q
+                            )
+                            if lp is not None:
+                                wrapped._set_pads(lp)
+                            wrapped._rebind_offset()
+                        rp = getattr(cb, "_right_padding", None)
+                        if rp is not None:
+                            wrapped._right_padding = mx.array(rp, dtype=mx.int32)
                 elif kind == "kvarn":
                     cb_empty_kv_batch = (
                         (type(cb) is BatchKVarNKVCache and not cb._allocated())
@@ -6575,53 +6579,57 @@ def ingest_dense_stack_for_paged_batch(
                                     )
                         in_rows.append(rc)
                     if is_single_nested and len(in_rows) == 1:
-                        _set_cache_at_path(out, path, in_rows[0])
-                        continue
-                    lp_raw = getattr(cb, "left_padding", None)
-                    lp = (
-                        [int(x) for x in lp_raw.tolist()]
-                        if isinstance(lp_raw, mx.array)
-                        else None
-                    )
-                    all_cold_d = all(int(r.offset) == 0 for r in in_rows)
-                    q_pads: list[int] | None = None
-                    cb_offs_d = getattr(cb, "offset", None)
-                    if all_cold_d and isinstance(cb_offs_d, mx.array):
-                        offs_d = [int(x) for x in cb_offs_d.tolist()]
-                        if len(offs_d) == b_in:
-                            lp = [max(0, -x) for x in offs_d]
-                    elif not all_cold_d:
-                        if isinstance(cb_offs_d, mx.array):
-                            offs_list = [int(x) for x in cb_offs_d.tolist()]
-                            if len(offs_list) == b_in:
-                                cand_q = [
-                                    max(0, -offs_list[bi])
-                                    if int(in_rows[bi].offset) == 0
-                                    else 0
-                                    for bi in range(b_in)
-                                ]
-                                if any(cand_q):
-                                    q_pads = cand_q
-                    base_lp = (
-                        [max(0, p - q) for p, q in zip(lp, q_pads)]
-                        if (lp is not None and q_pads is not None)
-                        else lp
-                    )
-                    wrapped = PagedBatchKVCache(pool, li, in_rows, left_padding=base_lp)
-                    if q_pads is not None:
-                        object.__setattr__(wrapped, "_query_left_pad", q_pads)
-                        if lp is not None:
-                            wrapped._set_pads(lp)
-                        wrapped._rebind_offset()
-                    rp = getattr(cb, "_right_padding", None)
-                    if rp is not None:
-                        wrapped._right_padding = mx.array(rp, dtype=mx.int32)
-                    if getattr(cb, "_row_ends_armed", False):
-                        wrapped._row_ends_armed = True
-                    re_in = getattr(cb, "_row_ends", None)
-                    if re_in is not None:
-                        wrapped._set_row_ends(list(re_in))
-                        wrapped._rebind_offset()
+                        wrapped = in_rows[0]
+                    else:
+                        lp_raw = getattr(cb, "left_padding", None)
+                        lp = (
+                            [int(x) for x in lp_raw.tolist()]
+                            if isinstance(lp_raw, mx.array)
+                            else None
+                        )
+                        all_cold_d = all(int(r.offset) == 0 for r in in_rows)
+                        q_pads: list[int] | None = None
+                        cb_offs_d = getattr(cb, "offset", None)
+                        if all_cold_d and isinstance(cb_offs_d, mx.array):
+                            offs_d = [int(x) for x in cb_offs_d.tolist()]
+                            if len(offs_d) == b_in:
+                                lp = [max(0, -x) for x in offs_d]
+                        elif not all_cold_d:
+                            if isinstance(cb_offs_d, mx.array):
+                                offs_list = [int(x) for x in cb_offs_d.tolist()]
+                                if len(offs_list) == b_in:
+                                    cand_q = [
+                                        max(0, -offs_list[bi])
+                                        if int(in_rows[bi].offset) == 0
+                                        else 0
+                                        for bi in range(b_in)
+                                    ]
+                                    if any(cand_q):
+                                        q_pads = cand_q
+                        base_lp = (
+                            [max(0, p - q) for p, q in zip(lp, q_pads)]
+                            if (lp is not None and q_pads is not None)
+                            else lp
+                        )
+                        wrapped = PagedBatchKVCache(
+                            pool, li, in_rows, left_padding=base_lp
+                        )
+                        if q_pads is not None:
+                            object.__setattr__(
+                                wrapped, "_query_left_pad", q_pads
+                            )
+                            if lp is not None:
+                                wrapped._set_pads(lp)
+                            wrapped._rebind_offset()
+                        rp = getattr(cb, "_right_padding", None)
+                        if rp is not None:
+                            wrapped._right_padding = mx.array(rp, dtype=mx.int32)
+                        if getattr(cb, "_row_ends_armed", False):
+                            wrapped._row_ends_armed = True
+                        re_in = getattr(cb, "_row_ends", None)
+                        if re_in is not None:
+                            wrapped._set_row_ends(list(re_in))
+                            wrapped._rebind_offset()
                 stamp = getattr(cb, "_gmlx_cascade", None)
                 if stamp is not None:
                     wrapped._gmlx_cascade = stamp

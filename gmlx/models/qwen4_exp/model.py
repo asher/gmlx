@@ -3827,13 +3827,16 @@ class QSAIndexer(nn.Module):
                     if q_p is None:
                         q_p = self._queries(x, offset, cos, sin, qp).astype(sdt_p)
                     w_p = _kq_score_weights(B, L, self.n_heads, self.head_dim, sdt_p)
-                    pool_ref, _ = cache.pool.make_sdpa_pool_ref(
+                    pool_ref, max_kv = cache.pool.make_sdpa_pool_ref(
                         [cache.lease],
                         cache.layer_idx,
                         [n_blocks * r],
                         stream_indices=(3,),
                     )
-                    s16 = score_pool(q_p, pool_ref, w_p, offset, r, stream_idx=0)
+                    s16 = score_pool(
+                        q_p, pool_ref, w_p, offset, r, stream_idx=0,
+                        max_kv_len=max_kv,
+                    )
                     sel = mx.stop_gradient(topk(s16, k, True)[:, 0].view(mx.int32))
                     return sel, complete
         btail = None
@@ -4828,10 +4831,10 @@ class Attention(nn.Module):
             return None
         if L <= 16 and q.dtype == mx.float32 and _attn_q16():
             q = q.astype(kdt)
-        pool_ref, _ = cache.make_pool_ref(stream_indices=(0, 1))
+        pool_ref, max_kv = cache.make_pool_ref(stream_indices=(0, 1))
         return attend_p(
             q, pool_ref, self.scale, causal=(L > 1),
-            k_stream_idx=0, v_stream_idx=1)
+            k_stream_idx=0, v_stream_idx=1, max_kv_len=max_kv)
 
     def _attend_rows_paged_batch_sparse(self, x, q, k, v, ik, cache, offs):
         """Batched sparse decode/verify over a PagedBatchQSAKVCache using one
@@ -4913,14 +4916,18 @@ class Attention(nn.Module):
             iq.reshape(B, L, idx.n_heads, idx.head_dim)).transpose(0, 2, 1, 3)
         q_idx = idx._rope(q_idx, offs).astype(blk_dt)
         w = _kq_score_weights(B, L, idx.n_heads, idx.head_dim, blk_dt)
-        blk_pool_ref, _ = cache.make_pool_ref(stream_indices=(3,))
+        blk_pool_ref, blk_max_kv = cache.make_pool_ref(stream_indices=(3,))
         pages = mx.stop_gradient(
-            select_p(q_idx, blk_pool_ref, w, q_offs, ratio, topk, stream_idx=0))
-        kv_pool_ref, _ = cache.make_pool_ref(stream_indices=(0, 1))
+            select_p(
+                q_idx, blk_pool_ref, w, q_offs, ratio, topk,
+                stream_idx=0, max_kv_len=blk_max_kv,
+            )
+        )
+        kv_pool_ref, kv_max_kv = cache.make_pool_ref(stream_indices=(0, 1))
         return attend_p(
             q, kv_pool_ref, pages, self.scale,
             page_rows=ratio, tail_page=True, causal=(L > 1),
-            k_stream_idx=0, v_stream_idx=1)
+            k_stream_idx=0, v_stream_idx=1, max_kv_len=kv_max_kv)
 
     def _attend_rows(self, x, q, k, v, ik, cache, positions) -> mx.array:
         """A decode batch on a BatchQSAKVCache: each row's attention is the
@@ -5160,12 +5167,12 @@ class Attention(nn.Module):
                         and streams_p[0].dtype in (mx.bfloat16, mx.float16)
                         and streams_p[1].dtype == streams_p[0].dtype
                         and q.dtype in (mx.float32, streams_p[0].dtype)):
-                    pool_ref, _ = cache.pool.make_sdpa_pool_ref(
+                    pool_ref, max_kv = cache.pool.make_sdpa_pool_ref(
                         [cache.lease], cache.layer_idx, [cache.offset],
                         stream_indices=(0, 1))
                     out = attend_dp(
                         q, pool_ref, self.scale, causal=(L > 1),
-                        k_stream_idx=0, v_stream_idx=1)
+                        k_stream_idx=0, v_stream_idx=1, max_kv_len=max_kv)
             if out is None:
                 if seg or split_paged:
                     k, v = cache.kv_full()
@@ -5189,13 +5196,14 @@ class Attention(nn.Module):
                         and streams_p[0].dtype in (mx.bfloat16, mx.float16)
                         and streams_p[1].dtype == streams_p[0].dtype
                         and q.dtype in (mx.float32, streams_p[0].dtype)):
-                    pool_ref, _ = cache.pool.make_sdpa_pool_ref(
+                    pool_ref, max_kv = cache.pool.make_sdpa_pool_ref(
                         [cache.lease], cache.layer_idx, [cache.offset],
                         stream_indices=(0, 1))
                     out_sp = attend_sp(
                         q, pool_ref, sel.astype(mx.int32), self.scale,
                         page_rows=self.ratio, tail_page=True,
-                        causal=(L > 1), k_stream_idx=0, v_stream_idx=1)
+                        causal=(L > 1), k_stream_idx=0, v_stream_idx=1,
+                        max_kv_len=max_kv)
             if out_sp is not None:
                 out = out_sp
             else:

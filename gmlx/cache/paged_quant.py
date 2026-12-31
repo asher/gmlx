@@ -2200,6 +2200,8 @@ class PagedBatchQuantizedKVCache(_BaseCache):
                 "PagedBatchQuantizedKVCache.merge requires at least one cache"
             )
         first = caches[0]
+        if len(caches) == 1 and type(first) is cls:
+            return first
         if not isinstance(first, PagedQuantizedKVCache):
             raise TypeError(
                 f"PagedBatchQuantizedKVCache.merge expects PagedQuantizedKVCache, "

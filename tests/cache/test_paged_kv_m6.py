@@ -2224,7 +2224,7 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             assert (0, eid) not in pool._last_write_deps
             ca.restore_cursor(snap_a2)
             assert pool._extents[eid].slabs[0] is slab_before
-            assert pool._last_write_deps.get((0, eid), {}).get(ld._holder_key) == dep_d2
+            assert pool._last_write_deps.get((0, eid), {}).get(ld._holder_key) is dep_d2
 
             release_prompt_cache([ca, cd])
             assert pool.pool_unclosed_leases == 0
@@ -2840,7 +2840,7 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
 
             bucket = pool._last_write_deps.get((0, eid), {})
             assert ld._holder_key not in bucket
-            assert bucket.get(le._holder_key) == dep_e
+            assert bucket.get(le._holder_key) is dep_e
 
             ca.release()
             span_e.release()
@@ -3021,6 +3021,166 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             assert lpool.pool_unclosed_leases == 0
         finally:
             lpool.close()
+
+    def test_inplace_lease_reset_rotates_holder_key_without_aliasing_epochs(
+        self,
+    ):
+        """In-place RowLease reset in _release_lease_now rotates _holder_key
+        (and _leak_box[6]) so reused leases are neither poisoned by a prior
+        abort nor able to pop a prior retired span's _last_write_deps."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+        )
+        pool.extent_schedule = lambda: [16] * 16
+        try:
+            la = pool.create_lease()
+            ld = pool.create_lease()
+            ca = PagedKVCache.create(pool, la, 0)
+            cd = PagedKVCache.create(pool, ld, 0)
+            k0 = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            v0 = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            k1 = mx.random.normal((1, 2, 4, 16)).astype(mx.float16)
+            v1 = mx.random.normal((1, 2, 4, 16)).astype(mx.float16)
+            mx.eval(k0, v0, k1, v1)
+            ca.update_and_fetch(k0, v0)
+            cd.update_and_fetch(k0, v0)
+            old_key = ld._holder_key
+
+            # Case A: unretired in-place reset via restore_dense_kv rotates key.
+            cd.restore_dense_kv(k0, v0, 16)
+            new_key = ld._holder_key
+            assert new_key != old_key
+            assert ld._leak_box[6] == new_key
+            assert old_key in pool._aborted_lease_keys
+            assert new_key not in pool._aborted_lease_keys
+
+            assert la.extent_id == ld.extent_id >= 0
+            eid = la.extent_id
+            la.single_run = False
+            cd.update_and_fetch(k1, v1)
+            dep_new = pool._last_write_deps[(0, eid)][new_key]
+            snap_a = ca.snapshot_cursor()
+            ca.update_and_fetch(k1, v1)
+            ca.restore_cursor(snap_a)
+            assert pool._last_write_deps.get((0, eid), {}).get(new_key) is dep_new
+
+            # Case B: retired lease reset in place; aborting new epoch leaves
+            # the prior retired span's _last_write_deps entry untouched.
+            le = pool.create_lease()
+            ce = PagedKVCache.create(pool, le, 0)
+            ce.update_and_fetch(k0, v0)
+            ret_key = le._holder_key
+            ret_dep = pool._last_write_deps[(0, le.extent_id)][ret_key]
+            span_e = pool.capture_span(le, 16, retire=True)
+            assert span_e is not None
+            ce.restore_dense_kv(k0, v0, 16)
+            assert le._holder_key != ret_key
+            ce.release()
+            assert (
+                pool._last_write_deps.get((0, eid), {}).get(ret_key) is ret_dep
+            )
+
+            ca.release()
+            cd.release()
+            span_e.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_cross_drain_and_foreign_dep_rollback_never_resurrect_dropped_deps(
+        self,
+    ):
+        """(a) restore_layer_slabs never resurrects an aborted dep across
+        pool.drain(); (b) restore_slab_write_dep(None) on Lease B logs a
+        sequence step so Lease A's restore_cursor cannot resurrect B's dep."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+        )
+        pool.extent_schedule = lambda: [16] * 16
+        try:
+            la = pool.create_lease()
+            lb = pool.create_lease()
+            ca = PagedKVCache.create(pool, la, 0)
+            cb = PagedKVCache.create(pool, lb, 0)
+            k0 = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            v0 = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            k1 = mx.random.normal((1, 2, 4, 16)).astype(mx.float16)
+            v1 = mx.random.normal((1, 2, 4, 16)).astype(mx.float16)
+            mx.eval(k0, v0, k1, v1)
+            ca.update_and_fetch(k0, v0)
+            cb.update_and_fetch(k0, v0)
+            assert la.extent_id == lb.extent_id >= 0
+            eid = la.extent_id
+            la.single_run = False
+
+            # Case B (no drain): Lease B rolls back its own single-run dep via
+            # restore_slab_write_dep(..., None) after Lease A snapshots.
+            cb.update_and_fetch(k1, v1)
+            snap_a1 = ca.snapshot_cursor()
+            pool.restore_slab_write_dep(0, eid, lb._holder_key, None)
+            ca.update_and_fetch(k1, v1)
+            ca.restore_cursor(snap_a1)
+            assert lb._holder_key not in pool._last_write_deps.get((0, eid), {})
+
+            # Case A (cross-drain): Lease B aborts and pool.drain() clears
+            # _last_write_deps and _aborted_lease_keys.
+            cb.update_and_fetch(k1, v1)
+            b_key = lb._holder_key
+            snap_a2 = ca.snapshot_cursor()
+            cb.release()
+            pool.drain()
+            ca.restore_cursor(snap_a2)
+            assert b_key not in pool._last_write_deps.get((0, eid), {})
+
+            ca.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_flush_active_bound_session_before_drain_and_wait(
+        self, monkeypatch
+    ):
+        """PagePool._flush_active_bound_sessions_locked commits an open
+        verify_bound.Session before mx.eval and bound_wait in drain()."""
+        from gmlx.models.qwen4_exp import verify_bound as vb_mod
+
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            pool_kind="qsa",
+        )
+        try:
+            events: list[str] = []
+
+            class _FakeSession:
+                sid = 42
+                open = True
+
+                def flush(self) -> None:
+                    events.append("flush")
+                    self.open = False
+
+            fake_s = _FakeSession()
+
+            class _FakeKq:
+                def bound_wait(self, sid: int) -> None:
+                    events.append(f"wait:{sid}")
+
+            monkeypatch.setattr(vb_mod, "current", lambda: fake_s)
+            monkeypatch.setattr(pool, "_kq", _FakeKq())
+            pool.note_bound_session(42)
+            pool.drain()
+            assert events == ["flush", "wait:42"]
+        finally:
+            pool.close()
 
 
 class TestPagedLatentRealWidthPoolKernelsGPU:

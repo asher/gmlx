@@ -1098,6 +1098,7 @@ class RowLease:
         box[3] = self.pending_span
         box[4] = list(self.pending_blocks) if self.pending_blocks is not None else None
         box[5] = int(self.shared_prefix_pages)
+        box[6] = self._holder_key
 
     @property
     def start_pos(self) -> int:
@@ -3211,17 +3212,58 @@ class PagePool:
         old_dep: tuple[mx.array, ...] | None,
     ) -> None:
         key = (int(layer_idx), int(extent_id))
+        lid = int(lease_id)
         with self._lock:
             bucket = self._last_write_deps.get(key)
+            changed = False
             if old_dep is None:
-                if bucket is not None:
-                    bucket.pop(int(lease_id), None)
+                if bucket is not None and lid in bucket:
+                    bucket.pop(lid, None)
+                    changed = True
                     if not bucket:
                         self._last_write_deps.pop(key, None)
             else:
                 if bucket is None:
                     bucket = self._last_write_deps[key] = {}
-                bucket[int(lease_id)] = old_dep
+                prev_dep = bucket.get(lid)
+                if prev_dep is not old_dep and (
+                    prev_dep is None
+                    or len(prev_dep) != len(old_dep)
+                    or any(a is not b for a, b in zip(prev_dep, old_dep))
+                ):
+                    bucket[lid] = old_dep
+                    changed = True
+            if changed:
+                seq = self._slab_write_seq.get(key, 0) + 1
+                self._slab_write_seq[key] = seq
+                log = self._slab_write_log.setdefault(key, [])
+                log.append((seq, frozenset((lid,)) if lid != 0 else None))
+                if len(log) > 64:
+                    drop_seq, _ = log.pop(0)
+                    self._slab_write_trunc[key] = drop_seq
+
+    def _flush_active_bound_sessions_locked(self) -> None:
+        """Commit any open bound Metal command buffer that wrote to this pool
+        (or a budget peer) before mx.eval / mx.async_eval / bound_wait."""
+        sids: set[int] = set()
+        for peer in self._budget_peers:
+            if peer._bound_sessions:
+                sids.update(peer._bound_sessions)
+        if not sids:
+            return
+        import sys
+
+        vb = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+        if vb is None:
+            return
+        cur_fn = getattr(vb, "current", None)
+        s_vb = cur_fn() if callable(cur_fn) else None
+        if (
+            s_vb is not None
+            and getattr(s_vb, "open", False)
+            and int(getattr(s_vb, "sid", -1)) in sids
+        ):
+            s_vb.flush()
 
     def slab_for_read(self, layer_idx: int, extent_id: int) -> mx.array:
         with self._lock:
@@ -3504,6 +3546,9 @@ class PagePool:
         self._epoch += 1
         self.pool_drain_count += 1
 
+        # Commit any open bound session before evaluating pending slab graphs.
+        self._flush_active_bound_sessions_locked()
+
         # Materialize live lazy slab writes across this pool and its budget
         # peers (both single-run _last_write_deps and batched ext.slabs chains)
         # before synchronizing and recycling quarantined pages or table rows so
@@ -3567,10 +3612,15 @@ class PagePool:
             for peer in self._budget_peers:
                 peer._bound_sessions.clear()
 
-        # All in-flight writes across budget peers have completed; clear deps.
+        # All in-flight writes across budget peers have completed; clear deps
+        # and invalidate pre-drain slab rollback history.
         for peer in self._budget_peers:
             peer._last_write_deps.clear()
             peer._aborted_lease_keys.clear()
+            for eid, ext in enumerate(peer._extents):
+                if ext is not None:
+                    for li in range(len(ext.slabs)):
+                        peer._invalidate_slab_history_locked(li, eid)
 
         # Collect quarantined pages with free_epoch <= target_epoch.
         recycled: list[int] = []
@@ -4692,6 +4742,7 @@ class PagePool:
         cur_stream = (
             stream if stream is not None else mx.default_stream(mx.default_device())
         )
+        self._flush_active_bound_sessions_locked()
         self.note_writer_stream(cur_stream)
         for wave in waves:
             moves_arr = mx.array(
@@ -5053,6 +5104,7 @@ class PagePool:
         """Materialize pending graphs across budget peers and synchronize
         default stream, active writer streams, generation_stream, and bound
         command buffers before issuing audit NaN fills."""
+        self._flush_active_bound_sessions_locked()
         pending_deps: list[mx.array] = []
         for peer in self._budget_peers:
             for bucket in list(peer._last_write_deps.values()):
@@ -5105,6 +5157,10 @@ class PagePool:
         for peer in self._budget_peers:
             peer._last_write_deps.clear()
             peer._aborted_lease_keys.clear()
+            for eid, ext in enumerate(peer._extents):
+                if ext is not None:
+                    for li in range(len(ext.slabs)):
+                        peer._invalidate_slab_history_locked(li, eid)
 
     def _evict_window_front_pages_locked(
         self,
@@ -5510,6 +5566,10 @@ class PagePool:
             lease.single_run = False
             lease.extent_id = -1
             lease.run_pages = 0
+            if not lease.released:
+                # Rotate holder key on in-place lease reset so a reused
+                # RowLease never aliases prior aborted or retired epochs.
+                lease._holder_key = -next(_LEASE_HOLDER_SEQ)
             lease._sync_leak_box()
             lease._invalidate_layer_views()
 
@@ -7324,32 +7384,43 @@ class PagePool:
                     for lease in leases:
                         lease.set_hit_route("batch")
                 wrapped_any = False
-                for paged_li, list_idx in enumerate(eligible_kv):
-                    orig = out[list_idx]
-                    if self.is_layer_refused(paged_li):
-                        continue
-                    out[list_idx] = PagedBatchKVarNKVCache(
-                        self,
-                        paged_li,
-                        leases,
-                        pads,
-                        k_bits=int(orig.k_bits),
-                        v_bits=int(orig.v_bits),
-                        tail_tokens=int(orig.tail_cap),
-                        sink_tokens=int(orig.sink_cap),
-                    )
-                    wrapped_any = True
+                try:
+                    for paged_li, list_idx in enumerate(eligible_kv):
+                        orig = out[list_idx]
+                        if self.is_layer_refused(paged_li):
+                            continue
+                        out[list_idx] = PagedBatchKVarNKVCache(
+                            self,
+                            paged_li,
+                            leases,
+                            pads,
+                            k_bits=int(orig.k_bits),
+                            v_bits=int(orig.v_bits),
+                            tail_tokens=int(orig.tail_cap),
+                            sink_tokens=int(orig.sink_cap),
+                        )
+                        wrapped_any = True
+                except BaseException:
+                    for lease in leases:
+                        lease.release()
+                    raise
                 if not wrapped_any:
                     for lease in leases:
                         lease.release()
-            if self.qsa_pool is not None:
-                out = self.qsa_pool.wrap_batch_prompt_cache(
-                    out, pads, model=model
-                )
-            if self.window_pool is not None:
-                out = self.window_pool.wrap_batch_prompt_cache(
-                    out, pads, model=model
-                )
+            try:
+                if self.qsa_pool is not None:
+                    out = self.qsa_pool.wrap_batch_prompt_cache(
+                        out, pads, model=model
+                    )
+                if self.window_pool is not None:
+                    out = self.window_pool.wrap_batch_prompt_cache(
+                        out, pads, model=model
+                    )
+            except BaseException:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(out)
+                raise
             return out
 
         if self.kvarn_pool is not None or getattr(
@@ -7368,14 +7439,20 @@ class PagePool:
                 for c in out
             )
             if not has_paged_kvarn:
-                if self.qsa_pool is not None:
-                    out = self.qsa_pool.wrap_batch_prompt_cache(
-                        out, pads, model=model
-                    )
-                if self.window_pool is not None:
-                    out = self.window_pool.wrap_batch_prompt_cache(
-                        out, pads, model=model
-                    )
+                try:
+                    if self.qsa_pool is not None:
+                        out = self.qsa_pool.wrap_batch_prompt_cache(
+                            out, pads, model=model
+                        )
+                    if self.window_pool is not None:
+                        out = self.window_pool.wrap_batch_prompt_cache(
+                            out, pads, model=model
+                        )
+                except BaseException:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(out)
+                    raise
                 return out
 
         qcfg = self.kv_quant_config
@@ -7405,69 +7482,83 @@ class PagePool:
                         for lease in leases:
                             lease.set_hit_route("batch")
                     wrapped_any = False
-                    for paged_li, list_idx in enumerate(eligible_q):
-                        orig = out[list_idx]
-                        if self.is_layer_refused(paged_li) or getattr(
-                            orig, "kv_quant_unsupported", False
-                        ):
-                            continue
-                        if type(orig) is BatchQuantizedKVCache:
-                            orig_bits = int(getattr(orig, "bits", q_bits))
-                            orig_group = int(getattr(orig, "group_size", q_group))
-                            if orig_bits != q_bits or orig_group != q_group:
-                                for lease in leases:
-                                    lease.release()
-                                raise ValueError(
-                                    f"layer {list_idx} BatchQuantizedKVCache geometry "
-                                    f"(bits={orig_bits}, group_size={orig_group}) "
-                                    f"does not match pool config (bits={q_bits}, group_size={q_group})"
+                    try:
+                        for paged_li, list_idx in enumerate(eligible_q):
+                            orig = out[list_idx]
+                            if self.is_layer_refused(paged_li) or getattr(
+                                orig, "kv_quant_unsupported", False
+                            ):
+                                continue
+                            if type(orig) is BatchQuantizedKVCache:
+                                orig_bits = int(getattr(orig, "bits", q_bits))
+                                orig_group = int(
+                                    getattr(orig, "group_size", q_group)
                                 )
-                            rows_q = [
-                                PagedQuantizedKVCache.create(
+                                if orig_bits != q_bits or orig_group != q_group:
+                                    raise ValueError(
+                                        f"layer {list_idx} BatchQuantizedKVCache geometry "
+                                        f"(bits={orig_bits}, group_size={orig_group}) "
+                                        f"does not match pool config (bits={q_bits}, group_size={q_group})"
+                                    )
+                                rows_q = [
+                                    PagedQuantizedKVCache.create(
+                                        self,
+                                        lease,
+                                        paged_li,
+                                        group_size=orig_group,
+                                        bits=orig_bits,
+                                        template=orig,
+                                    )
+                                    for lease in leases
+                                ]
+                                out[list_idx] = PagedBatchQuantizedKVCache(
                                     self,
-                                    lease,
                                     paged_li,
+                                    rows_q,
                                     group_size=orig_group,
                                     bits=orig_bits,
+                                    left_padding=pads,
                                     template=orig,
                                 )
-                                for lease in leases
-                            ]
-                            out[list_idx] = PagedBatchQuantizedKVCache(
-                                self,
-                                paged_li,
-                                rows_q,
-                                group_size=orig_group,
-                                bits=orig_bits,
-                                left_padding=pads,
-                                template=orig,
-                            )
-                        else:
-                            rows_f = [
-                                PagedKVCache.create(
-                                    self, lease, paged_li, template=orig
+                            else:
+                                rows_f = [
+                                    PagedKVCache.create(
+                                        self, lease, paged_li, template=orig
+                                    )
+                                    for lease in leases
+                                ]
+                                out[list_idx] = PagedBatchKVCache(
+                                    self,
+                                    paged_li,
+                                    rows_f,
+                                    left_padding=pads,
+                                    template=orig,
                                 )
-                                for lease in leases
-                            ]
-                            out[list_idx] = PagedBatchKVCache(
-                                self,
-                                paged_li,
-                                rows_f,
-                                left_padding=pads,
-                                template=orig,
-                            )
-                        wrapped_any = True
+                            wrapped_any = True
+                    except BaseException:
+                        for lease in leases:
+                            lease.release()
+                        from gmlx.cache.kv_cache import release_prompt_cache
+
+                        release_prompt_cache(out)
+                        raise
                     if not wrapped_any:
                         for lease in leases:
                             lease.release()
-            if self.qsa_pool is not None:
-                out = self.qsa_pool.wrap_batch_prompt_cache(
-                    out, pads, model=model
-                )
-            if self.window_pool is not None:
-                out = self.window_pool.wrap_batch_prompt_cache(
-                    out, pads, model=model
-                )
+            try:
+                if self.qsa_pool is not None:
+                    out = self.qsa_pool.wrap_batch_prompt_cache(
+                        out, pads, model=model
+                    )
+                if self.window_pool is not None:
+                    out = self.window_pool.wrap_batch_prompt_cache(
+                        out, pads, model=model
+                    )
+            except BaseException:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(out)
+                raise
             return out
 
         # Enumerate all eligible BatchKVCache (and allow_latent 1-row/batched
@@ -7652,6 +7743,9 @@ class PagePool:
             except BaseException:
                 for lease in leases:
                     lease.release()
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(out)
                 raise
             if not wrapped_any:
                 for lease in leases:

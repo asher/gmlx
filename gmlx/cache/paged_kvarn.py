@@ -2661,6 +2661,8 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         if not caches:
             raise ValueError("[kvarn] merge requires at least one cache.")
         first = caches[0]
+        if len(caches) == 1 and type(first) is cls:
+            return first
         if (
             not isinstance(first, PagedKVarNKVCache)
             or first._dense_fallback
