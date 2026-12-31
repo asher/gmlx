@@ -586,13 +586,7 @@ def _fa_runs(
         cached = _fa_ok.get(key)
     if cached is not None:
         return cached
-    if (
-        kb == 6
-        and vb == 6
-        and dtype == mx.float16
-        and bq == 16
-        and nax_env == ("", "", "")
-    ):
+    if kb == 6 and vb == 6 and dtype == mx.float16 and bq == 16:
         probed = _probe_fa(d_i)
     else:
         probed = _probe_fa_variant(d_i, kb, vb, dtype, bq)

@@ -733,6 +733,11 @@ class MiniMaxM3BatchKVCache:
     def _idx(self):
         return self.kv_cache._idx
 
+    @property
+    def batch_size(self) -> int:
+        # gmlx: expose batch width for extend-failure unwind.
+        return int(self.kv_cache.batch_size)
+
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         return self.kv_cache.update_and_fetch(keys, values)
 
@@ -789,13 +794,31 @@ class MiniMaxM3BatchKVCache:
         return self.kv_cache.make_mask(*args, **kwargs)
 
     def filter(self, batch_indices):
+        # gmlx: empty filter resets state instead of calling min() on 0 rows.
+        is_empty = (
+            int(batch_indices.size) == 0
+            if isinstance(batch_indices, mx.array)
+            else len(batch_indices) == 0
+        )
+        if is_empty:
+            self.kv_cache.filter(batch_indices)
+            self.index_keys = None
+            self.index_offset = 0
+            self._can_skip_decode_mask = True
+            return
         min_left_pad = self.left_padding[batch_indices].min().item()
         self.kv_cache.filter(batch_indices)
         if self.index_keys is not None:
             self.index_keys = self.index_keys[batch_indices]
-            if min_left_pad > 0:
-                self.index_keys = self.index_keys[..., min_left_pad:, :]
-                self.index_offset -= min_left_pad
+            # gmlx: clamp shift to index_offset and clear index_keys when empty
+            # so cold or mixed warm+cold survivors never go negative.
+            shift = min(int(min_left_pad), max(0, int(self.index_offset)))
+            if shift > 0:
+                self.index_keys = self.index_keys[..., shift:, :]
+                self.index_offset -= shift
+            if self.index_offset == 0 or self.kv_cache.keys is None:
+                self.index_keys = None
+                self.index_offset = 0
 
     def extend(self, other):
         if not isinstance(other, MiniMaxM3BatchKVCache):

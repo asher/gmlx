@@ -4133,11 +4133,12 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                 if paged_kv is not None:
                     for slot_i, pk in zip(plain_kv_slots, paged_kv):
                         warm[slot_i] = pk
-                elif is_uniform_dense_pool:
+                elif is_uniform_dense_pool and isinstance(dense_qcfg, dict):
                     from .kv_cache import QuantizedKVCache, should_quantize_kv_layer
+                    from .paged_kv import _parse_group_size
 
-                    q_bits = int(dense_qcfg["bits"])
-                    q_group = int(dense_qcfg.get("group_size", 64))
+                    q_bits = int(round(float(dense_qcfg["bits"])))
+                    q_group = _parse_group_size(dense_qcfg) or 64
                     n_plain = len(plain_kv_slots)
                     for idx_p, (slot_i, kv_state) in enumerate(
                         zip(plain_kv_slots, plain_kv_states)

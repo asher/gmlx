@@ -2395,10 +2395,15 @@ def _owned_decode_rounds_body(
                  else contextlib.nullcontext()):
             if verify_input is None:
                 verify_input = _verify_input(drafts, first)
+            _has_kvarn_target = any(
+                getattr(c, "kv_quant_scheme", None) == "kvarn"
+                for c in prompt_cache
+            )
             need_skv = bool(
                 _needs_shared_kv
                 and not (
-                    _is_paged_target and _can_reread_shared_kv(lm, prompt_cache)
+                    (_is_paged_target or _has_kvarn_target)
+                    and _can_reread_shared_kv(lm, prompt_cache)
                 )
             )
             return _mtp_verify_target(
@@ -2708,10 +2713,14 @@ def _owned_decode_rounds_body(
                     verify_input = mx.concatenate(
                         [mx.array([[b]], dtype=token_dtype), draft_tokens],
                         axis=1)
+                    _has_kvarn_forced = any(
+                        getattr(c, "kv_quant_scheme", None) == "kvarn"
+                        for c in prompt_cache
+                    )
                     need_skv = bool(
                         _needs_shared_kv
                         and not (
-                            _is_paged_target
+                            (_is_paged_target or _has_kvarn_forced)
                             and _can_reread_shared_kv(lm, prompt_cache)
                         )
                     )

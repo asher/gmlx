@@ -577,7 +577,11 @@ class PagedKVarNKVCache(KVarNKVCache):
 
         self.n_sealed = g + m
         pool.note_layer_appended(
-            lease, new_tok, prev_offset=prev_tok, stream=cur_stream
+            lease,
+            new_tok,
+            prev_offset=prev_tok,
+            stream=cur_stream,
+            layer_idx=self.layer_idx,
         )
         self.horizon_k = mx.contiguous(rk_block[:, :, -GROUP:])
         self.horizon_v = mx.contiguous(rv_block[:, :, -GROUP:])
@@ -662,6 +666,30 @@ class PagedKVarNKVCache(KVarNKVCache):
         self.offset = new_off
         if self.n_sealed < old_sealed:
             self._pool.note_layer_trimmed(self._lease, self.n_sealed * GROUP)
+        if self.offset == 0 and self.n_sealed == 0:
+            lease = self._lease
+            other_pop = any(
+                (sib := ref()) is not None
+                and sib is not self
+                and not getattr(sib, "_dense_fallback", False)
+                and (
+                    int(getattr(sib, "offset", 0)) > 0
+                    or int(getattr(sib, "n_sealed", 0)) > 0
+                )
+                for ref in list(lease._layers)
+            ) or lease.has_other_populated_batch_owner(self)
+            if other_pop:
+                if lease.admitted:
+                    lease._touched_layers.add(self.layer_idx)
+                else:
+                    lease._pending_attached_layers.add(self.layer_idx)
+            elif (
+                not lease.admitted
+                and lease.pending_span is None
+                and lease.pending_blocks is None
+            ):
+                lease._pending_attached_layers.clear()
+                lease._touched_layers.clear()
         return n
 
     def commit(self, *, stream: Any = None) -> None:
@@ -967,6 +995,7 @@ class PagedKVarNKVCache(KVarNKVCache):
             self.offset == 0
             and self.n_sealed == 0
             and self.layer_idx not in lease._pending_attached_layers
+            and self.layer_idx not in lease._touched_layers
             and (sp is None or lease.pending_span is not sp)
             and other_sib_pop
         ):
@@ -984,6 +1013,7 @@ class PagedKVarNKVCache(KVarNKVCache):
             self.n_sealed > 0
             or self.offset > 0
             or self.layer_idx in lease._pending_attached_layers
+            or self.layer_idx in lease._touched_layers
             or lease.admitted
             or lease.pending_blocks is not None
             or (lease.pending_span is not None and lease.pending_span is not sp)
@@ -1008,6 +1038,7 @@ class PagedKVarNKVCache(KVarNKVCache):
                     self.offset > 0
                     or self.n_sealed > 0
                     or self.layer_idx in lease._pending_attached_layers
+                    or self.layer_idx in lease._touched_layers
                 )
             ):
                 for ref in list(lease._layers):
@@ -1066,10 +1097,7 @@ class PagedKVarNKVCache(KVarNKVCache):
                     )
                 lease._sync_leak_box()
             elif offset > 0:
-                if reset_sibs_now or not other_sib_pop:
-                    lease._pending_attached_layers = {self.layer_idx}
-                else:
-                    lease._pending_attached_layers.add(self.layer_idx)
+                lease._pending_attached_layers = {self.layer_idx}
         except BaseException:
             if pinned_now and sp is not None:
                 sp.unpin()
@@ -1114,10 +1142,29 @@ class PagedKVarNKVCache(KVarNKVCache):
             )
             for ref in list(lease._layers)
         ) or lease.has_other_populated_batch_owner(self)
+        has_later_sib_pop = any(
+            (sib := ref()) is not None
+            and sib is not self
+            and not getattr(sib, "_dense_fallback", False)
+            and int(getattr(sib, "layer_idx", -1)) > self.layer_idx
+            and (
+                int(getattr(sib, "offset", 0)) > 0
+                or int(getattr(sib, "n_sealed", 0)) > 0
+            )
+            for ref in list(lease._layers)
+        ) or lease.has_other_populated_batch_owner(
+            self, min_layer_idx=self.layer_idx
+        )
         need_reset = (
             self.n_sealed > 0
             or self.offset > 0
-            or self.layer_idx in lease._pending_attached_layers
+            or (
+                (
+                    self.layer_idx in lease._pending_attached_layers
+                    or self.layer_idx in lease._touched_layers
+                )
+                and has_later_sib_pop
+            )
             or (
                 not other_sib_populated
                 and (
@@ -1208,6 +1255,11 @@ class PagedKVarNKVCache(KVarNKVCache):
             self.tail_v,
         )
         if g <= 0:
+            if self.offset > 0:
+                if lease.admitted:
+                    lease._touched_layers.add(self.layer_idx)
+                else:
+                    lease._pending_attached_layers.add(self.layer_idx)
             return
         ck = dense.codes_k[:, :, :g]
         ak = _flatten_axes(dense.axes_k[:, :, :g])
@@ -1231,7 +1283,13 @@ class PagedKVarNKVCache(KVarNKVCache):
             )
             self._split_deps = list(res)
             mx.async_eval(*res)
-        pool.note_layer_appended(lease, rec_tok, prev_offset=0, stream=cur_stream)
+        pool.note_layer_appended(
+            lease,
+            rec_tok,
+            prev_offset=0,
+            stream=cur_stream,
+            layer_idx=self.layer_idx,
+        )
         lease.committed = max(lease.committed, rec_tok)
 
     def capture_l0_span(self) -> KVarNPageSpan | None:
@@ -1847,7 +1905,11 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             self._invalidate_run_view()
         for lease in self.leases:
             self.pool.note_layer_appended(
-                lease, (g + m) * GROUP, prev_offset=g * GROUP, stream=cur_stream
+                lease,
+                (g + m) * GROUP,
+                prev_offset=g * GROUP,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
             )
         for b in range(b_size):
             self._ingest_sealed[b] = max(self._ingest_sealed.get(b, 0), g + m)
@@ -1941,7 +2003,11 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         self._invalidate_run_view()
         for lease, pt in zip(target_leases, prev_toks):
             self.pool.note_layer_appended(
-                lease, pt + GROUP, prev_offset=pt, stream=cur_stream
+                lease,
+                pt + GROUP,
+                prev_offset=pt,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
             )
         for b, g_b in zip(rows, groups):
             self._ingest_sealed[b] = max(self._ingest_sealed.get(b, 0), g_b + 1)
@@ -2232,11 +2298,12 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                     f"[kvarn] PagedBatchKVarNKVCache cannot extend with "
                     f"{type(other).__name__}"
                 )
-            if self._pads and (self._allocated() != other._allocated()):
+            other_filled = int(other.offset) > 0
+            if self._pads and (self._allocated() != other_filled):
                 raise ValueError(
                     "[kvarn] cannot extend an empty batch with a filled one."
                 )
-            if self._allocated() and other._allocated():
+            if self._allocated() and other_filled:
                 if (
                     int(self.stage_k.shape[1]),
                     int(self.stage_k.shape[3]),

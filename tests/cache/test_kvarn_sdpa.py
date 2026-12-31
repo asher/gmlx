@@ -382,7 +382,7 @@ def test_verify_width_routes_to_the_fa_kernels(monkeypatch, ql):
     from gmlx.cache import kvarn_sdpa
 
     cache = filled(700)
-    _fa_probed(D)
+    _fa_probed(D, n_rows=max(1, ql) * (HQ // H))
     seen = []
     real = kvarn_sdpa._decode_fa
     monkeypatch.setattr(

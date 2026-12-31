@@ -101,7 +101,7 @@ def is_uniform_affine_kv_quant_config(cfg: Any) -> bool:
         return False
     try:
         bits_f = float(bits)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     if not math.isfinite(bits_f):
         return False
@@ -115,7 +115,7 @@ def is_uniform_affine_kv_quant_config(cfg: Any) -> bool:
                 return False
             try:
                 sb_f = float(sb)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return False
             if not math.isfinite(sb_f):
                 return False
@@ -132,7 +132,7 @@ def _parse_group_size(cfg: dict[str, Any]) -> int | None:
         return None
     try:
         gs_f = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(gs_f):
         return None
@@ -395,9 +395,12 @@ class PagedKVCache(KVCache):
 
         try:
             if not lease.admitted:
+                was_pending_attached = (
+                    self.layer_idx in lease._pending_attached_layers
+                )
                 pool.admit_lease(lease, new_off, stream=cur_stream)
                 # If pending hit had fewer tokens than expected, sync offset.
-                if lease.offset != prev and prev == 0:
+                if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
                     new_off = prev + n
 
@@ -446,7 +449,11 @@ class PagedKVCache(KVCache):
             )
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
-                lease, new_off, prev_offset=prev, stream=cur_stream
+                lease,
+                new_off,
+                prev_offset=prev,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
             )
             return rk[..., :new_off, :], rv[..., :new_off, :]
 
@@ -471,7 +478,11 @@ class PagedKVCache(KVCache):
             object.__setattr__(self, "_split_deps", list(res))
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
-                lease, new_off, prev_offset=prev, stream=cur_stream
+                lease,
+                new_off,
+                prev_offset=prev,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
             )
             return PagedKVView(self, "k"), PagedKVView(self, "v")  # type: ignore[return-value]
 
@@ -482,7 +493,11 @@ class PagedKVCache(KVCache):
         object.__setattr__(self, "_split_deps", list(res))
         object.__setattr__(self, "_offset", new_off)
         pool.note_layer_appended(
-            lease, new_off, prev_offset=prev, stream=cur_stream
+            lease,
+            new_off,
+            prev_offset=prev,
+            stream=cur_stream,
+            layer_idx=self.layer_idx,
         )
         return pool.gather_lease_layer(lease, self.layer_idx, 0, new_off)
 
@@ -834,6 +849,7 @@ class PagedKVCache(KVCache):
         if (
             self.offset == 0
             and self.layer_idx not in lease._pending_attached_layers
+            and self.layer_idx not in lease._touched_layers
             and lease.pending_span is not span
             and other_sib_pop
         ):
@@ -983,9 +999,25 @@ class PagedKVCache(KVCache):
             and int(sib.offset) > 0
             for ref in list(lease._layers)
         ) or lease.has_other_populated_batch_owner(self)
+        has_later_sib_pop = any(
+            (sib := ref()) is not None
+            and sib is not self
+            and not getattr(sib, "_dense_fallback", False)
+            and int(getattr(sib, "layer_idx", -1)) > self.layer_idx
+            and int(sib.offset) > 0
+            for ref in list(lease._layers)
+        ) or lease.has_other_populated_batch_owner(
+            self, min_layer_idx=self.layer_idx
+        )
         need_reset = (
             self.offset > 0
-            or self.layer_idx in lease._pending_attached_layers
+            or (
+                (
+                    self.layer_idx in lease._pending_attached_layers
+                    or self.layer_idx in lease._touched_layers
+                )
+                and has_later_sib_pop
+            )
             or (
                 not other_sib_populated
                 and (
@@ -1069,7 +1101,13 @@ class PagedKVCache(KVCache):
                 object.__setattr__(self, "_split_deps", list(res))
                 mx.async_eval(*res)
             object.__setattr__(self, "_offset", off)
-            pool.note_layer_appended(lease, off, prev_offset=0, stream=cur_stream)
+            pool.note_layer_appended(
+                lease,
+                off,
+                prev_offset=0,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
+            )
             lease.committed = max(lease.committed, off)
             return
         self.update_and_fetch(k_in, v_in)
@@ -1566,7 +1604,11 @@ class PagedBatchKVCache(_BaseCache):
                     object.__setattr__(r, "_offset", new_off)
                     r._invalidate_run_view()
                     self.pool.note_layer_appended(
-                        r.lease, new_off, prev_offset=prev, stream=cur_stream
+                        r.lease,
+                        new_off,
+                        prev_offset=prev,
+                        stream=cur_stream,
+                        layer_idx=self.layer_idx,
                     )
                 object.__setattr__(self, "_idx", int(self._idx) + n)
                 if self._row_ends is not None:
@@ -1864,7 +1906,14 @@ class PagedBatchKVCache(_BaseCache):
                     "layer-by-layer on a multi-layer PagePool; convert the stack "
                     "to paged rows with a shared RowLease before extend()"
                 )
-            b_other = int(other.batch_size) if hasattr(other, "batch_size") else 0
+            from gmlx.cache.kv_cache import BatchKVCache
+
+            if not isinstance(other, BatchKVCache):
+                raise TypeError(
+                    "PagedBatchKVCache.extend expected BatchKVCache or "
+                    f"PagedBatchKVCache, got {type(other).__name__}"
+                )
+            b_other = int(other.batch_size)
             other_has_kv = getattr(other, "keys", None) is not None
             in_rows: list[PagedKVCache] = []
             try:
@@ -2557,7 +2606,7 @@ class PagedWindowKVCache(RotatingKVCache):
                     dense = BufferedRotatingKVCache(
                         max_size=sib.max_size, keep=0, buffer_size=64
                     )
-                    dense.offset = sib_off
+                    dense.offset = sib_off if take > 0 else 0
                     if take > 0:
                         if lease.single_run:
                             rk, rv = sib._ensure_run_views()
@@ -2723,8 +2772,11 @@ class PagedWindowKVCache(RotatingKVCache):
                         f"window step needs {new_off - lease.start_pos} local rows, "
                         f"exceeds window PagePool table limit {max_win_rows}"
                     )
+                was_pending_attached = (
+                    self.layer_idx in lease._pending_attached_layers
+                )
                 pool.admit_lease(lease, new_off, stream=cur_stream)
-                if lease.offset != prev and prev == 0:
+                if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
                     new_off = prev + n
 
@@ -2821,7 +2873,11 @@ class PagedWindowKVCache(RotatingKVCache):
             )
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
-                lease, new_off, prev_offset=prev, stream=cur_stream
+                lease,
+                new_off,
+                prev_offset=prev,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
             )
             return rk[..., ret_start:new_local, :], rv[..., ret_start:new_local, :]
 
@@ -2843,7 +2899,11 @@ class PagedWindowKVCache(RotatingKVCache):
             object.__setattr__(self, "_split_deps", list(res))
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
-                lease, new_off, prev_offset=prev, stream=cur_stream
+                lease,
+                new_off,
+                prev_offset=prev,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
             )
             return PagedKVView(self, "k"), PagedKVView(self, "v")  # type: ignore[return-value]
 
@@ -2853,7 +2913,11 @@ class PagedWindowKVCache(RotatingKVCache):
         object.__setattr__(self, "_split_deps", list(res))
         object.__setattr__(self, "_offset", new_off)
         pool.note_layer_appended(
-            lease, new_off, prev_offset=prev, stream=cur_stream
+            lease,
+            new_off,
+            prev_offset=prev,
+            stream=cur_stream,
+            layer_idx=self.layer_idx,
         )
         return pool.gather_lease_layer(
             lease, self.layer_idx, ret_start, new_local - ret_start
@@ -3312,6 +3376,7 @@ class PagedWindowKVCache(RotatingKVCache):
         if (
             self.offset == 0
             and self.layer_idx not in lease._pending_attached_layers
+            and self.layer_idx not in lease._touched_layers
             and lease.pending_span is not span
             and other_sib_pop
         ):
@@ -3450,9 +3515,25 @@ class PagedWindowKVCache(RotatingKVCache):
             and int(sib.offset) > 0
             for ref in list(lease._layers)
         ) or lease.has_other_populated_batch_owner(self)
+        has_later_sib_pop = any(
+            (sib := ref()) is not None
+            and sib is not self
+            and not getattr(sib, "_dense_fallback", False)
+            and int(getattr(sib, "layer_idx", -1)) > self.layer_idx
+            and int(sib.offset) > 0
+            for ref in list(lease._layers)
+        ) or lease.has_other_populated_batch_owner(
+            self, min_layer_idx=self.layer_idx
+        )
         need_reset = (
             self.offset > 0
-            or self.layer_idx in lease._pending_attached_layers
+            or (
+                (
+                    self.layer_idx in lease._pending_attached_layers
+                    or self.layer_idx in lease._touched_layers
+                )
+                and has_later_sib_pop
+            )
             or (
                 not other_sib_populated
                 and (
@@ -3577,7 +3658,13 @@ class PagedWindowKVCache(RotatingKVCache):
             )
             object.__setattr__(self, "_split_deps", list(res))
         object.__setattr__(self, "_offset", off)
-        pool.note_layer_appended(lease, off, prev_offset=sp, stream=cur_stream)
+        pool.note_layer_appended(
+            lease,
+            off,
+            prev_offset=sp,
+            stream=cur_stream,
+            layer_idx=self.layer_idx,
+        )
         eval_arrs = self.pool_eval_arrays()
         if eval_arrs:
             mx.async_eval(*eval_arrs)
@@ -3699,7 +3786,10 @@ class PagedWindowKVCache(RotatingKVCache):
         if k is not None and v is not None and off > 0:
             t_len = int(k.shape[2])
             if is_buffered_snap:
-                if 0 < idx < t_len:
+                if idx <= 0:
+                    self.restore_dense_kv(None, None, 0)
+                    return
+                if idx < t_len:
                     k = k[..., :idx, :]
                     v = v[..., :idx, :]
             elif off > max_sz and 0 < idx < t_len:
@@ -4101,7 +4191,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     object.__setattr__(r, "_offset", new_off)
                     r._invalidate_run_view()
                     self.pool.note_layer_appended(
-                        r.lease, new_off, prev_offset=prev, stream=cur_stream
+                        r.lease,
+                        new_off,
+                        prev_offset=prev,
+                        stream=cur_stream,
+                        layer_idx=self.layer_idx,
                     )
                 object.__setattr__(self, "_idx", int(self._idx) + n)
                 self._rebind_offset()
@@ -4305,7 +4399,16 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         window = kwargs.get("window_size") or self.max_size
         win_offset = min(self.max_size - 1, int(self._idx))
         trim_size = max(0, int(self._idx) - win_offset)
-        win_pads = [max(0, p - trim_size) for p in self._pads]
+        extra_drops = [
+            max(0, int(r.offset) - min(max(0, int(r.size())), int(r.offset)))
+            if int(r.offset) > 0
+            else 0
+            for r in self.rows
+        ]
+        win_pads = [
+            max(0, p + ed - trim_size)
+            for p, ed in zip(self._pads, extra_drops)
+        ]
         win_unpadded = not any(p > 0 for p in win_pads)
         any_dense_fb = any(getattr(r, "_dense_fallback", False) for r in self.rows)
         if (
@@ -4335,7 +4438,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         kw["window_size"] = window
         win_lp = (
             self.left_padding
-            if trim_size == 0
+            if (trim_size == 0 and not any(ed > 0 for ed in extra_drops))
             else mx.array(win_pads, dtype=mx.int32)
         )
         mask = create_causal_mask(
@@ -4369,7 +4472,13 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     "BatchRotatingKVCache layer-by-layer on a multi-layer "
                     "PagePool; convert the stack to paged rows before extend()"
                 )
-            b_other = int(other.batch_size) if hasattr(other, "batch_size") else 0
+            if not isinstance(other, BatchRotatingKVCache):
+                raise TypeError(
+                    "PagedBatchWindowKVCache.extend expected "
+                    "BatchRotatingKVCache or PagedBatchWindowKVCache, "
+                    f"got {type(other).__name__}"
+                )
+            b_other = int(other.batch_size)
             other_has_kv = getattr(other, "keys", None) is not None
             in_rows: list[PagedWindowKVCache] = []
             try:
@@ -4768,6 +4877,7 @@ def prepare_paged_capacity(
     # Compute sealed-record token targets for kvarn leases (each record group
     # covers 128 tokens past sink_cap) and track batch owners for fallback.
     kvarn_targets: dict[int, int] = {}
+    kvarn_write_ranges: dict[int, list[tuple[int, int]]] = {}
     kvarn_batch_owners: dict[int, list[Any]] = {}
     walk_stack: list[Any] = [caches] if caches is not None else []
     seen_w: set[int] = set()
@@ -4781,6 +4891,7 @@ def prepare_paged_capacity(
         ):
             sc = int(getattr(cur, "sink_cap", 128))
             if getattr(cur, "is_paged_batch", False):
+                ns_fn = getattr(cur, "n_sealed_row", None)
                 for b_i, lease in enumerate(getattr(cur, "leases", ())):
                     if lease is None:
                         continue
@@ -4789,14 +4900,24 @@ def prepare_paged_capacity(
                         if b_i < len(getattr(cur, "ends", ()))
                         else 0
                     )
+                    cur_b = (
+                        int(ns_fn(b_i)) * 128
+                        if callable(ns_fn) and b_i < len(getattr(cur, "ends", ()))
+                        else 0
+                    )
                     tgt = max(0, (end_b + extra - sc) // 128) * 128
                     lid = id(lease)
                     kvarn_targets[lid] = max(kvarn_targets.get(lid, 0), tgt)
+                    if tgt > cur_b:
+                        kvarn_write_ranges.setdefault(lid, []).append((cur_b, tgt))
                     kvarn_batch_owners.setdefault(lid, []).append(cur)
             elif hasattr(cur, "_lease"):
+                cur_b = int(getattr(cur, "n_sealed", 0)) * 128
                 tgt = max(0, (int(getattr(cur, "offset", 0)) + extra - sc) // 128) * 128
                 lid = id(cur._lease)
                 kvarn_targets[lid] = max(kvarn_targets.get(lid, 0), tgt)
+                if tgt > cur_b:
+                    kvarn_write_ranges.setdefault(lid, []).append((cur_b, tgt))
             continue
         if isinstance(cur, (list, tuple)):
             walk_stack.extend(cur)
@@ -4860,8 +4981,11 @@ def prepare_paged_capacity(
                     is_rollback = bool(
                         lease.trimmed and 0 < int(lease.max_written)
                     )
-                    is_shared_cow = lease.pool.would_overwrite_shared(
-                        lease, lease.offset, target_rec
+                    is_shared_cow = any(
+                        lease.pool.would_overwrite_shared(lease, s_b, e_b)
+                        for s_b, e_b in kvarn_write_ranges.get(
+                            id(lease), ((lease.offset, target_rec),)
+                        )
                     )
                     if is_rollback or is_shared_cow:
                         lease.pool.ensure_capacity(
@@ -4875,6 +4999,7 @@ def prepare_paged_capacity(
                         lease.pool.ensure_capacity(lease, target_rec, stream=stream)
                 continue
             if not lease.admitted:
+                pre_admit_attached = set(lease._pending_attached_layers)
                 target_off = max(int(lease.pending_len), int(lease.offset)) + extra
                 lease.pool.admit_lease(lease, target_off, stream=stream)
                 for ref in list(lease._layers):
@@ -4882,18 +5007,25 @@ def prepare_paged_capacity(
                     if (
                         sib is not None
                         and not sib._dense_fallback
+                        and sib.layer_idx not in pre_admit_attached
                         and int(object.__getattribute__(sib, "_offset")) == 0
                         and lease.offset != 0
                     ):
                         object.__setattr__(sib, "_offset", int(lease.offset))
             if lease.admitted:
                 target_off = int(lease.offset) + extra
+                min_sib = lease.min_live_sibling_offset()
+                cow_start = (
+                    min(int(lease.offset), min_sib)
+                    if min_sib is not None
+                    else int(lease.offset)
+                )
                 is_rollback = bool(
                     lease.trimmed
                     and int(lease.start_pos) < int(lease.max_written)
                 )
                 is_shared_cow = lease.pool.would_overwrite_shared(
-                    lease, lease.offset, target_off
+                    lease, cow_start, target_off
                 )
                 if is_rollback or is_shared_cow:
                     lease.pool.ensure_capacity(

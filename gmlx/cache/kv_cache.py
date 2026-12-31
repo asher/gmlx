@@ -1389,7 +1389,91 @@ class RotatingKVCache(_BaseCache):
 
     def prefix_cache_restore(self, snapshot):
         release_ring(self)
-        self.keys, self.values = snapshot["state"]
+        k, v = snapshot["state"]
+        ms = tuple(map(int, snapshot["meta_state"]))
+        if len(ms) >= 6:
+            # gmlx: accept 6-tuple BufferedRotatingKVCache / partial-window snapshots.
+            keep, max_sz, off, idx, start_pos, buf_sz = ms[:6]
+            if k is None or v is None or off <= 0 or idx <= 0:
+                self.keys = None
+                self.values = None
+                self.keep = keep
+                self.max_size = max_sz
+                self.offset = 0
+                self._idx = 0
+                if isinstance(self, BufferedRotatingKVCache):
+                    self.start_position = 0
+                    self.buffer_size = buf_sz
+                return
+            t_len = int(k.shape[2])
+            if idx < t_len:
+                k = k[..., :idx, :]
+                v = v[..., :idx, :]
+                t_len = idx
+            if (
+                type(self) is RotatingKVCache
+                and keep == 0
+                and 0 < t_len < max_sz
+                and off > t_len
+            ):
+                self.__class__ = BufferedRotatingKVCache
+                self.keep = keep
+                self.max_size = max_sz
+                self.buffer_size = buf_sz
+                self.start_position = start_pos
+                self.offset = off
+                self._idx = t_len
+                cap = self._capacity_for(t_len)
+                if int(k.shape[2]) < cap:
+                    rk = mx.zeros((*k.shape[:2], cap, k.shape[-1]), dtype=k.dtype)
+                    rv = mx.zeros((*v.shape[:2], cap, v.shape[-1]), dtype=v.dtype)
+                    rk[..., :t_len, :] = k
+                    rv[..., :t_len, :] = v
+                    self.keys = rk
+                    self.values = rv
+                else:
+                    self.keys = k
+                    self.values = v
+                return
+            self.keys = k
+            self.values = v
+            self.keep = keep
+            self.max_size = max_sz
+            self.offset = off
+            self._idx = t_len
+            if isinstance(self, BufferedRotatingKVCache):
+                self.start_position = start_pos
+                self.buffer_size = buf_sz
+            return
+        if isinstance(self, BufferedRotatingKVCache) and int(ms[0]) == 0:
+            # gmlx: un-rotate 4-tuple RotatingKVCache snapshots onto buffered
+            # temporal-order caches (keep == 0) instead of truncating at _idx.
+            keep, max_sz, off, idx = ms[:4]
+            self.keep = keep
+            self.max_size = max_sz
+            self.buffer_size = getattr(self, "buffer_size", 64)
+            if k is None or v is None or off <= 0 or idx <= 0:
+                self.keys = None
+                self.values = None
+                self.offset = 0
+                self._idx = 0
+                self.start_position = 0
+                return
+            t_len = int(k.shape[2])
+            if off > max_sz and 0 < idx < t_len:
+                k = mx.concatenate([k[..., idx:, :], k[..., :idx, :]], axis=2)
+                v = mx.concatenate([v[..., idx:, :], v[..., :idx, :]], axis=2)
+            elif idx < t_len:
+                k = k[..., :idx, :]
+                v = v[..., :idx, :]
+                t_len = idx
+            self.keys = k
+            self.values = v
+            self.offset = off
+            self._idx = t_len
+            self.start_position = max(0, off - t_len)
+            return
+        self.keys, self.values = k, v
         self.meta_state = snapshot["meta_state"]
 
     def prefix_cache_merge(self, rows, prefix_lens):
@@ -3446,7 +3530,7 @@ class BatchRotatingKVCache(_BaseCache):
     @property
     def state(self):
         k, v = self.keys, self.values
-        if self._offset < k.shape[2]:
+        if k is not None and self._offset < k.shape[2]:
             k, v = k[..., : self._offset, :], v[..., : self._offset, :]
         return k, v, self.offset, self.left_padding
 
@@ -3883,20 +3967,36 @@ class BatchRotatingKVCache(_BaseCache):
 
     def extract(self, idx):
         release_ring(self)
-        cache = RotatingKVCache(self.max_size)
         padding = max(0, host_row(self, "left_padding")[idx])
         offset = host_row(self, "offset")[idx]
-        cache.keys = self.keys[idx : idx + 1]
-        cache.values = self.values[idx : idx + 1]
-        cache._idx = self._idx
+        ek = self.keys[idx : idx + 1]
+        ev = self.values[idx : idx + 1]
+        eidx = self._idx
         if self.rotated:
-            cache.keys = mx.roll(cache.keys, -self._idx, axis=2)
-            cache.values = mx.roll(cache.values, -self._idx, axis=2)
-            cache._idx = self.max_size
-        cache.keys = mx.contiguous(cache.keys[:, :, padding : cache._idx])
-        cache.values = mx.contiguous(cache.values[:, :, padding : cache._idx])
+            ek = mx.roll(ek, -self._idx, axis=2)
+            ev = mx.roll(ev, -self._idx, axis=2)
+            eidx = self.max_size
+        ek = mx.contiguous(ek[:, :, padding:eidx])
+        ev = mx.contiguous(ev[:, :, padding:eidx])
+        take = int(ek.shape[2])
+        # gmlx: partial window rows (0 < take < max_size < offset) require
+        # BufferedRotatingKVCache so size(), mask, and future appends stay valid.
+        if 0 < take < self.max_size and int(offset) > take:
+            cache = BufferedRotatingKVCache(self.max_size, keep=0, buffer_size=64)
+            cap = cache._capacity_for(take)
+            cache.keys = mx.zeros((*ek.shape[:2], cap, ek.shape[-1]), dtype=ek.dtype)
+            cache.values = mx.zeros((*ev.shape[:2], cap, ev.shape[-1]), dtype=ev.dtype)
+            cache.keys[..., :take, :] = ek
+            cache.values[..., :take, :] = ev
+            cache.offset = int(offset)
+            cache._idx = take
+            cache.start_position = int(offset) - take
+            return cache
+        cache = RotatingKVCache(self.max_size)
+        cache.keys = ek
+        cache.values = ev
         cache.offset = offset
-        cache._idx = cache.keys.shape[2]
+        cache._idx = take
         return cache
 
     @classmethod
@@ -4147,8 +4247,10 @@ class BufferedRotatingKVCache(RotatingKVCache):
     def state(self, v):
         release_ring(self)
         self.keys, self.values = v
-        self._idx = 0 if self.keys is None else int(self.keys.shape[2])
-        self.start_position = max(0, int(self.offset) - self._idx)
+        if getattr(self, "keep", 0) == 0:
+            self._idx = 0 if self.keys is None else int(self.keys.shape[2])
+            off = getattr(self, "offset", None)
+            self.start_position = 0 if off is None else max(0, int(off) - self._idx)
 
     @property
     def meta_state(self):
@@ -4170,8 +4272,23 @@ class BufferedRotatingKVCache(RotatingKVCache):
     def meta_state(self, v):
         vals = list(map(int, v))
         self.keep, self.max_size, self.offset, self._idx = vals[:4]
-        self.start_position = vals[4] if len(vals) > 4 else 0
+        if len(vals) > 4:
+            self.start_position = vals[4]
+        else:
+            self.start_position = (
+                0
+                if getattr(self, "keys", None) is None
+                else max(0, self.offset - self._idx)
+            )
         self.buffer_size = vals[5] if len(vals) > 5 else 64
+
+    @classmethod
+    def from_state(cls, state, meta_state):
+        # gmlx: set meta_state before state so offset exists in state.setter.
+        obj = cls.__new__(cls)
+        obj.meta_state = meta_state
+        obj.state = state
+        return obj
 
 
 class BatchQuantizedKVCache(_BaseCache):

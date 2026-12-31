@@ -330,8 +330,11 @@ class PagedQuantizedKVCache(QuantizedKVCache):
 
         try:
             if not lease.admitted:
+                was_pending_attached = (
+                    self.layer_idx in lease._pending_attached_layers
+                )
                 pool.admit_lease(lease, new_off, stream=cur_stream)
-                if lease.offset != prev and prev == 0:
+                if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
                     new_off = prev + n
 
@@ -379,7 +382,11 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             )
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
-                lease, new_off, prev_offset=prev, stream=cur_stream
+                lease,
+                new_off,
+                prev_offset=prev,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
             )
             k_out = (
                 new_views[0][..., :new_off, :],
@@ -418,7 +425,11 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             object.__setattr__(self, "_split_deps", list(res))
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
-                lease, new_off, prev_offset=prev, stream=cur_stream
+                lease,
+                new_off,
+                prev_offset=prev,
+                stream=cur_stream,
+                layer_idx=self.layer_idx,
             )
             return PagedKVView(self, "k"), PagedKVView(self, "v")
 
@@ -428,7 +439,11 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         object.__setattr__(self, "_split_deps", list(res))
         object.__setattr__(self, "_offset", new_off)
         pool.note_layer_appended(
-            lease, new_off, prev_offset=prev, stream=cur_stream
+            lease,
+            new_off,
+            prev_offset=prev,
+            stream=cur_stream,
+            layer_idx=self.layer_idx,
         )
         parts = pool.gather_lease_layer(lease, self.layer_idx, 0, new_off)
         return (parts[0], parts[1], parts[2]), (parts[3], parts[4], parts[5])
@@ -920,9 +935,25 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             and int(sib.offset) > 0
             for ref in list(lease._layers)
         ) or lease.has_other_populated_batch_owner(self)
+        has_later_sib_pop = any(
+            (sib := ref()) is not None
+            and sib is not self
+            and not getattr(sib, "_dense_fallback", False)
+            and int(getattr(sib, "layer_idx", -1)) > self.layer_idx
+            and int(sib.offset) > 0
+            for ref in list(lease._layers)
+        ) or lease.has_other_populated_batch_owner(
+            self, min_layer_idx=self.layer_idx
+        )
         need_reset = (
             self.offset > 0
-            or self.layer_idx in lease._pending_attached_layers
+            or (
+                (
+                    self.layer_idx in lease._pending_attached_layers
+                    or self.layer_idx in lease._touched_layers
+                )
+                and has_later_sib_pop
+            )
             or (
                 not other_sib_populated
                 and (
@@ -996,7 +1027,13 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             object.__setattr__(self, "_split_deps", list(res))
             mx.async_eval(*res)
         object.__setattr__(self, "_offset", off)
-        pool.note_layer_appended(lease, off, prev_offset=0, stream=cur_stream)
+        pool.note_layer_appended(
+            lease,
+            off,
+            prev_offset=0,
+            stream=cur_stream,
+            layer_idx=self.layer_idx,
+        )
         lease.committed = max(lease.committed, off)
 
     def restore_dense_kv(
@@ -1104,6 +1141,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         if (
             self.offset == 0
             and self.layer_idx not in lease._pending_attached_layers
+            and self.layer_idx not in lease._touched_layers
             and lease.pending_span is not span.span
             and other_sib_pop
         ):
@@ -1649,7 +1687,11 @@ class PagedBatchQuantizedKVCache(_BaseCache):
                     object.__setattr__(r, "_offset", new_off)
                     r._invalidate_run_view()
                     self.pool.note_layer_appended(
-                        r.lease, new_off, prev_offset=prev, stream=cur_stream
+                        r.lease,
+                        new_off,
+                        prev_offset=prev,
+                        stream=cur_stream,
+                        layer_idx=self.layer_idx,
                     )
                 object.__setattr__(self, "_idx", int(self._idx) + n)
                 if self._row_ends is not None:
@@ -1988,7 +2030,13 @@ class PagedBatchQuantizedKVCache(_BaseCache):
                     "PagedBatchQuantizedKVCache.extend cannot ingest a dense "
                     "BatchQuantizedKVCache layer-by-layer on a multi-layer PagePool"
                 )
-            b_other = int(other.batch_size) if hasattr(other, "batch_size") else 0
+            if not isinstance(other, BatchQuantizedKVCache):
+                raise TypeError(
+                    "PagedBatchQuantizedKVCache.extend expected "
+                    "BatchQuantizedKVCache or PagedBatchQuantizedKVCache, "
+                    f"got {type(other).__name__}"
+                )
+            b_other = int(other.batch_size)
             other_has_kv = getattr(other, "keys", None) is not None
             in_rows: list[PagedQuantizedKVCache] = []
             try:

@@ -471,10 +471,27 @@ def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens):
     if fragment is None:
         return None
     _eval_tree(fragment.payload, eval_targets)
-    try:
-        out = type(c)()
-    except TypeError:
-        out = type(c).__new__(type(c))
+    # gmlx: partial-window PagedWindowKVCache snapshots carry a 6-tuple
+    # BufferedRotatingKVCache meta_state, so instantiate BufferedRotatingKVCache
+    # instead of type(c)() (which returns a plain RotatingKVCache).
+    payload = fragment.payload
+    ms = payload.get("meta_state") if isinstance(payload, dict) else None
+    if (
+        isinstance(ms, (tuple, list))
+        and len(ms) >= 6
+        and getattr(c, "is_paged_window", False)
+    ):
+        from .models import cache as lm
+
+        vals = [int(x) for x in ms[:6]]
+        out = lm.BufferedRotatingKVCache(
+            max_size=vals[1], keep=vals[0], buffer_size=vals[5]
+        )
+    else:
+        try:
+            out = type(c)()
+        except TypeError:
+            out = type(c).__new__(type(c))
     adapter.restore(
         out,
         fragment,

@@ -985,6 +985,7 @@ class RowLease:
         self.pending_len: int = 0
         self.pending_blocks: list[PagedBlockHandle] | None = None
         self._pending_attached_layers: set[int] = set()
+        self._touched_layers: set[int] = set()
         # Weakref to the prior turn's PageSpan this lease adopted/continued from
         # (used to dedup only the superseded turn of this conversation).
         self.adopted_from: Any = None
@@ -1096,7 +1097,9 @@ class RowLease:
         self._batch_owners = alive
         return out
 
-    def has_other_populated_batch_owner(self, caller: Any) -> bool:
+    def has_other_populated_batch_owner(
+        self, caller: Any, *, min_layer_idx: int | None = None
+    ) -> bool:
         """True if another layer's active batch owner holds tokens/records on this lease."""
         caller_li = getattr(caller, "layer_idx", None)
         caller_li_i = int(caller_li) if caller_li is not None else None
@@ -1108,6 +1111,10 @@ class RowLease:
                 caller_li_i is not None
                 and owner_li is not None
                 and int(owner_li) == caller_li_i
+            ):
+                continue
+            if min_layer_idx is not None and (
+                owner_li is None or int(owner_li) <= int(min_layer_idx)
             ):
                 continue
             leases = getattr(owner, "leases", None)
@@ -1184,6 +1191,54 @@ class RowLease:
             else:
                 best = max(best, int(getattr(sib, "_offset", 0)))
         return best
+
+    def min_live_sibling_offset(self) -> int | None:
+        """Lowest live offset (or sealed-record token count for KVarN) across
+        active non-fallback layers and batch owners sharing this lease."""
+        vals: list[int] = []
+        kvarn_group = 128
+        batch_kvarn_layers: set[int] = set()
+        for owner in self.live_batch_owners():
+            if getattr(owner, "_dense_fallback", False):
+                continue
+            leases = getattr(owner, "leases", None)
+            if isinstance(leases, (list, tuple)):
+                ns_fn = getattr(owner, "n_sealed_row", None)
+                ends = getattr(owner, "ends", None)
+                if callable(ns_fn):
+                    owner_li = getattr(owner, "layer_idx", None)
+                    if owner_li is not None:
+                        batch_kvarn_layers.add(int(owner_li))
+                    n_ends = len(ends) if isinstance(ends, (list, tuple)) else 0
+                    for bi, ls in enumerate(leases):
+                        if ls is self and bi < n_ends:
+                            vals.append(int(ns_fn(bi)) * kvarn_group)
+                else:
+                    if ends is not None:
+                        for bi, ls in enumerate(leases):
+                            if ls is self and bi < len(ends):
+                                vals.append(int(ends[bi]))
+                continue
+            rows = getattr(owner, "rows", None)
+            if isinstance(rows, (list, tuple)):
+                for r in rows:
+                    if (
+                        getattr(r, "_lease", None) is self
+                        and not getattr(r, "_dense_fallback", False)
+                    ):
+                        vals.append(int(getattr(r, "_offset", 0)))
+        for ref in list(self._layers):
+            sib = ref()
+            if sib is None or getattr(sib, "_dense_fallback", False):
+                continue
+            if hasattr(sib, "n_sealed"):
+                sib_li = getattr(sib, "layer_idx", None)
+                if sib_li is not None and int(sib_li) in batch_kvarn_layers:
+                    continue
+                vals.append(int(sib.n_sealed) * kvarn_group)
+            else:
+                vals.append(int(getattr(sib, "_offset", 0)))
+        return min(vals) if vals else None
 
     def _invalidate_layer_views(self) -> None:
         self.layout_version += 1
@@ -3603,6 +3658,7 @@ class PagePool:
             self._admit_from_span(lease, span, match_len, need_rows, cur_stream)
             lease.pending_span = None
             lease.pending_len = 0
+            lease._touched_layers.update(lease._pending_attached_layers)
             lease._pending_attached_layers.clear()
             lease._sync_leak_box()
             span.unpin()
@@ -3614,6 +3670,7 @@ class PagePool:
             self._admit_from_blocks(lease, blks, match_len, need_rows, cur_stream)
             lease.pending_blocks = None
             lease.pending_len = 0
+            lease._touched_layers.update(lease._pending_attached_layers)
             lease._pending_attached_layers.clear()
             lease._sync_leak_box()
             for b in blks:
@@ -3674,6 +3731,7 @@ class PagePool:
         lease.max_written = int(offset)
         lease.trimmed = False
         lease.admitted = True
+        lease._touched_layers.update(lease._pending_attached_layers)
         lease._pending_attached_layers.clear()
         lease.single_run = bool(is_single)
         if is_single and pages:
@@ -4862,6 +4920,7 @@ class PagePool:
         *,
         prev_offset: int = 0,
         stream: Any = None,
+        layer_idx: int | None = None,
     ) -> None:
         """O(new pages touched) update of lease offset, fill marks, and writer stream."""
         with self._lock:
@@ -4871,6 +4930,8 @@ class PagePool:
             )
             self.note_writer_stream(cur_stream)
             no = int(new_offset)
+            if layer_idx is not None:
+                lease._touched_layers.add(int(layer_idx))
             lease._l0_capture_group = None
             if no > lease.offset:
                 lease.offset = no
@@ -5048,6 +5109,7 @@ class PagePool:
         with self._lock:
             lease._l0_capture_group = None
             lease._clear_pending_hit()
+            lease._touched_layers.clear()
             if not lease.admitted:
                 lease.retired = False
                 lease.offset = 0

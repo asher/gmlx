@@ -719,7 +719,6 @@ def install_batched_cachelist_admission() -> None:
                 isinstance(arrs, list)
                 and getattr(c_obj, "_slots", None) is None
                 and all(x is None for x in arrs)
-                and getattr(c_obj, "_left_padding", None) is None
                 and getattr(c_obj, "_lengths", None) is None
             )
 
@@ -741,18 +740,19 @@ def install_batched_cachelist_admission() -> None:
                 return bs_c
             return None
 
-        def _record_mutated_targets(c_obj: Any, sync_owner: Any = None) -> None:
+        def _record_mutated_targets(c_obj: Any) -> None:
             caches_c = getattr(c_obj, "caches", None)
             if isinstance(caches_c, (list, tuple)):
                 for sub in caches_c:
                     _record_mutated_targets(sub)
                 return
+            is_unalloc = _is_unallocated_arrays_cache(c_obj)
             mutated_a.append(
                 (
                     c_obj,
                     _leaf_batch_width(c_obj),
-                    _is_unallocated_arrays_cache(c_obj),
-                    sync_owner,
+                    is_unalloc,
+                    c_obj.left_padding if is_unalloc else None,
                 )
             )
 
@@ -801,8 +801,6 @@ def install_batched_cachelist_admission() -> None:
                 extended.append(ca)
                 if ca is ca_orig:
                     _record_mutated_targets(ca)
-                elif ca is getattr(ca_orig, "_dense", None):
-                    _record_mutated_targets(ca, sync_owner=ca_orig)
                 ca.extend(cb)
                 if not _collect_no_copy_eval(ca, batched_eval):
                     eval_cache(ca)
@@ -821,11 +819,15 @@ def install_batched_cachelist_admission() -> None:
                     batched_eval, site="extend-cache-batched", owner="owned"
                 )
         except BaseException:
-            for ca_m, prev_b, was_unalloc_arr, sync_owner in mutated_a:
+            for ca_m, prev_b, was_unalloc_arr, orig_lp in mutated_a:
                 if was_unalloc_arr:
-                    if not _is_unallocated_arrays_cache(ca_m):
+                    if (
+                        not _is_unallocated_arrays_cache(ca_m)
+                        or getattr(ca_m, "_left_padding", None) is not orig_lp
+                        or getattr(ca_m, "_left_padding_advance", 0) != 0
+                    ):
                         ca_m.state = [None] * len(ca_m.cache)
-                        ca_m.left_padding = None
+                        ca_m.left_padding = orig_lp
                         ca_m.lengths = None
                     continue
                 cur_b = _leaf_batch_width(ca_m)
@@ -840,10 +842,6 @@ def install_batched_cachelist_admission() -> None:
                             filt(mx.array(list(range(prev_b)), dtype=mx.int32))
                         except Exception:  # noqa: S110 - best-effort rollback on extend unwind
                             pass
-                    if sync_owner is not None and hasattr(
-                        sync_owner, "_sync_batch_from_dense"
-                    ):
-                        sync_owner._sync_batch_from_dense()
                     if added_objs:
                         release_prompt_cache(added_objs, _seen=set(orig_a_ids))
             if extended:

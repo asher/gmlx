@@ -6702,18 +6702,25 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
 
         min_lp = self.left_padding.min().item()
         if min_lp > 0:
-            if self.keys is not None:
-                # Trim leading padding tokens
-                def _trim(a, ndim):
-                    if ndim == 3:
-                        return a[..., min_lp:]
-                    return a[..., min_lp:, :]
+            # gmlx: clamp shift to _idx so cold left-padded survivors keep
+            # non-negative _idx and their remaining left_padding.
+            shift = min(int(min_lp), max(0, int(self._idx)))
+            if shift > 0:
+                if self.keys is not None:
+                    # Trim leading padding tokens
+                    def _trim(a, ndim):
+                        if ndim == 3:
+                            return a[..., shift:]
+                        return a[..., shift:, :]
 
-                self.keys = _map_state(self.keys, _trim)
-                self.values = _map_state(self.values, _trim)
-            self._idx -= min_lp
-            # gmlx: rebind, never subtract in place (update_and_fetch).
-            self.left_padding = self.left_padding - min_lp
+                    self.keys = _map_state(self.keys, _trim)
+                    self.values = _map_state(self.values, _trim)
+                self._idx -= shift
+                # gmlx: rebind, never subtract in place (update_and_fetch).
+                self.left_padding = self.left_padding - shift
+            if self._idx == 0 and self.keys is not None:
+                self.keys = None
+                self.values = None
         self._refresh_fused_attention_eligibility()
 
     def zero_row_tail(self, batch_index: int, start: int, end: int):

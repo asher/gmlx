@@ -443,10 +443,27 @@ def _is_kv_view(x: Any) -> bool:
     )
 
 
-def _left_align_kvarn_pair(k_cache: Any) -> tuple[mx.array, mx.array]:
+def _left_align_kvarn_pair(k_cache: Any) -> tuple[mx.array | None, mx.array | None]:
     import mlx_kquant as kq
 
+    starts = getattr(k_cache, "starts", None)
+    ends = getattr(k_cache, "ends", None)
+    if starts is not None and ends is not None:
+        if (
+            len(starts) == 0
+            or max(
+                (max(0, int(e) - max(0, int(s))) for s, e in zip(starts, ends)),
+                default=0,
+            )
+            <= 0
+        ):
+            return None, None
+    elif int(getattr(k_cache, "offset", 0)) <= 0:
+        return None, None
+
     km, vm = k_cache.materialize()
+    if int(km.ndim) == 4 and int(km.shape[2]) <= 0:
+        return None, None
     km, vm = kq.kvarn_rotate(km), kq.kvarn_rotate(vm)
     def _finish_pair(rk_out: mx.array, rv_out: mx.array) -> tuple[mx.array, mx.array]:
         if getattr(k_cache, "is_paged", False) or getattr(
@@ -455,8 +472,6 @@ def _left_align_kvarn_pair(k_cache: Any) -> tuple[mx.array, mx.array]:
             mx.async_eval(rk_out, rv_out)
         return rk_out, rv_out
 
-    starts = getattr(k_cache, "starts", None)
-    ends = getattr(k_cache, "ends", None)
     if starts is None or ends is None or int(km.ndim) != 4:
         return _finish_pair(km, vm)
     b_sz = int(km.shape[0])
@@ -464,7 +479,9 @@ def _left_align_kvarn_pair(k_cache: Any) -> tuple[mx.array, mx.array]:
         return _finish_pair(km, vm)
     t_tot = int(km.shape[2])
     lens = [max(0, min(int(e), t_tot) - max(0, int(s))) for s, e in zip(starts, ends)]
-    max_v = max(1, max(lens, default=0))
+    max_v = max(lens, default=0)
+    if max_v <= 0:
+        return None, None
     if all(int(s) == 0 and int(e) >= t_tot for s, e in zip(starts, ends)):
         return _finish_pair(km, vm)
     h, d = int(km.shape[1]), int(km.shape[3])
@@ -536,9 +553,10 @@ def _align_shared_kv_states(
             and hasattr(K.cache, "starts")
         ):
             km, vm = _left_align_kvarn_pair(K.cache)
-            if _owned_copy is not None:
-                detach_arrays.extend((km, vm))
-            out[k] = (km, vm)
+            if km is not None and vm is not None:
+                if _owned_copy is not None:
+                    detach_arrays.extend((km, vm))
+                out[k] = (km, vm)
             continue
         if (
             left_align
@@ -654,7 +672,9 @@ def _slice_shared_kv_batch(
                 getattr(k_cache, "kv_quant_scheme", None) == "kvarn"
                 and hasattr(k_cache, "starts")
             ):
-                next_shared_kv[k] = _left_align_kvarn_pair(k_cache)
+                km, vm = _left_align_kvarn_pair(k_cache)
+                if km is not None and vm is not None:
+                    next_shared_kv[k] = (km, vm)
                 continue
             if getattr(k_cache, "is_paged_batch", False) and hasattr(
                 k_cache, "_materialize_padded_kv"
@@ -852,12 +872,32 @@ def _mtp_shared_kv_from_prompt_cache(
                 callable(getattr(layer_cache, "materialize", None))
                 and (not callable(alloc_fn) or alloc_fn())
             ):
-                if hasattr(layer_cache, "starts"):
+                if hasattr(layer_cache, "starts") and prefix_align_paged_batch:
                     keys, values = _left_align_kvarn_pair(layer_cache)
+                    if keys is None or values is None:
+                        continue
                 else:
+                    starts_c = getattr(layer_cache, "starts", None)
+                    ends_c = getattr(layer_cache, "ends", None)
+                    if starts_c is not None and ends_c is not None:
+                        if (
+                            max(
+                                (
+                                    max(0, int(e) - max(0, int(s)))
+                                    for s, e in zip(starts_c, ends_c)
+                                ),
+                                default=0,
+                            )
+                            <= 0
+                        ):
+                            continue
+                    elif int(getattr(layer_cache, "offset", 0)) <= 0:
+                        continue
                     import mlx_kquant as kq
 
                     km, vm = layer_cache.materialize()
+                    if int(km.shape[2]) <= 0:
+                        continue
                     keys, values = kq.kvarn_rotate(km), kq.kvarn_rotate(vm)
                     if getattr(layer_cache, "is_paged", False) or getattr(
                         layer_cache, "is_paged_kvarn", False
