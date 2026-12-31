@@ -212,7 +212,10 @@ def _extract_row_cache(cache_entry, row: int):
     if getattr(cache_entry, "is_paged_batch", False):
         return cache_entry.row_cache(row)
 
-    if hasattr(cache_entry, "extract") and not cache_entry.empty():
+    if hasattr(cache_entry, "extract") and (
+        not cache_entry.empty()
+        or getattr(cache_entry, "kv_quant_scheme", None) == "kvarn"
+    ):
         return cache_entry.extract(row)
 
     if hasattr(cache_entry, "left_padding"):

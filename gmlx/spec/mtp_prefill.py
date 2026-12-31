@@ -788,8 +788,13 @@ def install_full_prompt_mtp_prefill() -> None:
             # prepares its padding, as the owned L1 merge does.
             model = kwargs.get("model", args[0] if args else None)
             if _live_kv_quant_config(model) is None:
+                from gmlx.cache.kv_cache import release_prompt_cache
                 from gmlx.spec.kv_quant import dequantize_exact_row
-                kwargs["warm_cache"] = dequantize_exact_row(warm)
+
+                warm_deq = dequantize_exact_row(warm)
+                kwargs["warm_cache"] = warm_deq
+                if any(a is not b for a, b in zip(warm, warm_deq)):
+                    release_prompt_cache(warm, exclude=warm_deq)
         _orig_init(self, *args, **kwargs)
         # Re-enable chunked prefill.  Stock mlx-vlm nulls prefill_step_size
         # for speculative models because intermediate chunks discard hidden;

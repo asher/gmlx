@@ -376,14 +376,55 @@ def _has_state_attr(c: Any) -> bool:
     )
 
 
-def _unwrap_shared_kv_pair(kv: tuple) -> tuple[mx.array, mx.array]:
+def _kvarn_cache_is_empty(k_cache: Any) -> bool:
+    alloc_fn = getattr(k_cache, "_allocated", None)
+    if callable(alloc_fn) and not alloc_fn():
+        return True
+    starts = getattr(k_cache, "starts", None)
+    ends = getattr(k_cache, "ends", None)
+    if starts is not None and ends is not None:
+        return (
+            len(starts) == 0
+            or max(
+                (max(0, int(e) - max(0, int(s))) for s, e in zip(starts, ends)),
+                default=0,
+            )
+            <= 0
+        )
+    return int(getattr(k_cache, "offset", 0)) <= 0
+
+
+def _unwrap_shared_kv_pair(
+    kv: tuple,
+) -> tuple[mx.array | None, mx.array | None]:
     K, V = kv
-    k_cache = getattr(K, "cache", None) if hasattr(K, "materialize") else None
-    v_cache = getattr(V, "cache", None) if hasattr(V, "materialize") else None
+    k_cache = getattr(K, "cache", None)
+    v_cache = getattr(V, "cache", None)
     if k_cache is not None and k_cache is v_cache:
+        if getattr(k_cache, "kv_quant_scheme", None) == "kvarn":
+            if _kvarn_cache_is_empty(k_cache):
+                return None, None
+            import mlx_kquant as kq
+
+            km, vm = k_cache.materialize()
+            if int(km.ndim) == 4 and int(km.shape[2]) <= 0:
+                return None, None
+            rk, rv = kq.kvarn_rotate(km), kq.kvarn_rotate(vm)
+            if getattr(k_cache, "is_paged", False) or getattr(
+                k_cache, "is_paged_kvarn", False
+            ):
+                mx.async_eval(rk, rv)
+            return rk, rv
         if getattr(k_cache, "is_paged_batch", False):
             km, vm = k_cache._materialize_padded_kv(left_align=False)
             if km is not None and vm is not None:
+                if isinstance(km, tuple) and isinstance(vm, tuple):
+                    gs = int(getattr(k_cache, "group_size", 64) or 64)
+                    bits = int(getattr(k_cache, "bits", 8) or 8)
+                    return (
+                        mx.dequantize(*km, group_size=gs, bits=bits),
+                        mx.dequantize(*vm, group_size=gs, bits=bits),
+                    )
                 return km, vm
         elif _has_state_attr(k_cache):
             st = k_cache.state
@@ -393,12 +434,111 @@ def _unwrap_shared_kv_pair(kv: tuple) -> tuple[mx.array, mx.array]:
                 and st[0] is not None
                 and st[1] is not None
             ):
-                return st[0], st[1]
+                sk, sv = st[0], st[1]
+                if isinstance(sk, tuple) and isinstance(sv, tuple):
+                    gs = int(getattr(k_cache, "group_size", 64) or 64)
+                    bits = int(getattr(k_cache, "bits", 8) or 8)
+                    return (
+                        mx.dequantize(*sk, group_size=gs, bits=bits),
+                        mx.dequantize(*sv, group_size=gs, bits=bits),
+                    )
+                return sk, sv
     if hasattr(K, "materialize"):
         K = K.materialize()
     if hasattr(V, "materialize"):
         V = V.materialize()
+    if isinstance(K, tuple) and isinstance(V, tuple) and k_cache is not None:
+        gs = int(getattr(k_cache, "group_size", 64) or 64)
+        bits = int(getattr(k_cache, "bits", 8) or 8)
+        K = mx.dequantize(*K, group_size=gs, bits=bits)
+        V = mx.dequantize(*V, group_size=gs, bits=bits)
     return K, V
+
+
+class _SharedKVSink(dict):
+    """Dict passed to ``lm.model(..., shared_kv_sink=...)`` carrying whether
+    the model already unwrapped and detached all paged/view entries."""
+
+    __slots__ = ("detached",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.detached = False
+
+
+def _is_kv_view(x: Any) -> bool:
+    return hasattr(x, "materialize") or (
+        hasattr(x, "cache") and hasattr(x, "side")
+    )
+
+
+def _left_align_kvarn_pair(k_cache: Any) -> tuple[mx.array | None, mx.array | None]:
+    import mlx_kquant as kq
+
+    starts = getattr(k_cache, "starts", None)
+    ends = getattr(k_cache, "ends", None)
+    if _kvarn_cache_is_empty(k_cache):
+        return None, None
+
+    km, vm = k_cache.materialize()
+    if int(km.ndim) == 4 and int(km.shape[2]) <= 0:
+        return None, None
+    km, vm = kq.kvarn_rotate(km), kq.kvarn_rotate(vm)
+    def _finish_pair(rk_out: mx.array, rv_out: mx.array) -> tuple[mx.array, mx.array]:
+        if getattr(k_cache, "is_paged", False) or getattr(
+            k_cache, "is_paged_kvarn", False
+        ):
+            mx.async_eval(rk_out, rv_out)
+        return rk_out, rv_out
+
+    if starts is None or ends is None or int(km.ndim) != 4:
+        return _finish_pair(km, vm)
+    b_sz = int(km.shape[0])
+    if b_sz != len(starts) or b_sz != len(ends):
+        return _finish_pair(km, vm)
+    t_tot = int(km.shape[2])
+    lens = [max(0, min(int(e), t_tot) - max(0, int(s))) for s, e in zip(starts, ends)]
+    max_v = max(lens, default=0)
+    if max_v <= 0:
+        return None, None
+    if all(int(s) == 0 and int(e) >= t_tot for s, e in zip(starts, ends)):
+        return _finish_pair(km, vm)
+    h, d = int(km.shape[1]), int(km.shape[3])
+    rows_k: list[mx.array] = []
+    rows_v: list[mx.array] = []
+    for b, (s, e) in enumerate(zip(starts, ends)):
+        s_i = max(0, min(int(s), t_tot))
+        e_i = max(s_i, min(int(e), t_tot))
+        v_len = e_i - s_i
+        rk = km[b : b + 1, :, s_i:e_i, :]
+        rv = vm[b : b + 1, :, s_i:e_i, :]
+        if v_len < max_v:
+            pad_r = max_v - v_len
+            rk = mx.concatenate(
+                [rk, mx.zeros((1, h, pad_r, d), dtype=km.dtype)], axis=2
+            )
+            rv = mx.concatenate(
+                [rv, mx.zeros((1, h, pad_r, d), dtype=vm.dtype)], axis=2
+            )
+        rows_k.append(rk)
+        rows_v.append(rv)
+    return _finish_pair(
+        rows_k[0] if len(rows_k) == 1 else mx.concatenate(rows_k, axis=0),
+        rows_v[0] if len(rows_v) == 1 else mx.concatenate(rows_v, axis=0),
+    )
+
+
+def _dequant_if_packed_pair(
+    km: Any, vm: Any, cache_obj: Any
+) -> tuple[Any, Any]:
+    if isinstance(km, tuple) and isinstance(vm, tuple) and cache_obj is not None:
+        gs = int(getattr(cache_obj, "group_size", 64) or 64)
+        bits = int(getattr(cache_obj, "bits", 8) or 8)
+        return (
+            mx.dequantize(*km, group_size=gs, bits=bits),
+            mx.dequantize(*vm, group_size=gs, bits=bits),
+        )
+    return km, vm
 
 
 def _align_shared_kv_states(
@@ -427,20 +567,39 @@ def _align_shared_kv_states(
         was_paged = False
         if (
             left_align
-            and hasattr(K, "materialize")
+            and _is_kv_view(K)
+            and getattr(getattr(K, "cache", None), "kv_quant_scheme", None) == "kvarn"
+            and hasattr(K.cache, "starts")
+        ):
+            km, vm = _left_align_kvarn_pair(K.cache)
+            if km is not None and vm is not None:
+                if _owned_copy is not None:
+                    detach_arrays.extend((km, vm))
+                out[k] = (km, vm)
+            continue
+        if (
+            left_align
+            and _is_kv_view(K)
             and getattr(getattr(K, "cache", None), "is_paged_batch", False)
+            and hasattr(K.cache, "_materialize_padded_kv")
         ):
             km, vm = K.cache._materialize_padded_kv(left_align=True)
             if km is not None and vm is not None:
-                out[k] = (km, vm)
+                dk, dv = _dequant_if_packed_pair(km, vm, K.cache)
+                if _owned_copy is not None and isinstance(dk, mx.array) and isinstance(dv, mx.array):
+                    detach_arrays.extend((dk, dv))
+                out[k] = (dk, dv)
                 continue
-        if hasattr(K, "materialize") or hasattr(V, "materialize"):
-            is_batch_view = getattr(
-                getattr(K, "cache", None), "is_paged_batch", False
+        if _is_kv_view(K) or _is_kv_view(V):
+            k_cache_v = getattr(K, "cache", None)
+            is_kvarn_view = (
+                getattr(k_cache_v, "kv_quant_scheme", None) == "kvarn"
             )
             K, V = _unwrap_shared_kv_pair((K, V))
+            if K is None or V is None:
+                continue
             was_paged = True
-            fresh = is_batch_view
+            fresh = is_kvarn_view
         if norm_fn is not None and not was_paged:
             if kv_valid_len is not None and K.ndim == 4 and int(K.shape[-2]) > 0:
                 inferred_lp = (
@@ -526,19 +685,33 @@ def _slice_shared_kv_batch(
     )
     for k, kv in shared_kv_states.items():
         K, V = kv
-        k_cache = getattr(K, "cache", None) if hasattr(K, "materialize") else None
-        v_cache = getattr(V, "cache", None) if hasattr(V, "materialize") else None
+        k_cache = getattr(K, "cache", None) if _is_kv_view(K) else None
+        v_cache = getattr(V, "cache", None) if _is_kv_view(V) else None
         is_live_view = k_cache is not None or v_cache is not None
         if is_live_view and prefix_align and view_is_current:
-            if getattr(k_cache, "is_paged_batch", False):
-                km, vm = k_cache._materialize_padded_kv(left_align=True)
+            if (
+                getattr(k_cache, "kv_quant_scheme", None) == "kvarn"
+                and hasattr(k_cache, "starts")
+            ):
+                km, vm = _left_align_kvarn_pair(k_cache)
                 if km is not None and vm is not None:
                     next_shared_kv[k] = (km, vm)
+                continue
+            if getattr(k_cache, "is_paged_batch", False) and hasattr(
+                k_cache, "_materialize_padded_kv"
+            ):
+                km, vm = k_cache._materialize_padded_kv(left_align=True)
+                if km is not None and vm is not None:
+                    next_shared_kv[k] = _dequant_if_packed_pair(km, vm, k_cache)
                     continue
-            next_shared_kv[k] = _unwrap_shared_kv_pair(kv)
+            uk, uv = _unwrap_shared_kv_pair(kv)
+            if uk is not None and uv is not None:
+                next_shared_kv[k] = (uk, uv)
             continue
         if is_live_view:
             K, V = _unwrap_shared_kv_pair(kv)
+            if K is None or V is None:
+                continue
         else:
             if hasattr(K, "materialize"):
                 K = K.materialize()
@@ -600,17 +773,21 @@ def _slice_shared_kv_after_reject(
     already_rolled_back: bool = False,
 ) -> dict:
     if rejected <= 0:
-        if any(hasattr(kv[0], "materialize") for kv in shared_kv_states.values()):
-            return {
-                k: _unwrap_shared_kv_pair(kv)
-                for k, kv in shared_kv_states.items()
-            }
+        if any(_is_kv_view(kv[0]) or _is_kv_view(kv[1]) for kv in shared_kv_states.values()):
+            out_r = {}
+            for k, kv in shared_kv_states.items():
+                uk, uv = _unwrap_shared_kv_pair(kv)
+                if uk is not None and uv is not None:
+                    out_r[k] = (uk, uv)
+            return out_r
         return shared_kv_states
 
     next_shared_kv = {}
     for k, kv in shared_kv_states.items():
-        is_live_view = hasattr(kv[0], "materialize")
+        is_live_view = _is_kv_view(kv[0]) or _is_kv_view(kv[1])
         K, V = _unwrap_shared_kv_pair(kv)
+        if K is None or V is None:
+            continue
         if is_live_view and already_rolled_back:
             next_shared_kv[k] = (K, V)
             continue
@@ -662,9 +839,6 @@ def _mtp_draft_hidden(lm: nn.Module, hidden: mx.array) -> mx.array:
     return prepare(hidden) if callable(prepare) else hidden
 
 
-_WARNED_KVARN_READBACK = [False]
-
-
 def _can_reread_shared_kv(lm: nn.Module, prompt_cache: list[Any]) -> bool:
     """True when ``_mtp_shared_kv_from_prompt_cache`` can read shared K/V
     directly from ``prompt_cache`` after rollback."""
@@ -680,10 +854,14 @@ def _can_reread_shared_kv(lm: nn.Module, prompt_cache: list[Any]) -> bool:
         and n_cache == first_shared
     ):
         return False
-    if any(getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache):
-        return False
     return any(
-        _has_state_attr(c)
+        (
+            _has_state_attr(c)
+            or (
+                getattr(c, "kv_quant_scheme", None) == "kvarn"
+                and callable(getattr(c, "materialize", None))
+            )
+        )
         and getattr(layer, "layer_type", None) is not None
         for layer, c in zip(layers[:n_cache], prompt_cache)
     )
@@ -712,22 +890,49 @@ def _mtp_shared_kv_from_prompt_cache(
         and n_cache == first_shared
     ):
         return {}
-    if any(
-        getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache
-    ):
-        # state[:2] on a kvarn cache is (codes, axes), not (K, V); the
-        # install paths decline kvarn for readback targets, so reaching
-        # here means a gap in that gate -- degrade to no shared KV.
-        if not _WARNED_KVARN_READBACK[0]:
-            _WARNED_KVARN_READBACK[0] = True
-            _log.warning("[mtp] shared-KV readback skipped: kvarn cache "
-                         "records are not raw K/V")
-        return {}
-
     shared_kv_states = {}
     for layer, layer_cache in reversed(list(zip(layers[:n_cache], prompt_cache))):
         lt = getattr(layer, "layer_type", None)
         if lt is None or lt in shared_kv_states:
+            continue
+        if getattr(layer_cache, "kv_quant_scheme", None) == "kvarn":
+            alloc_fn = getattr(layer_cache, "_allocated", None)
+            if (
+                callable(getattr(layer_cache, "materialize", None))
+                and (not callable(alloc_fn) or alloc_fn())
+            ):
+                if hasattr(layer_cache, "starts") and prefix_align_paged_batch:
+                    keys, values = _left_align_kvarn_pair(layer_cache)
+                    if keys is None or values is None:
+                        continue
+                else:
+                    starts_c = getattr(layer_cache, "starts", None)
+                    ends_c = getattr(layer_cache, "ends", None)
+                    if starts_c is not None and ends_c is not None:
+                        if (
+                            max(
+                                (
+                                    max(0, int(e) - max(0, int(s)))
+                                    for s, e in zip(starts_c, ends_c)
+                                ),
+                                default=0,
+                            )
+                            <= 0
+                        ):
+                            continue
+                    elif int(getattr(layer_cache, "offset", 0)) <= 0:
+                        continue
+                    import mlx_kquant as kq
+
+                    km, vm = layer_cache.materialize()
+                    if int(km.shape[2]) <= 0:
+                        continue
+                    keys, values = kq.kvarn_rotate(km), kq.kvarn_rotate(vm)
+                    if getattr(layer_cache, "is_paged", False) or getattr(
+                        layer_cache, "is_paged_kvarn", False
+                    ):
+                        mx.async_eval(keys, values)
+                shared_kv_states[lt] = (keys, values)
             continue
         if not _has_state_attr(layer_cache):
             continue
@@ -748,6 +953,11 @@ def _mtp_shared_kv_from_prompt_cache(
                 keys, values = layer_cache._materialize_padded_kv()
             if keys is None or values is None:
                 continue
+            if isinstance(keys, tuple) and isinstance(values, tuple):
+                gs = int(getattr(layer_cache, "group_size", 64))
+                bits = int(getattr(layer_cache, "bits", 8))
+                keys = mx.dequantize(*keys, group_size=gs, bits=bits)
+                values = mx.dequantize(*values, group_size=gs, bits=bits)
             shared_kv_states[lt] = (keys, values)
             continue
         state = layer_cache.state
@@ -756,6 +966,11 @@ def _mtp_shared_kv_from_prompt_cache(
         keys, values = state[:2]
         if keys is None or values is None:
             continue
+        if isinstance(keys, tuple) and isinstance(values, tuple):
+            gs = int(getattr(layer_cache, "group_size", 64))
+            bits = int(getattr(layer_cache, "bits", 8))
+            keys = mx.dequantize(*keys, group_size=gs, bits=bits)
+            values = mx.dequantize(*values, group_size=gs, bits=bits)
         if (
             isinstance(layer_cache, RotatingKVCache)
             and not isinstance(layer_cache, BufferedRotatingKVCache)
@@ -844,7 +1059,10 @@ def _mtp_verify_without_logits(
         return _MTPVerifyResult(hidden=hidden, shared_kv_states={})
 
     layers = getattr(getattr(lm, "model", None), "layers", [])
-    if len(prompt_cache) == len(layers):
+    has_kvarn_layer = any(
+        getattr(c, "kv_quant_scheme", None) == "kvarn" for c in prompt_cache
+    )
+    if len(prompt_cache) == len(layers) and not has_kvarn_layer:
         _note_verify_branch("inner-model-forward", lm)
         hidden = lm.model(verify_input, cache=prompt_cache, skip_final_norm=True)
         shared_kv_states = _mtp_shared_kv_from_prompt_cache(lm, prompt_cache)
@@ -864,21 +1082,70 @@ def _mtp_verify_without_logits(
                 if detached_arrs:
                     mx.async_eval(*detached_arrs)
                 shared_kv_states = detached_map
-            return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_states)
+        # Never re-run lm.model(..., cache=prompt_cache) after mutating
+        # prompt_cache above; return whatever shared_kv_states were extracted.
+        return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_states)
 
-    shared_kv_sink: dict = {}
+    shared_kv_sink: dict = _SharedKVSink()
     hidden = lm.model(
         verify_input,
         cache=prompt_cache,
         shared_kv_sink=shared_kv_sink,
         skip_final_norm=True,
     )
-    if not shared_kv_sink:
-        return None
-    if any(hasattr(kv[0], "materialize") for kv in shared_kv_sink.values()):
-        shared_kv_sink = {
-            k: _unwrap_shared_kv_pair(kv) for k, kv in shared_kv_sink.items()
-        }
+    if shared_kv_sink:
+        has_views = any(
+            _is_kv_view(kv[0]) or _is_kv_view(kv[1])
+            for kv in shared_kv_sink.values()
+        )
+        already_detached = bool(getattr(shared_kv_sink, "detached", False))
+        has_paged = any(
+            getattr(c, "is_paged", False) or getattr(c, "is_paged_batch", False)
+            for c in prompt_cache
+        )
+        if has_views or (has_paged and not already_detached):
+            from gmlx.cache.page_pool import owned_copy
+
+            detached_arrs_s: list[mx.array] = []
+            detached_sink: dict[Any, Any] = {}
+            for k_lt, (sk, sv) in shared_kv_sink.items():
+                was_view = _is_kv_view(sk) or _is_kv_view(sv)
+                k_cache = getattr(sk, "cache", None) if was_view else None
+                already_fresh = bool(
+                    was_view
+                    and getattr(k_cache, "kv_quant_scheme", None) == "kvarn"
+                )
+                if was_view:
+                    sk, sv = _unwrap_shared_kv_pair((sk, sv))
+                    if sk is None or sv is None:
+                        continue
+                if isinstance(sk, mx.array) and isinstance(sv, mx.array):
+                    dk = sk if already_fresh else owned_copy(sk)
+                    dv = sv if already_fresh else owned_copy(sv)
+                    detached_sink[k_lt] = (dk, dv)
+                    detached_arrs_s.extend((dk, dv))
+                elif isinstance(sk, tuple) and isinstance(sv, tuple):
+                    dk = tuple(
+                        (a if already_fresh else owned_copy(a))
+                        if isinstance(a, mx.array)
+                        else a
+                        for a in sk
+                    )
+                    dv = tuple(
+                        (a if already_fresh else owned_copy(a))
+                        if isinstance(a, mx.array)
+                        else a
+                        for a in sv
+                    )
+                    detached_sink[k_lt] = (dk, dv)
+                    detached_arrs_s.extend(
+                        a for a in (*dk, *dv) if isinstance(a, mx.array)
+                    )
+                else:
+                    detached_sink[k_lt] = (sk, sv)
+            if detached_arrs_s:
+                mx.async_eval(*detached_arrs_s)
+            shared_kv_sink = detached_sink
     return _MTPVerifyResult(hidden=hidden, shared_kv_states=shared_kv_sink)
 
 

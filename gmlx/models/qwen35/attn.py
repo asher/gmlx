@@ -775,9 +775,7 @@ def _kvarn_attention(queries, *, cache, scale, mask):
     from gmlx.cache.kvarn_sdpa import kvarn_attention
 
     if isinstance(cache, BatchKVarNKVCache):
-        return kvarn_attention(
-            queries, cache, scale, None, starts=cache.starts_mx, ends=cache.ends_mx
-        )
+        return kvarn_attention(queries, cache, scale, None)
     qL = queries.shape[2]
     if (
         isinstance(mask, mx.array)

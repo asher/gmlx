@@ -767,7 +767,10 @@ def _extract_row_cache(cache_entry, row: int):
     if getattr(cache_entry, "is_paged_batch", False):
         return cache_entry.row_cache(row)
 
-    if hasattr(cache_entry, "extract") and not cache_entry.empty():
+    if hasattr(cache_entry, "extract") and (
+        not cache_entry.empty()
+        or getattr(cache_entry, "kv_quant_scheme", None) == "kvarn"
+    ):
         return cache_entry.extract(row)
 
     if hasattr(cache_entry, "left_padding"):
@@ -790,6 +793,7 @@ def _is_single_row_batch_cache(cache_entry) -> bool:
         and left_padding.ndim > 0
         and left_padding.size == 1
         and not hasattr(cache_entry, "bits")
+        and getattr(cache_entry, "kv_quant_scheme", None) != "kvarn"
     )
 
 
@@ -810,8 +814,9 @@ def _pad_row_time(x: mx.array, pad: int, target_length: int) -> mx.array:
 def _restore_batch_padding_metadata(cache_entry, offsets, steps: int):
     if offsets is None:
         return cache_entry
-    if getattr(cache_entry, "is_paged_batch", False):
-        return cache_entry.restore_shadow_padding(offsets, steps)
+    restore_fn = getattr(cache_entry, "restore_shadow_padding", None)
+    if callable(restore_fn):
+        return restore_fn(offsets, steps)
     if not (
         hasattr(cache_entry, "offset")
         and hasattr(cache_entry, "left_padding")

@@ -338,6 +338,7 @@ def test_spec_probes_read_through_the_serve_wrapper(monkeypatch):
 
 
 def test_shared_kv_readback_guard():
+    from gmlx.cache.kvarn_sdpa import kvarn_ops_missing
     from gmlx.spec.helpers import _mtp_shared_kv_from_prompt_cache
 
     class _Layer:
@@ -351,6 +352,19 @@ def test_shared_kv_readback_guard():
 
     pc = [KVarNKVCache(), KVarNKVCache()]
     assert _mtp_shared_kv_from_prompt_cache(_LM(), pc) == {}
+    if not kvarn_ops_missing():
+        pop = [filled(32), filled(32)]
+        skv = _mtp_shared_kv_from_prompt_cache(_LM(), pop)
+        assert "full_attention" in skv
+        got_k, got_v = skv["full_attention"]
+        ref_k, ref_v = pop[1].materialize()
+        ref_k, ref_v = kq.kvarn_rotate(ref_k), kq.kvarn_rotate(ref_v)
+        mx.eval(got_k, got_v, ref_k, ref_v)
+        assert float(mx.max(mx.abs(got_k - ref_k)).item()) < 1e-5
+        assert float(mx.max(mx.abs(got_v - ref_v)).item()) < 1e-5
+        trimmed = filled(32)
+        trimmed.trim(32)
+        assert _mtp_shared_kv_from_prompt_cache(_LM(), [trimmed, trimmed]) == {}
 
 
 # -- CLI/MTP plumbing --------------------------------------------------------

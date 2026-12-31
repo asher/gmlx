@@ -30,6 +30,8 @@ def dequantize_lift_cache(c):
     lifted = BatchKVCache([0])
     if c.offset:
         lifted.update_and_fetch(*_dequantized_kv(c))
+        if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+            mx.async_eval(lifted.keys, lifted.values)
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
@@ -84,12 +86,68 @@ def dequantize_exact_row(row):
         QuantizedKVCache,
     )
 
+    quant_lease_ids: set[int] = set()
+
+    def _collect_quant_leases(entry):
+        if isinstance(entry, CacheList):
+            for m in entry.caches:
+                _collect_quant_leases(m)
+            return
+        if getattr(entry, "_dense_fallback", False):
+            return
+        if getattr(entry, "is_paged_quant", False):
+            if getattr(entry, "is_paged_batch", False):
+                for r in getattr(entry, "rows", ()):
+                    if not getattr(r, "_dense_fallback", False):
+                        ls = getattr(r, "_lease", None)
+                        if ls is not None:
+                            quant_lease_ids.add(id(ls))
+            else:
+                ls = getattr(entry, "_lease", None)
+                if ls is not None:
+                    quant_lease_ids.add(id(ls))
+
+    for c in row:
+        _collect_quant_leases(c)
+
     def recover(c):
         if isinstance(c, QuantizedKVCache):
             out = KVCache()
             if c.offset:
                 out.update_and_fetch(*_dequantized_kv(c))
+                if getattr(c, "is_paged", False) and not getattr(
+                    c, "_dense_fallback", False
+                ):
+                    mx.async_eval(out.keys, out.values)
             return out
+        if (
+            quant_lease_ids
+            and getattr(c, "is_paged", False)
+            and not getattr(c, "is_paged_batch", False)
+            and not getattr(c, "_dense_fallback", False)
+            and id(getattr(c, "_lease", None)) in quant_lease_ids
+            and hasattr(c, "_detached_dense_copy")
+        ):
+            return c._detached_dense_copy()
+        if getattr(c, "is_paged_quant", False) and getattr(
+            c, "is_paged_batch", False
+        ):
+            out = _dequantized_batch(c.to_dense_batch())
+            if out.keys is not None and out.values is not None:
+                mx.async_eval(out.keys, out.values)
+            return out
+        if (
+            quant_lease_ids
+            and getattr(c, "is_paged_batch", False)
+            and not getattr(c, "_dense_fallback", False)
+            and hasattr(c, "to_dense_batch")
+            and any(
+                not getattr(r, "_dense_fallback", False)
+                and id(getattr(r, "_lease", None)) in quant_lease_ids
+                for r in getattr(c, "rows", ())
+            )
+        ):
+            return c.to_dense_batch()
         if isinstance(c, BatchQuantizedKVCache):
             return _dequantized_batch(c)
         if isinstance(c, CacheList):
@@ -116,6 +174,8 @@ def kvarn_lift_cache(c):
     if c.offset:
         keys, values = c._raw_single()
         lifted.update_and_fetch(keys, values)
+        if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+            mx.async_eval(lifted.keys, lifted.values)
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
@@ -160,9 +220,19 @@ def lift_single_cache(c):
 
         if not kvarn_row_ends_ok():
             return kvarn_lift_cache(c)
-        from gmlx.cache.kvarn_cache import BatchKVarNKVCache
+        if getattr(c, "is_paged_kvarn", False):
+            if not getattr(c, "_dense_fallback", False):
+                from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache
 
-        lifted = BatchKVarNKVCache.merge([c])
+                lifted = PagedBatchKVarNKVCache.merge([c])
+            else:
+                from gmlx.cache.kvarn_cache import BatchKVarNKVCache
+
+                lifted = BatchKVarNKVCache.merge([c._detached_dense_copy()])
+        else:
+            from gmlx.cache.kvarn_cache import BatchKVarNKVCache
+
+            lifted = BatchKVarNKVCache.merge([c])
         stamp = getattr(c, "_gmlx_cascade", None)
         if stamp is not None:
             setattr(lifted, "_gmlx_cascade", stamp)
@@ -174,8 +244,68 @@ def lift_single_cache(c):
     return lifted
 
 
+def lift_host_cache_stack(caches) -> list:
+    """Lift a host prompt_cache stack to batch caches while detaching any
+    held-fp16 PagedKVCache sibling sharing a RowLease with a lifted
+    PagedQuantizedKVCache so the uniform-pool lease releases immediately."""
+    from gmlx.cache.kv_cache import BatchKVCache, CacheList
+    from gmlx.upstream.cascade_sdpa import carry_stamp
+
+    quant_lease_ids: set[int] = set()
+
+    def _collect(entry):
+        if isinstance(entry, CacheList):
+            for m in entry.caches:
+                _collect(m)
+            return
+        if (
+            getattr(entry, "is_paged_quant", False)
+            and not getattr(entry, "is_paged_batch", False)
+            and not getattr(entry, "_dense_fallback", False)
+            and getattr(entry, "_lease", None) is not None
+        ):
+            quant_lease_ids.add(id(entry._lease))
+
+    for c in caches:
+        _collect(c)
+
+    def _lift_one(c):
+        if isinstance(c, CacheList):
+            if (
+                c.caches
+                and getattr(type(c.caches[0]), "merge_entries", None) is not None
+            ):
+                lifted = type(c).merge([c])
+                carry_stamp(c, lifted)
+                return lifted
+            members = tuple(_lift_one(m) for m in c.caches)
+            if any(m is not o for m, o in zip(members, c.caches)):
+                lifted = type(c)(*members)
+                carry_stamp(c, lifted)
+                return lifted
+            return c
+        if (
+            quant_lease_ids
+            and getattr(c, "is_paged", False)
+            and not getattr(c, "is_paged_batch", False)
+            and not getattr(c, "is_paged_quant", False)
+            and not getattr(c, "_dense_fallback", False)
+            and id(getattr(c, "_lease", None)) in quant_lease_ids
+            and hasattr(c, "_detached_dense_copy")
+        ):
+            dc = c._detached_dense_copy()
+            lifted = BatchKVCache.merge([dc])
+            carry_stamp(c, lifted)
+            return lifted
+        if hasattr(c, "filter") and hasattr(c, "extend"):
+            return c
+        return lift_single_cache(c)
+
+    return [_lift_one(c) for c in caches]
+
+
 def batch_liftable(c) -> bool:
-    """Whether _lift_host_cache can promote this cache to a batch class.
+    """Whether lift_host_cache_stack can promote this cache to a batch class.
 
     The preemption and pre-start-compaction gates must agree with it: a
     scheme it can lift but they refuse declines into the drain-wait, and
@@ -320,7 +450,7 @@ def _kvarn_spec_reason(lm):
     return reason
 
 
-def _kvarn_batch_spec_cache(lm, caches, left_padding, params):
+def _kvarn_batch_spec_cache(lm, caches, left_padding, params, *, kv_pool=None):
     """Convert a B>1 MTP target stack to kvarn batch rows when the batched
     arm is engaged, in place; None when it declines (the caller keeps the
     fp16 batch stack). The B=1 declines apply: an ineligible model, a
@@ -351,8 +481,16 @@ def _kvarn_batch_spec_cache(lm, caches, left_padding, params):
                                 mode="batched", mtp=True)
     if policy.verdict not in ("full", "partial"):
         return decline(policy.reason)
-    n = kvarn_convert_batch_stack(caches, policy, left_padding, k_bits,
-                                  v_bits, tail)
+    n = kvarn_convert_batch_stack(
+        caches,
+        policy,
+        left_padding,
+        k_bits,
+        v_bits,
+        tail,
+        kv_pool=kv_pool,
+        model=lm,
+    )
     if not n:
         return decline("no plain KV-cache layers in this arch's stack")
     _harden_spec_target(lm)
@@ -410,11 +548,16 @@ def install_spec_kv_quant() -> None:
     def _quantizing_spec_cache(lm, *, draft_kind, batch_size, left_padding,
                                make_cache, kv_pool=None):
         from gmlx.cache.kvarn_serve import spec_cache_build
+        from gmlx.cache.page_pool import pool_for_kind
 
         params = _stamped_spec_params(lm)
         if params is None:
             params = boot_params
-        eff_pool = None if (batch_size == 1 and params) else kv_pool
+        # Hold kv_pool when KV quantization params apply so _orig builds fresh
+        # unpaged caches before quantize_stack / kvarn_convert_batch_stack runs,
+        # and so B > 1 uniform MTP never binds fp16 BatchKVCache onto a
+        # 6-stream quantized dense_pool.
+        eff_pool = None if params else kv_pool
         # The stock make_cache closure passes the boot scheme through;
         # suspend the serve wrap so spec targets never get a batch kvarn
         # cache (the verify walk needs trim, which it does not support).
@@ -431,7 +574,9 @@ def install_spec_kv_quant() -> None:
             return caches
         if batch_size != 1:
             if params and params.get("scheme") == "kvarn":
-                out = _kvarn_batch_spec_cache(lm, caches, left_padding, params)
+                out = _kvarn_batch_spec_cache(
+                    lm, caches, left_padding, params, kv_pool=kv_pool
+                )
                 if out is not None:
                     return out
             # Force fp16 batch KV: the stock rollback misfiles
@@ -462,6 +607,15 @@ def install_spec_kv_quant() -> None:
                     "KV quantization with MTP at batch size %d: packed "
                     "batch rollback is unsupported; %d layers run fp16 KV",
                     batch_size, swapped)
+            # Keep sliding-window layers paged if a window_pool is active,
+            # leaving fp16 BatchKVCache layers unpaged (dense_pool is 6-stream).
+            win_pool = pool_for_kind(kv_pool, "window")
+            if params and win_pool is not None:
+                wrap_w = getattr(win_pool, "wrap_batch_prompt_cache", None)
+                if callable(wrap_w):
+                    wrapped_w = wrap_w(caches, left_padding, model=lm)
+                    if isinstance(wrapped_w, list):
+                        caches = wrapped_w
             return caches
         if not params:
             return caches
@@ -501,6 +655,32 @@ def install_spec_kv_quant() -> None:
                 _decline_kvarn(lm, "no plain KV-cache layers in this arch's stack")
                 return caches
             _harden_spec_target(lm)
+        if kv_pool is not None and n:
+            if kind == "kvarn":
+                wrap_pool = (
+                    kv_pool
+                    if pool_for_kind(kv_pool, "kvarn") is not None
+                    else pool_for_kind(kv_pool, "window")
+                )
+            else:
+                dp = pool_for_kind(kv_pool, "dense")
+                pq = getattr(dp, "kv_quant_config", None) if dp is not None else None
+                u_ok = (
+                    isinstance(pq, dict)
+                    and pq.get("scheme") == "uniform"
+                    and int(pq.get("bits", 0)) == int(params["kv_bits"])
+                    and int(pq.get("group_size", 64))
+                    == int(params.get("kv_group_size", 64))
+                )
+                wrap_pool = kv_pool if u_ok else pool_for_kind(kv_pool, "window")
+            wrap = getattr(wrap_pool, "wrap_prompt_cache", None) if wrap_pool is not None else None
+            if callable(wrap):
+                try:
+                    wrapped = wrap(caches, model=lm)
+                except TypeError:
+                    wrapped = wrap(caches)
+                if isinstance(wrapped, list):
+                    caches = wrapped
         if (n or armed) and note_once(lm, "spec-kv"):
             _log.info("%s", kv_line("MTP spec path", policy))
         return caches

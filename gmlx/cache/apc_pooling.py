@@ -647,7 +647,23 @@ def install_batched_cachelist_admission() -> None:
         if _is_batched_cache(c):
             return c
         merge = getattr(type(c), "merge", None) or _kvarn_batch_merge(c)
-        return merge([c]) if merge is not None else c
+        if merge is not None:
+            return merge([c])
+        from .kv_cache import BatchQuantizedKVCache, QuantizedKVCache
+
+        if type(c) is QuantizedKVCache:
+            import mlx.core as mx
+
+            b = BatchQuantizedKVCache(
+                [0], group_size=int(c.group_size), bits=int(c.bits)
+            )
+            if c.keys is not None and int(c.offset) > 0:
+                b.keys = c.keys
+                b.values = c.values
+                b._idx = int(c.offset)
+                b.offset = mx.array([int(c.offset)])
+            return b
+        return c
 
     def _extend_cache(cache_a, cache_b):
         if not cache_a:
@@ -656,8 +672,6 @@ def install_batched_cachelist_admission() -> None:
             return cache_a
         # Imported here: a function this one closes over counts as a
         # wrapper of the name it replaces (gmlx.upstream.claims).
-        import mlx.core as mx
-
         from gmlx._vendor.mlx_vlm.generate.ar import _collect_no_copy_eval
 
         from .kv_append import eval_cache
@@ -672,15 +686,17 @@ def install_batched_cachelist_admission() -> None:
         ingested_b = None
         if any(
             (
-                getattr(ca, "is_paged_batch", False)
-                or (
-                    getattr(ca, "is_paged", False)
-                    and not getattr(ca, "_dense_fallback", False)
+                (
+                    getattr(ca, "is_paged_batch", False)
+                    or getattr(ca, "is_paged", False)
                 )
+                and not getattr(ca, "_dense_fallback", False)
             )
-            and not getattr(cb, "is_paged_batch", False)
             and not (
-                getattr(cb, "is_paged", False)
+                (
+                    getattr(cb, "is_paged_batch", False)
+                    or getattr(cb, "is_paged", False)
+                )
                 and not getattr(cb, "_dense_fallback", False)
             )
             for ca, cb in zip(cache_a, cache_b)
@@ -691,22 +707,102 @@ def install_batched_cachelist_admission() -> None:
                 list(cache_a), list(cache_b)
             )
         src_b = ingested_b if ingested_b is not None else cache_b
+        from gmlx.cache.kv_cache import _collect_cache_ids
+
+        orig_a_ids: set[int] = set()
+        _collect_cache_ids(cache_a, orig_a_ids)
+        mutated_a: list[tuple[Any, int | None, bool, Any]] = []
+
+        def _is_unallocated_arrays_cache(c_obj: Any) -> bool:
+            arrs = getattr(c_obj, "cache", None)
+            return (
+                isinstance(arrs, list)
+                and getattr(c_obj, "_slots", None) is None
+                and all(x is None for x in arrs)
+                and getattr(c_obj, "_lengths", None) is None
+            )
+
+        def _leaf_batch_width(c_obj: Any) -> int | None:
+            rows_c = getattr(c_obj, "rows", None)
+            if isinstance(rows_c, (list, tuple)):
+                return len(rows_c)
+            if not getattr(c_obj, "_dense_fallback", False):
+                leases_c = getattr(c_obj, "leases", None)
+                if isinstance(leases_c, (list, tuple)):
+                    return len(leases_c)
+            ends_c = getattr(c_obj, "ends", None)
+            if isinstance(ends_c, (list, tuple)):
+                return len(ends_c)
+            if _is_unallocated_arrays_cache(c_obj):
+                return None
+            bs_c = getattr(c_obj, "batch_size", None)
+            if isinstance(bs_c, int):
+                return bs_c
+            return None
+
+        def _record_mutated_targets(c_obj: Any) -> None:
+            stack: list[Any] = [c_obj]
+            while stack:
+                cur = stack.pop()
+                caches_c = getattr(cur, "caches", None)
+                if isinstance(caches_c, (list, tuple)):
+                    stack.extend(reversed(caches_c))
+                    continue
+                is_unalloc = _is_unallocated_arrays_cache(cur)
+                mutated_a.append(
+                    (
+                        cur,
+                        _leaf_batch_width(cur),
+                        is_unalloc,
+                        cur.left_padding if is_unalloc else None,
+                    )
+                )
+
+        def _collect_added_objs(c_obj: Any, prev_b: int, out: list[Any]) -> None:
+            rows_m = getattr(c_obj, "rows", None)
+            if isinstance(rows_m, (list, tuple)):
+                out.extend(rows_m[prev_b:])
+            if not getattr(c_obj, "_dense_fallback", False):
+                leases_m = getattr(c_obj, "leases", None)
+                if isinstance(leases_m, (list, tuple)):
+                    out.extend(leases_m[prev_b:])
+
         try:
             for ca_in, cb_in, cb_orig in zip(cache_a, src_b, cache_b):
                 ca_orig = ca_in
                 ca: Any = _promote(ca_in)
                 cb: Any = _promote(cb_in)
-                if getattr(ca, "is_paged_batch", False) != getattr(
-                    cb, "is_paged_batch", False
-                ):
-                    if getattr(ca, "is_paged_batch", False):
+                ca_paged = getattr(ca, "is_paged_batch", False) and not getattr(
+                    ca, "_dense_fallback", False
+                )
+                cb_paged = getattr(cb, "is_paged_batch", False) and not getattr(
+                    cb, "_dense_fallback", False
+                )
+                if ca_paged != cb_paged:
+                    if ca_paged:
                         to_dense = getattr(ca, "to_dense_batch", None)
                         if callable(to_dense):
                             ca = to_dense()
-                    if getattr(cb, "is_paged_batch", False):
+                    if cb_paged:
                         to_dense = getattr(cb, "to_dense_batch", None)
                         if callable(to_dense):
                             cb = to_dense()
+                if not (ca_paged and cb_paged):
+                    if getattr(ca, "is_paged_batch", False) and getattr(
+                        ca, "_dense_fallback", False
+                    ):
+                        to_dense = getattr(ca, "to_dense_batch", None)
+                        if callable(to_dense):
+                            ca = to_dense()
+                    if getattr(cb, "is_paged_batch", False) and getattr(
+                        cb, "_dense_fallback", False
+                    ):
+                        to_dense = getattr(cb, "to_dense_batch", None)
+                        if callable(to_dense):
+                            cb = to_dense()
+                extended.append(ca)
+                if ca is ca_orig:
+                    _record_mutated_targets(ca)
                 ca.extend(cb)
                 if not _collect_no_copy_eval(ca, batched_eval):
                     eval_cache(ca)
@@ -714,15 +810,49 @@ def install_batched_cachelist_admission() -> None:
                     replaced.append(ca_orig)
                 if cb_orig is not ca:
                     replaced.append(cb_orig)
+                if cb_in is not cb_orig and cb_in is not cb and cb_in is not ca:
+                    replaced.append(cb_in)
                 if cb is not cb_orig and cb is not ca:
                     replaced.append(cb)
-                extended.append(ca)
+            if batched_eval:
+                from gmlx.eval_guard import guard
+
+                guard.eval(
+                    batched_eval, site="extend-cache-batched", owner="owned"
+                )
         except BaseException:
+            for ca_m, prev_b, was_unalloc_arr, orig_lp in mutated_a:
+                if was_unalloc_arr:
+                    if (
+                        not _is_unallocated_arrays_cache(ca_m)
+                        or getattr(ca_m, "_left_padding", None) is not orig_lp
+                        or getattr(ca_m, "_left_padding_advance", 0) != 0
+                    ):
+                        ca_m.state = [None] * len(ca_m.cache)
+                        ca_m.left_padding = orig_lp
+                        ca_m.lengths = None
+                    continue
+                cur_b = _leaf_batch_width(ca_m)
+                if prev_b is not None and cur_b is not None and cur_b > prev_b:
+                    added_objs: list[Any] = []
+                    _collect_added_objs(ca_m, prev_b, added_objs)
+                    filt = getattr(ca_m, "filter", None)
+                    if callable(filt):
+                        import mlx.core as mx
+
+                        try:
+                            filt(mx.array(list(range(prev_b)), dtype=mx.int32))
+                        except Exception:  # noqa: S110 - best-effort rollback on extend unwind
+                            pass
+                    if added_objs:
+                        release_prompt_cache(added_objs, _seen=set(orig_a_ids))
+            if extended:
+                release_prompt_cache(extended, _seen=set(orig_a_ids))
             if ingested_b is not None:
-                release_prompt_cache(ingested_b, exclude=extended)
+                release_prompt_cache(ingested_b, _seen=set(orig_a_ids))
             raise
-        if batched_eval:
-            mx.eval(batched_eval)
+        finally:
+            mutated_a.clear()
         if replaced:
             release_prompt_cache(replaced, exclude=extended)
         return extended

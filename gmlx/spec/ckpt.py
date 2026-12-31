@@ -1921,13 +1921,19 @@ def _install_plain_ckpt_decode() -> None:
                             # PageSpans instead of copying the leaving row dense.
                             paged_rows = []
                             for c in self.prompt_cache:
-                                if getattr(c, "is_paged_batch", False) and 0 <= i < len(
-                                    getattr(c, "rows", ())
-                                ):
+                                bsz = (
+                                    int(getattr(c, "batch_size", 0))
+                                    if hasattr(c, "batch_size")
+                                    else len(getattr(c, "rows", ()))
+                                )
+                                if getattr(c, "is_paged_batch", False) and 0 <= i < bsz:
                                     rc = c.row_cache(i)
                                     if getattr(rc, "is_paged", False) and not getattr(
                                         rc, "_dense_fallback", False
                                     ):
+                                        paged_rows.append(rc)
+                                        continue
+                                    if getattr(c, "is_paged_kvarn", False) and rc is not None:
                                         paged_rows.append(rc)
                                         continue
                                 one = _row_snapshot([c], i, lazy=True)

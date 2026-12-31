@@ -15,7 +15,7 @@ from gmlx.envflags import env_bool
 from gmlx.gen import deferred_clear
 from gmlx.gen.thinking_budget import drop_mtp_hook
 from gmlx.spec.engine import _debug_note
-from gmlx.spec.kv_quant import batch_liftable, lift_single_cache
+from gmlx.spec.kv_quant import batch_liftable, lift_host_cache_stack
 from gmlx.upstream.patching import link
 
 _log = logging.getLogger(__name__)
@@ -278,7 +278,7 @@ def install_continuous_batch_admission() -> None:
         boundary yet."""
         idx = mx.array(keep, dtype=mx.int32)
         old_caches = self.prompt_cache
-        new_caches = [_lift_host_cache(c) for c in old_caches]
+        new_caches = lift_host_cache_stack(old_caches)
         self.prompt_cache = new_caches
         replaced = [o for o, n in zip(old_caches, new_caches) if n is not o]
         if replaced:
@@ -346,14 +346,6 @@ def install_continuous_batch_admission() -> None:
         for r in responses:
             if r.token is not None:
                 stash[r.uid] = int(r.token)
-
-    def _lift_host_cache(c):
-        """Promote a single-sequence host cache to its batch class so the
-        rebuilt batch generator can extend/filter it (same lift the
-        injection path applies to incoming caches)."""
-        if hasattr(c, "filter") and hasattr(c, "extend"):
-            return c
-        return lift_single_cache(c)
 
     def _preempt_scalar(self) -> bool:
         """Preempt a live scalar (B=1) spec generation so queued rows can
@@ -459,7 +451,7 @@ def install_continuous_batch_admission() -> None:
             _release_heavy_state(self)
             return False
         old_caches = self.prompt_cache
-        new_caches = [_lift_host_cache(c) for c in old_caches]
+        new_caches = lift_host_cache_stack(old_caches)
         self.prompt_cache = new_caches
         replaced = [o for o, n in zip(old_caches, new_caches) if n is not o]
         if replaced:

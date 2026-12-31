@@ -179,7 +179,17 @@ def kvarn_mtp_window_decline(caches) -> str | None:
     from gmlx.cache.kv_cache import BatchRotatingKVCache, RotatingKVCache
 
     rotating = (RotatingKVCache, BatchRotatingKVCache)
-    if any(isinstance(c, rotating) for c in caches):
+
+    def _has_rotating(items) -> bool:
+        for c in items:
+            if isinstance(c, rotating) or getattr(c, "is_paged_window", False):
+                return True
+            inner = getattr(c, "caches", None)
+            if inner is not None and _has_rotating(inner):
+                return True
+        return False
+
+    if _has_rotating(caches):
         return "sliding-window cache stack cannot quantize"
     return None
 
@@ -1029,6 +1039,23 @@ class BatchKVarNKVCache(_KVarNStorage):
         self.left_padding = mx.array(self._pads, dtype=mx.int32)
         self._touch()
 
+    def restore_shadow_padding(self, original_offsets, step_len: int):
+        """Sync shadow offset/left_padding after a per-row padded prefill loop."""
+        if original_offsets is None:
+            return self
+        orig = [int(x) for x in original_offsets.tolist()]
+        new_offs = [o + int(step_len) for o in orig]
+        max_end = max(self.ends, default=0)
+        new_idx = max(max_end, max((max(0, o) for o in new_offs), default=0))
+        new_pads = [new_idx - o for o in new_offs]
+        self.starts = [
+            s if e > s else e + max(0, -o)
+            for s, e, o in zip(self.starts, self.ends, new_offs)
+        ]
+        self._idx = int(new_idx)
+        self._set_pads(new_pads)
+        return self
+
     # -- geometry -----------------------------------------------------------
 
     @property
@@ -1653,7 +1680,9 @@ class BatchKVarNKVCache(_KVarNStorage):
     # -- batch ops ----------------------------------------------------------
 
     def filter(self, batch_indices):
-        idx = _int_list(batch_indices)
+        raw_idx = _int_list(batch_indices)
+        n_rows = len(self._pads)
+        idx = [i if i >= 0 else n_rows + i for i in raw_idx]
         if not idx:
             # No survivors: the empty state at watermark 0, so the rows
             # extend() adopts next carry no shadow padding (the spec
@@ -1677,13 +1706,13 @@ class BatchKVarNKVCache(_KVarNStorage):
         if self._right_padding is not None:
             self._right_padding = [self._right_padding[i] for i in idx]
         pads = [self._pads[i] for i in idx]
-        # The shadow shifts left by the minimum padding, as
-        # BatchKVCache.filter does; the physical rows have nothing to
-        # compact.
+        # The shadow shifts left by the minimum padding clamped to _idx,
+        # never driving _idx negative on cold or mid-prefill left-padded rows.
         m = min(pads) if pads else 0
-        if m > 0:
-            self._idx -= m
-            pads = [p - m for p in pads]
+        shift = min(m, max(0, int(self._idx)))
+        if shift > 0:
+            self._idx -= shift
+            pads = [p - shift for p in pads]
         if self._idx == 0 and self._allocated():
             # Every surviving row is empty: back to the empty state.
             for f in self._ARRAY_FIELDS:
@@ -1704,6 +1733,12 @@ class BatchKVarNKVCache(_KVarNStorage):
         """Append ``other``'s rows: the buffers concatenate as they are (a
         row keeps its physical geometry) and only the shadow right-aligns
         to the larger _idx."""
+        if (
+            getattr(other, "is_paged_kvarn", False)
+            and getattr(other, "_dense_fallback", False)
+            and getattr(other, "_dense", None) is not None
+        ):
+            other = other._dense
         if not self._compatible(other):
             raise ValueError(
                 f"[kvarn] cannot extend with {type(other).__name__} "
@@ -1828,10 +1863,19 @@ class BatchKVarNKVCache(_KVarNStorage):
             return out
         if len(caches) == 1:
             for f in cls._ARRAY_FIELDS:
-                setattr(out, f, mx.contiguous(first._content(f)))
+                if f.startswith("tail"):
+                    if first.tail_len > 0:
+                        arr = getattr(first, f)[:, :, first.tail_start : first.tail_end]
+                    else:
+                        h_t = int(first.stage_k.shape[1])
+                        d_t = int(first.stage_k.shape[-1])
+                        arr = mx.zeros((1, h_t, 1, d_t), mx.float16)
+                    setattr(out, f, mx.contiguous(arr))
+                else:
+                    setattr(out, f, mx.contiguous(first._content(f)))
             out.starts = [0]
             out.ends = [first.offset]
-            out.tail_ends = [first.tail_end]
+            out.tail_ends = [int(first.tail_len)]
             out.horizon_valid = [bool(first.horizon_valid)]
             out._idx = first.offset
             out._set_pads([0])
@@ -1981,31 +2025,99 @@ def _int_list(values):
     return [int(x) for x in values]
 
 
-def kvarn_batch_row(batch, cache):
-    """A one-row BatchKVarNKVCache with ``batch``'s kvarn parameters
-    holding ``cache``'s history, for admission into ``batch``. A
-    single-stream kvarn cache with the same parameters adopts its buffers
-    bit-exactly; an fp16 row (a warm hit from the exact tier, a row
-    prefilled fp16) or a kvarn row at other widths ingests its recovered
-    K/V into a fresh row, one quantization pass."""
+def kvarn_batch_row(batch, cache, *, lease=None):
+    """A one-row BatchKVarNKVCache (or PagedBatchKVarNKVCache when ``batch`` is
+    paged) with ``batch``'s kvarn parameters holding ``cache``'s history, for
+    admission into ``batch``. A single-stream kvarn cache with the same
+    parameters adopts its buffers/lease bit-exactly; an fp16 row or a kvarn row
+    at other widths ingests its recovered K/V into a fresh row."""
+    from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
+
+    if isinstance(batch, PagedBatchKVarNKVCache) and not batch._dense_fallback:
+        if isinstance(cache, PagedBatchKVarNKVCache) and cache.batch_size == 1:
+            if (
+                not cache._dense_fallback
+                and cache.pool is batch.pool
+                and cache.layer_idx == batch.layer_idx
+                and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
+                == (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
+            ):
+                return cache
+        if (
+            isinstance(cache, PagedKVarNKVCache)
+            and not cache._dense_fallback
+            and cache.pool is batch.pool
+            and cache.layer_idx == batch.layer_idx
+            and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
+            == (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
+        ):
+            return PagedBatchKVarNKVCache.merge([cache])
+        if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
+            cache = cache.extract(0)
+        params = (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
+        if lease is not None or batch.pool.num_layers <= 1:
+            row_lease = lease if lease is not None else batch.pool.create_lease()
+            row_lease.set_hit_route("batch")
+            row = PagedKVarNKVCache.create(
+                batch.pool,
+                row_lease,
+                batch.layer_idx,
+                k_bits=batch.k_bits,
+                v_bits=batch.v_bits,
+                tail_tokens=batch.tail_cap,
+                sink_tokens=batch.sink_cap,
+            )
+            if (
+                isinstance(cache, KVarNKVCache)
+                and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
+                == params
+            ):
+                row.restore_dense_kvarn(
+                    cache._detached_dense_copy()
+                    if isinstance(cache, PagedKVarNKVCache)
+                    else cache
+                )
+                if row._dense_fallback:
+                    return BatchKVarNKVCache.merge([row._detached_dense_copy()])
+                return PagedBatchKVarNKVCache.merge([row])
+            if isinstance(cache, KVarNKVCache):
+                keys, values = cache._raw_single()
+            else:
+                off = int(getattr(cache, "offset", 0) or 0)
+                if off > 0:
+                    keys, values = cache.state[:2]
+                    keys, values = keys[:, :, :off], values[:, :, :off]
+                else:
+                    keys = values = None
+            if keys is not None and keys.shape[2]:
+                row.update_and_fetch(keys, values)
+            if row._dense_fallback:
+                return BatchKVarNKVCache.merge([row._detached_dense_copy()])
+            return PagedBatchKVarNKVCache.merge([row])
+
     if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
         cache = cache.extract(0)
     params = (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
+    if isinstance(cache, PagedKVarNKVCache):
+        cache = cache._detached_dense_copy()
     if type(cache) is KVarNKVCache:
         if (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap) == params:
             return BatchKVarNKVCache.merge([cache])
         keys, values = cache._raw_single()
     else:
         off = int(getattr(cache, "offset", 0) or 0)
-        keys, values = cache.state
-        keys, values = keys[:, :, :off], values[:, :, :off]
+        if off > 0:
+            keys, values = cache.state[:2]
+            keys, values = keys[:, :, :off], values[:, :, :off]
+        else:
+            keys = values = None
     row = KVarNKVCache(
         k_bits=batch.k_bits,
         v_bits=batch.v_bits,
         tail_tokens=batch.tail_cap,
         sink_tokens=batch.sink_cap,
     )
-    if keys.shape[2]:
+    if keys is not None and keys.shape[2]:
         row.update_and_fetch(keys, values)
     return BatchKVarNKVCache.merge([row])
 

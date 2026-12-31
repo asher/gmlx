@@ -2759,12 +2759,16 @@ def _make_fused_gemma_layer(base_cls, caps):
 
         def __call__(self, x, mask=None, cache=None,
                      per_layer_input=None, shared_kv=None, offset=None,
-                     keep_last=None, window=None):
+                     keep_last=None, window=None, shared_kv_cache=None):
             d = x.shape[-1]
             t = x.size // d
-            # Only the owned model's forward passes window, which the
-            # copied gemma4_text layer does not take.
-            wkw = {} if window is None else {"window": window}
+            # Only the owned model's forward passes window or shared_kv_cache,
+            # which the copied gemma4_text layer does not take.
+            wkw = {}
+            if window is not None:
+                wkw["window"] = window
+            if shared_kv_cache is not None:
+                wkw["shared_kv_cache"] = shared_kv_cache
             # Popped on every call, so no later call can use a stale pair.
             ho = self.__dict__.pop("_kq_handoff", None)
             glue = getattr(self, "_kq_glue", None)
@@ -2998,9 +3002,14 @@ def _make_fused_gemma_attn(base_cls, caps):
         reads_paged_kv = attn_class_supports_paged_view(base_cls)
 
         def __call__(self, x, mask=None, cache=None, shared_kv=None,
-                     offset=None, keep_last=None, window=None):
+                     offset=None, keep_last=None, window=None,
+                     shared_kv_cache=None):
             B, L, _ = x.shape
-            wkw = {} if window is None else {"window": window}
+            wkw = {}
+            if window is not None:
+                wkw["window"] = window
+            if shared_kv_cache is not None:
+                wkw["shared_kv_cache"] = shared_kv_cache
             if (
                 shared_kv is not None
                 or keep_last is not None

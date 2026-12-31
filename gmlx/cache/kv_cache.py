@@ -162,9 +162,15 @@ def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
         return
     if callable(getattr(obj, "release", None)):
         seen.add(oid)
-        lease = getattr(obj, "_lease", None)
-        if lease is not None:
-            seen.add(id(lease))
+        if not getattr(obj, "_dense_fallback", False):
+            lease = getattr(obj, "_lease", None)
+            if lease is not None:
+                seen.add(id(lease))
+            leases = getattr(obj, "leases", None)
+            if isinstance(leases, (list, tuple)):
+                for ls in leases:
+                    if ls is not None:
+                        seen.add(id(ls))
         for attr in ("caches", "rows"):
             nested = getattr(obj, attr, None)
             if isinstance(nested, (list, tuple)):
@@ -199,8 +205,46 @@ def release_prompt_cache(
     rel = getattr(caches, "release", None)
     if callable(rel):
         cid = id(caches)
-        lease = getattr(caches, "_lease", None)
+        is_fb = bool(getattr(caches, "_dense_fallback", False))
+        lease = None if is_fb else getattr(caches, "_lease", None)
         lid = id(lease) if lease is not None else None
+        leases = getattr(caches, "leases", None)
+        if isinstance(leases, (list, tuple)) and seen is not None:
+            if cid not in seen:
+                seen.add(cid)
+                if not is_fb:
+                    for ls in list(leases):
+                        if ls is not None:
+                            ls.unregister_batch_owner(caches)
+                            if id(ls) not in seen:
+                                seen.add(id(ls))
+                                ls.release()
+                    if isinstance(leases, list):
+                        leases.clear()
+                    inv = getattr(caches, "_invalidate_run_view", None)
+                    if callable(inv):
+                        inv()
+            return
+        rows = getattr(caches, "rows", None)
+        if isinstance(rows, (list, tuple)) and seen is not None:
+            if cid not in seen:
+                seen.add(cid)
+                for r in rows:
+                    if r is None:
+                        continue
+                    r_rel = getattr(r, "release", None)
+                    if not callable(r_rel):
+                        continue
+                    rid = id(r)
+                    r_fb = bool(getattr(r, "_dense_fallback", False))
+                    r_lease = None if r_fb else getattr(r, "_lease", None)
+                    rlid = id(r_lease) if r_lease is not None else None
+                    if rid not in seen and (rlid is None or rlid not in seen):
+                        seen.add(rid)
+                        if rlid is not None:
+                            seen.add(rlid)
+                        r_rel()
+            return
         if seen is None or (cid not in seen and (lid is None or lid not in seen)):
             if seen is not None:
                 seen.add(cid)
@@ -239,9 +283,45 @@ def release_prompt_cache(
                 seen = set()
                 seen.add(id(caches))
             cid = id(c)
-            lease = getattr(c, "_lease", None)
+            c_fb = bool(getattr(c, "_dense_fallback", False))
+            lease = None if c_fb else getattr(c, "_lease", None)
             lid = id(lease) if lease is not None else None
-            if cid not in seen and (lid is None or lid not in seen):
+            leases = getattr(c, "leases", None)
+            rows = getattr(c, "rows", None)
+            if isinstance(leases, (list, tuple)):
+                if cid not in seen:
+                    seen.add(cid)
+                    if not c_fb:
+                        for ls in list(leases):
+                            if ls is not None:
+                                ls.unregister_batch_owner(c)
+                                if id(ls) not in seen:
+                                    seen.add(id(ls))
+                                    ls.release()
+                        if isinstance(leases, list):
+                            leases.clear()
+                        inv = getattr(c, "_invalidate_run_view", None)
+                        if callable(inv):
+                            inv()
+            elif isinstance(rows, (list, tuple)):
+                if cid not in seen:
+                    seen.add(cid)
+                    for r in rows:
+                        if r is None:
+                            continue
+                        r_rel = getattr(r, "release", None)
+                        if not callable(r_rel):
+                            continue
+                        rid = id(r)
+                        r_fb = bool(getattr(r, "_dense_fallback", False))
+                        r_lease = None if r_fb else getattr(r, "_lease", None)
+                        rlid = id(r_lease) if r_lease is not None else None
+                        if rid not in seen and (rlid is None or rlid not in seen):
+                            seen.add(rid)
+                            if rlid is not None:
+                                seen.add(rlid)
+                            r_rel()
+            elif cid not in seen and (lid is None or lid not in seen):
                 seen.add(cid)
                 if lid is not None:
                     seen.add(lid)
@@ -769,21 +849,37 @@ class QuantizedKVCache(_BaseCache):
         ):
             return None
 
+        has_paged_row = any(
+            getattr(r, "is_paged", False) and not getattr(r, "_dense_fallback", False)
+            for r in rows
+        )
         batch_rows = []
         for row in rows:
             batch = BatchQuantizedKVCache(
                 [0], group_size=self.group_size, bits=self.bits
             )
-            if isinstance(row, QuantizedKVCache) and row.keys is not None:
-                batch.keys = row.keys
-                batch.values = row.values
-                batch._idx = int(row.offset)
-                batch.offset = mx.array([row.offset])
+            if isinstance(row, QuantizedKVCache):
+                if getattr(row, "is_paged", False) and not getattr(
+                    row, "_dense_fallback", False
+                ):
+                    if row.offset > 0:
+                        dc = row._detached_dense_copy()
+                        batch.keys = dc.keys
+                        batch.values = dc.values
+                        batch._idx = int(dc.offset)
+                        batch.offset = mx.array([dc.offset])
+                elif row.keys is not None:
+                    batch.keys = row.keys
+                    batch.values = row.values
+                    batch._idx = int(row.offset)
+                    batch.offset = mx.array([row.offset])
             batch_rows.append(batch)
 
         out = batch_rows[0]
         for batch in batch_rows[1:]:
             out.extend(batch)
+        if has_paged_row and out.keys is not None:
+            mx.async_eval(*out.keys, *out.values)
         return out
 
     def make_mask(self, *args, **kwargs):
@@ -1293,7 +1389,104 @@ class RotatingKVCache(_BaseCache):
 
     def prefix_cache_restore(self, snapshot):
         release_ring(self)
-        self.keys, self.values = snapshot["state"]
+        k, v = snapshot["state"]
+        ms = tuple(map(int, snapshot["meta_state"]))
+        if len(ms) >= 6:
+            # gmlx: accept 6-tuple BufferedRotatingKVCache / partial-window snapshots.
+            keep, max_sz, off, idx, start_pos, buf_sz = ms[:6]
+            if k is None or v is None or off <= 0 or idx <= 0:
+                self.keys = None
+                self.values = None
+                self.keep = keep
+                self.max_size = max_sz
+                self.offset = 0
+                self._idx = 0
+                if isinstance(self, BufferedRotatingKVCache):
+                    self.start_position = 0
+                    self.buffer_size = buf_sz
+                return
+            if keep > 0:
+                # gmlx: keep > 0 BufferedRotatingKVCache uses RotatingKVCache
+                # ring storage, so _idx is the write pointer, not valid length.
+                self.keys = k
+                self.values = v
+                self.keep = keep
+                self.max_size = max_sz
+                self.offset = off
+                self._idx = idx
+                if isinstance(self, BufferedRotatingKVCache):
+                    self.start_position = start_pos
+                    self.buffer_size = buf_sz
+                return
+            t_len = int(k.shape[2])
+            if idx < t_len:
+                k = k[..., :idx, :]
+                v = v[..., :idx, :]
+                t_len = idx
+            if (
+                type(self) is RotatingKVCache
+                and keep == 0
+                and 0 < t_len < max_sz
+                and off > t_len
+            ):
+                self.__class__ = BufferedRotatingKVCache
+                self.keep = keep
+                self.max_size = max_sz
+                self.buffer_size = buf_sz
+                self.start_position = start_pos
+                self.offset = off
+                self._idx = t_len
+                cap = self._capacity_for(t_len)
+                if int(k.shape[2]) < cap:
+                    rk = mx.zeros((*k.shape[:2], cap, k.shape[-1]), dtype=k.dtype)
+                    rv = mx.zeros((*v.shape[:2], cap, v.shape[-1]), dtype=v.dtype)
+                    rk[..., :t_len, :] = k
+                    rv[..., :t_len, :] = v
+                    self.keys = rk
+                    self.values = rv
+                else:
+                    self.keys = k
+                    self.values = v
+                return
+            self.keys = k
+            self.values = v
+            self.keep = keep
+            self.max_size = max_sz
+            self.offset = off
+            self._idx = t_len
+            if isinstance(self, BufferedRotatingKVCache):
+                self.start_position = start_pos
+                self.buffer_size = buf_sz
+            return
+        if isinstance(self, BufferedRotatingKVCache) and int(ms[0]) == 0:
+            # gmlx: un-rotate 4-tuple RotatingKVCache snapshots onto buffered
+            # temporal-order caches (keep == 0) instead of truncating at _idx.
+            keep, max_sz, off, idx = ms[:4]
+            self.keep = keep
+            self.max_size = max_sz
+            self.buffer_size = getattr(self, "buffer_size", 64)
+            if k is None or v is None or off <= 0 or idx <= 0:
+                self.keys = None
+                self.values = None
+                self.offset = 0
+                self._idx = 0
+                self.start_position = 0
+                return
+            t_len = int(k.shape[2])
+            if off > max_sz and 0 < idx < t_len:
+                k = mx.concatenate([k[..., idx:, :], k[..., :idx, :]], axis=2)
+                v = mx.concatenate([v[..., idx:, :], v[..., :idx, :]], axis=2)
+            elif idx < t_len:
+                k = k[..., :idx, :]
+                v = v[..., :idx, :]
+                t_len = idx
+            self.keys = k
+            self.values = v
+            self.offset = off
+            self._idx = t_len
+            self.start_position = max(0, off - t_len)
+            return
+        self.keys, self.values = k, v
         self.meta_state = snapshot["meta_state"]
 
     def prefix_cache_merge(self, rows, prefix_lens):
@@ -2718,6 +2911,7 @@ class BatchKVCache(_BaseCache):
     step = 256
     _kv_routed = True
     _kv_grid = True
+    _right_padding = None
 
     def __init__(self, left_padding: List[int]):
         """
@@ -2946,17 +3140,33 @@ class BatchKVCache(_BaseCache):
             _cascade_filter(self, batch_indices)
             return
 
-        # Shift left to reduce padding
-        min_left_pad = self.left_padding.min().item()
-        if min_left_pad > 0:
-            if self.keys is not None:
-                self.keys = self.keys[..., min_left_pad:, :]
-                self.values = self.values[..., min_left_pad:, :]
-            self._idx -= min_left_pad
-            # gmlx: rebind, never subtract in place (see _rows_unpadded).
-            self.left_padding = self.left_padding - min_left_pad
+        # Shift left to reduce padding, clamped to _idx (and min(ends) when
+        # _row_ends is active) so cold/mid-prefill survivors keep _idx >= 0
+        # and non-negative _row_ends.
+        if all(int(x) <= 0 for x in self.offset.tolist()):
+            self.keys = self.values = None
+            self._idx = 0
+            self.left_padding = mx.maximum(0, -self.offset)
+            self._clear_row_ends()
+            ends = None
+        else:
+            min_left_pad = int(self.left_padding.min().item())
+            shift = min(min_left_pad, max(0, int(self._idx)))
             if ends is not None:
-                ends = [e - min_left_pad for e in ends]
+                shift = min(shift, max(0, min(ends)))
+            if shift > 0:
+                if self.keys is not None:
+                    self.keys = self.keys[..., shift:, :]
+                    self.values = self.values[..., shift:, :]
+                self._idx -= shift
+                # gmlx: rebind, never subtract in place (see _rows_unpadded).
+                self.left_padding = self.left_padding - shift
+                if ends is not None:
+                    ends = [e - shift for e in ends]
+            if self._idx == 0 and self.keys is not None:
+                self.keys = self.values = None
+                self._clear_row_ends()
+                ends = None
         if ends is not None:
             self._set_row_ends(ends)
         # gmlx: the cascade stamp keeps the surviving rows.
@@ -3046,6 +3256,10 @@ class BatchKVCache(_BaseCache):
         """Row ``idx`` over views of this cache's buffers: what ``extract``
         copies, for a caller that makes its own copy of it."""
         cache = KVCache()
+        if getattr(self, "kv_quant_unsupported", False):
+            cache.kv_quant_unsupported = True
+        if getattr(self, "kv_policy_exempt", False):
+            cache.kv_policy_exempt = True
         if self.keys is None or self.values is None:
             return cache
         padding = self.left_padding[idx].item()
@@ -3059,10 +3273,17 @@ class BatchKVCache(_BaseCache):
     def merge(cls, caches):
         lengths = [c.size() for c in caches]
         max_length = max(lengths)
+        has_unsup = any(getattr(c, "kv_quant_unsupported", False) for c in caches)
+        has_exempt = any(getattr(c, "kv_policy_exempt", False) for c in caches)
 
         # No cache has content so make an empty one
         if max_length == 0:
-            return BatchKVCache([0] * len(caches))
+            out_empty = BatchKVCache([0] * len(caches))
+            if has_unsup:
+                out_empty.kv_quant_unsupported = True
+            if has_exempt:
+                out_empty.kv_policy_exempt = True
+            return out_empty
 
         padding = [max_length - length for length in lengths]
         B = len(caches)
@@ -3084,6 +3305,10 @@ class BatchKVCache(_BaseCache):
         cache.values = values
         cache.offset = cache.offset + keys.shape[2]
         cache._idx = keys.shape[2]
+        if has_unsup:
+            cache.kv_quant_unsupported = True
+        if has_exempt:
+            cache.kv_policy_exempt = True
 
         return cache
 
@@ -3318,7 +3543,7 @@ class BatchRotatingKVCache(_BaseCache):
     @property
     def state(self):
         k, v = self.keys, self.values
-        if self._offset < k.shape[2]:
+        if k is not None and self._offset < k.shape[2]:
             k, v = k[..., : self._offset, :], v[..., : self._offset, :]
         return k, v, self.offset, self.left_padding
 
@@ -3682,6 +3907,13 @@ class BatchRotatingKVCache(_BaseCache):
                 set_host_row(self, name, [rows[i] for i in kept])
         if self._lengths is not None:
             self._lengths = self._lengths[batch_indices]
+        if int(self.offset.shape[0]) == 0:
+            self.keys = None
+            self.values = None
+            self._idx = 0
+            self._offset = 0
+            self.rotated = False
+            self._lengths = None
         vars(self).pop("_mtp_undo", None)
 
     def extend(self, other):
@@ -3748,20 +3980,36 @@ class BatchRotatingKVCache(_BaseCache):
 
     def extract(self, idx):
         release_ring(self)
-        cache = RotatingKVCache(self.max_size)
         padding = max(0, host_row(self, "left_padding")[idx])
         offset = host_row(self, "offset")[idx]
-        cache.keys = self.keys[idx : idx + 1]
-        cache.values = self.values[idx : idx + 1]
-        cache._idx = self._idx
+        ek = self.keys[idx : idx + 1]
+        ev = self.values[idx : idx + 1]
+        eidx = self._idx
         if self.rotated:
-            cache.keys = mx.roll(cache.keys, -self._idx, axis=2)
-            cache.values = mx.roll(cache.values, -self._idx, axis=2)
-            cache._idx = self.max_size
-        cache.keys = mx.contiguous(cache.keys[:, :, padding : cache._idx])
-        cache.values = mx.contiguous(cache.values[:, :, padding : cache._idx])
+            ek = mx.roll(ek, -self._idx, axis=2)
+            ev = mx.roll(ev, -self._idx, axis=2)
+            eidx = self.max_size
+        ek = mx.contiguous(ek[:, :, padding:eidx])
+        ev = mx.contiguous(ev[:, :, padding:eidx])
+        take = int(ek.shape[2])
+        # gmlx: partial window rows (0 < take < max_size < offset) require
+        # BufferedRotatingKVCache so size(), mask, and future appends stay valid.
+        if 0 < take < self.max_size and int(offset) > take:
+            cache = BufferedRotatingKVCache(self.max_size, keep=0, buffer_size=64)
+            cap = cache._capacity_for(take)
+            cache.keys = mx.zeros((*ek.shape[:2], cap, ek.shape[-1]), dtype=ek.dtype)
+            cache.values = mx.zeros((*ev.shape[:2], cap, ev.shape[-1]), dtype=ev.dtype)
+            cache.keys[..., :take, :] = ek
+            cache.values[..., :take, :] = ev
+            cache.offset = int(offset)
+            cache._idx = take
+            cache.start_position = int(offset) - take
+            return cache
+        cache = RotatingKVCache(self.max_size)
+        cache.keys = ek
+        cache.values = ev
         cache.offset = offset
-        cache._idx = cache.keys.shape[2]
+        cache._idx = take
         return cache
 
     @classmethod
@@ -3774,7 +4022,18 @@ class BatchRotatingKVCache(_BaseCache):
             release_ring(c)
 
         offsets = [c.offset for c in caches]
-        lengths = [c.size() for c in caches]
+        ordered: List[tuple] = []
+        lengths: List[int] = []
+        for c in caches:
+            if c.keys is None:
+                ordered.append((None, None))
+                lengths.append(0)
+            else:
+                tk = c._temporal_order(c.keys)
+                tv = c._temporal_order(c.values)
+                length = min(max(0, int(c.size())), int(tk.shape[2]))
+                ordered.append((tk, tv))
+                lengths.append(length)
         max_length = max(lengths)
 
         # No cache has content so make an empty one
@@ -3783,22 +4042,20 @@ class BatchRotatingKVCache(_BaseCache):
 
         padding = [max_length - length for length in lengths]
         B = len(caches)
-        H = max(c.keys.shape[1] for c in caches if c.keys is not None)
-        Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
-        Dv = max(c.values.shape[3] for c in caches if c.values is not None)
-        dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
+        H = max(tk.shape[1] for tk, _ in ordered if tk is not None)
+        Dk = max(tk.shape[3] for tk, _ in ordered if tk is not None)
+        Dv = max(tv.shape[3] for _, tv in ordered if tv is not None)
+        dt = next(iter(tk.dtype for tk, _ in ordered if tk is not None))
 
         keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
         values = mx.zeros((B, H, max_length, Dv), dtype=dt)
-        for i, (p, length, c) in enumerate(zip(padding, lengths, caches)):
-            if c.keys is None or length == 0:
+        for i, (p, length, (tk, tv)) in enumerate(
+            zip(padding, lengths, ordered)
+        ):
+            if tk is None or tv is None or length == 0:
                 continue
-            keys[i : i + 1, :, p : p + length] = c._temporal_order(c.keys)[
-                ..., -length:, :
-            ]
-            values[i : i + 1, :, p : p + length] = c._temporal_order(c.values)[
-                ..., -length:, :
-            ]
+            keys[i : i + 1, :, p : p + length] = tk[..., -length:, :]
+            values[i : i + 1, :, p : p + length] = tv[..., -length:, :]
 
         cache = cls(caches[0].max_size, padding)
         cache.keys = keys
@@ -3951,6 +4208,11 @@ class BufferedRotatingKVCache(RotatingKVCache):
             return super()._temporal_order(v)
         return v[..., : self._idx, :]
 
+    def size(self):
+        if self.keep:
+            return super().size()
+        return min(int(self._idx), self.max_size)
+
     def trim(self, n):
         n = min(int(n), self._idx, self.offset)
         self.offset -= n
@@ -3998,8 +4260,10 @@ class BufferedRotatingKVCache(RotatingKVCache):
     def state(self, v):
         release_ring(self)
         self.keys, self.values = v
-        self._idx = 0 if self.keys is None else int(self.keys.shape[2])
-        self.start_position = max(0, int(self.offset) - self._idx)
+        if getattr(self, "keep", 0) == 0:
+            self._idx = 0 if self.keys is None else int(self.keys.shape[2])
+            off = getattr(self, "offset", None)
+            self.start_position = 0 if off is None else max(0, int(off) - self._idx)
 
     @property
     def meta_state(self):
@@ -4021,8 +4285,23 @@ class BufferedRotatingKVCache(RotatingKVCache):
     def meta_state(self, v):
         vals = list(map(int, v))
         self.keep, self.max_size, self.offset, self._idx = vals[:4]
-        self.start_position = vals[4] if len(vals) > 4 else 0
+        if len(vals) > 4:
+            self.start_position = vals[4]
+        else:
+            self.start_position = (
+                0
+                if getattr(self, "keys", None) is None
+                else max(0, self.offset - self._idx)
+            )
         self.buffer_size = vals[5] if len(vals) > 5 else 64
+
+    @classmethod
+    def from_state(cls, state, meta_state):
+        # gmlx: set meta_state before state so offset exists in state.setter.
+        obj = cls.__new__(cls)
+        obj.meta_state = meta_state
+        obj.state = state
+        return obj
 
 
 class BatchQuantizedKVCache(_BaseCache):
@@ -4037,6 +4316,7 @@ class BatchQuantizedKVCache(_BaseCache):
     step = 256
     _kv_routed = True
     _kv_grid = True
+    _right_padding = None
 
     def __init__(
         self,
@@ -4156,14 +4436,23 @@ class BatchQuantizedKVCache(_BaseCache):
         self.left_padding = self.left_padding[batch_indices]
         if self._right_padding is not None:
             self._right_padding = self._right_padding[batch_indices]
+        if int(self.left_padding.size) == 0:
+            self.keys = self.values = None
+            self._idx = 0
+            self._right_padding = None
+            _cascade_filter(self, batch_indices)
+            return
 
-        min_lp = self.left_padding.min().item()
-        if min_lp > 0:
+        min_lp = int(self.left_padding.min().item())
+        shift = min(min_lp, max(0, int(self._idx)))
+        if shift > 0:
             if self.keys is not None:
-                self.keys = tuple(k[..., min_lp:, :] for k in self.keys)
-                self.values = tuple(v[..., min_lp:, :] for v in self.values)
-            self._idx -= min_lp
-            self.left_padding = self.left_padding - min_lp
+                self.keys = tuple(k[..., shift:, :] for k in self.keys)
+                self.values = tuple(v[..., shift:, :] for v in self.values)
+            self._idx -= shift
+            self.left_padding = self.left_padding - shift
+        if self._idx == 0 and self.keys is not None:
+            self.keys = self.values = None
         # gmlx: the cascade stamp keeps the surviving rows.
         _cascade_filter(self, batch_indices)
 

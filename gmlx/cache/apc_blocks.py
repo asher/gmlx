@@ -41,6 +41,25 @@ def _groups(handles):
     return out
 
 
+def _gather_blocks_float_kv(pool, layer_idx: int, handles) -> tuple[mx.array, mx.array]:
+    """Gather a layer's blocks as float (K, V), dequantizing 6-stream uniform
+    quantized layers on the fly."""
+    gathered = pool.gather_blocks_layer(layer_idx, handles)
+    if len(gathered) == 2:
+        return gathered[0], gathered[1]
+    if len(gathered) == 6:
+        qcfg = getattr(pool, "kv_quant_config", None) or {}
+        bits = int(qcfg.get("bits", 8))
+        group_size = int(qcfg.get("group_size", 64))
+        kw, ks, kb, vw, vs, vb = gathered
+        fk = mx.dequantize(kw, ks, kb, group_size=group_size, bits=bits)
+        fv = mx.dequantize(vw, vs, vb, group_size=group_size, bits=bits)
+        return fk, fv
+    raise ValueError(
+        f"join_blocks: unsupported stream count {len(gathered)} for layer {layer_idx}"
+    )
+
+
 def join_blocks(blocks) -> list[tuple[mx.array, mx.array]]:
     """(keys, values) per layer of the blocks' tokens, in block order.
 
@@ -60,7 +79,7 @@ def join_blocks(blocks) -> list[tuple[mx.array, mx.array]]:
         ):
             pool = first.pool
             return [
-                pool.gather_blocks_layer(li, handles)
+                _gather_blocks_float_kv(pool, li, handles)
                 for li in first.layer_indices
             ]
         # Mixed paged + dense (or cross-pool paged) blocks: gather each block
@@ -73,7 +92,7 @@ def join_blocks(blocks) -> list[tuple[mx.array, mx.array]]:
         for h in handles:
             if getattr(h, "is_paged", False):
                 for j, li in enumerate(h.layer_indices):
-                    bk, bv = h.pool.gather_blocks_layer(li, [h])
+                    bk, bv = _gather_blocks_float_kv(h.pool, li, [h])
                     per_layer_k[j].append(bk)
                     per_layer_v[j].append(bv)
             else:

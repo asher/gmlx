@@ -122,12 +122,13 @@ def kvarn_batch_policy(model, caches, k_bits, v_bits, tail, mode="batched",
 
 
 def kvarn_convert_batch_stack(caches, policy, left_padding, k_bits, v_bits,
-                              tail) -> int:
+                              tail, *, kv_pool=None, model=None) -> int:
     """Replace the plain batch KV layers the policy quantizes with
-    BatchKVarNKVCache rows, in place, and arm the SDPA route. The plain
-    serve build and the batched speculative build share this walk, so
-    admission prices exactly what either builds (the last layer of a
-    deep stack stays fp16). Returns the number of layers converted."""
+    BatchKVarNKVCache rows (or PagedBatchKVarNKVCache when ``kv_pool`` carries
+    a ``kvarn`` PagePool), in place, and arm the SDPA route. The plain serve
+    build and the batched speculative build share this walk, so admission
+    prices exactly what either builds (the last layer of a deep stack stays
+    fp16). Returns the number of layers converted."""
     from .kv_cache import BatchKVCache
     from .kvarn_cache import BatchKVarNKVCache, ensure_registered
 
@@ -142,6 +143,15 @@ def kvarn_convert_batch_stack(caches, policy, left_padding, k_bits, v_bits,
                 tail_tokens=tail,
             )
             n += 1
+    if n and kv_pool is not None:
+        wrap_batch = getattr(kv_pool, "wrap_batch_prompt_cache", None)
+        if callable(wrap_batch):
+            try:
+                wrapped = wrap_batch(caches, left_padding, model=model)
+            except TypeError:
+                wrapped = wrap_batch(caches, left_padding)
+            if isinstance(wrapped, list) and len(wrapped) == len(caches):
+                caches[:] = wrapped
     return n
 
 
@@ -222,6 +232,16 @@ def _ppb_kvarn_policy(batch, kwargs):
 _CKPT_NOTED = [False]
 
 
+def _kvarn_kv_pool_eligible(batch, kwargs) -> bool:
+    draft_model = kwargs.get("draft_model", getattr(batch, "draft_model", None))
+    draft_kind = kwargs.get("draft_kind", getattr(batch, "draft_kind", None))
+    if draft_model is not None and draft_kind is not None and draft_kind != "mtp":
+        return False
+    if kwargs.get("kv_key_bits") is not None or kwargs.get("kv_value_bits") is not None:
+        return False
+    return True
+
+
 def ensure_ppb_kvarn(batch, kwargs, *, ckpt_active: bool) -> bool:
     """Convert a ckpt-active hybrid's B=1 prompt cache to kvarn in place.
 
@@ -249,6 +269,29 @@ def ensure_ppb_kvarn(batch, kwargs, *, ckpt_active: bool) -> bool:
     _, n = quantize_stack(batch.prompt_cache, policy)
     if not n:
         return False
+    kv_pool = (
+        getattr(batch, "_kv_pool", None)
+        if _kvarn_kv_pool_eligible(batch, kwargs)
+        else None
+    )
+    if kv_pool is None and _kvarn_kv_pool_eligible(batch, kwargs):
+        kv_pool = kwargs.get("kv_pool")
+    if kv_pool is not None:
+        wrap = getattr(kv_pool, "wrap_prompt_cache", None)
+        if callable(wrap):
+            try:
+                wrapped = wrap(batch.prompt_cache, model=batch.model)
+            except TypeError:
+                wrapped = wrap(batch.prompt_cache)
+            if isinstance(wrapped, list):
+                setter = getattr(batch, "set_prompt_cache", None)
+                if callable(setter):
+                    setter(wrapped)
+                else:
+                    batch.prompt_cache = wrapped
+                stamp_fn = getattr(batch, "_stamp_paged_hint", None)
+                if callable(stamp_fn):
+                    stamp_fn(batch.prompt_cache)
     if not _CKPT_NOTED[0]:
         _CKPT_NOTED[0] = True
         _log.info(kv_line("serve ckpt", policy))
@@ -278,7 +321,10 @@ def _install_make_cache(_ar, _gen):
         kv_quant_scheme=None,
         **kwargs,
     ):
+        kv_pool = kwargs.pop("kv_pool", None)
         if kv_quant_scheme != "kvarn" or _spec_build[0]:
+            if kv_pool is not None:
+                kwargs["kv_pool"] = kv_pool
             return _orig(
                 model,
                 left_padding,
@@ -295,8 +341,15 @@ def _install_make_cache(_ar, _gen):
 
         k_bits, v_bits, tail = _serve_widths_and_tail(model)
         # The scheme owns the width request either way: a declined model
-        # serves fp16, never the affine quantized batch cache.
-        caches = _orig(model, left_padding, kv_bits=None, **kwargs)
+        # serves fp16, never the affine quantized batch cache. Hold kv_pool
+        # until after kvarn conversion so dense_pool only wraps held-fp16
+        # layers and kvarn_pool wraps converted BatchKVarNKVCache layers.
+        asym = (
+            kwargs.get("kv_key_bits") is not None
+            or kwargs.get("kv_value_bits") is not None
+        )
+        eff_pool = None if asym else kv_pool
+        caches = _orig(model, left_padding, kv_bits=None, kv_pool=None, **kwargs)
         policy = kvarn_batch_policy(model, caches, k_bits, v_bits, tail)
         if policy.verdict not in ("full", "partial"):
             if note_once(model, "serve-batch-declined"):
@@ -305,9 +358,26 @@ def _install_make_cache(_ar, _gen):
                     type(model).__name__,
                     policy.reason,
                 )
+            if eff_pool is not None:
+                wrap_batch = getattr(eff_pool, "wrap_batch_prompt_cache", None)
+                if callable(wrap_batch):
+                    try:
+                        wrapped = wrap_batch(caches, left_padding, model=model)
+                    except TypeError:
+                        wrapped = wrap_batch(caches, left_padding)
+                    if isinstance(wrapped, list):
+                        return wrapped
             return caches
-        n = kvarn_convert_batch_stack(caches, policy, left_padding, k_bits,
-                                      v_bits, tail)
+        n = kvarn_convert_batch_stack(
+            caches,
+            policy,
+            left_padding,
+            k_bits,
+            v_bits,
+            tail,
+            kv_pool=eff_pool,
+            model=model,
+        )
         if n:
             from gmlx.cache.kv_policy import kv_line
 
@@ -335,14 +405,49 @@ def _install_ppb_fastpath(_ar):
         # were converted in place further down the init chain
         # (ensure_ppb_kvarn) and decline as already converted; a
         # warm-adopted cache declines as populated/trimmed.
-        if _ppb_rebuild_declined(self, kwargs) is not None:
+        reason, policy = _ppb_kvarn_policy(self, kwargs)
+        if reason is not None:
             return
+        kv_pool = (
+            getattr(self, "_kv_pool", None)
+            if _kvarn_kv_pool_eligible(self, kwargs)
+            else None
+        )
+        if kv_pool is None and _kvarn_kv_pool_eligible(self, kwargs):
+            kv_pool = kwargs.get("kv_pool")
+        if kv_pool is not None and policy is not None:
+            from gmlx.cache.page_pool import pool_for_kind
+
+            if pool_for_kind(kv_pool, "kvarn") is not None:
+                from gmlx.cache.kv_policy import quantize_stack
+                from .kvarn_cache import ensure_registered
+
+                ensure_registered()
+                _, n = quantize_stack(self.prompt_cache, policy)
+                if n:
+                    wrap = getattr(kv_pool, "wrap_prompt_cache", None)
+                    if callable(wrap):
+                        try:
+                            wrapped = wrap(self.prompt_cache, model=self.model)
+                        except TypeError:
+                            wrapped = wrap(self.prompt_cache)
+                        if isinstance(wrapped, list):
+                            setter = getattr(self, "set_prompt_cache", None)
+                            if callable(setter):
+                                setter(wrapped)
+                            else:
+                                self.prompt_cache = wrapped
+                            stamp_fn = getattr(self, "_stamp_paged_hint", None)
+                            if callable(stamp_fn):
+                                stamp_fn(self.prompt_cache)
+                return
         new_caches = _ar._make_cache(
             self.model,
             list(self._left_padding_per_row),
             kv_bits=None,
             kv_group_size=kwargs.get("kv_group_size", 64),
             kv_quant_scheme="kvarn",
+            kv_pool=kv_pool,
         )
         setter = getattr(self, "set_prompt_cache", None)
         if callable(setter):
@@ -354,6 +459,9 @@ def _install_ppb_fastpath(_ar):
                 getattr(self, "prompt_cache", None), exclude=new_caches
             )
             self.prompt_cache = new_caches
+        stamp_fn = getattr(self, "_stamp_paged_hint", None)
+        if callable(stamp_fn):
+            stamp_fn(self.prompt_cache)
 
     _kvarn_ppb_init.__dict__[_PPB_FLAG] = True
     ppb.__init__ = link(_kvarn_ppb_init, _orig_init)

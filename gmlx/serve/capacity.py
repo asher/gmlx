@@ -147,6 +147,13 @@ def _kvarn_boot_pricing(geometry, e, raw, cfg, mtp):
     record = kvarn_bytes_per_element(k, v)
     rows = kvarn_fixed_tokens(tail)
     step = kvarn_step_tokens()
+    try:
+        from gmlx.cache.page_pool import paged_kvarn_enabled
+        from gmlx.cache.paged_kv import kq_has_paged_kvarn_ops
+
+        paged_kvarn = paged_kvarn_enabled(e) and kq_has_paged_kvarn_ops()
+    except Exception:
+        paged_kvarn = False
     n = len(geometry)
     bpe, regions, steps = [], [], []
     for i, g in enumerate(geometry):
@@ -161,7 +168,7 @@ def _kvarn_boot_pricing(geometry, e, raw, cfg, mtp):
         else:
             bpe.append(record)
             regions.append(((rows, FP16_BPE),))
-            steps.append(step)
+            steps.append(0 if paged_kvarn else step)
     return bpe, regions, steps
 
 

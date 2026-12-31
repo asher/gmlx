@@ -782,6 +782,7 @@ class _ChatBuild:
                         env=env,
                         context_length=int(ctx_len),
                         kv_quant_active=kv_quant_on,
+                        kv_policy=kv_policy,
                     )
                     if kv_pool is not None:
                         rg.kv_pool = kv_pool

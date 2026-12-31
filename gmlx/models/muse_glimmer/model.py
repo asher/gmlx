@@ -176,7 +176,11 @@ def _cache_claims_fa_verify_pre(
         if lease is None or (lease.admitted and not lease.single_run):
             return False
         streams = cache.pool.layer_streams(cache.layer_idx)
-        if streams and (streams[0].dtype != dtype or streams[1].dtype != dtype):
+        if streams and (
+            len(streams) != 2
+            or streams[0].dtype != dtype
+            or streams[1].dtype != dtype
+        ):
             return False
         if getattr(cache, "is_paged_window", False):
             if int(getattr(cache, "keep", 0) or 0) != 0:
@@ -191,7 +195,13 @@ def _cache_claims_fa_verify_pre(
         return False
     ks = getattr(cache, "keys", None)
     vs = getattr(cache, "values", None)
-    if ks is not None and (ks.dtype != dtype or vs is None or vs.dtype != dtype):
+    if ks is not None and (
+        isinstance(ks, tuple)
+        or isinstance(vs, tuple)
+        or ks.dtype != dtype
+        or vs is None
+        or vs.dtype != dtype
+    ):
         return False
     tc = type(cache)
     if is_plain_kv_cache(cache):
@@ -254,6 +264,8 @@ def _fa_verify_sdpa(
     if fn is None:
         return None
     dt = queries.dtype
+    if not isinstance(keys, mx.array) or not isinstance(values, mx.array):
+        return None
     if dt not in (mx.float16, mx.bfloat16) or keys.dtype != dt or values.dtype != dt:
         return None
     B, Hq, qL, D = queries.shape
@@ -664,12 +676,18 @@ def _cache_kv_dtypes_match(c, dtype) -> bool:
         streams = c.pool.layer_streams(c.layer_idx)
         if not streams:
             return True
-        return streams[0].dtype == dtype and streams[1].dtype == dtype
+        return (
+            len(streams) == 2
+            and streams[0].dtype == dtype
+            and streams[1].dtype == dtype
+        )
     ks = getattr(c, "keys", None)
     if ks is None:
         return True
+    if not isinstance(ks, mx.array):
+        return False
     vs = getattr(c, "values", None)
-    return ks.dtype == dtype and vs is not None and vs.dtype == dtype
+    return ks.dtype == dtype and isinstance(vs, mx.array) and vs.dtype == dtype
 
 
 class MuseGlimmerModel(nn.Module):

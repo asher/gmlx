@@ -120,7 +120,7 @@ class TestPagedWindowModesAndBudget:
         assert paged_dense_enabled({"GMLX_KV_PAGED": "window"}) is False
         assert paged_window_enabled({"GMLX_KV_PAGED": "window"}) is True
         assert paged_kv_modes({"GMLX_KV_PAGED": "all"}) == frozenset(
-            ("dense", "window")
+            ("dense", "window", "kv8", "kvarn")
         )
         assert paged_dense_enabled({"GMLX_KV_PAGED": "all"}) is True
         assert paged_window_enabled({"GMLX_KV_PAGED": "all"}) is True

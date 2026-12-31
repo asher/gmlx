@@ -46,6 +46,8 @@ def _plain_batch_caches(caches):
         elif type(c) is BatchKVCache or (
             getattr(c, "is_paged_batch", False)
             and not getattr(c, "is_paged_window", False)
+            and not getattr(c, "is_paged_quant", False)
+            and not getattr(c, "is_paged_kvarn", False)
         ):
             yield c
 

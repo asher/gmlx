@@ -2395,10 +2395,15 @@ def _owned_decode_rounds_body(
                  else contextlib.nullcontext()):
             if verify_input is None:
                 verify_input = _verify_input(drafts, first)
+            _has_kvarn_target = any(
+                getattr(c, "kv_quant_scheme", None) == "kvarn"
+                for c in prompt_cache
+            )
             need_skv = bool(
                 _needs_shared_kv
                 and not (
-                    _is_paged_target and _can_reread_shared_kv(lm, prompt_cache)
+                    (_is_paged_target or _has_kvarn_target)
+                    and _can_reread_shared_kv(lm, prompt_cache)
                 )
             )
             return _mtp_verify_target(
@@ -2708,10 +2713,14 @@ def _owned_decode_rounds_body(
                     verify_input = mx.concatenate(
                         [mx.array([[b]], dtype=token_dtype), draft_tokens],
                         axis=1)
+                    _has_kvarn_forced = any(
+                        getattr(c, "kv_quant_scheme", None) == "kvarn"
+                        for c in prompt_cache
+                    )
                     need_skv = bool(
                         _needs_shared_kv
                         and not (
-                            _is_paged_target
+                            (_is_paged_target or _has_kvarn_forced)
                             and _can_reread_shared_kv(lm, prompt_cache)
                         )
                     )
@@ -5063,24 +5072,41 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
     done_idx = 0
     ok = False
     ingested_inj: list[Any] | None = None
+    quant_lift_leases = {
+        id(ca._lease)
+        for ca in prompt_cache
+        if getattr(ca, "is_paged_quant", False)
+        and not getattr(ca, "is_paged_batch", False)
+        and not getattr(ca, "_dense_fallback", False)
+        and getattr(ca, "_lease", None) is not None
+    }
+    ingest_targets = [
+        None if id(getattr(ca, "_lease", None)) in quant_lift_leases else ca
+        for ca in prompt_cache
+    ]
     if any(
-        (
-            getattr(ca, "is_paged_batch", False)
-            or (
-                getattr(ca, "is_paged", False)
-                and not getattr(ca, "_dense_fallback", False)
+        ca is not None
+        and (
+            (
+                getattr(ca, "is_paged_batch", False)
+                or getattr(ca, "is_paged", False)
             )
+            and not getattr(ca, "_dense_fallback", False)
         )
-        and not getattr(cb, "is_paged_batch", False)
         and not (
-            getattr(cb, "is_paged", False)
+            (
+                getattr(cb, "is_paged_batch", False)
+                or getattr(cb, "is_paged", False)
+            )
             and not getattr(cb, "_dense_fallback", False)
         )
-        for ca, cb in zip(prompt_cache, inj_cache)
+        for ca, cb in zip(ingest_targets, inj_cache)
     ):
         from gmlx.cache.paged_kv import ingest_dense_stack_for_paged_batch
 
-        ingested_inj = ingest_dense_stack_for_paged_batch(prompt_cache, inj_cache)
+        ingested_inj = ingest_dense_stack_for_paged_batch(
+            ingest_targets, inj_cache
+        )
     src_inj = ingested_inj if ingested_inj is not None else inj_cache
     from gmlx.cache.paged_kv import mark_explicit_commit
 
@@ -5090,7 +5116,23 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
             done_idx = i
             orig_live = cache
             orig_live_members = getattr(cache, "caches", None)
-            lifted = _lift_live_cache(cache)
+            if (
+                quant_lift_leases
+                and getattr(cache, "is_paged", False)
+                and not getattr(cache, "is_paged_batch", False)
+                and not getattr(cache, "_dense_fallback", False)
+                and not getattr(cache, "is_paged_quant", False)
+                and id(getattr(cache, "_lease", None)) in quant_lift_leases
+                and hasattr(cache, "_detached_dense_copy")
+            ):
+                from gmlx.cache.kv_cache import BatchKVCache
+                from gmlx.upstream.cascade_sdpa import carry_stamp
+
+                dc_live = cache._detached_dense_copy()
+                lifted = BatchKVCache.merge([dc_live])
+                carry_stamp(cache, lifted)
+            else:
+                lifted = _lift_live_cache(cache)
             if lifted is not orig_live:
                 prompt_cache[i] = cache = lifted
                 replaced.append(orig_live)
@@ -5107,14 +5149,30 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
                 cur_inj_entry = src_inj[i]
                 orig_inj_members = getattr(cur_inj_entry, "caches", None)
                 other = _lift_injected_cache(cache, cur_inj_entry)
-                if getattr(cache, "is_paged_batch", False) != getattr(
-                    other, "is_paged_batch", False
-                ):
-                    if getattr(cache, "is_paged_batch", False):
+                cache_is_paged = getattr(cache, "is_paged_batch", False) and not getattr(
+                    cache, "_dense_fallback", False
+                )
+                other_is_paged = getattr(other, "is_paged_batch", False) and not getattr(
+                    other, "_dense_fallback", False
+                )
+                if cache_is_paged != other_is_paged:
+                    if cache_is_paged:
                         replaced.append(cache)
                         prompt_cache[i] = cache = cache.to_dense_batch()
                         extend_fn = cache.extend
-                    if getattr(other, "is_paged_batch", False):
+                    if other_is_paged:
+                        replaced.append(other)
+                        other = other.to_dense_batch()
+                if not (cache_is_paged and other_is_paged):
+                    if getattr(cache, "is_paged_batch", False) and getattr(
+                        cache, "_dense_fallback", False
+                    ):
+                        replaced.append(cache)
+                        prompt_cache[i] = cache = cache.to_dense_batch()
+                        extend_fn = cache.extend
+                    if getattr(other, "is_paged_batch", False) and getattr(
+                        other, "_dense_fallback", False
+                    ):
                         replaced.append(other)
                         other = other.to_dense_batch()
                 extend_fn(other)
@@ -5142,29 +5200,12 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
         # Restore explicit_commit=False on any src_inj lease that was not
         # transferred into live prompt_cache (for example standalone or
         # un-extended layers).
-        live_lease_ids = {
-            id(ls)
-            for c in prompt_cache
-            for ls in (
-                (getattr(r, "lease", None) for r in getattr(c, "rows", ()))
-                if getattr(c, "holds_row_caches", False)
-                else (getattr(c, "lease", None),)
-            )
-            if ls is not None
-        }
-        untransferred = []
-        for c in src_inj:
-            if getattr(c, "holds_row_caches", False):
-                for r in getattr(c, "rows", ()):
-                    ls = getattr(r, "lease", None)
-                    if ls is not None and id(ls) not in live_lease_ids:
-                        untransferred.append(r)
-            else:
-                ls = getattr(c, "lease", None)
-                if ls is not None and id(ls) not in live_lease_ids:
-                    untransferred.append(c)
-        if untransferred:
-            mark_explicit_commit(untransferred, False)
+        from gmlx.cache.paged_kv import _walk_paged_leases
+
+        live_lease_ids = {id(ls) for ls in _walk_paged_leases(prompt_cache)}
+        for ls in _walk_paged_leases(src_inj):
+            if id(ls) not in live_lease_ids:
+                ls.explicit_commit = False
         if replaced:
             release_prompt_cache(replaced, exclude=prompt_cache)
 
@@ -5659,7 +5700,12 @@ def _shared_kv_has_paged_view(shared_kv: dict | None) -> bool:
         return False
     for pair in shared_kv.values():
         if isinstance(pair, (tuple, list)) and len(pair) >= 2:
-            if hasattr(pair[0], "materialize") or hasattr(pair[1], "materialize"):
+            if (
+                hasattr(pair[0], "materialize")
+                or hasattr(pair[1], "materialize")
+                or (hasattr(pair[0], "cache") and hasattr(pair[0], "side"))
+                or (hasattr(pair[1], "cache") and hasattr(pair[1], "side"))
+            ):
                 return True
     return False
 
@@ -6116,9 +6162,17 @@ def _owned_decode_rounds_batch_body(
             reread_init = None
         elif (
             shared_kv
-            and entry_lp is not None
+            and (
+                entry_lp is not None
+                or any(
+                    getattr(c, "kv_quant_scheme", None) == "kvarn"
+                    for c in _leaf_caches(prompt_cache)
+                )
+            )
             and any(
-                hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+                hasattr(c, "rotated")
+                or getattr(c, "is_paged_batch", False)
+                or getattr(c, "kv_quant_scheme", None) == "kvarn"
                 for c in _leaf_caches(prompt_cache)
             )
         ):
@@ -6455,7 +6509,9 @@ def _owned_decode_rounds_batch_body(
         if not _needs_shared_kv or gated:
             return False
         will_reread = has_paged_layers(prompt_cache) or any(
-            hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+            hasattr(c, "rotated")
+            or getattr(c, "is_paged_batch", False)
+            or getattr(c, "kv_quant_scheme", None) == "kvarn"
             for c in _leaf_caches(prompt_cache)
         )
         return not (will_reread and _can_reread_shared_kv(lm, prompt_cache))
@@ -6597,6 +6653,7 @@ def _owned_decode_rounds_batch_body(
                     hasattr(c, "rotated")
                     or hasattr(c, "_temporal_order")
                     or getattr(c, "is_paged_batch", False)
+                    or getattr(c, "kv_quant_scheme", None) == "kvarn"
                     for c in _leaf_caches(inj_cache)
                 )
                 if _needs_shared_kv and not gated and inj_skv is not None:
@@ -7298,7 +7355,9 @@ def _owned_decode_rounds_batch_body(
 
         _has_paged_batch = has_paged_layers(prompt_cache)
         _has_dense_hybrid_batch = any(
-            hasattr(c, "rotated") or getattr(c, "is_paged_batch", False)
+            hasattr(c, "rotated")
+            or getattr(c, "is_paged_batch", False)
+            or getattr(c, "kv_quant_scheme", None) == "kvarn"
             for c in _leaf_caches(prompt_cache)
         )
         _shared_kv_pre_aligned = False

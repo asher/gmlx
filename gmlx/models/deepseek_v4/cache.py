@@ -813,6 +813,10 @@ class DS4BatchPoolingCache(_BaseCache):
         return list(self._left_padding)
 
     @property
+    def batch_size(self) -> int:
+        return len(self._left_padding)
+
+    @property
     def offset(self):
         return mx.array(self._pool_lengths, dtype=mx.int32)
 

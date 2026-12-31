@@ -109,12 +109,20 @@ OWNED_FIXES = {
     # A trim through a buffer in temporal order drops the trimmed columns.
     "RotatingKVCache": {f"RotatingKVCache/{k}" for k in _TRIMMED},
     "RotatingKVCache keep": {f"RotatingKVCache keep/{k}" for k in _TRIMMED},
+    # from_state orders meta_state before state and preserves keep > 0 _idx,
+    # and prefix_cache_restore un-rotates 4-tuple snapshots when keep == 0.
+    "BufferedRotatingKVCache": {
+        "BufferedRotatingKVCache/029 from_state",
+        "BufferedRotatingKVCache/040 prefix_cache_restore",
+    },
     "BatchRotatingKVCache": {
         f"BatchRotatingKVCache/{k}" for k in (
             "021 view", "022 after trim", "029 state", "032 extract 0",
             "033 extract 1", "034 filter", "035 extend", "039 deepcopy")}
     # from_state seeds _lengths, which the stock restore leaves unset.
     | {"BatchRotatingKVCache/031 from_state"}
+    # state guards keys is None after an empty filter.
+    | {"BatchRotatingKVCache/040 state of an empty cache"}
     # A decode step over unpadded rows takes no mask.
     | {"BatchRotatingKVCache/014 make_mask (1,) "
        "[('return_array', False), ('window_size', None)]"},
