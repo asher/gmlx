@@ -470,8 +470,13 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
         rank = int(self.config.text.kv_lora_rank)
         entry = self._entry(self.config.kv_layers[layer])
         sel = self._picked(self.config.index_layers[layer], anchor)
-        if sel is not None:
-            keys = hy.split_cache(entry)[0].keys
+        kv_c = hy.split_cache(entry)[0]
+        if sel is not None and not (
+            getattr(kv_c, "is_paged", False)
+            and not getattr(kv_c, "_dense_fallback", False)
+            and not kv_c.lease.single_run
+        ):
+            keys = kv_c.keys
             if draft_kernels.context_eligible(keys, sel, rank):
                 return draft_kernels.context(keys, sel, anchor, self._kpool,
                                              rank)

@@ -225,6 +225,8 @@ def _row_kv_for_fallback(
             if d.keys is None or d.values is None:
                 raise RuntimeError("dense fallback RotatingKVCache has no keys")
             tk, tv = d._temporal_order(d.keys), d._temporal_order(d.values)
+            if int(tv.shape[-1]) == 0:
+                tv = tk
             w_cap = int(getattr(row_cache, "max_size", 0) or 0)
             if w_cap > 0:
                 need_cap = max(0, w_cap - 1) + max(1, int(q_len))

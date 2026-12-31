@@ -6744,10 +6744,14 @@ def _fused_qsa_whole_paged(layer, h, c, table, *,
     _FUSED_TICK[0] += 1
     rec[-1][0] = _FUSED_TICK[0]
     object.__setattr__(layer, "_whole_hin", (h_arr.shape[2:], h_arr.dtype, ftag))
+    s_vb = _vb.current()
+    b_prev = s_vb.bound if s_vb is not None else 0
     try:
         outs = _vb.call(rec[0], ins)
     except ValueError:
         return None
+    if s_vb is not None and s_vb.bound > b_prev:
+        c.pool.note_bound_session(s_vb.sid)
     return W.paged_commit(c, outs, L, nb_new, pend=bool(rec[1]))
 
 

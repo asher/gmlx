@@ -1017,7 +1017,7 @@ class PagedMSAKVCache(MSAKVCache):
                     self.layer_idx,
                     lease.extent_id,
                     (rk, rv, rik),
-                    lease_id=id(lease),
+                    lease_id=lease._holder_key,
                 )
                 mx.async_eval(rk, rv, rik)
             else:
@@ -2009,7 +2009,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
                     self.layer_idx,
                     lease.extent_id,
                     (rk, rv, rik),
-                    lease_id=id(lease),
+                    lease_id=lease._holder_key,
                 )
                 mx.async_eval(rk, rv, rik)
             else:

@@ -1519,6 +1519,12 @@ class PagedBatchKVCache(_BaseCache):
             object.__setattr__(self, "kv_quant_unsupported", True)
         if any(getattr(r, "kv_policy_exempt", False) for r in self.rows):
             object.__setattr__(self, "kv_policy_exempt", True)
+        if any(
+            getattr(r, "preserve_auxiliary_kv_state", False) for r in self.rows
+        ):
+            object.__setattr__(self, "preserve_auxiliary_kv_state", True)
+        if any(getattr(r, "is_paged_hy_v4_flash", False) for r in self.rows):
+            object.__setattr__(self, "is_paged_hy_v4_flash", True)
         if left_padding is not None:
             pads = [int(p) for p in left_padding]
             has_content = any(r.offset > 0 for r in self.rows)
@@ -2242,6 +2248,8 @@ class PagedBatchKVCache(_BaseCache):
         if not caches:
             raise ValueError("PagedBatchKVCache.merge requires at least one cache")
         first = caches[0]
+        if len(caches) == 1 and type(first) is cls:
+            return first
         if not isinstance(first, PagedKVCache):
             raise TypeError(
                 f"PagedBatchKVCache.merge expects PagedKVCache rows, got {type(first).__name__}"
@@ -4961,6 +4969,8 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                 "PagedBatchWindowKVCache.merge requires at least one cache"
             )
         first = caches[0]
+        if len(caches) == 1 and type(first) is cls:
+            return first
         if not isinstance(first, PagedWindowKVCache):
             raise TypeError(
                 "PagedBatchWindowKVCache.merge expects PagedWindowKVCache rows, "
@@ -6019,7 +6029,9 @@ def ingest_dense_stack_for_paged_batch(
         return None
     # Group layers to ingest by pool id so dense, window, kvarn, and qsa pools
     # each get one shared RowLease per incoming row.
-    pool_groups: dict[int, tuple[PagePool, list[tuple[tuple[int, ...], str]]]] = {}
+    pool_groups: dict[
+        int, tuple[PagePool, list[tuple[tuple[int, ...], str, bool]]]
+    ] = {}
     b_in: int | None = None
     leaf_pairs = _iter_aligned_leaf_paths(paged_stack, dense_stack)
     for path, ca, cb in leaf_pairs:
@@ -6152,6 +6164,13 @@ def ingest_dense_stack_for_paged_batch(
                 b_cur = len(cb_rows)
             else:
                 b_cur = 1
+        elif getattr(ca, "is_paged_hy_v4", False) or (
+            type(ca).__name__ == "BatchHyV4KVCache"
+        ):
+            # HyV4 uses BatchHyV4KVCache whose extend() joins mixed paged and
+            # dense rows zero-copy; return None so sibling indexer leaves inside
+            # the same CacheList are not converted to PagedBatchKVCache.
+            return None
         elif getattr(ca, "is_paged_msa", False):
             # MSA uses RowBatchCache whose extend() keeps mixed rows cleanly
             # without copying.
@@ -6174,15 +6193,16 @@ def ingest_dense_stack_for_paged_batch(
                 if is_dense_batch
                 else 1
             )
+        is_single_nested = len(path) > 1 and bool(is_dense_single)
         if b_in is None:
             b_in = b_cur
         elif b_cur != b_in:
             return None
         grp = pool_groups.get(id(pool))
         if grp is None:
-            pool_groups[id(pool)] = (pool, [(path, kind)])
+            pool_groups[id(pool)] = (pool, [(path, kind, is_single_nested)])
         else:
-            grp[1].append((path, kind))
+            grp[1].append((path, kind, is_single_nested))
 
     if not pool_groups or not b_in:
         return None
@@ -6194,7 +6214,7 @@ def ingest_dense_stack_for_paged_batch(
             max_w = max(
                 (
                     int(_get_cache_at_path(paged_stack, path).max_size)
-                    for path, kind in items
+                    for path, kind, _ in items
                     if kind == "window"
                 ),
                 default=0,
@@ -6205,7 +6225,7 @@ def ingest_dense_stack_for_paged_batch(
             for lease in leases:
                 lease.set_hit_route("batch")
             all_leases.extend(leases)
-            for path, kind in items:
+            for path, kind, is_single_nested in items:
                 ca = _get_cache_at_path(paged_stack, path)
                 cb = _get_cache_at_path(dense_stack, path)
                 li = int(ca.layer_idx)
@@ -6258,6 +6278,9 @@ def ingest_dense_stack_for_paged_batch(
                                         "window PagePool exhausted while ingesting dense row"
                                     )
                         win_rows.append(rc_w)
+                    if is_single_nested and len(win_rows) == 1:
+                        _set_cache_at_path(out, path, win_rows[0])
+                        continue
                     lp_raw = getattr(cb, "left_padding", None)
                     lp_list = (
                         [max(0, int(x)) for x in lp_raw.tolist()]
@@ -6329,6 +6352,9 @@ def ingest_dense_stack_for_paged_batch(
                                         "PagePool exhausted while ingesting dense quantized row"
                                     )
                         in_qrows.append(rc_q)
+                    if is_single_nested and len(in_qrows) == 1:
+                        _set_cache_at_path(out, path, in_qrows[0])
+                        continue
                     lp_raw = getattr(cb, "left_padding", None)
                     lp = (
                         [int(x) for x in lp_raw.tolist()]
@@ -6524,8 +6550,21 @@ def ingest_dense_stack_for_paged_batch(
                 else:
                     in_rows: list[PagedKVCache] = []
                     cb_has_keys = getattr(cb, "keys", None) is not None
+                    is_hvf_target = getattr(
+                        ca, "is_paged_hy_v4_flash", False
+                    ) or any(
+                        getattr(r, "is_paged_hy_v4_flash", False)
+                        for r in getattr(ca, "rows", ())
+                    )
+                    row_cls: type[PagedKVCache] = PagedKVCache
+                    if is_hvf_target:
+                        from gmlx.cache.paged_latent import (
+                            PagedHyV4FlashKVCache,
+                        )
+
+                        row_cls = PagedHyV4FlashKVCache
                     for bi in range(b_in):
-                        rc = PagedKVCache.create(pool, leases[bi], li)
+                        rc = row_cls.create(pool, leases[bi], li)
                         if cb_has_keys:
                             ex = cb.extract(bi) if type(cb) is BatchKVCache else cb
                             if ex.keys is not None and int(ex.offset) > 0:
@@ -6535,6 +6574,9 @@ def ingest_dense_stack_for_paged_batch(
                                         "PagePool exhausted while ingesting dense row"
                                     )
                         in_rows.append(rc)
+                    if is_single_nested and len(in_rows) == 1:
+                        _set_cache_at_path(out, path, in_rows[0])
+                        continue
                     lp_raw = getattr(cb, "left_padding", None)
                     lp = (
                         [int(x) for x in lp_raw.tolist()]

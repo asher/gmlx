@@ -1996,6 +1996,7 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             context_length=512,
             budget_bytes=32 << 20,
         )
+        pool.extent_schedule = lambda: [16] * 16
         try:
             # Put both leases in the same extent and force split-row so
             # snapshot_cursor captures ext.slabs[0] and Lease B writes via
@@ -2171,6 +2172,7 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             context_length=512,
             budget_bytes=32 << 20,
         )
+        pool.extent_schedule = lambda: [16] * 16
         try:
             # Case A: intervening single-run write by Lease D after snap_a.
             la = pool.create_lease()
@@ -2427,6 +2429,18 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             mx.eval(got_q)
             assert _max_abs_diff(got_q, ref_q) < 2e-2
 
+            # Also extend the live B>=2 PagedBatchQSAKVCache with another dense
+            # BatchQSAKVCache (covers both single-row and multi-row paged base).
+            db3 = make_prompt_cache(q_model)
+            db4 = make_prompt_cache(q_model)
+            mx.eval(q_model(mx.array([p0], dtype=mx.int32), cache=db3))
+            mx.eval(q_model(mx.array([p1], dtype=mx.int32), cache=db4))
+            dense_b2 = _ar._extend_cache(db3, db4)
+            joined_q = _ar._extend_cache(joined_q, dense_b2)
+            p_qsa = [c for c in joined_q if isinstance(c, PagedBatchQSAKVCache)]
+            assert p_qsa and len(p_qsa[0].rows) == 5
+            assert all(c.all_rows_active_paged() for c in p_qsa)
+
             # snapshot_cursor must raise TypeError if a row is dense fallback.
             saved_row = p_qsa[0].rows[1]
             p_qsa[0].rows[1] = QSAKVCache(4)
@@ -2477,6 +2491,20 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             got_n = n_model(step3, cache=joined_n)[:, -1, :]
             mx.eval(got_n)
             assert _max_abs_diff(got_n, ref_n) < 2e-2
+
+            # Also extend the live B>=2 PagedBatchNemochonkAttnCache with
+            # another dense BatchNemochonkAttnCache.
+            db3 = make_prompt_cache(n_model)
+            db4 = make_prompt_cache(n_model)
+            mx.eval(n_model(mx.array([p0], dtype=mx.int32), cache=db3))
+            mx.eval(n_model(mx.array([p1], dtype=mx.int32), cache=db4))
+            dense_nb2 = _ar._extend_cache(db3, db4)
+            joined_n = _ar._extend_cache(joined_n, dense_nb2)
+            p_nemo = [
+                c for c in joined_n if isinstance(c, PagedBatchNemochonkAttnCache)
+            ]
+            assert p_nemo and len(p_nemo[0].rows) == 5
+            assert all(c.all_rows_active_paged() for c in p_nemo)
 
             # snapshot_cursor must raise TypeError if a row is dense fallback.
             saved_nr = p_nemo[0].rows[1]
@@ -2574,6 +2602,425 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             assert wpool.pool_unclosed_leases == 0
         finally:
             wpool.close()
+
+    def test_row_kv_for_fallback_width0_window_dense_fallback(self):
+        """_row_kv_for_fallback substitutes tv = tk for a 1-stream width-0 V
+        PagedWindowKVCache that fell back to dense RotatingKVCache."""
+        from gmlx.cache.paged_sdpa import _row_kv_for_fallback
+
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            pool_kind="window",
+            allow_latent=True,
+        )
+        try:
+            lease = pool.create_lease(window_size=16)
+            wc = PagedWindowKVCache.create(pool, lease, 0, max_size=16)
+            k = mx.random.normal((1, 1, 10, 32)).astype(mx.float16)
+            v0 = mx.zeros((1, 1, 10, 0), dtype=mx.float16)
+            mx.eval(k, v0)
+            wc.update_and_fetch(k, v0)
+            wc._switch_lease_to_dense()
+            assert wc._dense_fallback is True
+            tk, tv = _row_kv_for_fallback(wc, q_len=1)
+            assert tk.shape == (1, 1, 10, 32)
+            assert tv.shape == (1, 1, 10, 32)
+            q = mx.random.normal((1, 2, 1, 32)).astype(mx.float16)
+            out = mx.fast.scaled_dot_product_attention(q, tk, tv, scale=32**-0.5)
+            mx.eval(out)
+            assert out.shape == (1, 2, 1, 32)
+            wc.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_hy_v4_dense_fallback_join_and_hy_v4_flash_ingest_flags(self):
+        """Joining paged hy_v4 with a _dense_fallback row via _extend_cache
+        preserves BatchHyV4KVCache without crashing; joining paged hy_v4_flash
+        with dense HyV4FlashKVCache preserves PagedHyV4FlashKVCache and batch
+        auxiliary flags."""
+        from gmlx.cache.paged_kv import PagedBatchKVCache
+        from gmlx.cache.paged_latent import PagedHyV4FlashKVCache
+        from tests.cluster import tiny_families as tf
+
+        # 1. hy_v4: paged row + _dense_fallback row joined via _extend_cache.
+        m_v4 = tf.build("hy_v4")
+        p_v4 = build_page_pool_for_model(
+            m_v4, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+        )
+        assert p_v4 is not None
+        try:
+            p0 = [(i * 3 + 1) % 60 + 1 for i in range(10)]
+            p1 = [(i * 5 + 2) % 60 + 1 for i in range(12)]
+            d0 = make_prompt_cache(m_v4)
+            d1 = make_prompt_cache(m_v4)
+            mx.eval(m_v4(mx.array([p0], dtype=mx.int32), cache=d0))
+            mx.eval(m_v4(mx.array([p1], dtype=mx.int32), cache=d1))
+            d_b = _ar._extend_cache(d0, d1)
+            step = mx.array([[7], [9]], dtype=mx.int32)
+            ref = m_v4(step, cache=d_b)[:, -1, :]
+            mx.eval(ref)
+
+            c0 = make_prompt_cache(m_v4, kv_pool=p_v4)
+            c1 = make_prompt_cache(m_v4, kv_pool=p_v4)
+            mx.eval(m_v4(mx.array([p0], dtype=mx.int32), cache=c0))
+            mx.eval(m_v4(mx.array([p1], dtype=mx.int32), cache=c1))
+            # Force c1 onto dense fallback across all paged leaves.
+            for item in c1:
+                leaves = item.caches if isinstance(item, CacheList) else (item,)
+                for leaf in leaves:
+                    if hasattr(leaf, "_switch_lease_to_dense") and not getattr(
+                        leaf, "_dense_fallback", False
+                    ):
+                        leaf._switch_lease_to_dense()
+
+            joined = _ar._extend_cache(c0, c1)
+            for item in joined:
+                kv_b = item[0] if isinstance(item, CacheList) else item
+                assert isinstance(kv_b, BatchHyV4KVCache)
+                assert len(kv_b.rows) == 2
+            got = m_v4(step, cache=joined)[:, -1, :]
+            mx.eval(got)
+            assert _max_abs_diff(got, ref) < 2e-2
+            release_prompt_cache(joined)
+            for pp in iter_pools(p_v4):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            p_v4.close()
+
+        # 2. hy_v4_flash: paged + dense join preserves PagedHyV4FlashKVCache
+        #    and propagates is_paged_hy_v4_flash / preserve_auxiliary_kv_state.
+        m_f = tf.build("hy_v4_flash")
+        p_f = build_page_pool_for_model(
+            m_f, env={"GMLX_KV_PAGED": "latent"}, context_length=512
+        )
+        assert p_f is not None
+        try:
+            p0 = [(i * 3 + 1) % 60 + 1 for i in range(10)]
+            p1 = [(i * 5 + 2) % 60 + 1 for i in range(12)]
+            pc_f = make_prompt_cache(m_f, kv_pool=p_f)
+            dc_f = make_prompt_cache(m_f)
+            mx.eval(m_f(mx.array([p0], dtype=mx.int32), cache=pc_f))
+            mx.eval(m_f(mx.array([p1], dtype=mx.int32), cache=dc_f))
+            joined_f = _ar._extend_cache(pc_f, dc_f)
+            hvf_batches = []
+            for item in joined_f:
+                leaves = item.caches if isinstance(item, CacheList) else (item,)
+                for leaf in leaves:
+                    if isinstance(leaf, PagedBatchKVCache) and not getattr(
+                        leaf, "is_paged_window", False
+                    ):
+                        hvf_batches.append(leaf)
+            assert hvf_batches
+            for bc in hvf_batches:
+                assert getattr(bc, "is_paged_hy_v4_flash", False) is True
+                assert getattr(bc, "preserve_auxiliary_kv_state", False) is True
+                assert all(isinstance(r, PagedHyV4FlashKVCache) for r in bc.rows)
+                assert _adapters.apc_block_eligible([bc]) is False
+            release_prompt_cache(joined_f)
+            for pp in iter_pools(p_f):
+                assert pp.pool_unclosed_leases == 0
+        finally:
+            p_f.close()
+
+    def test_msa_and_nemochonk_sibling_restore_use_holder_key_and_abort_cleanup(
+        self,
+    ):
+        """restore_dense_msa and restore_dense_nemochonk on sibling layers of a
+        shared single-run lease record lease._holder_key (not id(lease)) so
+        unretired abort clears _last_write_deps cleanly."""
+        # 1. PagedMSAKVCache 2-layer stack.
+        pool_m = PagePool(
+            num_layers=2,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            allow_latent=True,
+        )
+        try:
+            lm = pool_m.create_lease()
+            m0 = PagedMSAKVCache.create(pool_m, lm, 0)
+            m1 = PagedMSAKVCache.create(pool_m, lm, 1)
+            k = mx.random.normal((1, 2, 12, 16)).astype(mx.float16)
+            v = mx.random.normal((1, 2, 12, 16)).astype(mx.float16)
+            ik = mx.random.normal((1, 1, 12, 8)).astype(mx.float16)
+            mx.eval(k, v, ik)
+            m0.restore_dense_msa(k, v, ik, 12)
+            m1.restore_dense_msa(k, v, ik, 12)
+            eid = lm.extent_id
+            assert eid >= 0
+            b1 = pool_m._last_write_deps.get((1, eid), {})
+            assert lm._holder_key in b1
+            assert id(lm) not in b1
+            release_prompt_cache([m0, m1])
+            assert pool_m._last_write_deps == {}
+            assert pool_m.pool_unclosed_leases == 0
+        finally:
+            pool_m.close()
+
+        # 2. PagedNemochonkAttnCache 2-layer stack.
+        pool_n = PagePool(
+            num_layers=2,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            allow_latent=True,
+        )
+        try:
+            ln = pool_n.create_lease()
+            n0 = PagedNemochonkAttnCache.create(pool_n, ln, 0)
+            n1 = PagedNemochonkAttnCache.create(pool_n, ln, 1)
+            k = mx.random.normal((1, 1, 12, 16)).astype(mx.float16)
+            v = mx.random.normal((1, 1, 12, 16)).astype(mx.float16)
+            ik = mx.random.normal((1, 12, 8)).astype(mx.float16)
+            mx.eval(k, v, ik)
+            n0.restore_dense_nemochonk(k, v, ik, 12)
+            n1.restore_dense_nemochonk(k, v, ik, 12)
+            eid = ln.extent_id
+            assert eid >= 0
+            b1 = pool_n._last_write_deps.get((1, eid), {})
+            assert ln._holder_key in b1
+            assert id(ln) not in b1
+            release_prompt_cache([n0, n1])
+            assert pool_n._last_write_deps == {}
+            assert pool_n.pool_unclosed_leases == 0
+        finally:
+            pool_n.close()
+
+    def test_restore_layer_slabs_skips_aborted_dep_and_keeps_retired_dep(self):
+        """restore_layer_slabs never resurrects an aborted foreign lease's
+        dropped write dep, while preserving a retired APC span's pending dep."""
+        pool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+        )
+        pool.extent_schedule = lambda: [16] * 16
+        try:
+            la = pool.create_lease()
+            ld = pool.create_lease()
+            le = pool.create_lease()
+            ca = PagedKVCache.create(pool, la, 0)
+            cd = PagedKVCache.create(pool, ld, 0)
+            ce = PagedKVCache.create(pool, le, 0)
+            k0 = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            v0 = mx.random.normal((1, 2, 16, 16)).astype(mx.float16)
+            mx.eval(k0, v0)
+            ca.update_and_fetch(k0, v0)
+            cd.update_and_fetch(k0, v0)
+            ce.update_and_fetch(k0, v0)
+            assert la.extent_id == ld.extent_id == le.extent_id >= 0
+            eid = la.extent_id
+            la.single_run = False
+
+            # Lease D (will abort) and Lease E (will retire) write lazily.
+            k1 = mx.random.normal((1, 2, 4, 16)).astype(mx.float16)
+            v1 = mx.random.normal((1, 2, 4, 16)).astype(mx.float16)
+            mx.eval(k1, v1)
+            cd.update_and_fetch(k1, v1)
+            ce.update_and_fetch(k1, v1)
+            dep_e = pool._last_write_deps[(0, eid)][le._holder_key]
+
+            snap_a = ca.snapshot_cursor()
+            # Abort Lease D unretired; retire Lease E into an APC span.
+            cd.release()
+            assert ld._holder_key not in pool._last_write_deps.get((0, eid), {})
+            span_e = pool.capture_span(le, 20, retire=True)
+            assert span_e is not None
+            ce.release()
+
+            # Lease A writes split-row (popping _last_write_deps), then rolls back.
+            ca.update_and_fetch(k1, v1)
+            assert (0, eid) not in pool._last_write_deps
+            ca.restore_cursor(snap_a)
+
+            bucket = pool._last_write_deps.get((0, eid), {})
+            assert ld._holder_key not in bucket
+            assert bucket.get(le._holder_key) == dep_e
+
+            ca.release()
+            span_e.release()
+            assert pool.pool_unclosed_leases == 0
+        finally:
+            pool.close()
+
+    def test_qsa_bound_session_wait_ds41_records_guard_and_dfly2_split_skip(
+        self, monkeypatch
+    ):
+        """(1) PagePool.drain() waits on noted bound sessions and ignores
+        ValueError after bound_session_close; (2) deepseek_v41._whole_layer_plan
+        declines PagedBatchWindowKVCache without touching .keys/.values;
+        (3) hy_v4_flash dfly2._context skips .keys on split-row paged caches."""
+        from gmlx.cache.paged_kv import PagedBatchWindowKVCache
+        from gmlx.cache.paged_latent import PagedHyV4FlashKVCache
+        from gmlx.models.deepseek_v41 import records as ds41_rec
+        from gmlx.models.hy_v4_flash import dfly2 as hvf_dfly2
+
+        # 1. Bound session tracking + closed-session ValueError tolerance.
+        pool_b = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            pool_kind="qsa",
+        )
+        try:
+            waited: list[int] = []
+
+            class _FakeKq:
+                def bound_wait(self, sid: int) -> None:
+                    waited.append(sid)
+                    if sid == 999:
+                        raise ValueError("bad session")
+
+            monkeypatch.setattr(pool_b, "_kq", _FakeKq())
+            pool_b.note_bound_session(101)
+            pool_b.note_bound_session(999)
+            pool_b.drain()
+            assert set(waited) == {101, 999}
+            assert not pool_b._bound_sessions
+        finally:
+            pool_b.close()
+
+        # 2. deepseek_v41._whole_layer_plan declines PagedBatchWindowKVCache
+        #    before touching .keys or .values.
+        wpool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=256,
+            budget_bytes=32 << 20,
+            pool_kind="window",
+        )
+        try:
+            l0 = wpool.create_lease(window_size=16)
+            l1 = wpool.create_lease(window_size=16)
+            r0 = PagedWindowKVCache.create(wpool, l0, 0, max_size=16)
+            r1 = PagedWindowKVCache.create(wpool, l1, 0, max_size=16)
+            bc = PagedBatchWindowKVCache(wpool, 0, [r0, r1], max_size=16)
+
+            class _SpyWin(PagedBatchWindowKVCache):
+                @property
+                def keys(self):
+                    raise AssertionError("_whole_layer_plan must not touch .keys")
+
+                @property
+                def values(self):
+                    raise AssertionError("_whole_layer_plan must not touch .values")
+
+            bc.__class__ = _SpyWin
+            fake_layer = types.SimpleNamespace(
+                attn=types.SimpleNamespace(
+                    is_kv_source=False, is_index_source=False
+                )
+            )
+            deps = (
+                None,
+                None,
+                None,
+                None,
+                RotatingKVCache,
+                BatchRotatingKVCache,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            plan = ds41_rec._whole_layer_plan(
+                0,
+                fake_layer,
+                None,
+                2,
+                1,
+                mx.bfloat16,
+                None,
+                0,
+                bc,
+                None,
+                False,
+                None,
+                None,
+                False,
+                {},
+                deps,
+            )
+            assert plan is None
+            bc.__class__ = PagedBatchWindowKVCache
+            release_prompt_cache([bc])
+            assert wpool.pool_unclosed_leases == 0
+        finally:
+            wpool.close()
+
+        # 3. hy_v4_flash dfly2._context skips .keys on split-row paged caches
+        #    and calls base.target_rows directly.
+        lpool = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            budget_bytes=32 << 20,
+            allow_latent=True,
+        )
+        try:
+            lease = lpool.create_lease()
+            hc = PagedHyV4FlashKVCache.create(lpool, lease, 0)
+            k = mx.random.normal((1, 1, 16, 24)).astype(mx.float16)
+            v0 = mx.zeros((1, 1, 16, 0), dtype=mx.float16)
+            mx.eval(k, v0)
+            hc.update_and_fetch(k, v0)
+            lease.single_run = False
+
+            class _SpyHvf(PagedHyV4FlashKVCache):
+                @property
+                def keys(self):
+                    raise AssertionError("dfly2._context must not touch .keys on split row")
+
+            hc.__class__ = _SpyHvf
+            called_target = [0]
+            orig_target = hvf_dfly2.base.target_rows
+
+            def _spy_target(entry, pos, rank):
+                called_target[0] += 1
+                return (
+                    mx.zeros((1, int(pos.shape[0]), rank), dtype=mx.float16),
+                    mx.zeros((1, int(pos.shape[0]), 8), dtype=mx.float16),
+                )
+
+            monkeypatch.setattr(hvf_dfly2.base, "target_rows", _spy_target)
+            dummy_self = types.SimpleNamespace(
+                config=types.SimpleNamespace(
+                    text=types.SimpleNamespace(kv_lora_rank=16),
+                    kv_layers=[0],
+                    index_layers=[0],
+                    top_k=4,
+                ),
+                _kpool=2,
+                _entry=lambda _li: hc,
+                _picked=lambda _li, _a: mx.array([0, 1], dtype=mx.int32),
+                _keys=lambda sel, anchor: hvf_dfly2.HyV4FlashDFly2Drafter._keys(
+                    dummy_self, sel, anchor
+                ),
+            )
+            try:
+                lat, pe, bias = hvf_dfly2.HyV4FlashDFly2Drafter._context(
+                    dummy_self, 0, 16
+                )
+                assert called_target[0] == 1
+                assert lat.shape[-1] == 16 and pe.shape[-1] == 8
+                assert bias.dtype == mx.float32
+            finally:
+                monkeypatch.setattr(hvf_dfly2.base, "target_rows", orig_target)
+                hc.__class__ = PagedHyV4FlashKVCache
+            hc.release()
+            assert lpool.pool_unclosed_leases == 0
+        finally:
+            lpool.close()
 
 
 class TestPagedLatentRealWidthPoolKernelsGPU:
