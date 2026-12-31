@@ -200,7 +200,11 @@ def _restore_dense_kv(
     if callable(restore_dense):
         restore_dense(keys, values, int(offset))
         return
-    from .kv_cache import QuantizedKVCache
+    from .kv_cache import (
+        BufferedRotatingKVCache,
+        QuantizedKVCache,
+        RotatingKVCache,
+    )
 
     if isinstance(c, QuantizedKVCache):
         c.keys = None
@@ -212,6 +216,57 @@ def _restore_dense_kv(
         return
     from .kv_append import release_ring
     release_ring(c)
+    if (
+        isinstance(c, RotatingKVCache)
+        and int(getattr(c, "keep", 0) or 0) == 0
+    ):
+        off = int(offset)
+        take = int(keys.shape[2]) if keys is not None else 0
+        max_sz = int(c.max_size)
+        if type(c) is RotatingKVCache and 0 < take < max_sz and off > take:
+            c.__class__ = BufferedRotatingKVCache
+            c.keep = 0
+            c.max_size = max_sz
+            c.buffer_size = 64
+            c.start_position = off - take
+            c.offset = off
+            c._idx = take
+            cap = c._capacity_for(take)
+            rk = mx.zeros((*keys.shape[:2], cap, keys.shape[-1]), dtype=keys.dtype)
+            rv = mx.zeros(
+                (*values.shape[:2], cap, values.shape[-1]), dtype=values.dtype
+            )
+            rk[..., :take, :] = keys
+            if int(values.shape[-1]) > 0:
+                rv[..., :take, :] = values
+            c.keys = rk
+            c.values = rv
+            return
+        if isinstance(c, BufferedRotatingKVCache):
+            c.offset = off
+            c._idx = take
+            c.start_position = max(0, off - take) if take > 0 else 0
+            if take > 0:
+                cap = c._capacity_for(take)
+                if take < cap:
+                    rk = mx.zeros(
+                        (*keys.shape[:2], cap, keys.shape[-1]), dtype=keys.dtype
+                    )
+                    rv = mx.zeros(
+                        (*values.shape[:2], cap, values.shape[-1]),
+                        dtype=values.dtype,
+                    )
+                    rk[..., :take, :] = keys
+                    if int(values.shape[-1]) > 0:
+                        rv[..., :take, :] = values
+                    c.keys = rk
+                    c.values = rv
+                else:
+                    c.keys, c.values = _owned_pair(keys, values)
+            else:
+                c.keys = None
+                c.values = None
+            return
     c.keys, c.values = _owned_pair(keys, values)
     c.offset = int(offset)
     if _idx is not None and hasattr(c, "_idx"):
@@ -301,10 +356,14 @@ def _restore_entry(c: Any, snap: Any) -> None:
             _copy_span_flags(c)
             eval_arrs = []
             for side in (getattr(c, "keys", None), getattr(c, "values", None)):
-                if isinstance(side, mx.array):
+                if isinstance(side, mx.array) and int(side.shape[-1]) > 0:
                     eval_arrs.append(side)
                 elif isinstance(side, tuple):
-                    eval_arrs.extend(a for a in side if isinstance(a, mx.array))
+                    eval_arrs.extend(
+                        a
+                        for a in side
+                        if isinstance(a, mx.array) and int(a.shape[-1]) > 0
+                    )
             if eval_arrs:
                 mx.async_eval(*eval_arrs)
             return

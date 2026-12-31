@@ -7736,6 +7736,7 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
     batch extend() and PagedBatchKVarNKVCache.merge()."""
     from gmlx.cache.paged_kv import PagedBatchKVCache, PagedBatchWindowKVCache
     from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
+    from gmlx.cache.paged_latent import PagedHyV4FlashKVCache
     from gmlx.cache.paged_quant import (
         PagedBatchQuantizedKVCache,
         PagedQuantizedKVCache,
@@ -7845,7 +7846,7 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         assert any(a is h_q_b for a in bq_ok._batch_deps)
         bq_ok.release()
 
-        # 2. PagedBatchNemochonkAttnCache mixed fallback attaches prev_deps to all rows; L==0 keeps deps.
+        # 2. PagedBatchNemochonkAttnCache mixed fallback attaches prev_deps to all rows and L==0 keeps deps.
         n0 = PagedNemochonkAttnCache.create(n_pool, n_pool.create_lease(), 0)
         n0.append(k4, v4, ik4)
         n0._switch_lease_to_dense()
@@ -7979,7 +7980,71 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         kv_m.extend(kv_other)
         assert any(a is h_kb for a in kv_m.pool_eval_arrays())
         assert kv_other._batch_deps == []
+
+        # Non-empty filter keeps queued deps on unallocated survivors, clears on empty.
+        kv_m.filter([0])
+        assert any(a is h_kb for a in kv_m.pool_eval_arrays())
+        kv_m.filter([])
+        assert kv_m._batch_deps == []
         kv_m.release()
+
+        # Allocated PagedBatchKVarNKVCache drains _batch_deps on update_and_fetch and filter().
+        kv_alloc = PagedBatchKVarNKVCache(
+            kv_pool,
+            0,
+            [kv_pool.create_lease()],
+            [0],
+            k_bits=6,
+            v_bits=6,
+            tail_tokens=256,
+            sink_tokens=128,
+        )
+        kv_alloc._alloc(1, 2, 128)
+        kv_alloc._idx = 4
+        kv_alloc.ends = [4]
+        kv_alloc.tail_ends = [4]
+        h_ka = mx.ones((1, 2), dtype=mx.float32)
+        prev_sk = kv_alloc.stage_k
+        kv_alloc._batch_deps = [h_ka]
+        kv_alloc.filter([0])
+        assert kv_alloc._batch_deps == []
+        assert kv_alloc.stage_k is not prev_sk
+        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
+            h_ku = mx.ones((1, 2), dtype=mx.float32)
+            kv_alloc._batch_deps = [h_ku]
+            kv_alloc.update_and_fetch(
+                mx.ones((1, 2, 2, 128), dtype=mx.float16),
+                mx.ones((1, 2, 2, 128), dtype=mx.float16),
+            )
+            assert kv_alloc._batch_deps == []
+        kv_alloc.release()
+
+        # Empty dense-fallback merge preserves pending deps on BatchKVarNKVCache and BatchKVCache.
+        h_kf = mx.ones((1, 2), dtype=mx.float32)
+        kv_fb_a = PagedKVarNKVCache.create(
+            kv_pool, kv_pool.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
+        )
+        kv_fb_b = PagedKVarNKVCache.create(
+            kv_pool, kv_pool.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
+        )
+        kv_fb_a._switch_lease_to_dense()
+        kv_fb_b._switch_lease_to_dense()
+        kv_fb_a._extra_deps.append(h_kf)
+        merged_kfb = PagedBatchKVarNKVCache.merge([kv_fb_a, kv_fb_b])
+        assert any(a is h_kf for a in merged_kfb.__dict__.get("_extra_deps", ()))
+        kv_fb_a.release()
+        kv_fb_b.release()
+
+        h_hf = mx.ones((1, 2), dtype=mx.float32)
+        fh_a = PagedHyV4FlashKVCache.create(n_pool, n_pool.create_lease(), 0)
+        fh_b = PagedHyV4FlashKVCache.create(n_pool, n_pool.create_lease(), 0)
+        fh_a._switch_lease_to_dense()
+        pbf_e = PagedBatchKVCache(n_pool, 0, [fh_a])
+        object.__setattr__(pbf_e, "_batch_deps", [h_hf])
+        merged_hf = PagedHyV4FlashKVCache.merge([pbf_e, fh_b])
+        assert any(a is h_hf for a in merged_hf.__dict__.get("_extra_deps", ()))
+        pbf_e.release()
+        fh_b.release()
 
         for p in (qs_pool, n_pool, d_pool, w_pool, q_pool, kv_pool):
             p.drain()
@@ -7994,24 +8059,33 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         kv_pool.close()
 
 
-def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags():
+def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
+    monkeypatch,
+):
     """Empty _dense_fallback paged caches queue depends_keys into _extra_deps
     or _batch_deps, wrap_*_prompt_cache unwinds leases on exceptions including
     peer kvarn_pool leases, and ingest_dense_stack_for_paged_batch keeps
     policy flags."""
+    from gmlx._vendor.mlx_vlm import apc as _apc
+    from gmlx.cache import kvarn_apc
     from gmlx.cache.kv_append import depends_keys
     from gmlx.cache.kv_cache import (
         BatchKVCache,
         BatchQuantizedKVCache,
         BatchRotatingKVCache,
+        BufferedRotatingKVCache,
         CacheList,
         KVCache,
         QuantizedKVCache,
         RotatingKVCache,
+        release_prompt_cache,
     )
-    from gmlx.cache.kvarn_cache import KVarNKVCache
+    from gmlx.cache.kvarn_cache import BatchKVarNKVCache, KVarNKVCache
+    from gmlx.cache.prefix_cache import _SPAN_TAG, _restore_entry
+    from tests.helpers import pin_apc_arms
     from gmlx.cache.paged_kv import (
         PagedBatchKVCache,
+        PagedBatchWindowKVCache,
         _entry_has_active_paged,
         ingest_dense_stack_for_paged_batch,
     )
@@ -8128,6 +8202,17 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
             depends_keys(cl, h)
             assert any(a is h for a in object.__getattribute__(cache, attr))
             assert any(a is h for a in cache.pool_eval_arrays())
+            snap = cache.snapshot_cursor()
+            object.__getattribute__(cache, attr).clear()
+            cache.restore_cursor(snap)
+            assert any(a is h for a in object.__getattribute__(cache, attr))
+            if isinstance(cache, PagedKVarNKVCache):
+                cache.restore_dense_kvarn(
+                    KVarNKVCache(
+                        k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
+                    )
+                )
+                assert any(a is h for a in object.__getattribute__(cache, attr))
             write_fn(cache)
             assert object.__getattribute__(cache, attr) == []
 
@@ -8151,9 +8236,24 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         )
         assert pbk_fb._batch_deps == []
 
-        # Empty PagedBatchKVCache reports inactive to _entry_has_active_paged.
+        # Empty PagedBatchKVCache and PagedBatchKVarNKVCache report inactive.
         pb_empty = PagedBatchKVCache(d_pool, 0, [])
         assert _entry_has_active_paged(pb_empty) is False
+        pbk_empty = PagedBatchKVarNKVCache(kv_pool, 0, [], [])
+        assert _entry_has_active_paged(pbk_empty) is False
+        pbk_rel = PagedBatchKVarNKVCache(
+            kv_pool,
+            0,
+            [kv_pool.create_lease()],
+            [0],
+            k_bits=6,
+            v_bits=6,
+            tail_tokens=256,
+            sink_tokens=128,
+        )
+        assert _entry_has_active_paged(pbk_rel) is True
+        pbk_rel.release()
+        assert _entry_has_active_paged(pbk_rel) is False
 
         # 2. wrap_prompt_cache & wrap_batch_prompt_cache unwind all leases on error.
         with pytest.raises(ValueError):
@@ -8192,7 +8292,7 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
             with pytest.raises(ValueError):
                 q_peer.wrap_batch_prompt_cache(
                     [
-                        KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128),
+                        BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128),
                         BatchQuantizedKVCache([0], group_size=64, bits=8),
                         BatchQuantizedKVCache([0], group_size=64, bits=4),
                     ],
@@ -8209,6 +8309,7 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         ca_d.kv_policy_exempt = True
         cb_d = BatchKVCache(left_padding=[0])
         cb_d.kv_quant_unsupported = True
+        cb_d.kv_policy_exempt = False
         ing_d = ingest_dense_stack_for_paged_batch([ca_d], [cb_d])
         assert ing_d is not None
         assert getattr(ing_d[0], "kv_quant_unsupported", False) is True
@@ -8261,8 +8362,113 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         ing_q[0].release()
         ca_q.release()
 
-        # Verify empty PagedQSAKVCache/MSAKVCache/Nemochonk flags via RotatingKVCache helper check.
-        assert isinstance(RotatingKVCache(max_size=64), RotatingKVCache)
+        # 4. Partial post-wrap window span restore into bare RotatingKVCache
+        # and dense-fallback PagedWindowKVCache preserves flags and advances.
+        lw_s = w_pool.create_lease(window_size=64)
+        pw0_s = PagedWindowKVCache.create(w_pool, lw_s, 0, max_size=32)
+        pw1_s = PagedWindowKVCache.create(w_pool, lw_s, 1, max_size=64)
+        pw0_s.kv_policy_exempt = True
+        k32 = mx.ones((1, 2, 32, 8), dtype=mx.float16)
+        v32 = mx.ones((1, 2, 32, 8), dtype=mx.float16)
+        k64 = mx.ones((1, 2, 64, 8), dtype=mx.float16)
+        v64 = mx.ones((1, 2, 64, 8), dtype=mx.float16)
+        pw0_s.restore_dense_kv(k32, v32, 100)
+        pw1_s.restore_dense_kv(k64, v64, 100)
+        mx.eval(*pw0_s.pool_eval_arrays(), *pw1_s.pool_eval_arrays())
+        sp_win = pw0_s.capture_l0_span()
+        assert sp_win is not None
+        release_prompt_cache([pw0_s, pw1_s])
+
+        bare_rot = RotatingKVCache(max_size=64, keep=0)
+        _restore_entry(bare_rot, (_SPAN_TAG, sp_win))
+        assert type(bare_rot) is BufferedRotatingKVCache
+        assert int(bare_rot.offset) == 100
+        assert int(bare_rot._idx) == 32
+        assert int(bare_rot.start_position) == 68
+        assert getattr(bare_rot, "kv_policy_exempt", False) is True
+        rk_b1, rv_b1 = bare_rot.update_and_fetch(
+            mx.ones((1, 2, 1, 8), dtype=mx.float16),
+            mx.ones((1, 2, 1, 8), dtype=mx.float16),
+        )
+        mx.eval(rk_b1, rv_b1)
+        rk_b4, rv_b4 = bare_rot.update_and_fetch(
+            mx.ones((1, 2, 4, 8), dtype=mx.float16),
+            mx.ones((1, 2, 4, 8), dtype=mx.float16),
+        )
+        mx.eval(rk_b4, rv_b4)
+        assert int(bare_rot.offset) == 105
+        assert int(bare_rot._idx) == 37
+
+        pw_fb = PagedWindowKVCache.create(
+            w_pool, w_pool.create_lease(window_size=64), 0, max_size=64
+        )
+        pw_fb._switch_lease_to_dense()
+        pw_fb.restore_l0_span(sp_win)
+        assert type(pw_fb._dense) is BufferedRotatingKVCache
+        assert getattr(pw_fb._dense, "kv_policy_exempt", False) is True
+        sp_win.release()
+
+        # 5. KVarNPageSpan and kvarn_apc.clone_entry preserve policy flags.
+        pin_apc_arms(monkeypatch)
+        monkeypatch.setattr(_apc, "_gmlx_kvarn_apc", False, raising=False)
+        kvarn_apc.install_kvarn_apc()
+        kv_src = PagedKVarNKVCache.create(
+            kv_pool,
+            kv_pool.create_lease(),
+            0,
+            k_bits=6,
+            v_bits=6,
+            tail_tokens=256,
+            sink_tokens=128,
+        )
+        kv_src.kv_policy_exempt = True
+        kv_src._alloc_side_buffers(2, 128)
+        kv_src.offset = 4
+        ksp = kv_src.capture_kvarn_span(retire=False)
+        assert ksp is not None
+        assert ksp.kv_policy_exempt is True
+        dkv = ksp.to_dense_kvarn()
+        assert getattr(dkv, "kv_policy_exempt", False) is True
+        kv_dst = PagedKVarNKVCache.create(
+            kv_pool,
+            kv_pool.create_lease(),
+            0,
+            k_bits=6,
+            v_bits=6,
+            tail_tokens=256,
+            sink_tokens=128,
+        )
+        kv_dst.restore_kvarn_span(ksp)
+        assert getattr(kv_dst, "kv_policy_exempt", False) is True
+        cloned_kv = _apc._clone_cache_entry_for_apc(
+            kv_src, min_capacity_tokens=None, eval_targets=[]
+        )
+        assert cloned_kv is not None
+        assert getattr(cloned_kv, "kv_policy_exempt", False) is True
+        ksp.release()
+        kv_src.release()
+        kv_dst.release()
+
+        # 6. Asymmetric hk != hv width-0 values in PagedBatchWindowKVCache.
+        lw_asym = w_pool.create_lease(window_size=64)
+        pw_asym = PagedWindowKVCache.create(w_pool, lw_asym, 0, max_size=64)
+        pbw_asym = PagedBatchWindowKVCache(w_pool, 0, [pw_asym], 64)
+        k_as = mx.ones((1, 1, 4, 16), dtype=mx.float16)
+        v_as = mx.zeros((1, 4, 4, 0), dtype=mx.float16)
+        kp_as, vp_as = pbw_asym._pad_step_kv([(0, k_as, v_as, 0)], 4)
+        assert tuple(kp_as.shape) == (1, 1, 4, 16)
+        assert tuple(vp_as.shape) == (1, 4, 4, 0)
+        pw_asym._switch_lease_to_dense()
+        pw_asym._dense.keys = k_as
+        pw_asym._dense.values = v_as
+        pw_asym._dense.offset = 4
+        pw_asym._dense._idx = 4
+        pw_asym.kv_policy_exempt = True
+        dense_asym = pbw_asym.to_dense_batch()
+        assert tuple(dense_asym.keys.shape) == (1, 1, 4, 16)
+        assert tuple(dense_asym.values.shape) == (1, 4, 4, 0)
+        assert getattr(dense_asym, "kv_policy_exempt", False) is True
+        pbw_asym.release()
 
         for p in (d_pool, w_pool, q_pool, m_pool, qs_pool, kv_pool):
             p.drain()

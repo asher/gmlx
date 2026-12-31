@@ -240,10 +240,12 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
             else:
                 dense_list.append(c)
         out_b = BatchKVCache.merge(dense_list)
-        if (merged_batch_deps or merged_extra_deps) and out_b.keys is not None:
-            out_b.keys = mx.depends(
-                out_b.keys, [*merged_batch_deps, *merged_extra_deps]
-            )
+        if merged_batch_deps or merged_extra_deps:
+            all_m_deps = [*merged_batch_deps, *merged_extra_deps]
+            if out_b.keys is not None:
+                out_b.keys = mx.depends(out_b.keys, all_m_deps)
+            else:
+                out_b._extra_deps = all_m_deps
         if has_aux:
             out_b.preserve_auxiliary_kv_state = True
         if has_unsup:
@@ -2643,22 +2645,19 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                     if keys.dtype == streams[0].dtype
                     else keys.astype(streams[0].dtype)
                 )
-                if L > 0:
-                    all_deps: list[mx.array] = [
-                        *self._extra_deps,
-                        *self._batch_deps,
-                    ]
-                    self._extra_deps = []
-                    for r in self.rows:
-                        if isinstance(r, PagedNemochonkAttnCache):
-                            red = object.__getattribute__(r, "_extra_deps")
-                            if red:
-                                all_deps.extend(red)
-                                red.clear()
-                    if all_deps:
-                        k_in = mx.depends(k_in, all_deps)
-                elif self._batch_deps:
-                    k_in = mx.depends(k_in, self._batch_deps)
+                all_deps: list[mx.array] = [
+                    *self._extra_deps,
+                    *self._batch_deps,
+                ]
+                self._extra_deps = []
+                for r in self.rows:
+                    if isinstance(r, PagedNemochonkAttnCache):
+                        red = object.__getattribute__(r, "_extra_deps")
+                        if red:
+                            all_deps.extend(red)
+                            red.clear()
+                if all_deps:
+                    k_in = mx.depends(k_in, all_deps)
                 v_in = (
                     values
                     if values.dtype == streams[1].dtype

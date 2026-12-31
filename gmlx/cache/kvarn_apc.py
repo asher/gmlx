@@ -205,10 +205,18 @@ def install_kvarn_apc() -> None:
             if c.left_padding.shape[0] != 1:
                 return None
             out = c.extract(0)
+            if getattr(c, "kv_quant_unsupported", False):
+                out.kv_quant_unsupported = True
+            if getattr(c, "kv_policy_exempt", False):
+                out.kv_policy_exempt = True
             eval_targets.extend(out.state)
             return out
         if isinstance(c, PagedKVarNKVCache):
             out = c._detached_dense_copy()
+            if getattr(c, "kv_quant_unsupported", False):
+                out.kv_quant_unsupported = True
+            if getattr(c, "kv_policy_exempt", False):
+                out.kv_policy_exempt = True
             eval_targets.extend(out.state)
             return out
         if not isinstance(c, KVarNKVCache):
@@ -219,6 +227,10 @@ def install_kvarn_apc() -> None:
             )
         state = tuple(_copy(a) for a in c.state)
         out = type(c).from_state(state, c.meta_state)
+        if getattr(c, "kv_quant_unsupported", False):
+            out.kv_quant_unsupported = True
+        if getattr(c, "kv_policy_exempt", False):
+            out.kv_policy_exempt = True
         eval_targets.extend(state)
         return out
 

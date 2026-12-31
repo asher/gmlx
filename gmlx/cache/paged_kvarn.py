@@ -744,6 +744,8 @@ class PagedKVarNKVCache(KVarNKVCache):
         self._pool.commit_lease(self._lease, stream=stream)
 
     def release(self) -> None:
+        self._extra_deps.clear()
+        self._split_deps.clear()
         if not self._dense_fallback:
             self._lease.release()
             self._invalidate_run_view()
@@ -987,6 +989,10 @@ class PagedKVarNKVCache(KVarNKVCache):
             tail_v=sides["tail_v"],
             meta_state=self.meta_state,
             pool=self._pool,
+            kv_quant_unsupported=bool(
+                getattr(self, "kv_quant_unsupported", False)
+            ),
+            kv_policy_exempt=bool(getattr(self, "kv_policy_exempt", False)),
         )
 
     def restore_kvarn_span(self, kspan: KVarNPageSpan) -> None:
@@ -999,6 +1005,14 @@ class PagedKVarNKVCache(KVarNKVCache):
             )
         if kspan._released:
             raise RuntimeError("cannot restore a released KVarNPageSpan")
+        if getattr(kspan, "kv_quant_unsupported", False):
+            self.kv_quant_unsupported = True
+            if self._dense is not None:
+                self._dense.kv_quant_unsupported = True
+        if getattr(kspan, "kv_policy_exempt", False):
+            self.kv_policy_exempt = True
+            if self._dense is not None:
+                self._dense.kv_policy_exempt = True
         if self._dense_fallback:
             dense = kspan.to_dense_kvarn()
             self._dense = dense
@@ -1143,7 +1157,6 @@ class PagedKVarNKVCache(KVarNKVCache):
             else:
                 for f in _SIDE_FIELDS:
                     setattr(self, f, None)
-                self._extra_deps.clear()
             self.offset = offset
             self.n_sealed = n_sealed
             self.tail_start = tail_start
@@ -1204,12 +1217,11 @@ class PagedKVarNKVCache(KVarNKVCache):
         if self._dense_fallback:
             self._dense = _clone_dense(dense)
             self._sync_from_dense()
-            if self._extra_deps:
-                if self.stage_k is not None:
-                    self.stage_k = mx.depends(
-                        self.stage_k, list(self._extra_deps)
-                    )
-                    self._dense.stage_k = self.stage_k
+            if self._extra_deps and self.stage_k is not None:
+                self.stage_k = mx.depends(
+                    self.stage_k, list(self._extra_deps)
+                )
+                self._dense.stage_k = self.stage_k
                 self._extra_deps.clear()
             return
         pool = self._pool
@@ -1275,7 +1287,6 @@ class PagedKVarNKVCache(KVarNKVCache):
             self.horizon_valid = False
             for f in _SIDE_FIELDS:
                 setattr(self, f, None)
-            self._extra_deps.clear()
             return
         g = int(dense.n_sealed)
         rec_tok = g * GROUP
@@ -1446,25 +1457,33 @@ class PagedKVarNKVCache(KVarNKVCache):
         override_span: PageSpan | None = None,
         override_len: int = 0,
     ) -> KVarNKVCache:
+        from gmlx.cache.paged_kv import _copy_template_flags
+
         if self._dense_fallback and self._dense is not None:
             d = self._dense
             if not d._allocated():
-                return KVarNKVCache(
+                out_empty = KVarNKVCache(
                     k_bits=self.k_bits,
                     v_bits=self.v_bits,
                     tail_tokens=self.tail_cap,
                     sink_tokens=self.sink_cap,
                 )
+                _copy_template_flags(out_empty, self)
+                return out_empty
             st = tuple(owned_copy(a) for a in d.state)
             mx.async_eval(*st)
-            return KVarNKVCache.from_state(st, d.meta_state)
+            out_d = KVarNKVCache.from_state(st, d.meta_state)
+            _copy_template_flags(out_d, self)
+            return out_d
         if not self._allocated():
-            return KVarNKVCache(
+            out_unalloc = KVarNKVCache(
                 k_bits=self.k_bits,
                 v_bits=self.v_bits,
                 tail_tokens=self.tail_cap,
                 sink_tokens=self.sink_cap,
             )
+            _copy_template_flags(out_unalloc, self)
+            return out_unalloc
         h = int(self.stage_k.shape[1])
         d = self.head_dim
         slices = d // GROUP
@@ -1503,7 +1522,9 @@ class PagedKVarNKVCache(KVarNKVCache):
             owned_copy(self._side_content("tail_v")),
         )
         mx.async_eval(*state)
-        return KVarNKVCache.from_state(state, self.meta_state)
+        out = KVarNKVCache.from_state(state, self.meta_state)
+        _copy_template_flags(out, self)
+        return out
 
     @property
     def state(self):
@@ -1887,6 +1908,9 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                 f"[kvarn] batch size {keys.shape[0]} does not match "
                 f"left_padding ({len(self.ends)} rows)."
             )
+        if self._batch_deps and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(self._batch_deps))
+            self._batch_deps.clear()
         if not self._allocated() or int(self.stage_k.shape[1]) != int(keys.shape[1]):
             if self._pos:
                 raise RuntimeError("[kvarn] cache head count changed mid-stream.")
@@ -2297,6 +2321,7 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         self.commit(stream=stream)
 
     def release(self) -> None:
+        self._batch_deps = []
         if not self._dense_fallback:
             for lease in self.leases:
                 lease.unregister_batch_owner(self)
@@ -2308,6 +2333,8 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         if self._dense_fallback:
             self._dense.filter(batch_indices)
             self._sync_batch_from_dense()
+            if not self.ends:
+                self._batch_deps = []
             return
         raw_idx = _int_list(batch_indices)
         n_rows = len(self.leases)
@@ -2320,9 +2347,9 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         self.leases = [self.leases[i] for i in idx]
         for lease in self.leases:
             lease.invalidate_sibling_offset_cache()
-        self._batch_deps = []
         self._invalidate_run_view()
         if not idx:
+            self._batch_deps = []
             for f in _SIDE_FIELDS:
                 setattr(self, f, None)
             self._idx = 0
@@ -2358,6 +2385,9 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                     self.pool._release_lease_now(lease)
             self._reset_rows(pads)
             return
+        if self._batch_deps and self.stage_k is not None:
+            self.stage_k = mx.depends(self.stage_k, list(self._batch_deps))
+            self._batch_deps = []
         self._set_pads(pads)
 
     def _compatible_paged(self, other: Any) -> bool:
@@ -2374,19 +2404,29 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
     def extend(self, other: Any) -> None:
         if self._dense_fallback:
             saved_other_deps: list[mx.array] = []
+            saved_dep_sources: list[tuple[Any, str]] = []
             for attr in ("_extra_deps", "_split_deps", "_batch_deps"):
                 d_list = getattr(other, attr, None)
                 if d_list:
                     saved_other_deps.extend(
                         a for a in d_list if isinstance(a, mx.array)
                     )
-                    d_list.clear()
+                    saved_dep_sources.append((other, attr))
+
+            def _clear_saved_deps() -> None:
+                for src_obj, attr in saved_dep_sources:
+                    if attr == "_batch_deps":
+                        src_obj._batch_deps = []
+                    else:
+                        getattr(src_obj, attr).clear()
+
             if isinstance(other, PagedKVarNKVCache):
                 was_active = not other._dense_fallback
                 other_d = BatchKVarNKVCache.merge(
                     [other._detached_dense_copy() if was_active else other._dense]
                 )
                 self._dense.extend(other_d)
+                _clear_saved_deps()
                 if was_active:
                     other._switch_lease_to_dense()
                 self._sync_batch_from_dense()
@@ -2397,6 +2437,7 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                 was_active = not other._dense_fallback
                 other_d = other.to_dense_batch() if was_active else other._dense
                 self._dense.extend(other_d)
+                _clear_saved_deps()
                 if was_active:
                     other._switch_batch_to_dense()
                 self._sync_batch_from_dense()
@@ -2404,6 +2445,7 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                     self.note_extra_deps(saved_other_deps)
                 return
             self._dense.extend(other)
+            _clear_saved_deps()
             self._sync_batch_from_dense()
             if saved_other_deps:
                 self.note_extra_deps(saved_other_deps)
@@ -2463,10 +2505,13 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             self._set_pads(other._pads)
             self._invalidate_run_view()
             if other._batch_deps:
-                self._batch_deps.extend(
-                    a for a in other._batch_deps if isinstance(a, mx.array)
-                )
+                bd = [a for a in other._batch_deps if isinstance(a, mx.array)]
                 other._batch_deps = []
+                if bd:
+                    if self.stage_k is not None:
+                        self.stage_k = mx.depends(self.stage_k, bd)
+                    else:
+                        self._batch_deps.extend(bd)
             return
         target = max(self._idx, other._idx)
         pads = [p + target - self._idx for p in self._pads] + [
@@ -2486,10 +2531,13 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             self._idx = target
             self._set_pads(pads)
             if other._batch_deps:
-                self._batch_deps.extend(
-                    a for a in other._batch_deps if isinstance(a, mx.array)
-                )
+                bd = [a for a in other._batch_deps if isinstance(a, mx.array)]
                 other._batch_deps = []
+                if bd:
+                    if self.stage_k is not None:
+                        self.stage_k = mx.depends(self.stage_k, bd)
+                    else:
+                        self._batch_deps.extend(bd)
             return
         if not (self._allocated() and other._allocated()):
             raise ValueError(
@@ -2540,10 +2588,13 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         self._set_pads(pads)
         self._invalidate_run_view()
         if other._batch_deps:
-            self._batch_deps.extend(
-                a for a in other._batch_deps if isinstance(a, mx.array)
-            )
+            bd = [a for a in other._batch_deps if isinstance(a, mx.array)]
             other._batch_deps = []
+            if bd:
+                if self.stage_k is not None:
+                    self.stage_k = mx.depends(self.stage_k, bd)
+                else:
+                    self._batch_deps.extend(bd)
 
     def row_cache(self, idx: int) -> Any:
         """Zero-copy single-row PagedKVarNKVCache view sharing ``self.leases[idx]``
@@ -2783,24 +2834,33 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
         if len(caches) == 1 and type(first) is cls:
             return first
         pending_deps: list[mx.array] = []
+        dep_sources: list[tuple[Any, str]] = []
         for c in caches:
             if isinstance(c, PagedKVarNKVCache):
                 if c._extra_deps:
                     pending_deps.extend(
                         a for a in c._extra_deps if isinstance(a, mx.array)
                     )
-                    c._extra_deps.clear()
+                    dep_sources.append((c, "_extra_deps"))
                 if c._split_deps:
                     pending_deps.extend(
                         a for a in c._split_deps if isinstance(a, mx.array)
                     )
-                    c._split_deps.clear()
+                    dep_sources.append((c, "_split_deps"))
             elif isinstance(c, PagedBatchKVarNKVCache):
                 if c._batch_deps:
                     pending_deps.extend(
                         a for a in c._batch_deps if isinstance(a, mx.array)
                     )
-                    c._batch_deps = []
+                    dep_sources.append((c, "_batch_deps"))
+
+        def _clear_collected_deps() -> None:
+            for src_obj, attr in dep_sources:
+                if attr == "_batch_deps":
+                    src_obj._batch_deps = []
+                else:
+                    getattr(src_obj, attr).clear()
+
         if (
             not isinstance(first, PagedKVarNKVCache)
             or first._dense_fallback
@@ -2819,8 +2879,12 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                 for c in caches
             ]
             merged = BatchKVarNKVCache.merge(dense_rows)
-            if pending_deps and merged._allocated():
-                merged.stage_k = mx.depends(merged.stage_k, pending_deps)
+            _clear_collected_deps()
+            if pending_deps:
+                if merged._allocated():
+                    merged.stage_k = mx.depends(merged.stage_k, pending_deps)
+                else:
+                    merged._extra_deps = list(pending_deps)
             for c in caches:
                 if isinstance(c, PagedKVarNKVCache) and not c._dense_fallback:
                     c._switch_lease_to_dense()
@@ -2842,9 +2906,10 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
             tail_tokens=first.tail_cap,
             sink_tokens=first.sink_cap,
         )
-        if pending_deps:
-            out._batch_deps.extend(pending_deps)
+        _clear_collected_deps()
         if max_len == 0:
+            if pending_deps:
+                out._batch_deps.extend(pending_deps)
             return out
         sample = next(c for c in caches if c._allocated())
         h = int(sample.stage_k.shape[1])
@@ -2879,6 +2944,8 @@ class PagedBatchKVarNKVCache(BatchKVarNKVCache):
                 if len(grown) > 1
                 else owned_copy(grown[0]),
             )
+        if pending_deps and out.stage_k is not None:
+            out.stage_k = mx.depends(out.stage_k, pending_deps)
         out.starts = [0] * len(caches)
         out.ends = list(lengths)
         out.tail_ends = [int(c.tail_len) for c in caches]

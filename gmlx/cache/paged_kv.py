@@ -81,14 +81,13 @@ _TEMPLATE_POLICY_FLAGS = (
 
 
 def _copy_template_flags(dst: Any, template: Any) -> None:
-    """Copy only static policy/marker flags from a template cache instance,
-    never copying mutable batch/row/lease/cascade/memo state."""
+    """Copy truthy static policy/marker flags from a template cache
+    instance or class without clobbering existing True flags on dst."""
     if template is None:
         return
-    tv = vars(template)
     for k in _TEMPLATE_POLICY_FLAGS:
-        if k in tv:
-            object.__setattr__(dst, k, tv[k])
+        if getattr(template, k, False):
+            object.__setattr__(dst, k, True)
 
 
 def is_uniform_affine_kv_quant_config(cfg: Any) -> bool:
@@ -2988,6 +2987,7 @@ class PagedWindowKVCache(RotatingKVCache):
         off: int,
         *,
         use_buffered: bool = False,
+        eval_arrays: bool = True,
     ) -> RotatingKVCache:
         take = int(dk.shape[2]) if dk is not None else 0
         need_buf = bool(use_buffered or (0 < take < max_size and off > take))
@@ -3009,8 +3009,9 @@ class PagedWindowKVCache(RotatingKVCache):
                 dense_b.keys[..., :take, :] = dk
                 if int(dv.shape[-1]) > 0:
                     dense_b.values[..., :take, :] = dv
-                    mx.async_eval(dense_b.keys, dense_b.values)
-                else:
+                    if eval_arrays:
+                        mx.async_eval(dense_b.keys, dense_b.values)
+                elif eval_arrays:
                     mx.async_eval(dense_b.keys)
             return dense_b
         dense_r = RotatingKVCache(max_size=max_size, keep=0)
@@ -3018,10 +3019,12 @@ class PagedWindowKVCache(RotatingKVCache):
             kc = owned_copy(dk)
             if int(dv.shape[-1]) > 0:
                 vc = owned_copy(dv)
-                mx.async_eval(kc, vc)
+                if eval_arrays:
+                    mx.async_eval(kc, vc)
             else:
                 vc = mx.zeros(dv.shape, dtype=dv.dtype)
-                mx.async_eval(kc)
+                if eval_arrays:
+                    mx.async_eval(kc)
             dense_r.keys = kc
             dense_r.values = vc
             dense_r.offset = int(off)
@@ -4239,17 +4242,15 @@ class PagedWindowKVCache(RotatingKVCache):
                 if (0 < L < self.max_size and off > L) or (
                     isinstance(d, BufferedRotatingKVCache) and not d.keep
                 ):
-                    object.__setattr__(
-                        self,
-                        "_dense",
-                        self._build_dense_window_cache(
-                            self.max_size,
-                            keys,
-                            values,
-                            off,
-                            use_buffered=isinstance(d, BufferedRotatingKVCache),
-                        ),
+                    new_d = self._build_dense_window_cache(
+                        self.max_size,
+                        keys,
+                        values,
+                        off,
+                        use_buffered=isinstance(d, BufferedRotatingKVCache),
                     )
+                    _copy_template_flags(new_d, self)
+                    object.__setattr__(self, "_dense", new_d)
                 else:
                     dk = owned_copy(keys)
                     if int(values.shape[-1]) > 0:
@@ -5170,10 +5171,15 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
     def _pad_step_kv(self, step_kv: list[Any], width: int) -> tuple[Any, Any]:
         """Dense rows of one step, aligned to the step's mask width."""
         _, k0, v0, _ = step_kv[0]
-        shape = (len(self.rows), int(k0.shape[1]), width)
-        keys = mx.zeros((*shape, int(k0.shape[3])), dtype=k0.dtype)
         v_w = int(v0.shape[3])
-        vals = mx.zeros((*shape, v_w), dtype=v0.dtype)
+        keys = mx.zeros(
+            (len(self.rows), int(k0.shape[1]), width, int(k0.shape[3])),
+            dtype=k0.dtype,
+        )
+        vals = mx.zeros(
+            (len(self.rows), int(v0.shape[1]), width, v_w),
+            dtype=v0.dtype,
+        )
         for b, rk, rv, rpad in step_kv:
             end = width - rpad
             m = min(int(rk.shape[2]), end)
@@ -5556,6 +5562,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             stamp = getattr(self, "_gmlx_cascade", None)
             if stamp is not None:
                 dense._gmlx_cascade = stamp
+            _copy_template_flags(dense, self)
             return dense
         dense_rows = [r._detached_dense_copy() for r in self.rows]
         dense = BatchRotatingKVCache.merge(dense_rows)
@@ -5579,6 +5586,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         stamp = getattr(self, "_gmlx_cascade", None)
         if stamp is not None:
             dense._gmlx_cascade = stamp
+        _copy_template_flags(dense, self)
         return dense
 
     def size(self) -> int:
@@ -7166,6 +7174,12 @@ def _entry_has_active_paged(entry: Any) -> bool:
             rows = getattr(entry, "rows", None)
             if isinstance(rows, (list, tuple)):
                 return any(_entry_has_active_paged(r) for r in rows)
+        leases = getattr(entry, "leases", None)
+        if isinstance(leases, (list, tuple)):
+            return any(
+                ls is not None and not getattr(ls, "released", False)
+                for ls in leases
+            )
         return True
     if getattr(entry, "holds_row_caches", False):
         rows = getattr(entry, "rows", None)

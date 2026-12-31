@@ -769,6 +769,8 @@ class KVarNPageSpan:
         "tail_v",
         "meta_state",
         "pool",
+        "kv_quant_unsupported",
+        "kv_policy_exempt",
         "_released",
         "_pins",
         "_pending_release",
@@ -787,6 +789,8 @@ class KVarNPageSpan:
         tail_v: mx.array | None,
         meta_state: tuple[str, ...],
         pool: "PagePool | None" = None,
+        kv_quant_unsupported: bool = False,
+        kv_policy_exempt: bool = False,
     ) -> None:
         self.span = span
         self.pool = span.pool if span is not None else pool
@@ -798,6 +802,8 @@ class KVarNPageSpan:
         self.tail_k = tail_k
         self.tail_v = tail_v
         self.meta_state = tuple(str(x) for x in meta_state)
+        self.kv_quant_unsupported = bool(kv_quant_unsupported)
+        self.kv_policy_exempt = bool(kv_policy_exempt)
         self._released = False
         self._pins = 0
         self._pending_release = False
@@ -893,7 +899,7 @@ class KVarNPageSpan:
         if sp is not None:
             sp.release(_direct=_direct)
 
-    def to_dense_kvarn(self) -> Any:
+    def to_dense_kvarn(self, *, eval_arrays: bool = True) -> Any:
         """Materialize a standalone dense KVarNKVCache (wire-compatible with
         existing kind='kq_kvarn' disk shards and dense fallback restores)."""
         from gmlx.cache.kvarn_cache import GROUP, KVarNKVCache
@@ -915,12 +921,17 @@ class KVarNPageSpan:
             _horizon_valid,
         ) = map(int, meta)
         if not allocated or self.stage_k is None or self.stage_v is None:
-            return KVarNKVCache(
+            out_empty = KVarNKVCache(
                 k_bits=k_bits,
                 v_bits=v_bits,
                 tail_tokens=tail_cap,
                 sink_tokens=sink_cap,
             )
+            if self.kv_quant_unsupported:
+                out_empty.kv_quant_unsupported = True
+            if self.kv_policy_exempt:
+                out_empty.kv_policy_exempt = True
+            return out_empty
         h = int(self.stage_k.shape[1])
         d = int(self.stage_k.shape[3])
         slices = d // GROUP
@@ -948,8 +959,14 @@ class KVarNPageSpan:
             owned_copy(self.tail_k),
             owned_copy(self.tail_v),
         )
-        mx.async_eval(*state)
-        return KVarNKVCache.from_state(state, meta)
+        if eval_arrays:
+            mx.async_eval(*state)
+        out = KVarNKVCache.from_state(state, meta)
+        if self.kv_quant_unsupported:
+            out.kv_quant_unsupported = True
+        if self.kv_policy_exempt:
+            out.kv_policy_exempt = True
+        return out
 
 
 class PagedBlockHandle:

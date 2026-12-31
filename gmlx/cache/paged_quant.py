@@ -2373,6 +2373,8 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         return self.rows[int(idx)]._detached_dense_copy()
 
     def to_dense_batch(self) -> BatchQuantizedKVCache:
+        from gmlx.cache.paged_kv import _copy_template_flags
+
         if all(int(r.offset) == 0 for r in self.rows):
             dense = BatchQuantizedKVCache(
                 list(self._query_left_pad),
@@ -2382,6 +2384,7 @@ class PagedBatchQuantizedKVCache(_BaseCache):
             stamp = getattr(self, "_gmlx_cascade", None)
             if stamp is not None:
                 dense._gmlx_cascade = stamp
+            _copy_template_flags(dense, self)
             return dense
         # BatchQuantizedKVCache does not carry _row_ends, so when uneven
         # _row_ends are active right-align each row to _idx (preserving any
@@ -2406,6 +2409,7 @@ class PagedBatchQuantizedKVCache(_BaseCache):
         stamp = getattr(self, "_gmlx_cascade", None)
         if stamp is not None:
             dense._gmlx_cascade = stamp
+        _copy_template_flags(dense, self)
         return dense
 
     def _materialize_padded_kv(

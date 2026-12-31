@@ -1406,6 +1406,12 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                                 tail_v=s.tail_v,
                                 meta_state=s.meta_state,
                                 pool=s.pool,
+                                kv_quant_unsupported=bool(
+                                    getattr(s, "kv_quant_unsupported", False)
+                                ),
+                                kv_policy_exempt=bool(
+                                    getattr(s, "kv_policy_exempt", False)
+                                ),
                             )
                         )
                     else:

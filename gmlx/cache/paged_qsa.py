@@ -2022,19 +2022,16 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         streams = self.pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
         k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
-        if L > 0:
-            all_deps: list[mx.array] = [*self._extra_deps, *self._batch_deps]
-            self._extra_deps = []
-            for r in self.rows:
-                if isinstance(r, PagedQSAKVCache):
-                    red = object.__getattribute__(r, "_extra_deps")
-                    if red:
-                        all_deps.extend(red)
-                        red.clear()
-            if all_deps:
-                k_in = mx.depends(k_in, all_deps)
-        elif self._batch_deps:
-            k_in = mx.depends(k_in, self._batch_deps)
+        all_deps: list[mx.array] = [*self._extra_deps, *self._batch_deps]
+        self._extra_deps = []
+        for r in self.rows:
+            if isinstance(r, PagedQSAKVCache):
+                red = object.__getattribute__(r, "_extra_deps")
+                if red:
+                    all_deps.extend(red)
+                    red.clear()
+        if all_deps:
+            k_in = mx.depends(k_in, all_deps)
         v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
         ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
         ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)

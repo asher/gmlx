@@ -3013,6 +3013,10 @@ class BatchKVCache(_BaseCache):
         self._clear_row_ends()
 
     def update_and_fetch(self, keys, values):
+        extra = self.__dict__.get("_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            self.__dict__.pop("_extra_deps", None)
         if self._row_ends is not None:
             return self._append_at_row_ends(keys, values)
         # gmlx: grid regrow and in-place append (gmlx/cache/kv_append.py).
@@ -3150,6 +3154,7 @@ class BatchKVCache(_BaseCache):
             self._idx = 0
             self._right_padding = None
             self._clear_row_ends()
+            self.__dict__.pop("_extra_deps", None)
             _cascade_filter(self, batch_indices)
             return
 
@@ -3300,13 +3305,15 @@ class BatchKVCache(_BaseCache):
 
         padding = [max_length - length for length in lengths]
         B = len(caches)
-        H = max(c.keys.shape[1] for c in caches if c.keys is not None)
+        Hk = max(c.keys.shape[1] for c in caches if c.keys is not None)
+        Hv = max(c.values.shape[1] for c in caches if c.values is not None)
         Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
         Dv = max(c.values.shape[3] for c in caches if c.values is not None)
-        dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
+        dt_k = next(iter(c.keys.dtype for c in caches if c.keys is not None))
+        dt_v = next(iter(c.values.dtype for c in caches if c.values is not None))
 
-        keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
-        values = mx.zeros((B, H, max_length, Dv), dtype=dt)
+        keys = mx.zeros((B, Hk, max_length, Dk), dtype=dt_k)
+        values = mx.zeros((B, Hv, max_length, Dv), dtype=dt_v)
         for i, (p, c) in enumerate(zip(padding, caches)):
             if c.keys is None:
                 continue
@@ -4048,20 +4055,33 @@ class BatchRotatingKVCache(_BaseCache):
                 ordered.append((tk, tv))
                 lengths.append(length)
         max_length = max(lengths)
+        has_unsup = any(
+            getattr(c, "kv_quant_unsupported", False) for c in caches
+        )
+        has_exempt = any(
+            getattr(c, "kv_policy_exempt", False) for c in caches
+        )
 
         # No cache has content so make an empty one
         if max_length == 0:
-            return cls(caches[0].max_size, [0] * len(caches))
+            out_empty = cls(caches[0].max_size, [0] * len(caches))
+            if has_unsup:
+                out_empty.kv_quant_unsupported = True
+            if has_exempt:
+                out_empty.kv_policy_exempt = True
+            return out_empty
 
         padding = [max_length - length for length in lengths]
         B = len(caches)
-        H = max(tk.shape[1] for tk, _ in ordered if tk is not None)
+        Hk = max(tk.shape[1] for tk, _ in ordered if tk is not None)
+        Hv = max(tv.shape[1] for _, tv in ordered if tv is not None)
         Dk = max(tk.shape[3] for tk, _ in ordered if tk is not None)
         Dv = max(tv.shape[3] for _, tv in ordered if tv is not None)
-        dt = next(iter(tk.dtype for tk, _ in ordered if tk is not None))
+        dt_k = next(iter(tk.dtype for tk, _ in ordered if tk is not None))
+        dt_v = next(iter(tv.dtype for _, tv in ordered if tv is not None))
 
-        keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
-        values = mx.zeros((B, H, max_length, Dv), dtype=dt)
+        keys = mx.zeros((B, Hk, max_length, Dk), dtype=dt_k)
+        values = mx.zeros((B, Hv, max_length, Dv), dtype=dt_v)
         for i, (p, length, (tk, tv)) in enumerate(
             zip(padding, lengths, ordered)
         ):
@@ -4076,6 +4096,10 @@ class BatchRotatingKVCache(_BaseCache):
         set_host_row(cache, "offset", offsets)
         cache._idx = keys.shape[2]
         cache._offset = keys.shape[2]
+        if has_unsup:
+            cache.kv_quant_unsupported = True
+        if has_exempt:
+            cache.kv_policy_exempt = True
 
         return cache
 

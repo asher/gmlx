@@ -1917,9 +1917,9 @@ class GmlxAPCManager(_apc.APCManager):
                                 *[_to_disk_item(sub) for sub in item.caches]
                             )
                         if isinstance(item, KVarNPageSpan):
-                            dkv = item.to_dense_kvarn()
+                            dkv = item.to_dense_kvarn(eval_arrays=False)
                             disk_eval.extend(dkv.state)
-                            return dkv
+                            return _apply_disk_flags(dkv, item)
                         if isinstance(item, LayerPageSpan):
                             kind = getattr(item, "kind", "") or ""
                             if kind == "qsa":
@@ -1983,6 +1983,26 @@ class GmlxAPCManager(_apc.APCManager):
                                 qc.values = v
                                 qc.offset = off
                                 return _apply_disk_flags(qc, item)
+                            if item.span.window_size > 0:
+                                from .paged_kv import PagedWindowKVCache
+
+                                w_c = int(
+                                    getattr(item, "max_size", 0)
+                                    or item.span.window_size
+                                )
+                                rc = PagedWindowKVCache._build_dense_window_cache(
+                                    w_c, k, v, off, eval_arrays=False
+                                )
+                                if rc.keys is None and off > 0:
+                                    rc.offset = int(off)
+                                if rc.keys is not None:
+                                    disk_eval.append(rc.keys)
+                                    if (
+                                        rc.values is not None
+                                        and int(rc.values.shape[-1]) > 0
+                                    ):
+                                        disk_eval.append(rc.values)
+                                return _apply_disk_flags(rc, item)
                             disk_eval.append(k)
                             if int(v.shape[-1]) > 0:
                                 disk_eval.append(v)
@@ -2004,24 +2024,6 @@ class GmlxAPCManager(_apc.APCManager):
                                 hfc.values = v
                                 hfc.offset = off
                                 return _apply_disk_flags(hfc, item)
-                            if item.span.window_size > 0:
-                                from .paged_kv import PagedWindowKVCache
-
-                                w_c = int(
-                                    getattr(item, "max_size", 0)
-                                    or item.span.window_size
-                                )
-                                rc = PagedWindowKVCache._build_dense_window_cache(
-                                    w_c, k, v, off
-                                )
-                                if rc.keys is not None:
-                                    disk_eval.append(rc.keys)
-                                    if (
-                                        rc.values is not None
-                                        and int(rc.values.shape[-1]) > 0
-                                    ):
-                                        disk_eval.append(rc.values)
-                                return _apply_disk_flags(rc, item)
                             kc = KVCache()
                             kc.keys = k
                             kc.values = v
