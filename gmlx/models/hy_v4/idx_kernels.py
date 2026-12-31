@@ -92,6 +92,10 @@ def select(q, k, weights, topk, offset, mask):
                 and not getattr(c, "is_paged_batch", False)
                 and not getattr(c, "_dense_fallback", False)
                 and c.lease.admitted
+                and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q.dtype
             ):
                 ref, max_kv = c.pool.make_sdpa_pool_ref(
                     [c.lease], c.layer_idx, [S], stream_indices=(0,)

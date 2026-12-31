@@ -1290,6 +1290,10 @@ class HyV4FlashAttention(nn.Module):
                 and not getattr(c, "is_paged_window", False)
                 and not getattr(c, "_dense_fallback", False)
                 and c.lease.admitted
+                and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q.dtype
             ):
                 rows = int(c.offset)
                 start = max(0, offset // r * r)
@@ -1410,6 +1414,11 @@ class HyV4FlashAttention(nn.Module):
                 and not getattr(c, "is_paged_batch", False)
                 and not getattr(c, "_dense_fallback", False)
                 and c.lease.admitted
+                and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q.dtype
+                and kv_new.dtype == streams_c[0].dtype
             ):
                 ref, max_rows = c.pool.make_sdpa_pool_ref(
                     [c.lease], c.layer_idx, [int(c.offset)], stream_indices=(0,)
@@ -1565,6 +1574,8 @@ class HyV4FlashAttention(nn.Module):
         cache's value slot holds nothing."""
         if kv_cache is None:
             return kv, 0
+        if hasattr(kv_cache, "sync_pending_offset"):
+            kv_cache.sync_pending_offset()
         B, _, L, _ = kv.shape
         prev_off = int(kv_cache.offset)
         kv, _ = kv_cache.update_and_fetch(kv, _zero_values(B, L, kv.dtype))
@@ -1606,6 +1617,10 @@ class HyV4FlashAttention(nn.Module):
         for ``epilogue``. ``kv`` and ``q_rows`` are ``rows``'s, ``stored``
         the indexer's ``store`` where the caller built it."""
         kv_cache, pool_cache = split_cache(cache)
+        if kv_cache is not None and hasattr(kv_cache, "sync_pending_offset"):
+            kv_cache.sync_pending_offset()
+        if pool_cache is not None and hasattr(pool_cache, "sync_pending_offset"):
+            pool_cache.sync_pending_offset()
         offset = kv_cache.offset if kv_cache is not None else 0
         kv, base = self._store_rows(kv, kv_cache)
         sel = self._select(x, qr, kv_cache, pool_cache, offset, pos, stored)
@@ -1693,18 +1708,24 @@ class HyV4FlashAttention(nn.Module):
         ):
             pool_kernel = _kq_tail_kernel("sdpa_sparse_decode_pool")
             p_rows = kv_cache.rows
+            streams_c = kv_cache.pool.layer_streams(kv_cache.layer_idx)
+            q_cand = (
+                q_rows
+                if q_rows is not None
+                else mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1)
+            )
             if (
                 pool_kernel is not None
                 and all(
                     not r._dense_fallback and r.lease.admitted for r in p_rows
                 )
+                and streams_c is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q_cand.dtype
             ):
                 r = self.kpool
-                q = (
-                    q_rows
-                    if q_rows is not None
-                    else mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1)
-                )
+                q = q_cand
                 g_idx_rows = []
                 w_mask_rows = []
                 for p in positions:
@@ -1745,11 +1766,28 @@ class HyV4FlashAttention(nn.Module):
             kv_cache, "is_paged_batch", False
         ):
             lo = 0
+            sk_rp = (
+                None
+                if is_paged_view
+                else getattr(kv_cache, "_skipped_right_pad", None)
+            )
+            w_starts = []
+            w_ends = []
+            for bi, row_c in enumerate(kv_cache.rows):
+                rpad_b = (
+                    int(sk_rp[bi])
+                    if sk_rp is not None and bi < len(sk_rp)
+                    else 0
+                )
+                end_b = max(0, S - rpad_b)
+                m_b = min(int(row_c.size()), end_b)
+                w_starts.append(end_b - m_b)
+                w_ends.append(end_b - 1)
             win_mask = _batch_window_mask(
                 0,
                 S,
-                tuple(S - int(r.size()) for r in kv_cache.rows),
-                tuple(S - 1 for _ in kv_cache.rows),
+                tuple(w_starts),
+                tuple(w_ends),
             )
             idx = None
         else:
@@ -1842,6 +1880,10 @@ class HyV4FlashAttention(nn.Module):
         B, L, _ = x.shape
         qr, q_flat, compressed = self.project(x)
         kv_cache, pool_cache = split_cache(cache)
+        if kv_cache is not None and hasattr(kv_cache, "sync_pending_offset"):
+            kv_cache.sync_pending_offset()
+        if pool_cache is not None and hasattr(pool_cache, "sync_pending_offset"):
+            pool_cache.sync_pending_offset()
         rows = batch_rows(kv_cache)
         if rows is not None:
             return self._close(

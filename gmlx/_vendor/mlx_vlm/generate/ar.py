@@ -1128,7 +1128,7 @@ def _extend_cache(cache_a, cache_b):
     # dense rows into the pool so the live paged batch avoids copying every row
     # to dense (falls back to to_dense_batch on OOM or mismatch).
     ingested_b = None
-    from gmlx.cache.paged_kv import (  # gmlx: recursive CacheList + M6 paged join
+    from gmlx.cache.paged_kv import (  # gmlx: recursive CacheList and paged batch join
         _entry_has_active_paged,
         _reconcile_paged_extend_pair,
         ingest_dense_stack_for_paged_batch,
@@ -1303,6 +1303,8 @@ def _extend_cache(cache_a, cache_b):
             cache.release_prompt_cache(extended, _seen=set(orig_a_ids))
         if ingested_b is not None:
             cache.release_prompt_cache(ingested_b, _seen=set(orig_a_ids))
+        if replaced:  # gmlx: release promoted/demoted intermediates on failure
+            cache.release_prompt_cache(replaced, _seen=set(orig_a_ids))  # gmlx:
         raise
     finally:
         mutated_a.clear()

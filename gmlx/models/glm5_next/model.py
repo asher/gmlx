@@ -1059,6 +1059,10 @@ class Glm5NextMLAAttention(nn.Module):
                     and getattr(row_c, "is_paged", False)
                     and not getattr(row_c, "_dense_fallback", False)
                     and row_c.lease.admitted
+                    and (streams_c := row_c.pool.layer_streams(row_c.layer_idx))
+                    is not None
+                    and len(streams_c) == 1
+                    and streams_c[0].dtype == q_n.dtype
                 ):
                     idx = self._sparse_decode_index(
                         latent_all, sel_pools, offset, L, spill

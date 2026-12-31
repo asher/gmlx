@@ -4957,6 +4957,9 @@ class Attention(nn.Module):
             raise ValueError(
                 f"BatchQSAKVCache holds {len(rows)} rows for a batch of "
                 f"{x.shape[0]}")
+        for r in rows:
+            if hasattr(r, "sync_pending_offset"):
+                r.sync_pending_offset()
         L = x.shape[1]
         lpad = getattr(cache, "_prefill_left_pad", None)
         if lpad is not None and any(p > 0 for p in lpad):
@@ -5054,6 +5057,8 @@ class Attention(nn.Module):
         ``iq``: the indexer query projection of ``x``, when computed."""
         B, L, _ = x.shape
         H, Hkv, D = self.num_attention_heads, self.num_key_value_heads, self.head_dim
+        if cache is not None and hasattr(cache, "sync_pending_offset"):
+            cache.sync_pending_offset()
         offset = cache.offset if cache is not None else 0
         cos = sin = None
         if positions is not None:

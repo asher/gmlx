@@ -337,6 +337,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                 pool.admit_lease(lease, new_off, stream=cur_stream)
                 if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
+                    object.__setattr__(self, "_offset", prev)
                     new_off = prev + n
 
             is_rollback = bool(lease.trimmed and prev < lease.max_written)
@@ -819,8 +820,13 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             else None
         )
         split_slabs = None
+        lease_write_deps = None
         if lease.admitted and not lease.single_run:
             split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
+        if lease.admitted and not (lease.single_run and eid >= 0):
+            lease_write_deps = pool.get_lease_write_deps(
+                self.layer_idx, lease._holder_key
+            )
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -829,6 +835,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
+            "lease_write_deps": lease_write_deps,
             "split_slabs": split_slabs,
             "lease_offset": int(lease.offset),
             "lease_max_written": int(lease.max_written),
@@ -836,6 +843,10 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         }
 
     def restore_cursor(self, snap: dict[str, Any]) -> None:
+        if bool(snap.get("dense")) != bool(self._dense_fallback):
+            raise RuntimeError(
+                "cannot restore cursor across dense-fallback transition"
+            )
         if snap.get("dense"):
             d = self._dense
             d.keys = snap["keys"]
@@ -853,6 +864,10 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         if eid >= 0:
             pool.restore_slab_write_dep(
                 self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
+            )
+        else:
+            pool.restore_lease_write_deps(
+                self.layer_idx, lease._holder_key, snap.get("lease_write_deps")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
@@ -1109,7 +1124,23 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             group_size=self.group_size,
         )
 
-    def restore_l0_span(self, span: LayerPageSpan) -> None:
+    def restore_l0_span(self, span: LayerPageSpan | PageSpan) -> None:
+        if isinstance(span, PageSpan):
+            keys, values, off = span.materialize_layer(self.layer_idx)
+            if isinstance(keys, tuple):
+                qcfg = getattr(span.pool, "kv_quant_config", None) or {}
+                span_bits = int(qcfg.get("bits", 0) or 0)
+                span_gs = int(qcfg.get("group_size", 0) or 0)
+                if span_bits == self.bits and span_gs == self.group_size:
+                    self.restore_quantized_kv(keys, values, off)
+                else:
+                    fk, fv = _dequantize_uniform(
+                        keys, values, off, span_gs or 64, span_bits or 8
+                    )
+                    self.restore_dense_kv(fk, fv, off)
+            else:
+                self.restore_dense_kv(keys, values, off)
+            return
         if not isinstance(span, LayerPageSpan):
             raise TypeError(
                 f"PagedQuantizedKVCache.restore_l0_span expects LayerPageSpan, "

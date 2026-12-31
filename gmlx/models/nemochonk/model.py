@@ -745,10 +745,15 @@ class NemochonkIndexer(nn.Module):
                 1 <= q_len <= 8
                 and topk_op is not None
                 and score_dec_pool is not None
+                and iq.dtype in (mx.bfloat16, mx.float16)
                 and getattr(cache, "is_paged_nemochonk", False)
                 and not getattr(cache, "_dense_fallback", False)
                 and cache.lease.admitted
                 and not cache.lease.single_run
+                and (streams_c := cache.pool.layer_streams(cache.layer_idx))
+                is not None
+                and len(streams_c) >= 3
+                and streams_c[2].dtype == iq.dtype
                 and _kq_indexer_supports_heads(score_dec_pool, self.n_heads)
             ):
                 ref, max_kv = cache.make_pool_ref(stream_indices=(2,))
@@ -819,6 +824,10 @@ class NemochonkIndexer(nn.Module):
             )
             and len({id(r.pool) for r in rows}) == 1
             and len({r.layer_idx for r in rows}) == 1
+            and (streams_c := rows[0].pool.layer_streams(rows[0].layer_idx))
+            is not None
+            and len(streams_c) >= 3
+            and streams_c[2].dtype == iq.dtype
         ):
             pool0 = rows[0].pool
             li0 = rows[0].layer_idx

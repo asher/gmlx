@@ -3,7 +3,7 @@
 Subclasses KVCache to preserve _BaseCache signatures and is_plain_kv_cache()
 compatibility while storing K and V rows in a per-model PagePool. Single-run
 rows append in place via kq.kv_append_strided and expose zero-copy slab views;
-split rows fall back to kv_pool_scatter / kv_pool_gather until Milestone 3.
+split rows fall back to kv_pool_scatter / kv_pool_gather when pool SDPA ops do not cover the layer.
 """
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ from gmlx.cache.page_pool import (
     PageSpan,
     RowLease,
     choose_page_size,
-    decode_page_id,
     iter_pools,
     owned_copy,
     paged_dense_enabled,
@@ -278,13 +277,8 @@ class PagedKVCache(KVCache):
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
         if lease.admitted and lease.pages:
-            eid = (
-                int(lease.extent_id)
-                if lease.single_run
-                else decode_page_id(lease.pages[0])[0]
-            )
-            self._pool.append_slab_write_deps(
-                self.layer_idx, eid, dep_list, lease_id=lease._holder_key
+            self._pool.append_lease_extra_deps(
+                self.layer_idx, lease, dep_list
             )
             if lease.single_run:
                 prev_rk = object.__getattribute__(self, "_run_k")
@@ -429,6 +423,26 @@ class PagedKVCache(KVCache):
         lease.release()
         return self._dense
 
+    def sync_pending_offset(self) -> int:
+        """Synchronize ``_offset`` from an unattached pending span before
+        building masks, RoPE positions, or indexer offsets."""
+        if self._dense_fallback:
+            return int(self._dense.offset)
+        cur = int(object.__getattribute__(self, "_offset"))
+        lease: RowLease = self._lease
+        if (
+            not lease.admitted
+            and cur == 0
+            and int(lease.pending_len) > 0
+            and self.layer_idx not in lease._pending_attached_layers
+            and self.layer_idx not in lease._touched_layers
+        ):
+            cur = int(lease.pending_len)
+            object.__setattr__(self, "_offset", cur)
+            lease._pending_attached_layers.add(self.layer_idx)
+            lease.invalidate_sibling_offset_cache()
+        return cur
+
     def _bind_if_needed(self, keys: mx.array, values: mx.array) -> bool:
         """Bind layer stream specs on first touch. Returns False on MLA refusal."""
         pool: PagePool = self._pool
@@ -437,6 +451,11 @@ class PagedKVCache(KVCache):
         if existing is not None:
             if len(existing) == 1:
                 if not allow_lat or int(values.shape[-1]) != 0:
+                    if self._lease.no_grow > 0:
+                        raise RuntimeError(
+                            "paged_no_grow violation: cannot fall back inside "
+                            "droppable graph build"
+                        )
                     self._fall_back_dense()
                     return False
                 if object.__getattribute__(self, "_v_dtype") is None:
@@ -444,9 +463,19 @@ class PagedKVCache(KVCache):
                     object.__setattr__(self, "_v_heads", int(values.shape[1]))
                 return True
             if len(existing) != 2 or int(values.shape[-1]) == 0:
+                if self._lease.no_grow > 0:
+                    raise RuntimeError(
+                        "paged_no_grow violation: cannot fall back inside "
+                        "droppable graph build"
+                    )
                 self._fall_back_dense()
                 return False
             return True
+        if self._lease.no_grow > 0:
+            raise RuntimeError(
+                "paged_no_grow violation: cannot bind layer inside "
+                "droppable graph build"
+            )
         if _is_mla_refusal(keys, values, allow_latent=allow_lat):
             self._fall_back_dense()
             return False
@@ -498,6 +527,7 @@ class PagedKVCache(KVCache):
                 # If pending hit had fewer tokens than expected, sync offset.
                 if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
+                    object.__setattr__(self, "_offset", prev)
                     new_off = prev + n
 
             # Conservative move-copy if caller appended after trim() without commit(),
@@ -586,7 +616,7 @@ class PagedKVCache(KVCache):
             )
             return rk[..., :new_off, :], rv[..., :new_off, :]
 
-        # Split-row path: use M3 kv_pool_append + PagedKVView when pool SDPA
+        # Split-row path: use kv_pool_append + PagedKVView when pool SDPA
         # ops support this layer's shape/dtype AND the model supports PagedKVView
         # (zero gathers); otherwise use scatter + gather returning real arrays.
         can_view = (
@@ -624,7 +654,7 @@ class PagedKVCache(KVCache):
             return PagedKVView(self, "k"), PagedKVView(self, "v")  # type: ignore[return-value]
 
         # Scatter + gather fallback (small test head dims, f32, asymmetric MLA,
-        # or pre-M3 kq).
+        # or kq without pool SDPA ops).
         xs_sc = [k_in] if is_single else [k_in, v_in]
         res = pool.scatter_lease_layer(
             lease, self.layer_idx, xs_sc, prev, stream=cur_stream
@@ -881,10 +911,15 @@ class PagedKVCache(KVCache):
         """Lightweight cursor snapshot for droppable builds inside paged_no_grow."""
         if self._dense_fallback:
             d = self._dense
+            ck = owned_copy(d.keys) if d.keys is not None else None
+            cv = owned_copy(d.values) if d.values is not None else None
+            arrs = [a for a in (ck, cv) if a is not None]
+            if arrs:
+                mx.async_eval(*arrs)
             return {
                 "dense": True,
-                "keys": d.keys.astype(d.keys.dtype) if d.keys is not None else None,
-                "values": d.values.astype(d.values.dtype) if d.values is not None else None,
+                "keys": ck,
+                "values": cv,
                 "offset": int(d.offset),
             }
         lease: RowLease = self._lease
@@ -896,8 +931,13 @@ class PagedKVCache(KVCache):
             else None
         )
         split_slabs = None
+        lease_write_deps = None
         if lease.admitted and not lease.single_run:
             split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
+        if lease.admitted and not (lease.single_run and eid >= 0):
+            lease_write_deps = pool.get_lease_write_deps(
+                self.layer_idx, lease._holder_key
+            )
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -907,6 +947,7 @@ class PagedKVCache(KVCache):
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
+            "lease_write_deps": lease_write_deps,
             "split_slabs": split_slabs,
             "lease_offset": int(lease.offset),
             "lease_max_written": int(lease.max_written),
@@ -914,6 +955,10 @@ class PagedKVCache(KVCache):
         }
 
     def restore_cursor(self, snap: dict[str, Any]) -> None:
+        if bool(snap.get("dense")) != bool(self._dense_fallback):
+            raise RuntimeError(
+                "cannot restore cursor across dense-fallback transition"
+            )
         if snap.get("dense"):
             d = self._dense
             d.keys = snap["keys"]
@@ -932,6 +977,10 @@ class PagedKVCache(KVCache):
         if eid >= 0:
             pool.restore_slab_write_dep(
                 self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
+            )
+        else:
+            pool.restore_lease_write_deps(
+                self.layer_idx, lease._holder_key, snap.get("lease_write_deps")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
@@ -984,13 +1033,22 @@ class PagedKVCache(KVCache):
 
     def restore_l0_span(self, span_ref: Any) -> None:
         """Restore a LayerPageSpan or PageSpan as a pending warm hit."""
+        v_dt = object.__getattribute__(self, "_v_dtype")
         if self._dense_fallback:
-            k, v, off = span_ref.materialize()
+            k, v, off = (
+                span_ref.materialize_layer(self.layer_idx, v_dtype=v_dt)
+                if isinstance(span_ref, PageSpan)
+                else span_ref.materialize()
+            )
             self.restore_dense_kv(k, v, off)
             return
         span = span_ref.span if isinstance(span_ref, LayerPageSpan) else span_ref
         if not isinstance(span, PageSpan) or span.pool is not self._pool:
-            k, v, off = span_ref.materialize()
+            k, v, off = (
+                span_ref.materialize_layer(self.layer_idx, v_dtype=v_dt)
+                if isinstance(span_ref, PageSpan)
+                else span_ref.materialize()
+            )
             self.restore_dense_kv(k, v, off)
             return
         lease: RowLease = self._lease
@@ -1011,7 +1069,11 @@ class PagedKVCache(KVCache):
             # Reverse-order mixed L0 restore: an earlier sibling already wrote
             # dense KV onto this lease, so materialize into this layer rather
             # than resetting the shared lease and wiping earlier siblings.
-            k, v, off = span_ref.materialize()
+            k, v, off = (
+                span_ref.materialize_layer(self.layer_idx, v_dtype=v_dt)
+                if isinstance(span_ref, PageSpan)
+                else span_ref.materialize()
+            )
             self.restore_dense_kv(k, v, off)
             return
         self.set_pending_span(span, span.length)
@@ -2744,13 +2806,8 @@ class PagedWindowKVCache(RotatingKVCache):
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
         if lease.admitted and lease.pages:
-            eid = (
-                int(lease.extent_id)
-                if lease.single_run
-                else decode_page_id(lease.pages[0])[0]
-            )
-            self._pool.append_slab_write_deps(
-                self.layer_idx, eid, dep_list, lease_id=lease._holder_key
+            self._pool.append_lease_extra_deps(
+                self.layer_idx, lease, dep_list
             )
             if lease.single_run:
                 prev_rk = object.__getattribute__(self, "_run_k")
@@ -3052,6 +3109,11 @@ class PagedWindowKVCache(RotatingKVCache):
         if existing is not None:
             if len(existing) == 1:
                 if not allow_lat or int(values.shape[-1]) != 0:
+                    if self._lease.no_grow > 0:
+                        raise RuntimeError(
+                            "paged_no_grow violation: cannot fall back inside "
+                            "droppable graph build"
+                        )
                     self._fall_back_dense()
                     return False
                 if object.__getattribute__(self, "_v_dtype") is None:
@@ -3059,9 +3121,19 @@ class PagedWindowKVCache(RotatingKVCache):
                     object.__setattr__(self, "_v_heads", int(values.shape[1]))
                 return True
             if len(existing) != 2 or int(values.shape[-1]) == 0:
+                if self._lease.no_grow > 0:
+                    raise RuntimeError(
+                        "paged_no_grow violation: cannot fall back inside "
+                        "droppable graph build"
+                    )
                 self._fall_back_dense()
                 return False
             return True
+        if self._lease.no_grow > 0:
+            raise RuntimeError(
+                "paged_no_grow violation: cannot bind layer inside "
+                "droppable graph build"
+            )
         if _is_mla_refusal(keys, values, allow_latent=allow_lat):
             self._fall_back_dense()
             return False
@@ -3142,6 +3214,7 @@ class PagedWindowKVCache(RotatingKVCache):
                 pool.admit_lease(lease, new_off, stream=cur_stream)
                 if lease.offset != prev and prev == 0 and not was_pending_attached:
                     prev = lease.offset
+                    object.__setattr__(self, "_offset", prev)
                     new_off = prev + n
 
             # Plain non-spec mode: evict front pages strictly older than
@@ -3646,13 +3719,38 @@ class PagedWindowKVCache(RotatingKVCache):
 
     # ---- Droppable build cursor snapshot/restore ----------------------------
 
+    def sync_pending_offset(self) -> int:
+        """Synchronize ``_offset`` from an unattached pending span before
+        building masks, RoPE positions, or indexer offsets."""
+        if self._dense_fallback:
+            return int(self._dense.offset)
+        cur = int(object.__getattribute__(self, "_offset"))
+        lease: RowLease = self._lease
+        if (
+            not lease.admitted
+            and cur == 0
+            and int(lease.pending_len) > 0
+            and self.layer_idx not in lease._pending_attached_layers
+            and self.layer_idx not in lease._touched_layers
+        ):
+            cur = int(lease.pending_len)
+            object.__setattr__(self, "_offset", cur)
+            lease._pending_attached_layers.add(self.layer_idx)
+            lease.invalidate_sibling_offset_cache()
+        return cur
+
     def snapshot_cursor(self) -> dict[str, Any]:
         if self._dense_fallback:
             d = self._dense
+            ck = owned_copy(d.keys) if d.keys is not None else None
+            cv = owned_copy(d.values) if d.values is not None else None
+            arrs = [a for a in (ck, cv) if a is not None]
+            if arrs:
+                mx.async_eval(*arrs)
             snap_d: dict[str, Any] = {
                 "dense": True,
-                "keys": d.keys.astype(d.keys.dtype) if d.keys is not None else None,
-                "values": d.values.astype(d.values.dtype) if d.values is not None else None,
+                "keys": ck,
+                "values": cv,
                 "offset": int(d.offset),
                 "_idx": int(d._idx),
             }
@@ -3668,8 +3766,13 @@ class PagedWindowKVCache(RotatingKVCache):
             else None
         )
         split_slabs = None
+        lease_write_deps = None
         if lease.admitted and not lease.single_run:
             split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
+        if lease.admitted and not (lease.single_run and eid >= 0):
+            lease_write_deps = pool.get_lease_write_deps(
+                self.layer_idx, lease._holder_key
+            )
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -3682,6 +3785,7 @@ class PagedWindowKVCache(RotatingKVCache):
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
+            "lease_write_deps": lease_write_deps,
             "split_slabs": split_slabs,
             "lease_offset": int(lease.offset),
             "lease_max_written": int(lease.max_written),
@@ -3690,6 +3794,10 @@ class PagedWindowKVCache(RotatingKVCache):
         }
 
     def restore_cursor(self, snap: dict[str, Any]) -> None:
+        if bool(snap.get("dense")) != bool(self._dense_fallback):
+            raise RuntimeError(
+                "cannot restore cursor across dense-fallback transition"
+            )
         if snap.get("dense"):
             d = self._dense
             d.keys = snap["keys"]
@@ -3721,6 +3829,10 @@ class PagedWindowKVCache(RotatingKVCache):
         if eid >= 0:
             pool.restore_slab_write_dep(
                 self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
+            )
+        else:
+            pool.restore_lease_write_deps(
+                self.layer_idx, lease._holder_key, snap.get("lease_write_deps")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
@@ -3773,13 +3885,26 @@ class PagedWindowKVCache(RotatingKVCache):
         )
 
     def restore_l0_span(self, span_ref: Any) -> None:
+        v_dt = object.__getattribute__(self, "_v_dtype")
         if self._dense_fallback:
-            k, v, off = span_ref.materialize()
+            k, v, off = (
+                span_ref.materialize_layer(
+                    self.layer_idx, max_size=self.max_size, v_dtype=v_dt
+                )
+                if isinstance(span_ref, PageSpan)
+                else span_ref.materialize()
+            )
             self.restore_dense_kv(k, v, off)
             return
         span = span_ref.span if isinstance(span_ref, LayerPageSpan) else span_ref
         if not isinstance(span, PageSpan) or span.pool is not self._pool:
-            k, v, off = span_ref.materialize()
+            k, v, off = (
+                span_ref.materialize_layer(
+                    self.layer_idx, max_size=self.max_size, v_dtype=v_dt
+                )
+                if isinstance(span_ref, PageSpan)
+                else span_ref.materialize()
+            )
             self.restore_dense_kv(k, v, off)
             return
         lease: RowLease = self._lease
@@ -3797,7 +3922,13 @@ class PagedWindowKVCache(RotatingKVCache):
             and lease.pending_span is not span
             and other_sib_pop
         ):
-            k, v, off = span_ref.materialize()
+            k, v, off = (
+                span_ref.materialize_layer(
+                    self.layer_idx, max_size=self.max_size, v_dtype=v_dt
+                )
+                if isinstance(span_ref, PageSpan)
+                else span_ref.materialize()
+            )
             self.restore_dense_kv(k, v, off)
             return
         self.set_pending_span(span, int(span.window_offset))
@@ -5526,18 +5657,6 @@ def prepare_paged_capacity(
                     if min_sib is not None
                     else int(lease.offset)
                 )
-                for ref in list(lease._layers):
-                    sib = ref()
-                    if (
-                        sib is not None
-                        and not getattr(sib, "_dense_fallback", False)
-                        and getattr(sib, "is_paged_qsa", False)
-                    ):
-                        blk_tok = int(getattr(sib, "_n_blocks", 0) or 0) * int(
-                            getattr(sib, "ratio", 1) or 1
-                        )
-                        if blk_tok < cow_start:
-                            cow_start = blk_tok
                 is_rollback = bool(
                     lease.trimmed
                     and int(lease.start_pos) < int(lease.max_written)
@@ -5545,6 +5664,28 @@ def prepare_paged_capacity(
                 is_shared_cow = lease.pool.would_overwrite_shared(
                     lease, cow_start, target_off
                 )
+                if not is_shared_cow:
+                    for ref in list(lease._layers):
+                        sib = ref()
+                        if (
+                            sib is not None
+                            and not getattr(sib, "_dense_fallback", False)
+                            and getattr(sib, "is_paged_qsa", False)
+                        ):
+                            r_q = max(1, int(getattr(sib, "ratio", 1) or 1))
+                            blk_start = int(getattr(sib, "_n_blocks", 0) or 0) * r_q
+                            blk_end = (target_off // r_q) * r_q
+                            if (
+                                blk_end > blk_start
+                                and lease.pool.would_overwrite_shared(
+                                    lease,
+                                    blk_start,
+                                    blk_end,
+                                    row_granularity=r_q,
+                                )
+                            ):
+                                is_shared_cow = True
+                                break
                 if is_rollback or is_shared_cow:
                     lease.pool.ensure_capacity(
                         lease,
@@ -5965,7 +6106,7 @@ _REQUIRED_KQ_QSA_POOL_OPS = (
 
 
 def kq_has_paged_pool_ops(kq_mod: Any = None) -> bool:
-    """True when the installed mlx_kquant exposes all M1 paged KV pool ops."""
+    """True when the installed mlx_kquant exposes base paged KV pool ops."""
     if kq_mod is None:
         try:
             import mlx_kquant as kq_mod
@@ -5975,7 +6116,7 @@ def kq_has_paged_pool_ops(kq_mod: Any = None) -> bool:
 
 
 def kq_has_paged_batch_ops(kq_mod: Any = None) -> bool:
-    """True when the installed mlx_kquant exposes all M1 + M3 paged KV pool ops."""
+    """True when the installed mlx_kquant exposes batched paged KV pool SDPA ops."""
     if kq_mod is None:
         try:
             import mlx_kquant as kq_mod
@@ -6785,7 +6926,7 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
 
     Returns ``(new_ca, new_cb, demoted_originals)``.
     """
-    from gmlx.cache.kv_cache import CacheList
+    from gmlx.cache.kv_cache import BatchKVCache, CacheList
 
     if isinstance(ca, CacheList) and isinstance(cb, CacheList):
         n = min(len(ca.caches), len(cb.caches))
@@ -6808,6 +6949,75 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
         return out_a, out_b, demoted
 
     demoted = []
+
+    def _is_qsa_batch(x: Any) -> bool:
+        if getattr(x, "is_paged_qsa", False) and getattr(
+            x, "is_paged_batch", False
+        ):
+            return True
+        cls_x = type(x)
+        return cls_x.__name__ == "BatchQSAKVCache" and (
+            getattr(cls_x, "__module__", "") or ""
+        ).startswith("gmlx.models.")
+
+    def _qsa_wants_dense_lift(x: Any) -> bool:
+        return bool(getattr(x, "dense_lift", False)) or any(
+            getattr(r, "dense_lift", False) for r in getattr(x, "rows", ())
+        )
+
+    def _lift_qsa_to_batch_kv(x: Any) -> Any:
+        dense_rows = [
+            r._detached_dense_copy()
+            if getattr(r, "is_paged_qsa", False)
+            else r
+            for r in getattr(x, "rows", ())
+        ]
+        out_kv = BatchKVCache.merge(dense_rows)
+        plp = getattr(x, "_prefill_left_pad", None)
+        if (
+            out_kv.keys is None
+            and plp is not None
+            and len(plp) == len(dense_rows)
+        ):
+            out_kv = BatchKVCache(list(plp))
+        stamp = getattr(x, "_gmlx_cascade", None)
+        if stamp is not None:
+            out_kv._gmlx_cascade = stamp
+        return out_kv
+
+    qsa_a = _is_qsa_batch(ca)
+    qsa_b = _is_qsa_batch(cb)
+    if (
+        qsa_a
+        and (
+            _qsa_wants_dense_lift(ca)
+            or (qsa_b and _qsa_wants_dense_lift(cb))
+            or type(cb) is BatchKVCache
+        )
+    ) or (
+        qsa_b
+        and (_qsa_wants_dense_lift(cb) or type(ca) is BatchKVCache)
+    ):
+        if qsa_a:
+            if getattr(ca, "is_paged_batch", False):
+                demoted.append(ca)
+            ca = _lift_qsa_to_batch_kv(ca)
+        elif getattr(ca, "is_paged_batch", False):
+            to_dense_a = getattr(ca, "to_dense_batch", None)
+            if callable(to_dense_a):
+                demoted.append(ca)
+                ca = to_dense_a()
+        if qsa_b:
+            if getattr(cb, "is_paged_batch", False):
+                demoted.append(cb)
+            cb = _lift_qsa_to_batch_kv(cb)
+        elif getattr(cb, "is_paged_batch", False):
+            to_dense_b = getattr(cb, "to_dense_batch", None)
+            if callable(to_dense_b):
+                demoted.append(cb)
+                cb = to_dense_b()
+        return ca, cb, demoted
+
     ca_paged = getattr(ca, "is_paged_batch", False) and not getattr(
         ca, "_dense_fallback", False
     )
@@ -6823,6 +7033,46 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
         cb_paged
         and not getattr(getattr(cb, "pool", None), "supports_paged_view", True)
     )
+    if not force_dense and ca_paged and cb_paged:
+        pool_a = getattr(ca, "pool", None)
+        pool_b = getattr(cb, "pool", None)
+        if (
+            type(ca) is not type(cb)
+            or pool_a is not pool_b
+            or pool_a is None
+            or int(getattr(ca, "layer_idx", -1))
+            != int(getattr(cb, "layer_idx", -2))
+            or not kq_has_paged_batch_ops(pool_a._kq)
+        ):
+            force_dense = True
+        elif getattr(ca, "is_paged_window", False) and int(
+            getattr(ca, "max_size", 0) or 0
+        ) != int(getattr(cb, "max_size", -1) or -1):
+            force_dense = True
+        elif getattr(ca, "is_paged_quant", False) and (
+            int(getattr(ca, "bits", 0) or 0),
+            int(getattr(ca, "group_size", 0) or 0),
+        ) != (
+            int(getattr(cb, "bits", -1) or -1),
+            int(getattr(cb, "group_size", -1) or -1),
+        ):
+            force_dense = True
+        elif getattr(ca, "is_paged_kvarn", False) and not ca._compatible_paged(
+            cb
+        ):
+            force_dense = True
+        elif getattr(ca, "is_paged_qsa", False) and (
+            int(getattr(ca, "ratio", 0) or 0)
+            != int(getattr(cb, "ratio", -1) or -1)
+            or not kq_has_paged_qsa_ops(pool_a._kq)
+            or not ca.all_rows_compatible()
+            or not cb.all_rows_compatible()
+        ):
+            force_dense = True
+        elif getattr(ca, "is_paged_nemochonk", False) and (
+            not ca.all_rows_compatible() or not cb.all_rows_compatible()
+        ):
+            force_dense = True
     if force_dense or ca_paged != cb_paged:
         if ca_paged:
             to_dense = getattr(ca, "to_dense_batch", None)
@@ -7337,7 +7587,7 @@ def build_page_pool_for_model(
             )
             n_cfg_layers = _read_cfg_int(cfg0, "num_hidden_layers") or len(probe)
             if mt0 in ("glm5_next", "hy_v4_flash") and cfg0 is not None:
-                # DS4PoolingCache remains dense until M7; price only the paged
+                # DS4PoolingCache remains dense; price only the paged
                 # latent stream in dense_pool.
                 ds4_pool_bpt = sum(pool_bytes_per_token(cfg0, n_cfg_layers))
                 if ds4_pool_bpt > 0.0 and dense_per_tok > ds4_pool_bpt:

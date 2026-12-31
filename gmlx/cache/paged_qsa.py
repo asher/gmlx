@@ -1,4 +1,4 @@
-"""Paged QSA sparse-attention caches backed by a 5-stream PagePool (Milestone 6).
+"""Paged QSA sparse-attention caches backed by a 5-stream PagePool.
 
 Implements ``PagedQSAKVCache`` (subclassing ``QSAKVCache``) and
 ``PagedBatchQSAKVCache`` (subclassing ``BatchQSAKVCache``) for ``qwen4_exp``
@@ -32,7 +32,6 @@ from gmlx.cache.page_pool import (
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
-    decode_page_id,
     owned_copy,
 )
 from gmlx.cache.paged_kv import (
@@ -90,7 +89,8 @@ class PagedQSAKVCache(QSAKVCache):
     def __new__(cls, *args: Any, **kwargs: Any):
         if not args and not kwargs:
             return QSAKVCache()
-        if not isinstance(args[0], PagePool):
+        pool_arg = args[0] if args else kwargs.get("pool")
+        if not isinstance(pool_arg, PagePool):
             return QSAKVCache(*args, **kwargs)
         return super().__new__(cls)
 
@@ -172,26 +172,48 @@ class PagedQSAKVCache(QSAKVCache):
             object.__setattr__(self, "_run_version", lease.layout_version)
         return views
 
+    def sync_pending_offset(self) -> int:
+        """Synchronize ``_offset`` from an unattached pending span before
+        building masks, RoPE positions, or indexer offsets."""
+        if self._dense_fallback:
+            return int(self._dense.offset)
+        cur = int(object.__getattribute__(self, "_offset"))
+        lease: RowLease = self._lease
+        if (
+            not lease.admitted
+            and cur == 0
+            and int(lease.pending_len) > 0
+            and self.layer_idx not in lease._pending_attached_layers
+            and self.layer_idx not in lease._touched_layers
+        ):
+            cur = int(lease.pending_len)
+            object.__setattr__(self, "_offset", cur)
+            lease._pending_attached_layers.add(self.layer_idx)
+            lease.invalidate_sibling_offset_cache()
+        return cur
+
     def note_extra_deps(self, arrs: Sequence[mx.array]) -> None:
         dep_list = [a for a in arrs if isinstance(a, mx.array)]
         if not dep_list:
             return
         if self._dense_fallback:
-            if getattr(self._dense, "keys", None) is not None:
-                from gmlx.cache.kv_append import depends_keys
-
-                depends_keys(self._dense, dep_list)
+            d = self._dense
+            if d._tl > 0 and d._kt is not None:
+                new_kt = mx.depends(d._kt, dep_list)
+                own = getattr(d, "_tail_own", None)
+                if own is not None and own[1] is d._kt:
+                    d._tail_own = (own[0], new_kt, *own[2:])
+                d._w_mark = None
+                d._kt = new_kt
+            elif d._kb is not None:
+                d._w_mark = None
+                d._kb = mx.depends(d._kb, dep_list)
             return
         lease: RowLease = self._lease
         deps = object.__getattribute__(self, "_split_deps")
         if lease.admitted and lease.pages:
-            eid = (
-                int(lease.extent_id)
-                if lease.single_run
-                else decode_page_id(lease.pages[0])[0]
-            )
-            self._pool.append_slab_write_deps(
-                self.layer_idx, eid, dep_list, lease_id=lease._holder_key
+            self._pool.append_lease_extra_deps(
+                self.layer_idx, lease, dep_list
             )
             if lease.single_run:
                 prev_views = object.__getattribute__(self, "_run_views")
@@ -312,16 +334,28 @@ class PagedQSAKVCache(QSAKVCache):
         existing = pool.layer_streams(self.layer_idx)
         if existing is not None:
             if len(existing) != 5 or int(existing[3].tokens_per_row) != self.ratio:
+                if self._lease.no_grow > 0:
+                    raise RuntimeError(
+                        "paged_no_grow violation: cannot fall back inside "
+                        "droppable graph build"
+                    )
                 self._fall_back_dense()
                 return False
             return True
+        if self._lease.no_grow > 0:
+            raise RuntimeError(
+                "paged_no_grow violation: cannot bind layer inside "
+                "droppable graph build"
+            )
         if (
             keys.ndim != 4
             or values.ndim != 4
-            or ik.ndim not in (3, 4)
+            or not (ik.ndim == 3 or (ik.ndim == 4 and int(ik.shape[1]) == 1))
             or int(keys.shape[0]) != 1
             or int(values.shape[0]) != 1
             or int(ik.shape[0]) != 1
+            or int(keys.shape[2]) != int(values.shape[2])
+            or int(keys.shape[2]) != int(ik.shape[-2])
         ):
             self._fall_back_dense()
             return False
@@ -413,6 +447,7 @@ class PagedQSAKVCache(QSAKVCache):
                 views,
                 lease_id=lease._holder_key,
             )
+            pool.note_writer_stream(cur_stream)
         elif kq_has_paged_batch_ops(pool._kq):
             res = pool.append_leases_layer(
                 [lease],
@@ -559,7 +594,9 @@ class PagedQSAKVCache(QSAKVCache):
         cur_stream = mx.default_stream(mx.default_device())
         tok_start = nb_cur * r
         tok_end = nb_target * r
-        if pool.would_overwrite_shared(lease, tok_start, tok_end):
+        if pool.would_overwrite_shared(
+            lease, tok_start, tok_end, row_granularity=r
+        ):
             try:
                 pool.ensure_capacity(
                     lease,
@@ -594,6 +631,7 @@ class PagedQSAKVCache(QSAKVCache):
                 views,
                 lease_id=lease._holder_key,
             )
+            pool.note_writer_stream(cur_stream)
         elif kq_has_paged_batch_ops(pool._kq):
             res = pool.append_leases_layer(
                 [lease],
@@ -690,6 +728,8 @@ class PagedQSAKVCache(QSAKVCache):
                 return self._dense.kv_full()
             raise RuntimeError("PagedQSAKVCache.kv_full on empty cache")
         off = int(object.__getattribute__(self, "_offset"))
+        if off <= 0:
+            raise RuntimeError("PagedQSAKVCache.kv_full on empty cache")
         if self._lease.single_run:
             rk, rv, _, _, _ = self._ensure_run_views()
             return rk[..., :off, :], rv[..., :off, :]
@@ -706,6 +746,8 @@ class PagedQSAKVCache(QSAKVCache):
                 return self._dense.ik[:, : self._dense.offset, :]
             raise RuntimeError("PagedQSAKVCache.ik_full on empty cache")
         off = int(object.__getattribute__(self, "_offset"))
+        if off <= 0:
+            raise RuntimeError("PagedQSAKVCache.ik_full on empty cache")
         if self._lease.single_run:
             _, _, rik, _, _ = self._ensure_run_views()
             return rik[..., :off, :].reshape(1, off, -1)
@@ -1134,8 +1176,13 @@ class PagedQSAKVCache(QSAKVCache):
             else None
         )
         split_slabs = None
+        lease_write_deps = None
         if lease.admitted and not lease.single_run:
             split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
+        if lease.admitted and not (lease.single_run and eid >= 0):
+            lease_write_deps = pool.get_lease_write_deps(
+                self.layer_idx, lease._holder_key
+            )
         return {
             "dense": False,
             "offset": int(object.__getattribute__(self, "_offset")),
@@ -1146,6 +1193,7 @@ class PagedQSAKVCache(QSAKVCache):
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
+            "lease_write_deps": lease_write_deps,
             "split_slabs": split_slabs,
             "lease_offset": int(lease.offset),
             "lease_max_written": int(lease.max_written),
@@ -1153,6 +1201,10 @@ class PagedQSAKVCache(QSAKVCache):
         }
 
     def restore_cursor(self, snap: dict[str, Any]) -> None:
+        if bool(snap.get("dense")) != bool(self._dense_fallback):
+            raise RuntimeError(
+                "cannot restore cursor across dense-fallback transition"
+            )
         if snap.get("dense"):
             d = self._dense
             d._kb = snap["kb"]
@@ -1162,6 +1214,7 @@ class PagedQSAKVCache(QSAKVCache):
             d._kt = d._vt = d._it = None
             d._tl = 0
             d._tail_own = None
+            d._w_mark = None
             d.blocks = d._bt = None
             d._nbb = 0
             d.n_blocks = 0
@@ -1180,6 +1233,10 @@ class PagedQSAKVCache(QSAKVCache):
         if eid >= 0:
             pool.restore_slab_write_dep(
                 self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
+            )
+        else:
+            pool.restore_lease_write_deps(
+                self.layer_idx, lease._holder_key, snap.get("lease_write_deps")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:
@@ -1238,13 +1295,24 @@ class PagedQSAKVCache(QSAKVCache):
             n_blocks=nb,
         )
 
-    def restore_l0_span(self, span_ref: Any) -> None:
+    def restore_l0_span(
+        self,
+        span_ref: Any,
+        *,
+        has_pos: bool | None = None,
+        n_blocks: int = 0,
+    ) -> None:
+        if isinstance(span_ref, PageSpan) and has_pos is None:
+            raise TypeError(
+                "PagedQSAKVCache.restore_l0_span requires LayerPageSpan "
+                "(or explicit has_pos=...) so VLM positions are not lost"
+            )
         if self._dense_fallback:
-            self._restore_from_span_materialized(span_ref)
+            self._restore_from_span_materialized(span_ref, has_pos=has_pos)
             return
         span = span_ref.span if isinstance(span_ref, LayerPageSpan) else span_ref
         if not isinstance(span, PageSpan) or span.pool is not self._pool:
-            self._restore_from_span_materialized(span_ref)
+            self._restore_from_span_materialized(span_ref, has_pos=has_pos)
             return
         lease: RowLease = self._lease
         other_sib_pop = any(
@@ -1261,22 +1329,42 @@ class PagedQSAKVCache(QSAKVCache):
             and lease.pending_span is not span
             and other_sib_pop
         ):
-            self._restore_from_span_materialized(span_ref)
+            self._restore_from_span_materialized(span_ref, has_pos=has_pos)
             return
-        has_pos = bool(getattr(span_ref, "has_pos", False))
-        nb = int(getattr(span_ref, "n_blocks", 0) or 0)
-        self.set_pending_span(span, span.length, has_pos=has_pos, n_blocks=nb)
+        eff_has_pos = (
+            bool(has_pos)
+            if has_pos is not None
+            else bool(getattr(span_ref, "has_pos", False))
+        )
+        eff_nb = (
+            int(n_blocks)
+            if isinstance(span_ref, PageSpan)
+            else int(getattr(span_ref, "n_blocks", 0) or 0)
+        )
+        self.set_pending_span(
+            span, span.length, has_pos=eff_has_pos, n_blocks=eff_nb
+        )
 
-    def _restore_from_span_materialized(self, span_ref: Any) -> None:
-        has_pos = bool(getattr(span_ref, "has_pos", False))
-        s_idx = (0, 1, 2, 4) if has_pos else (0, 1, 2)
-        arrs, off = span_ref.materialize_streams(stream_indices=s_idx)
+    def _restore_from_span_materialized(
+        self, span_ref: Any, *, has_pos: bool | None = None
+    ) -> None:
+        eff_has_pos = (
+            bool(has_pos)
+            if has_pos is not None
+            else bool(getattr(span_ref, "has_pos", False))
+        )
+        s_idx = (0, 1, 2, 4) if eff_has_pos else (0, 1, 2)
+        arrs, off = (
+            span_ref.materialize_streams(self.layer_idx, stream_indices=s_idx)
+            if isinstance(span_ref, PageSpan)
+            else span_ref.materialize_streams(stream_indices=s_idx)
+        )
         if len(arrs) < 3 or off <= 0:
             self.restore_dense_qsa(None, None, None, 0)
             return
         k, v = arrs[0], arrs[1]
         ik = arrs[2].reshape(1, off, -1)
-        pos = _pos_from_slab(arrs[3], off) if has_pos and len(arrs) >= 4 else None
+        pos = _pos_from_slab(arrs[3], off) if eff_has_pos and len(arrs) >= 4 else None
         self.restore_dense_qsa(k, v, ik, off, pos=pos)
 
     def set_pending_span(
@@ -1287,6 +1375,20 @@ class PagedQSAKVCache(QSAKVCache):
         has_pos: bool = False,
         n_blocks: int = 0,
     ) -> None:
+        if self._dense_fallback:
+            s_idx = (0, 1, 2, 4) if has_pos else (0, 1, 2)
+            arrs, _ = span.materialize_streams(
+                self.layer_idx, stream_indices=s_idx
+            )
+            ml = int(match_len)
+            if len(arrs) < 3 or ml <= 0:
+                self.restore_dense_qsa(None, None, None, 0)
+                return
+            k, v = arrs[0], arrs[1]
+            ik = arrs[2].reshape(1, arrs[2].shape[2], -1)
+            pos = _pos_from_slab(arrs[3], ml) if has_pos and len(arrs) >= 4 else None
+            self.restore_dense_qsa(k, v, ik, ml, pos=pos)
+            return
         lease: RowLease = self._lease
         ml = int(match_len)
         if lease.pending_span is not span:
@@ -1437,7 +1539,9 @@ class PagedQSAKVCache(QSAKVCache):
         ik_3d = ik[:, :off, :] if ik.ndim == 3 else ik[:, 0, :off, :]
         pos_in = pos[:, :, :off] if pos is not None else None
         if other_sib_populated and (
-            lease.admitted or lease.pending_span is not None
+            lease.admitted
+            or lease.pending_span is not None
+            or lease.pending_blocks is not None
         ):
             cur_stream = mx.default_stream(mx.default_device())
             if not self._bind_if_needed(k_in, v_in, ik_3d):
@@ -1475,6 +1579,7 @@ class PagedQSAKVCache(QSAKVCache):
             pos_slab = _pos_to_slab(pos_in) if pos_in is not None else None
             if lease.single_run:
                 rk, rv, rik, rblk, rpos = self._ensure_run_views()
+                object.__getattribute__(self, "_split_deps").clear()
                 kq = pool._kq
                 rk = kq.kv_append_strided(rk, k_in, 0)
                 rv = kq.kv_append_strided(rv, v_in, 0)
@@ -1512,6 +1617,14 @@ class PagedQSAKVCache(QSAKVCache):
             lease.committed = max(lease.committed, off)
             return
         self.append_qsa(k_in, v_in, ik_3d, pos=pos_in)
+        if self._dense_fallback:
+            d = self._dense
+            d.blocks = d._bt = None
+            d._nbb = d.n_blocks = 0
+            eval_arrs = self.pool_eval_arrays()
+            if eval_arrs:
+                mx.async_eval(*eval_arrs)
+            return
         object.__setattr__(self, "_n_blocks", 0)
         eval_arrs = self.pool_eval_arrays()
         if eval_arrs:
@@ -1521,6 +1634,7 @@ class PagedQSAKVCache(QSAKVCache):
     def _detached_dense_copy(self) -> QSAKVCache:
         out = QSAKVCache(self.ratio)
         out.dense_lift = bool(self.dense_lift)
+        _copy_template_flags(out, self)
         if self._dense_fallback:
             d = self._dense
             if d.offset > 0:
@@ -1539,9 +1653,16 @@ class PagedQSAKVCache(QSAKVCache):
         off = self.offset
         if off <= 0:
             return out
-        if self._lease.admitted:
-            with self._pool._lock:
-                self._pool._flush_active_bound_sessions_locked()
+        if not self._lease.admitted:
+            dense = self._materialize_pending_dense(
+                self._lease.pending_span,
+                self._lease.pending_blocks,
+                min(off, int(self._lease.pending_len)),
+            )
+            _copy_template_flags(dense, self)
+            return dense
+        with self._pool._lock:
+            self._pool._flush_active_bound_sessions_locked()
         k, v = self.kv_full()
         ik = self.ik_full()
         p = self.pos
@@ -1561,6 +1682,12 @@ class PagedQSAKVCache(QSAKVCache):
         return {"state": dense.state, "meta_state": dense.meta_state}
 
     def prefix_cache_restore(self, snapshot: dict[str, Any]) -> None:
+        meta = snapshot.get("meta_state")
+        if meta is not None and str(meta) != "" and int(meta) != self.ratio:
+            raise ValueError(
+                f"PagedQSAKVCache ratio mismatch: snapshot has {meta}, "
+                f"cache has {self.ratio}"
+            )
         st = snapshot.get("state")
         if st is None or len(st) < 3 or st[0] is None or st[1] is None or st[2] is None:
             self.restore_dense_qsa(None, None, None, 0)
@@ -1581,12 +1708,25 @@ class PagedQSAKVCache(QSAKVCache):
                     d.trim(d.offset - p)
                 return d
             return QSAKVCache.merge(entries, prefix_lens)
+        if (
+            len(entries) == 1
+            and type(entries[0]) is PagedBatchQSAKVCache
+            and entries[0].all_rows_compatible()
+            and entries[0].pool.supports_paged_view
+            and kq_has_paged_qsa_ops(entries[0].pool._kq)
+        ):
+            return entries[0]
         flat: list[Any] = []
         lpad: list[int] = []
+        merged_deps: list[mx.array] = []
         has_lpad = False
         for e in entries:
             if isinstance(e, BatchQSAKVCache):
                 flat.extend(e.rows)
+                if isinstance(e, PagedBatchQSAKVCache):
+                    merged_deps.extend(
+                        a for a in e._batch_deps if isinstance(a, mx.array)
+                    )
                 if e._prefill_left_pad is not None:
                     has_lpad = True
                     lpad.extend(e._prefill_left_pad)
@@ -1617,12 +1757,18 @@ class PagedQSAKVCache(QSAKVCache):
             and flat[0].pool.supports_paged_view
             and kq_has_paged_qsa_ops(flat[0].pool._kq)
         ):
-            return PagedBatchQSAKVCache(
+            if len(flat) > 1:
+                for r in flat:
+                    r.lease.set_hit_route("batch")
+            out_b = PagedBatchQSAKVCache(
                 flat[0].pool,
                 flat[0].layer_idx,
                 flat,
                 prefill_left_pad=lpad if has_lpad else None,
             )
+            if merged_deps:
+                out_b._batch_deps = merged_deps
+            return out_b
         dense_rows = [
             r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
             for r in flat
@@ -1665,9 +1811,26 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
     def merge(cls, caches: Sequence[Any]) -> BatchQSAKVCache:
         if not caches:
             raise ValueError("Cannot merge empty cache list")
-        if len(caches) == 1 and type(caches[0]) is cls:
+        if (
+            len(caches) == 1
+            and type(caches[0]) is cls
+            and caches[0].all_rows_compatible()
+            and caches[0].pool.supports_paged_view
+            and kq_has_paged_qsa_ops(caches[0].pool._kq)
+        ):
             return caches[0]
         return PagedQSAKVCache.merge(list(caches))
+
+    def all_rows_compatible(self) -> bool:
+        return bool(self.rows) and all(
+            isinstance(r, PagedQSAKVCache)
+            and not r._dense_fallback
+            and r.pool is self.pool
+            and r.layer_idx == self.layer_idx
+            and int(r.ratio) == self.ratio
+            and not bool(r.dense_lift)
+            for r in self.rows
+        )
 
     @property
     def is_active_paged(self) -> bool:
@@ -1721,6 +1884,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 ik[b : b + 1],
                 cur_stream,
             ):
+                self._batch_deps = []
                 return False
         streams = self.pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
@@ -1824,7 +1988,29 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         return cls(pool, layer_idx, out_rows, prefill_left_pad=plp)
 
     def extend(self, other: Any) -> None:
+        if isinstance(other, PagedBatchQSAKVCache) and (
+            other.pool is not self.pool
+            or other.layer_idx != self.layer_idx
+            or int(other.ratio) != self.ratio
+        ):
+            raise ValueError(
+                "PagedBatchQSAKVCache.extend requires matching pool, "
+                "layer_idx, and ratio"
+            )
         other_rows = other.rows if isinstance(other, BatchQSAKVCache) else [other]
+        if not self.all_rows_compatible() or any(
+            not isinstance(r, PagedQSAKVCache)
+            or r._dense_fallback
+            or r.pool is not self.pool
+            or r.layer_idx != self.layer_idx
+            or int(r.ratio) != self.ratio
+            or bool(r.dense_lift)
+            for r in other_rows
+        ):
+            raise ValueError(
+                "PagedBatchQSAKVCache.extend requires compatible active paged "
+                "non-dense_lift rows on the same pool, layer, and ratio"
+            )
         n_self = len(self.rows)
         n_other = len(other_rows)
         other_lpad = (
@@ -1840,10 +2026,47 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 list(other_lpad) if other_lpad is not None else [0] * n_other
             )
             self._prefill_left_pad = lpad if any(p > 0 for p in lpad) else None
+        if isinstance(other, PagedBatchQSAKVCache) and other._batch_deps:
+            self._batch_deps.extend(other._batch_deps)
+            other._batch_deps = []
         self.rows.extend(other_rows)
         if isinstance(other, BatchQSAKVCache):
             other.rows.clear()
             other._prefill_left_pad = None
+
+    @property
+    def state(self):
+        deps = tuple(a for a in self._batch_deps if isinstance(a, mx.array))
+        out = []
+        for bi, r in enumerate(self.rows):
+            if (
+                getattr(r, "is_paged", False)
+                and not getattr(r, "_dense_fallback", False)
+            ):
+                row_arrs = tuple(r.pool_eval_arrays())
+            else:
+                row_arrs = tuple(
+                    a
+                    for a in (
+                        r._kb,
+                        r._vb,
+                        r._ib,
+                        r._kt,
+                        r._vt,
+                        r._it,
+                        r.blocks,
+                        r._bt,
+                        r.pos,
+                    )
+                    if a is not None
+                )
+            if bi == 0 and deps:
+                row_arrs = deps + row_arrs
+            out.append(row_arrs)
+        return out
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        return self.to_dense_batch()
 
     def filter(self, batch_indices: Any) -> None:
         keep_raw = (

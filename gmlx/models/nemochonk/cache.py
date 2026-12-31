@@ -447,7 +447,12 @@ class BatchNemochonkAttnCache(_BaseCache):
             and hasattr(_kva._kq, "kv_append_batch")
             and mx.default_device() == mx.gpu
             and L <= 8
-            and all(r._kb is not None and L <= r._tail_cap for r in self.rows)
+            and all(
+                not getattr(r, "is_paged", False)
+                and r._kb is not None
+                and L <= r._tail_cap
+                for r in self.rows
+            )
         )
         if can_batch_tail:
             for r in self.rows:

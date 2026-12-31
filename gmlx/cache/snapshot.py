@@ -1071,6 +1071,8 @@ def ckpt_layout(prompt_cache, block_size: int = 16):
             tags.append(_rot_tag(c))
         elif qsa is not None:
             tags.append(qsa)
+        elif hasattr(c, "update_and_fetch_msa"):
+            return None
         elif isinstance(c, KVCache):
             tags.append("kv")
         elif isinstance(c, ArraysCache):
@@ -5023,8 +5025,8 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
     full-attention layers), rotating windows and recurrent states from the
     snapshot clones (or zero-copy PageSpans)."""
     from .kv_cache import KVCache, RotatingKVCache, release_prompt_cache
-    from .page_pool import KVarNPageSpan, LayerPageSpan
-    from .paged_kv import PagedKVCache, PagedWindowKVCache
+    from .page_pool import KVarNPageSpan, LayerPageSpan, owned_copy
+    from .paged_kv import PagedKVCache, PagedWindowKVCache, _copy_template_flags
     from .paged_kvarn import PagedKVarNKVCache
 
     out: list[Any] = []
@@ -5062,7 +5064,11 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                 else:
                     kv_lease = kv_leases_by_lease[lid]
                 pq = PagedQSAKVCache.create(
-                    sp.pool, kv_lease, int(c.layer_idx), ratio=int(c.ratio)
+                    sp.pool,
+                    kv_lease,
+                    int(c.layer_idx),
+                    ratio=int(c.ratio),
+                    template=c,
                 )
                 pq.set_pending_span(
                     sp,
@@ -5088,6 +5094,56 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                 out.append(q)
                 continue
             if (
+                getattr(c, "is_paged_msa", False)
+                and not getattr(c, "_dense_fallback", False)
+            ):
+                if int(c.offset) < p:
+                    return None
+                from .paged_latent import PagedMSAKVCache
+
+                lid = id(c.lease)
+                sp = kv_spans_by_lease.get(lid)
+                if sp is None:
+                    sp = c.pool.capture_span(
+                        c.lease, p, retire=False, holder_refs=1
+                    )
+                    if sp is None:
+                        return None
+                    kv_spans_by_lease[lid] = sp
+                    kv_lease = sp.pool.create_lease()
+                    kv_leases_by_lease[lid] = kv_lease
+                else:
+                    kv_lease = kv_leases_by_lease[lid]
+                pm = PagedMSAKVCache.create(
+                    sp.pool, kv_lease, int(c.layer_idx), template=c
+                )
+                pm.set_pending_span(sp, p)
+                out.append(pm)
+                continue
+            if hasattr(c, "update_and_fetch_msa"):
+                if int(getattr(c, "offset", 0) or 0) < p:
+                    return None
+                st = c.state
+                if (
+                    len(st) < 3
+                    or st[0] is None
+                    or st[1] is None
+                    or st[2] is None
+                ):
+                    return None
+                import mlx.core as mx
+                from gmlx.models.minimax_m3 import MSAKVCache
+
+                mc = MSAKVCache()
+                _copy_template_flags(mc, c)
+                mc.keys = owned_copy(st[0][..., :p, :])
+                mc.values = owned_copy(st[1][..., :p, :])
+                mc.ik = owned_copy(st[2][..., :p, :])
+                mx.async_eval(mc.keys, mc.values, mc.ik)
+                mc.offset = p
+                out.append(mc)
+                continue
+            if (
                 isinstance(c, PagedKVCache)
                 and not getattr(c, "_dense_fallback", False)
             ):
@@ -5106,14 +5162,69 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                     kv_leases_by_lease[lid] = kv_lease
                 else:
                     kv_lease = kv_leases_by_lease[lid]
-                pk = PagedKVCache.create(sp.pool, kv_lease, int(c.layer_idx))
+                pk = type(c).create(
+                    sp.pool, kv_lease, int(c.layer_idx), template=c
+                )
+                object.__setattr__(
+                    pk, "_v_dtype", object.__getattribute__(c, "_v_dtype")
+                )
+                object.__setattr__(
+                    pk, "_v_heads", object.__getattribute__(c, "_v_heads")
+                )
                 pk.set_pending_span(sp, p)
                 out.append(pk)
                 continue
             if isinstance(c, KVCache) and not isinstance(c, RotatingKVCache):
-                if c.keys is None or int(getattr(c, "offset", 0) or 0) < p:
+                c_eff = (
+                    object.__getattribute__(c, "_dense")
+                    if (
+                        isinstance(c, PagedKVCache)
+                        and getattr(c, "_dense_fallback", False)
+                    )
+                    else c
+                )
+                if (
+                    c_eff.keys is None
+                    or int(getattr(c_eff, "offset", 0) or 0) < p
+                ):
                     return None
-                k = c._row_view(0)
+                is_hy_latent = False
+                if type(c_eff).__name__ in ("HyV4KVCache", "HyV4FlashKVCache"):
+                    from gmlx.models.hy_v4.model import HyV4KVCache
+                    from gmlx.models.hy_v4_flash.model import HyV4FlashKVCache
+
+                    is_hy_latent = isinstance(
+                        c_eff, (HyV4KVCache, HyV4FlashKVCache)
+                    )
+                if is_hy_latent:
+                    import mlx.core as mx
+
+                    k = type(c_eff)()
+                    _copy_template_flags(k, c)
+                    k.keys = owned_copy(c_eff.keys[0:1, :, :p, :])
+                    if (
+                        c_eff.values is not None
+                        and int(c_eff.values.shape[-1]) > 0
+                    ):
+                        k.values = owned_copy(c_eff.values[0:1, :, :p, :])
+                        mx.async_eval(k.keys, k.values)
+                    else:
+                        v_h = (
+                            int(c_eff.values.shape[1])
+                            if c_eff.values is not None
+                            else 0
+                        )
+                        v_dt = (
+                            c_eff.values.dtype
+                            if c_eff.values is not None
+                            else k.keys.dtype
+                        )
+                        k.values = mx.zeros((1, v_h, p, 0), dtype=v_dt)
+                        mx.async_eval(k.keys)
+                    k.offset = p
+                    out.append(k)
+                    continue
+                k = c_eff._row_view(0)
                 drop = int(k.offset) - p
                 if drop > 0:
                     k.trim(drop)

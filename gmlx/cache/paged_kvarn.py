@@ -788,8 +788,13 @@ class PagedKVarNKVCache(KVarNKVCache):
             else None
         )
         split_slabs = None
+        lease_write_deps = None
         if lease.admitted and not lease.single_run:
             split_slabs = pool.snapshot_layer_slabs(self.layer_idx)
+        if lease.admitted and not (lease.single_run and eid >= 0):
+            lease_write_deps = pool.get_lease_write_deps(
+                self.layer_idx, lease._holder_key
+            )
         side_copies = {
             f: mx.contiguous(getattr(self, f))
             if isinstance(getattr(self, f, None), mx.array)
@@ -809,6 +814,7 @@ class PagedKVarNKVCache(KVarNKVCache):
             "split_deps": list(self._split_deps),
             "extent_id": eid,
             "slab_dep": slab_dep,
+            "lease_write_deps": lease_write_deps,
             "split_slabs": split_slabs,
             "lease_offset": int(lease.offset),
             "lease_max_written": int(lease.max_written),
@@ -816,6 +822,10 @@ class PagedKVarNKVCache(KVarNKVCache):
         }
 
     def restore_cursor(self, snap: dict[str, Any]) -> None:
+        if bool(snap.get("dense")) != bool(self._dense_fallback):
+            raise RuntimeError(
+                "cannot restore cursor across dense-fallback transition"
+            )
         if snap.get("dense"):
             d = self._dense
             if snap["state"] is not None:
@@ -839,6 +849,10 @@ class PagedKVarNKVCache(KVarNKVCache):
         if eid >= 0:
             pool.restore_slab_write_dep(
                 self.layer_idx, eid, lease._holder_key, snap.get("slab_dep")
+            )
+        else:
+            pool.restore_lease_write_deps(
+                self.layer_idx, lease._holder_key, snap.get("lease_write_deps")
             )
         split_slabs = snap.get("split_slabs")
         if split_slabs is not None:

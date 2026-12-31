@@ -827,6 +827,8 @@ def install_batched_cachelist_admission() -> None:
                 release_prompt_cache(extended, _seen=set(orig_a_ids))
             if ingested_b is not None:
                 release_prompt_cache(ingested_b, _seen=set(orig_a_ids))
+            if replaced:
+                release_prompt_cache(replaced, _seen=set(orig_a_ids))
             raise
         finally:
             mutated_a.clear()

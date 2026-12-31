@@ -49,6 +49,7 @@ from gmlx.cache.attention import (
     create_attention_mask,
     scaled_dot_product_attention,
 )
+from gmlx.cache.kv_append import depends_keys
 
 
 @dataclass
@@ -311,7 +312,7 @@ class HYV3Model(PipelineMixin, nn.Module):
         if pipeline_rank != 0:
             h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
             if cache[-1] is not None:
-                cache[-1].keys = mx.depends(cache[-1].keys, h)
+                depends_keys(cache[-1], h)
 
         if pipeline_size > 1:
             h = mx.distributed.all_gather(h)[: h.shape[0]]

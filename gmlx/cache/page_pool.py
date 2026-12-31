@@ -2534,6 +2534,8 @@ class PagePool:
         return self.reclaim_non_evicting_result(want_bytes)[0]
 
     def _count_deduplicable_pages(self) -> int:
+        if self.pool_kind == "qsa":
+            return 0
         seen_keys: set[tuple[int, tuple[Any, ...]]] = set()
         dup = 0
         for span in self._dedup_candidates.values():
@@ -3281,49 +3283,128 @@ class PagePool:
                 drop_seq, _ = log.pop(0)
                 self._slab_write_trunc[key] = drop_seq
 
+    def _lease_extent_ids(self, lease: RowLease) -> tuple[int, ...]:
+        if not lease.admitted or not lease.pages:
+            return ()
+        if lease.single_run and int(lease.extent_id) >= 0:
+            return (int(lease.extent_id),)
+        return tuple(
+            dict.fromkeys(
+                eid
+                for pid in lease.pages
+                if (eid := decode_page_id(pid)[0]) >= 0
+            )
+        )
+
+    def append_lease_extra_deps(
+        self,
+        layer_idx: int,
+        lease: RowLease,
+        extra: Sequence[mx.array],
+    ) -> None:
+        """Attach extra write-ordering deps across every distinct extent in
+        ``lease.pages``."""
+        for eid in self._lease_extent_ids(lease):
+            self.append_slab_write_deps(
+                layer_idx, eid, extra, lease_id=lease._holder_key
+            )
+
+    def get_lease_write_deps(
+        self, layer_idx: int, lease_id: int
+    ) -> dict[int, tuple[mx.array, ...]]:
+        """Snapshot per-extent write deps recorded for ``lease_id`` on
+        ``layer_idx``."""
+        li = int(layer_idx)
+        lid = int(lease_id)
+        with self._lock:
+            out: dict[int, tuple[mx.array, ...]] = {}
+            for (k_li, eid), bucket in self._last_write_deps.items():
+                if k_li == li:
+                    dep = bucket.get(lid)
+                    if dep is not None:
+                        out[eid] = dep
+            return out
+
+    def restore_lease_write_deps(
+        self,
+        layer_idx: int,
+        lease_id: int,
+        saved: dict[int, tuple[mx.array, ...]] | None,
+    ) -> None:
+        """Restore per-extent write deps for ``lease_id`` on ``layer_idx``,
+        removing entries added after the snapshot."""
+        saved_map = saved or {}
+        li = int(layer_idx)
+        lid = int(lease_id)
+        with self._lock:
+            cur_eids = {
+                eid
+                for (k_li, eid), bucket in self._last_write_deps.items()
+                if k_li == li and lid in bucket
+            }
+            for eid in sorted(set(saved_map) | cur_eids):
+                self.restore_slab_write_dep(li, eid, lid, saved_map.get(eid))
+
     def _pin_lease_write_deps_locked(self, lease: RowLease) -> None:
-        """Pin a single-run lease's current lazy slab write deps under its
-        positive epoch key ``-lease._holder_key`` so retire=False span/block
-        captures survive an unretired abort or in-place reset without
-        unbounded growth across repeated captures."""
-        if not lease.admitted or not lease.single_run:
-            return
-        eid = int(lease.extent_id)
-        if eid < 0:
+        """Pin a lease's current lazy slab write deps under its positive epoch
+        key ``-lease._holder_key`` across every extent in ``lease.pages`` so
+        retire=False span/block captures survive an unretired abort or in-place
+        reset without unbounded growth across repeated captures."""
+        eids = self._lease_extent_ids(lease)
+        if not eids:
             return
         lid = lease._holder_key
         pos_key = -lid
         if pos_key <= 0:
             return
-        evict_arrs: list[mx.array] = []
-        for li in range(self.num_layers):
-            bucket = self._last_write_deps.get((li, eid))
-            if bucket is None:
-                continue
-            dep = bucket.get(lid)
-            if dep is None:
-                continue
-            rb_key = (li, eid, pos_key)
-            if rb_key in self._rolled_back_pins and pos_key in bucket:
-                prev_pin = bucket[pos_key]
-                seen_p = {id(a) for a in prev_pin}
-                bucket[pos_key] = prev_pin + tuple(
-                    a for a in dep if id(a) not in seen_p
-                )
-            else:
-                bucket[pos_key] = dep
-            pos_keys = [k for k in bucket if k > 0 and k != pos_key]
-            if len(pos_keys) >= 32:
-                pos_keys.sort()
-                for old_k in pos_keys[:-16]:
-                    old_dep = bucket.pop(old_k, None)
-                    if old_dep is not None:
-                        evict_arrs.extend(old_dep)
-        if evict_arrs:
+        to_evict: list[tuple[int, int, int, tuple[mx.array, ...]]] = []
+        for eid in eids:
+            for li in range(self.num_layers):
+                bucket = self._last_write_deps.get((li, eid))
+                if bucket is None:
+                    continue
+                dep = bucket.get(lid)
+                if dep is None:
+                    continue
+                rb_key = (li, eid, pos_key)
+                if rb_key in self._rolled_back_pins and pos_key in bucket:
+                    prev_pin = bucket[pos_key]
+                    seen_p = {id(a) for a in prev_pin}
+                    bucket[pos_key] = prev_pin + tuple(
+                        a for a in dep if id(a) not in seen_p
+                    )
+                else:
+                    bucket[pos_key] = dep
+                pos_keys = [k for k in bucket if k > 0 and k != pos_key]
+                if len(pos_keys) >= 32:
+                    pos_keys.sort()
+                    for old_k in pos_keys[:-16]:
+                        old_dep = bucket.get(old_k)
+                        if old_dep is not None:
+                            to_evict.append((li, eid, old_k, old_dep))
+        if to_evict:
             self._flush_active_bound_sessions_locked()
-            cur_stream = mx.default_stream(mx.default_device())
-            mx.async_eval(*evict_arrs)
-            self.note_writer_stream(cur_stream)
+            evict_arrs: list[mx.array] = []
+            for li, eid, _old_k, old_dep in to_evict:
+                if old_dep:
+                    ext = self._extents[eid]
+                    if ext is not None and ext.slabs[li] is not None:
+                        dep_slab = mx.depends(ext.slabs[li], list(old_dep))
+                        ext.slabs[li] = dep_slab
+                        evict_arrs.append(dep_slab)
+                    evict_arrs.extend(old_dep)
+            if evict_arrs:
+                cur_stream = mx.default_stream(mx.default_device())
+                mx.async_eval(*evict_arrs)
+                self.note_writer_stream(cur_stream)
+            for li, eid, old_k, _old_dep in to_evict:
+                key = (li, eid)
+                bucket = self._last_write_deps.get(key)
+                if bucket is not None:
+                    bucket.pop(old_k, None)
+                    if not bucket:
+                        self._last_write_deps.pop(key, None)
+                self._rolled_back_pins.discard((li, eid, old_k))
 
     def _flush_active_bound_sessions_locked(self) -> None:
         """Commit any open bound Metal command buffer that wrote to this pool
@@ -3351,66 +3432,69 @@ class PagePool:
     def _wait_bound_sessions_locked(
         self, peers: Sequence[PagePool], *, best_effort: bool = False
     ) -> None:
-        """Wait on registered bound sessions across ``peers``, clearing every
-        peer's set in ``finally`` and dropping the thread-local session on
+        """Wait on registered bound sessions across ``peers``, discarding each
+        session id as it completes and dropping the thread-local session on
         command-buffer RuntimeError."""
         bound_wait = getattr(self._kq, "bound_wait", None)
-        seen_sids: set[int] = set()
-        try:
-            if callable(bound_wait):
-                for peer in peers:
-                    for sid in list(peer._bound_sessions):
-                        if sid in seen_sids:
-                            continue
-                        seen_sids.add(sid)
-                        try:
-                            bound_wait(sid)
-                        except ValueError:
-                            # Bound session already closed by verify_bound._drop().
-                            pass
-                        except RuntimeError:
-                            import sys
-
-                            vb = sys.modules.get(
-                                "gmlx.models.qwen4_exp.verify_bound"
-                            )
-                            drop_fn = getattr(vb, "_drop", None)
-                            if callable(drop_fn):
-                                cur_fn = getattr(vb, "current", None)
-                                cur_s = cur_fn() if callable(cur_fn) else None
-                                local_held = getattr(
-                                    getattr(vb, "_local", None), "sid", None
-                                )
-                                matches_thread = (
-                                    cur_s is not None
-                                    and int(getattr(cur_s, "sid", -1)) == sid
-                                ) or (
-                                    local_held is not None
-                                    and int(getattr(local_held, "sid", -1)) == sid
-                                )
-                                if matches_thread:
-                                    try:
-                                        drop_fn()
-                                    except Exception:  # noqa: S110 - best-effort drop
-                                        pass
-                            if best_effort:
-                                _log.debug(
-                                    "[paged-kv] close bound_wait failed",
-                                    exc_info=True,
-                                )
-                            else:
-                                raise
-                        except Exception:
-                            if best_effort:
-                                _log.debug(
-                                    "[paged-kv] close bound_wait skipped",
-                                    exc_info=True,
-                                )
-                            else:
-                                raise
-        finally:
+        if not callable(bound_wait):
             for peer in peers:
                 peer._bound_sessions.clear()
+            return
+        seen_sids: set[int] = set()
+        for peer in peers:
+            for sid in list(peer._bound_sessions):
+                if sid in seen_sids:
+                    peer._bound_sessions.discard(sid)
+                    continue
+                seen_sids.add(sid)
+                try:
+                    bound_wait(sid)
+                except ValueError:
+                    # Bound session already closed by verify_bound._drop().
+                    pass
+                except RuntimeError:
+                    import sys
+
+                    vb = sys.modules.get(
+                        "gmlx.models.qwen4_exp.verify_bound"
+                    )
+                    drop_fn = getattr(vb, "_drop", None)
+                    if callable(drop_fn):
+                        cur_fn = getattr(vb, "current", None)
+                        cur_s = cur_fn() if callable(cur_fn) else None
+                        local_held = getattr(
+                            getattr(vb, "_local", None), "sid", None
+                        )
+                        matches_thread = (
+                            cur_s is not None
+                            and int(getattr(cur_s, "sid", -1)) == sid
+                        ) or (
+                            local_held is not None
+                            and int(getattr(local_held, "sid", -1)) == sid
+                        )
+                        if matches_thread:
+                            try:
+                                drop_fn()
+                            except Exception:  # noqa: S110 - best-effort drop
+                                pass
+                    if best_effort:
+                        _log.debug(
+                            "[paged-kv] close bound_wait failed",
+                            exc_info=True,
+                        )
+                    else:
+                        raise
+                except Exception:
+                    if best_effort:
+                        _log.debug(
+                            "[paged-kv] close bound_wait skipped",
+                            exc_info=True,
+                        )
+                    else:
+                        raise
+                finally:
+                    for p in peers:
+                        p._bound_sessions.discard(sid)
 
     def slab_for_read(self, layer_idx: int, extent_id: int) -> mx.array:
         with self._lock:
@@ -3651,6 +3735,14 @@ class PagePool:
         if pending_blocks:
             for b in pending_blocks:
                 b.release()
+        if lease_id != 0:
+            self._aborted_lease_keys.add(lease_id)
+            for key in list(self._last_write_deps.keys()):
+                bucket = self._last_write_deps.get(key)
+                if bucket is not None:
+                    bucket.pop(lease_id, None)
+                    if not bucket:
+                        self._last_write_deps.pop(key, None)
         for i, pid in enumerate(pages):
             eid, slot = decode_page_id(pid)
             ext = self._extents[eid]
@@ -4136,11 +4228,36 @@ class PagePool:
         if lease.pending_span is not None:
             span = lease.pending_span
             match_len = lease.pending_len
+            pre_attached = set(lease._pending_attached_layers)
+            pre_touched = set(lease._touched_layers)
             self._admit_from_span(lease, span, match_len, need_rows, cur_stream)
             lease.pending_span = None
             lease.pending_len = 0
-            lease._touched_layers.update(lease._pending_attached_layers)
+            lease._touched_layers.update(pre_attached)
             lease._pending_attached_layers.clear()
+            admitted_off = int(lease.offset)
+            if admitted_off > 0:
+                span_vs = int(getattr(span, "valid_start_pos", 0) or 0)
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and not getattr(sib, "_dense_fallback", False)
+                        and not getattr(sib, "is_paged_kvarn", False)
+                        and sib.layer_idx not in pre_attached
+                        and sib.layer_idx not in pre_touched
+                        and int(object.__getattribute__(sib, "_offset")) == 0
+                    ):
+                        object.__setattr__(sib, "_offset", admitted_off)
+                        if getattr(sib, "is_paged_window", False):
+                            w_sz = int(getattr(sib, "max_size", 0) or 0)
+                            vs = (
+                                max(span_vs, admitted_off - w_sz)
+                                if w_sz > 0
+                                else span_vs
+                            )
+                            object.__setattr__(sib, "_valid_start_pos", vs)
+            lease.invalidate_sibling_offset_cache()
             lease._sync_leak_box()
             span.unpin()
             return
@@ -4148,11 +4265,31 @@ class PagePool:
         if lease.pending_blocks is not None:
             blks = lease.pending_blocks
             match_len = lease.pending_len
+            pre_attached = set(lease._pending_attached_layers)
+            pre_touched = set(lease._touched_layers)
             self._admit_from_blocks(lease, blks, match_len, need_rows, cur_stream)
             lease.pending_blocks = None
             lease.pending_len = 0
-            lease._touched_layers.update(lease._pending_attached_layers)
+            lease._touched_layers.update(pre_attached)
             lease._pending_attached_layers.clear()
+            admitted_off = int(lease.offset)
+            if admitted_off > 0:
+                for ref in list(lease._layers):
+                    sib = ref()
+                    if (
+                        sib is not None
+                        and not getattr(sib, "_dense_fallback", False)
+                        and not getattr(sib, "is_paged_kvarn", False)
+                        and sib.layer_idx not in pre_attached
+                        and sib.layer_idx not in pre_touched
+                        and int(object.__getattribute__(sib, "_offset")) == 0
+                    ):
+                        object.__setattr__(sib, "_offset", admitted_off)
+                        if getattr(sib, "is_paged_window", False):
+                            w_sz = int(getattr(sib, "max_size", 0) or 0)
+                            vs = max(0, admitted_off - w_sz) if w_sz > 0 else 0
+                            object.__setattr__(sib, "_valid_start_pos", vs)
+            lease.invalidate_sibling_offset_cache()
             lease._sync_leak_box()
             for b in blks:
                 b.release()
@@ -4955,7 +5092,12 @@ class PagePool:
             mx.async_eval(*outs)
 
     def would_overwrite_shared(
-        self, lease: RowLease, start_row: int, end_row: int
+        self,
+        lease: RowLease,
+        start_row: int,
+        end_row: int,
+        *,
+        row_granularity: int = 1,
     ) -> bool:
         """True if writing [start_row, end_row) (absolute token offsets) would
         touch a non-owned mapped prefix page or any row below shared_bound on a
@@ -4963,6 +5105,7 @@ class PagePool:
         if not lease.admitted or end_row <= start_row:
             return False
         p = self.page_size
+        gran = max(1, int(row_granularity))
         sp = lease.start_pos
         s_loc = max(0, int(start_row) - sp)
         e_loc = int(end_row) - sp
@@ -4977,8 +5120,9 @@ class PagePool:
             sb = ext.shared_bound[slot]
             if sb <= 0:
                 continue
+            eff_sb = (sb // gran) * gran if gran > 1 else sb
             r0 = max(s_loc - i * p, 0)
-            if r0 < sb:
+            if r0 < eff_sb:
                 return True
         return False
 
@@ -5832,7 +5976,7 @@ class PagePool:
             )
             for i, pid in enumerate(used_pages):
                 self._add_holder(pid, span, span.page_bound(i))
-            if retire and span.salted_page_hashes:
+            if retire and span.salted_page_hashes and self.pool_kind != "qsa":
                 self._dedup_candidates[id(span)] = span
                 self.register_tip_hashes(span)
             return span
@@ -6995,7 +7139,13 @@ class PagePool:
                 if not wrapped_any_qsa:
                     lease.release()
             if self.window_pool is not None:
-                out = self.window_pool.wrap_prompt_cache(out, model=model)
+                try:
+                    out = self.window_pool.wrap_prompt_cache(out, model=model)
+                except BaseException:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(out)
+                    raise
             return out
 
         if self.pool_kind == "window":
@@ -7083,10 +7233,16 @@ class PagePool:
                     wrapped_any_k = True
                 if not wrapped_any_k:
                     lease.release()
-            if self.qsa_pool is not None:
-                out = self.qsa_pool.wrap_prompt_cache(out, model=model)
-            if self.window_pool is not None:
-                out = self.window_pool.wrap_prompt_cache(out, model=model)
+            try:
+                if self.qsa_pool is not None:
+                    out = self.qsa_pool.wrap_prompt_cache(out, model=model)
+                if self.window_pool is not None:
+                    out = self.window_pool.wrap_prompt_cache(out, model=model)
+            except BaseException:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(out)
+                raise
             return out
 
         # If a peer kvarn_pool is attached or this dense_pool is sized only for
@@ -7103,10 +7259,16 @@ class PagePool:
                 for c in out
             )
             if not has_kvarn_layer:
-                if self.qsa_pool is not None:
-                    out = self.qsa_pool.wrap_prompt_cache(out, model=model)
-                if self.window_pool is not None:
-                    out = self.window_pool.wrap_prompt_cache(out, model=model)
+                try:
+                    if self.qsa_pool is not None:
+                        out = self.qsa_pool.wrap_prompt_cache(out, model=model)
+                    if self.window_pool is not None:
+                        out = self.window_pool.wrap_prompt_cache(out, model=model)
+                except BaseException:
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    release_prompt_cache(out)
+                    raise
                 return out
 
         qcfg = self.kv_quant_config
@@ -7168,10 +7330,16 @@ class PagePool:
                     wrapped_any = True
                 if not wrapped_any:
                     lease.release()
-            if self.qsa_pool is not None:
-                out = self.qsa_pool.wrap_prompt_cache(out, model=model)
-            if self.window_pool is not None:
-                out = self.window_pool.wrap_prompt_cache(out, model=model)
+            try:
+                if self.qsa_pool is not None:
+                    out = self.qsa_pool.wrap_prompt_cache(out, model=model)
+                if self.window_pool is not None:
+                    out = self.window_pool.wrap_prompt_cache(out, model=model)
+            except BaseException:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(out)
+                raise
             return out
 
         # Plain fp16 dense pool (or allow_latent MLA/indexer dense pool).
@@ -7232,10 +7400,16 @@ class PagePool:
                 wrapped_any_d = True
             if not wrapped_any_d:
                 lease.release()
-        if self.qsa_pool is not None:
-            out = self.qsa_pool.wrap_prompt_cache(out, model=model)
-        if self.window_pool is not None:
-            out = self.window_pool.wrap_prompt_cache(out, model=model)
+        try:
+            if self.qsa_pool is not None:
+                out = self.qsa_pool.wrap_prompt_cache(out, model=model)
+            if self.window_pool is not None:
+                out = self.window_pool.wrap_prompt_cache(out, model=model)
+        except BaseException:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(out)
+            raise
         return out
 
     def wrap_batch_prompt_cache(
@@ -7432,9 +7606,14 @@ class PagePool:
             if model is not None and model_has_explicit_no_paged_kv(model):
                 return out
 
+            batch_ops_ok = self.supports_paged_view and kq_has_paged_batch_ops(
+                self._kq
+            )
+
             def _is_batch_win_leaf(c: Any) -> bool:
                 if (
-                    type(c) is BatchRotatingKVCache
+                    batch_ops_ok
+                    and type(c) is BatchRotatingKVCache
                     and c.empty()
                     and int(getattr(c, "keep", 0) or 0) == 0
                     and int(getattr(c, "max_size", 0) or 0) > 0
@@ -7711,8 +7890,16 @@ class PagePool:
 
         # Enumerate all eligible BatchKVCache (and allow_latent 1-row/batched
         # custom latent/indexer leaves) so paged_li matches wrap_prompt_cache.
+        batch_ops_ok_d = self.supports_paged_view and kq_has_paged_batch_ops(
+            self._kq
+        )
+
         def _is_batch_dense_leaf(c: Any) -> bool:
-            if type(c) is BatchKVCache and c.empty():
+            if (
+                (batch_ops_ok_d or (allow_lat and one_row_unpadded))
+                and type(c) is BatchKVCache
+                and c.empty()
+            ):
                 return True
             if not allow_lat:
                 return False
@@ -7727,6 +7914,8 @@ class PagePool:
                 "BatchNemochonkAttnCache",
                 "BatchHyV4KVCache",
             ):
+                if cls.__name__ == "BatchNemochonkAttnCache" and not batch_ops_ok_d:
+                    return False
                 rows = getattr(c, "rows", ())
                 if cls.__name__ == "BatchHyV4KVCache" and not all(
                     type(r).__name__ == "HyV4KVCache" for r in rows

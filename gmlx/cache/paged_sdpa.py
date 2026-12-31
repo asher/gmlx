@@ -1,7 +1,7 @@
 """Paged KV pool SDPA route: attention over PagedBatchKVCache and split-row PagedKVCache.
 
 ``PagedKVView`` is a lightweight handle returned by ``PagedBatchKVCache.update_and_fetch``
-(and split-row ``PagedKVCache.update_and_fetch`` when M3 kq pool SDPA ops are
+(and split-row ``PagedKVCache.update_and_fetch`` when kq pool SDPA ops are
 available). Attention dispatchers (``gmlx.cache.attention``, ``gmlx.models.qwen35.attn``,
 ``gmlx.models.gemma4.dispatch``, ``gmlx.models.muse_glimmer.model``, and
 ``gmlx.cache.row_ends``) unwrap ``PagedKVView`` and call ``paged_attention``.

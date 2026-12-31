@@ -1476,7 +1476,7 @@ class GmlxAPCManager(_apc.APCManager):
                 key = _apc._sequence_hash(
                     tuple(int(t) for t in token_ids), salt, self.block_size)
                 seen_segs_p: set[int] = set()
-                for c in prompt_cache:
+                for c in _iter_cache_leaves(prompt_cache):
                     seg = getattr(c, "segment", None)
                     if (getattr(c, "cluster_remote", False) and seg is not None
                             and id(seg) not in seen_segs_p):
@@ -1496,7 +1496,7 @@ class GmlxAPCManager(_apc.APCManager):
                 from gmlx.cluster.cache import drop_evicted_prefix_entries
 
                 seen_segs: set[int] = set()
-                for c in prompt_cache:
+                for c in _iter_cache_leaves(prompt_cache):
                     seg = getattr(c, "segment", None)
                     if (getattr(c, "cluster_remote", False) and seg is not None
                             and id(seg) not in seen_segs):
@@ -1660,16 +1660,30 @@ class GmlxAPCManager(_apc.APCManager):
                 if retire and not was_retired:
                     retire_undos.append((pool, lease))
 
+            from .kv_cache import BatchPoolingCache, PoolingCache
+            from gmlx.models.deepseek_v4.cache import (
+                DS4BatchPoolingCache,
+                DS4PoolingCache,
+            )
+
             def _exact_offset_ok(entry: Any) -> bool:
                 subs = getattr(entry, "caches", None)
                 if subs is not None:
                     return all(_exact_offset_ok(sub) for sub in subs)
-                # Only token-indexed KV caches have offset equal to token count;
-                # pooled caches (e.g. DS4PoolingCache) count pooled blocks.
-                if isinstance(entry, (KVCache, RotatingKVCache, QuantizedKVCache)):
-                    off_e = getattr(entry, "offset", None)
-                    if isinstance(off_e, int):
-                        return off_e == plen
+                # Pooled caches count pooled blocks rather than token positions.
+                if isinstance(
+                    entry,
+                    (
+                        PoolingCache,
+                        BatchPoolingCache,
+                        DS4PoolingCache,
+                        DS4BatchPoolingCache,
+                    ),
+                ):
+                    return True
+                off_e = getattr(entry, "offset", None)
+                if isinstance(off_e, int) and not isinstance(off_e, bool):
+                    return off_e == plen
                 return True
 
             def _store_exact_item(c: Any) -> Any:

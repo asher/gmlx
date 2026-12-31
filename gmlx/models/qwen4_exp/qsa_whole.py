@@ -685,9 +685,11 @@ def paged_state(attn, cache, L: int):
         return None
     if lease.trimmed and off < lease.max_written:
         return None
-    write_lo = min(off, nb_old * r)
-    write_hi = max(off + L, (nb_old + MAX_NEW) * r)
-    if pool.would_overwrite_shared(lease, write_lo, write_hi):
+    if pool.would_overwrite_shared(
+        lease, off, off + L
+    ) or pool.would_overwrite_shared(
+        lease, nb_old * r, (nb_old + MAX_NEW) * r, row_granularity=r
+    ):
         return None
     if L == 1:
         return (off, 0, 0, 0, nb_old, off - 1), nb_new
