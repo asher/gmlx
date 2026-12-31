@@ -6235,9 +6235,9 @@ def ingest_dense_stack_for_paged_batch(
                     wrapped = PagedBatchQSAKVCache.ingest_dense_qsa_for_batch(
                         pool, leases, li, cb
                     )
-                    _set_cache_at_path(out, path, wrapped)
-                    continue
-                if kind == "nemochonk":
+                    if is_single_nested and len(wrapped.rows) == 1:
+                        wrapped = wrapped.rows[0]
+                elif kind == "nemochonk":
                     from gmlx.cache.paged_latent import (
                         PagedBatchNemochonkAttnCache,
                     )
@@ -6247,9 +6247,9 @@ def ingest_dense_stack_for_paged_batch(
                             pool, leases, li, cb
                         )
                     )
-                    _set_cache_at_path(out, path, wrapped)
-                    continue
-                if kind == "window":
+                    if is_single_nested and len(wrapped.rows) == 1:
+                        wrapped = wrapped.rows[0]
+                elif kind == "window":
                     w = int(ca.max_size)
                     win_rows: list[PagedWindowKVCache] = []
                     cb_has_keys = getattr(cb, "keys", None) is not None
@@ -6410,32 +6410,43 @@ def ingest_dense_stack_for_paged_batch(
                         or (type(cb) is BatchKVCache and cb.keys is None)
                     )
                     if cb_empty_kv_batch:
-                        if type(cb) is BatchKVarNKVCache:
-                            cold_pads = list(cb._pads)
+                        if is_single_nested and b_in == 1:
+                            wrapped = _PagedKVarNKVCache.create(
+                                pool,
+                                leases[0],
+                                li,
+                                k_bits=int(ca.k_bits),
+                                v_bits=int(ca.v_bits),
+                                tail_tokens=int(ca.tail_cap),
+                                sink_tokens=int(ca.sink_cap),
+                            )
                         else:
-                            lp_raw_k = getattr(cb, "left_padding", None)
-                            cold_pads = (
-                                [max(0, int(x)) for x in lp_raw_k.tolist()]
-                                if isinstance(lp_raw_k, mx.array)
-                                else [0] * b_in
+                            if type(cb) is BatchKVarNKVCache:
+                                cold_pads = list(cb._pads)
+                            else:
+                                lp_raw_k = getattr(cb, "left_padding", None)
+                                cold_pads = (
+                                    [max(0, int(x)) for x in lp_raw_k.tolist()]
+                                    if isinstance(lp_raw_k, mx.array)
+                                    else [0] * b_in
+                                )
+                            wrapped = _PagedBatchKVarNKVCache(
+                                pool,
+                                li,
+                                leases,
+                                cold_pads,
+                                k_bits=int(ca.k_bits),
+                                v_bits=int(ca.v_bits),
+                                tail_tokens=int(ca.tail_cap),
+                                sink_tokens=int(ca.sink_cap),
                             )
-                        wrapped = _PagedBatchKVarNKVCache(
-                            pool,
-                            li,
-                            leases,
-                            cold_pads,
-                            k_bits=int(ca.k_bits),
-                            v_bits=int(ca.v_bits),
-                            tail_tokens=int(ca.tail_cap),
-                            sink_tokens=int(ca.sink_cap),
-                        )
-                        rp_k = getattr(cb, "_right_padding", None)
-                        if rp_k is not None:
-                            wrapped._right_padding = (
-                                [int(x) for x in rp_k.tolist()]
-                                if isinstance(rp_k, mx.array)
-                                else list(rp_k)
-                            )
+                            rp_k = getattr(cb, "_right_padding", None)
+                            if rp_k is not None:
+                                wrapped._right_padding = (
+                                    [int(x) for x in rp_k.tolist()]
+                                    if isinstance(rp_k, mx.array)
+                                    else list(rp_k)
+                                )
                     else:
                         target_params = (
                             int(ca.k_bits),
@@ -6493,64 +6504,67 @@ def ingest_dense_stack_for_paged_batch(
                                             "kvarn PagePool exhausted while ingesting fp16 row"
                                         )
                             kv_rows.append(rc_k)
-                        wrapped = _PagedBatchKVarNKVCache.merge(kv_rows)
-                        if not isinstance(wrapped, _PagedBatchKVarNKVCache):
-                            raise PagePoolOutOfMemoryError(
-                                "kvarn batch merge fell back to dense during ingest"
-                            )
-                        cb_off_raw = getattr(cb, "offset", None)
-                        cb_lp_raw = getattr(cb, "left_padding", None)
-                        if isinstance(cb_off_raw, mx.array):
-                            cb_offs = [int(x) for x in cb_off_raw.tolist()]
-                            if len(cb_offs) == len(wrapped.ends):
-                                max_end = max(wrapped.ends, default=0)
-                                cb_idx = (
-                                    int(getattr(cb, "_idx", 0) or 0)
-                                    if max_end > 0
-                                    else 0
+                        if is_single_nested and len(kv_rows) == 1:
+                            wrapped = kv_rows[0]
+                        else:
+                            wrapped = _PagedBatchKVarNKVCache.merge(kv_rows)
+                            if not isinstance(wrapped, _PagedBatchKVarNKVCache):
+                                raise PagePoolOutOfMemoryError(
+                                    "kvarn batch merge fell back to dense during ingest"
                                 )
-                                new_idx = max(
-                                    max_end,
-                                    cb_idx,
-                                    max((max(0, o) for o in cb_offs), default=0),
-                                )
-                                new_pads = [new_idx - o for o in cb_offs]
-                                if (
-                                    new_idx > int(wrapped._idx)
-                                    or any(o < 0 for o in cb_offs)
-                                    or new_pads != list(wrapped._pads)
-                                ):
+                            cb_off_raw = getattr(cb, "offset", None)
+                            cb_lp_raw = getattr(cb, "left_padding", None)
+                            if isinstance(cb_off_raw, mx.array):
+                                cb_offs = [int(x) for x in cb_off_raw.tolist()]
+                                if len(cb_offs) == len(wrapped.ends):
+                                    max_end = max(wrapped.ends, default=0)
+                                    cb_idx = (
+                                        int(getattr(cb, "_idx", 0) or 0)
+                                        if max_end > 0
+                                        else 0
+                                    )
+                                    new_idx = max(
+                                        max_end,
+                                        cb_idx,
+                                        max((max(0, o) for o in cb_offs), default=0),
+                                    )
+                                    new_pads = [new_idx - o for o in cb_offs]
+                                    if (
+                                        new_idx > int(wrapped._idx)
+                                        or any(o < 0 for o in cb_offs)
+                                        or new_pads != list(wrapped._pads)
+                                    ):
+                                        wrapped.starts = [
+                                            s if e > s else e + max(0, -o)
+                                            for s, e, o in zip(
+                                                wrapped.starts, wrapped.ends, cb_offs
+                                            )
+                                        ]
+                                        wrapped._idx = int(new_idx)
+                                        wrapped._set_pads(new_pads)
+                            elif isinstance(cb_lp_raw, mx.array):
+                                lp_list = [int(x) for x in cb_lp_raw.tolist()]
+                                if len(lp_list) == len(wrapped.ends):
+                                    cb_idx = int(getattr(cb, "_idx", wrapped._idx))
+                                    max_end = max(wrapped.ends, default=0)
+                                    new_idx = max(max_end, cb_idx)
                                     wrapped.starts = [
-                                        s if e > s else e + max(0, -o)
-                                        for s, e, o in zip(
-                                            wrapped.starts, wrapped.ends, cb_offs
+                                        s if e > s else e + max(0, p - cb_idx)
+                                        for s, e, p in zip(
+                                            wrapped.starts, wrapped.ends, lp_list
                                         )
                                     ]
                                     wrapped._idx = int(new_idx)
-                                    wrapped._set_pads(new_pads)
-                        elif isinstance(cb_lp_raw, mx.array):
-                            lp_list = [int(x) for x in cb_lp_raw.tolist()]
-                            if len(lp_list) == len(wrapped.ends):
-                                cb_idx = int(getattr(cb, "_idx", wrapped._idx))
-                                max_end = max(wrapped.ends, default=0)
-                                new_idx = max(max_end, cb_idx)
-                                wrapped.starts = [
-                                    s if e > s else e + max(0, p - cb_idx)
-                                    for s, e, p in zip(
-                                        wrapped.starts, wrapped.ends, lp_list
+                                    wrapped._set_pads(
+                                        [p + (new_idx - cb_idx) for p in lp_list]
                                     )
-                                ]
-                                wrapped._idx = int(new_idx)
-                                wrapped._set_pads(
-                                    [p + (new_idx - cb_idx) for p in lp_list]
+                            rp_k = getattr(cb, "_right_padding", None)
+                            if rp_k is not None:
+                                wrapped._right_padding = (
+                                    [int(x) for x in rp_k.tolist()]
+                                    if isinstance(rp_k, mx.array)
+                                    else list(rp_k)
                                 )
-                        rp_k = getattr(cb, "_right_padding", None)
-                        if rp_k is not None:
-                            wrapped._right_padding = (
-                                [int(x) for x in rp_k.tolist()]
-                                if isinstance(rp_k, mx.array)
-                                else list(rp_k)
-                            )
                 else:
                     in_rows: list[PagedKVCache] = []
                     cb_has_keys = getattr(cb, "keys", None) is not None

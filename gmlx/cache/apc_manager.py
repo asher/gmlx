@@ -1447,11 +1447,14 @@ class GmlxAPCManager(_apc.APCManager):
         ):
             return False
         salt = salt_at(extra_hash, len(token_ids)) ^ self._exact_extra_salt
-        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
+        has_remote = any(
+            getattr(c, "cluster_remote", False)
+            for c in _iter_cache_leaves(prompt_cache)
+        )
         if has_remote:
             if materialize is not None and any(
                 getattr(c, "cluster_remote", False) and getattr(c, "evicted", False)
-                for c in prompt_cache
+                for c in _iter_cache_leaves(prompt_cache)
             ):
                 return False
             # Register before inserting into _exact_cache so an eviction

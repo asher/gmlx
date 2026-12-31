@@ -4787,7 +4787,8 @@ class Attention(nn.Module):
         B, L, _ = x.shape
         rows = cache.rows
         if (self.training or B <= 0 or L <= 0 or L > 8
-                or len(rows) != B or self._rope_scaled is not None
+                or len(rows) != B or len({id(r) for r in rows}) != B
+                or self._rope_scaled is not None
                 or "indexer" not in self or ik is None):
             return None
         import mlx_kquant as _kq
@@ -4827,6 +4828,8 @@ class Attention(nn.Module):
                     or not isinstance(r.offset, int)
                     or (r.offset + L) // ratio > topk):
                 return None
+        if len({id(r.lease) for r in rows}) != B:
+            return None
         if not cache.append_batch_qsa(k, v, ik):
             return None
         if L <= 16 and q.dtype == mx.float32 and _attn_q16():
@@ -4843,7 +4846,8 @@ class Attention(nn.Module):
         B, L, _ = x.shape
         rows = cache.rows
         if (self.training or B <= 0 or L <= 0 or L > 8
-                or len(rows) != B or self._rope_scaled is not None
+                or len(rows) != B or len({id(r) for r in rows}) != B
+                or self._rope_scaled is not None
                 or "indexer" not in self or ik is None):
             return None
         import mlx_kquant as _kq
@@ -4889,6 +4893,8 @@ class Attention(nn.Module):
                     or (r.offset + 1) // ratio <= topk):
                 return None
             q_offs.append(int(r.offset))
+        if len({id(r.lease) for r in rows}) != B:
+            return None
         if not cache.append_batch_qsa(k, v, ik):
             return None
         q_offs = [int(r.offset) - L for r in rows]
@@ -4916,7 +4922,10 @@ class Attention(nn.Module):
             iq.reshape(B, L, idx.n_heads, idx.head_dim)).transpose(0, 2, 1, 3)
         q_idx = idx._rope(q_idx, offs).astype(blk_dt)
         w = _kq_score_weights(B, L, idx.n_heads, idx.head_dim, blk_dt)
-        blk_pool_ref, blk_max_kv = cache.make_pool_ref(stream_indices=(3,))
+        blk_lens = [(int(r.offset) // ratio) * ratio for r in rows]
+        blk_pool_ref, blk_max_kv = cache.make_pool_ref(
+            stream_indices=(3,), lengths=blk_lens
+        )
         pages = mx.stop_gradient(
             select_p(
                 q_idx, blk_pool_ref, w, q_offs, ratio, topk,

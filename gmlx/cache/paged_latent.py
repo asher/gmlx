@@ -2091,6 +2091,8 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
             )
             and len({id(r.pool) for r in flat}) == 1
             and len({r.layer_idx for r in flat}) == 1
+            and flat[0].pool.supports_paged_view
+            and kq_has_paged_batch_ops(flat[0].pool._kq)
         ):
             return PagedBatchNemochonkAttnCache(
                 flat[0].pool, flat[0].layer_idx, flat
@@ -2130,6 +2132,14 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         self.pool = pool
         self.layer_idx = int(layer_idx)
         self._batch_deps: list[mx.array] = []
+
+    @classmethod
+    def merge(cls, caches: Sequence[Any]) -> BatchNemochonkAttnCache:
+        if not caches:
+            raise ValueError("Cannot merge empty cache list")
+        if len(caches) == 1 and type(caches[0]) is cls:
+            return caches[0]
+        return PagedNemochonkAttnCache.merge(list(caches))
 
     @property
     def is_active_paged(self) -> bool:

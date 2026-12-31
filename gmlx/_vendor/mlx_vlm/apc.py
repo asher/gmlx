@@ -5375,12 +5375,14 @@ def make_warm_batch_exact_cache_multi(
 
     eval_targets: List[mx.array] = []
     for c in out:
-        # gmlx: avoid triggering @property state on pooled caches.
+        # gmlx: avoid triggering @property state on pooled or CacheList caches.
         if getattr(c, "is_pooled", False):
             pea = getattr(c, "pool_eval_arrays", None)
             la = getattr(c, "lazy_arrays", None)
             arrs = pea() if callable(pea) else (la() if callable(la) else ())
             _collect_mx_arrays(arrs, eval_targets)
+        elif callable(getattr(c, "lazy_arrays", None)):  # gmlx: CacheList lazy eval
+            _collect_mx_arrays(c.lazy_arrays(), eval_targets)
         else:
             _collect_mx_arrays(c.state, eval_targets)
     if eval_targets:

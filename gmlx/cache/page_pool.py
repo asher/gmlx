@@ -28,6 +28,7 @@ from gmlx.envflags import env_bool, env_value
 
 _log = logging.getLogger(__name__)
 _LEASE_HOLDER_SEQ = itertools.count(1)
+_PINNED_DEP_SEQ = itertools.count(1)
 
 
 def _holder_key(holder: Any) -> int:
@@ -1768,6 +1769,10 @@ class PagePool:
         when close() is invoked off the engine thread (never runs compaction or
         idle-budget eviction)."""
         self._drain_release_queue()
+        try:
+            self._flush_active_bound_sessions_locked()
+        except Exception:
+            _log.debug("[paged-kv] close bound flush skipped", exc_info=True)
         pending_deps: list[mx.array] = []
         for bucket in list(self._last_write_deps.values()):
             for deps in list(bucket.values()):
@@ -1805,14 +1810,7 @@ class PagePool:
             except Exception:
                 _log.debug("[paged-kv] close stream sync skipped", exc_info=True)
         self._writer_streams.clear()
-        bound_wait = getattr(self._kq, "bound_wait", None)
-        if callable(bound_wait):
-            for sid in list(self._bound_sessions):
-                try:
-                    bound_wait(sid)
-                except Exception:
-                    _log.debug("[paged-kv] close bound_wait skipped", exc_info=True)
-        self._bound_sessions.clear()
+        self._wait_bound_sessions_locked((self,), best_effort=True)
         self._last_write_deps.clear()
         self._aborted_lease_keys.clear()
         self._slab_write_seq.clear()
@@ -3080,6 +3078,7 @@ class PagePool:
                 self, pid, int(row_offset), int(length), layer_indices
             )
             self._add_holder(pid, handle, int(row_offset) + int(length))
+            self._pin_lease_write_deps_locked(lease)
             return handle
 
     def pin_block_handles(
@@ -3242,6 +3241,29 @@ class PagePool:
                     drop_seq, _ = log.pop(0)
                     self._slab_write_trunc[key] = drop_seq
 
+    def _pin_lease_write_deps_locked(self, lease: RowLease) -> None:
+        """Pin a single-run lease's current lazy slab write deps under a
+        positive key so retire=False span/block captures survive a later
+        unretired abort or in-place reset of the source lease."""
+        if not lease.admitted or not lease.single_run:
+            return
+        eid = int(lease.extent_id)
+        if eid < 0:
+            return
+        lid = lease._holder_key
+        for li in range(self.num_layers):
+            bucket = self._last_write_deps.get((li, eid))
+            if bucket is None:
+                continue
+            dep = bucket.get(lid)
+            if dep is None:
+                continue
+            if any(
+                k > 0 and existing is dep for k, existing in bucket.items()
+            ):
+                continue
+            bucket[next(_PINNED_DEP_SEQ)] = dep
+
     def _flush_active_bound_sessions_locked(self) -> None:
         """Commit any open bound Metal command buffer that wrote to this pool
         (or a budget peer) before mx.eval / mx.async_eval / bound_wait."""
@@ -3264,6 +3286,57 @@ class PagePool:
             and int(getattr(s_vb, "sid", -1)) in sids
         ):
             s_vb.flush()
+
+    def _wait_bound_sessions_locked(
+        self, peers: Sequence[PagePool], *, best_effort: bool = False
+    ) -> None:
+        """Wait on registered bound sessions across ``peers``, clearing every
+        peer's set in ``finally`` and dropping the thread-local session on
+        command-buffer RuntimeError."""
+        bound_wait = getattr(self._kq, "bound_wait", None)
+        seen_sids: set[int] = set()
+        try:
+            if callable(bound_wait):
+                for peer in peers:
+                    for sid in list(peer._bound_sessions):
+                        if sid in seen_sids:
+                            continue
+                        seen_sids.add(sid)
+                        try:
+                            bound_wait(sid)
+                        except ValueError:
+                            # Bound session already closed by verify_bound._drop().
+                            pass
+                        except RuntimeError:
+                            import sys
+
+                            vb = sys.modules.get(
+                                "gmlx.models.qwen4_exp.verify_bound"
+                            )
+                            drop_fn = getattr(vb, "_drop", None)
+                            if callable(drop_fn):
+                                try:
+                                    drop_fn()
+                                except Exception:  # noqa: S110 - best-effort drop
+                                    pass
+                            if best_effort:
+                                _log.debug(
+                                    "[paged-kv] close bound_wait failed",
+                                    exc_info=True,
+                                )
+                            else:
+                                raise
+                        except Exception:
+                            if best_effort:
+                                _log.debug(
+                                    "[paged-kv] close bound_wait skipped",
+                                    exc_info=True,
+                                )
+                            else:
+                                raise
+        finally:
+            for peer in peers:
+                peer._bound_sessions.clear()
 
     def slab_for_read(self, layer_idx: int, extent_id: int) -> mx.array:
         with self._lock:
@@ -3595,22 +3668,7 @@ class PagePool:
                 peer._writer_streams.pop(s, None)
 
         # Wait on any active bound command-buffer sessions across budget peers.
-        bound_wait = getattr(self._kq, "bound_wait", None)
-        if callable(bound_wait):
-            seen_sids: set[int] = set()
-            for peer in self._budget_peers:
-                for sid in list(peer._bound_sessions):
-                    if sid not in seen_sids:
-                        seen_sids.add(sid)
-                        try:
-                            bound_wait(sid)
-                        except ValueError:
-                            # Bound session already closed by verify_bound._drop().
-                            pass
-                peer._bound_sessions.clear()
-        else:
-            for peer in self._budget_peers:
-                peer._bound_sessions.clear()
+        self._wait_bound_sessions_locked(self._budget_peers, best_effort=False)
 
         # All in-flight writes across budget peers have completed; clear deps
         # and invalidate pre-drain slab rollback history.
@@ -5139,21 +5197,7 @@ class PagePool:
             for s in list(peer._writer_streams):
                 if peer._writer_streams.get(s) == cur_tid:
                     peer._writer_streams.pop(s, None)
-        bound_wait = getattr(self._kq, "bound_wait", None)
-        if callable(bound_wait):
-            seen_sids: set[int] = set()
-            for peer in self._budget_peers:
-                for sid in list(peer._bound_sessions):
-                    if sid not in seen_sids:
-                        seen_sids.add(sid)
-                        try:
-                            bound_wait(sid)
-                        except ValueError:
-                            pass
-                peer._bound_sessions.clear()
-        else:
-            for peer in self._budget_peers:
-                peer._bound_sessions.clear()
+        self._wait_bound_sessions_locked(self._budget_peers, best_effort=False)
         for peer in self._budget_peers:
             peer._last_write_deps.clear()
             peer._aborted_lease_keys.clear()
@@ -5790,6 +5834,8 @@ class PagePool:
             self._retired_soft_tails[id(span)] = span
         if retire:
             lease.retired = True
+        else:
+            self._pin_lease_write_deps_locked(lease)
 
         # Register tip hashes and dedup only the superseded prior turn of this
         # conversation (lease.adopted_from), never sibling chats that happen to
@@ -5845,6 +5891,8 @@ class PagePool:
                 h = PagedBlockHandle(self, pid, row_off, bs, layer_indices)
                 self._add_holder(pid, h, row_off + bs)
                 handles.append(h)
+            if handles:
+                self._pin_lease_write_deps_locked(lease)
             return handles
 
     def _release_span_pages(self, span: PageSpan) -> None:

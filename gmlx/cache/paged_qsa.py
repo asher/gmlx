@@ -37,6 +37,7 @@ from gmlx.cache.page_pool import (
 from gmlx.cache.paged_kv import (
     _copy_template_flags,
     kq_has_paged_batch_ops,
+    kq_has_paged_qsa_ops,
 )
 from gmlx.models.qwen4_exp.model import BatchQSAKVCache, QSAKVCache
 
@@ -254,6 +255,9 @@ class PagedQSAKVCache(QSAKVCache):
 
     def _switch_lease_to_dense(self) -> QSAKVCache:
         lease: RowLease = self._lease
+        if lease.admitted:
+            with self._pool._lock:
+                self._pool._flush_active_bound_sessions_locked()
         pending_span = lease.pending_span
         pending_blocks = lease.pending_blocks
         pending_len = int(lease.pending_len)
@@ -441,6 +445,11 @@ class PagedQSAKVCache(QSAKVCache):
                                 lease, new_off, stream=cur_stream, force_move=True
                             )
                         except (PagePoolOutOfMemoryError, ValueError):
+                            if lease.no_grow > 0:
+                                raise RuntimeError(
+                                    "paged_no_grow violation: cannot grow or "
+                                    "fall back inside droppable graph build"
+                                ) from None
                             self._switch_lease_to_dense()
                             return self._dense.append_qsa(keys, values, ik, pos=pos)
                     self._write_pos_range(
@@ -534,6 +543,11 @@ class PagedQSAKVCache(QSAKVCache):
                     force_move=True,
                 )
             except (PagePoolOutOfMemoryError, ValueError):
+                if lease.no_grow > 0:
+                    raise RuntimeError(
+                        "paged_no_grow violation: cannot grow or fall back "
+                        "inside droppable graph build"
+                    ) from None
                 self._switch_lease_to_dense()
                 self._dense.block_segments(nb_target, finish)
                 return
@@ -1488,6 +1502,9 @@ class PagedQSAKVCache(QSAKVCache):
         off = self.offset
         if off <= 0:
             return out
+        if self._lease.admitted:
+            with self._pool._lock:
+                self._pool._flush_active_bound_sessions_locked()
         k, v = self.kv_full()
         ik = self.ik_full()
         p = self.pos
@@ -1558,6 +1575,8 @@ class PagedQSAKVCache(QSAKVCache):
             and len({id(r.pool) for r in flat}) == 1
             and len({r.layer_idx for r in flat}) == 1
             and len({r.ratio for r in flat}) == 1
+            and flat[0].pool.supports_paged_view
+            and kq_has_paged_qsa_ops(flat[0].pool._kq)
         ):
             return PagedBatchQSAKVCache(
                 flat[0].pool,
@@ -1602,6 +1621,14 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         self.layer_idx = int(layer_idx)
         self.ratio = int(rows[0].ratio) if rows else 4
         self._batch_deps: list[mx.array] = []
+
+    @classmethod
+    def merge(cls, caches: Sequence[Any]) -> BatchQSAKVCache:
+        if not caches:
+            raise ValueError("Cannot merge empty cache list")
+        if len(caches) == 1 and type(caches[0]) is cls:
+            return caches[0]
+        return PagedQSAKVCache.merge(list(caches))
 
     @property
     def is_active_paged(self) -> bool:

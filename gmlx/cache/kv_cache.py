@@ -2745,6 +2745,19 @@ class CacheList(_BaseCache):
     def state(self):
         return [c.state for c in self.caches]
 
+    def lazy_arrays(self):
+        out = []
+        for c in self.caches:
+            if getattr(c, "is_pooled", False) and callable(
+                getattr(c, "pool_eval_arrays", None)
+            ):
+                out.append(c.pool_eval_arrays())
+            elif callable(getattr(c, "lazy_arrays", None)):
+                out.append(c.lazy_arrays())
+            else:
+                out.append(c.state)
+        return out
+
     @state.setter
     def state(self, v):
         for c, s in zip(self.caches, v):
