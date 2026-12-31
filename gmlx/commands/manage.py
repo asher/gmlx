@@ -112,12 +112,13 @@ def _build_report(ref: remote.Ref, *, arch: str | None = None,
     per-shard header scans the streaming plan prices from, or None when
     a remote header does not parse as one (the report still stands)."""
     if ref.kind == "local":
-        if not os.path.exists(ref.raw):
+        local_path = os.path.expanduser(ref.raw)
+        if not os.path.exists(local_path):
             raise remote.RemoteError(
                 f"no such file: {ref.raw} (validate takes a local path, "
                 "hf:<org>/<repo>/<file.gguf>, or an http(s):// URL)")
         try:
-            scans = _scan_local(ref.raw)
+            scans = _scan_local(local_path)
             return _report_from_scans(scans, arch=arch), len(scans), scans
         except FileNotFoundError as e:
             # An incomplete split set - surface it as a clean verdict, not a traceback.

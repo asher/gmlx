@@ -95,6 +95,17 @@ def test_validate_returns_verdict_dict_and_accepts_path(tmp_path: Path):
         gmlx.validate(bad)
 
 
+def test_validate_expands_tilde_local_path(tmp_path: Path, monkeypatch):
+    import gmlx
+    from gmlx.load.remote import RemoteError
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    bad = tmp_path / "tilde_bad.gguf"
+    bad.write_bytes(b"not-a-gguf")
+    with pytest.raises(RemoteError, match="cannot read ~/tilde_bad.gguf"):
+        gmlx.validate("~/tilde_bad.gguf")
+
+
 def test_kld_empty_texts_raises():
     import gmlx
     from gmlx.commands.kld import Refusal
@@ -110,6 +121,9 @@ def test_kld_empty_texts_raises():
         {"adapters": ["a.gguf:nan"]},
         {"adapters": ["a.gguf:inf"]},
         {"adapters": ["a.gguf:1_0"]},
+        {"control_vector_layer_range": (1,)},
+        {"control_vector_layer_range": (1, 2, 3)},
+        {"control_vector_layer_range": "1,2"},
         {"ctx": "bad"},
     ],
 )
@@ -121,6 +135,24 @@ def test_kld_invalid_inputs_raise_refusal_not_system_exit(tmp_path: Path, kwargs
     txt.write_text("hello", encoding="utf-8")
     with pytest.raises(Refusal):
         gmlx.kld("model.gguf", txt, **kwargs)
+
+
+def test_kld_accepts_single_adapter_and_cvec_strings_and_paths(tmp_path: Path):
+    import gmlx
+
+    txt = tmp_path / "prose.txt"
+    txt.write_text("hello", encoding="utf-8")
+    captured: dict = {}
+
+    def _fake_run(args, emit, log):
+        captured["adapter"] = args.adapter
+        captured["control_vector"] = args.control_vector
+        return [{"event": "result", "mean_kld": 0.0, "same_top_p": 1.0}]
+
+    with patch("gmlx.commands.kld.run", side_effect=_fake_run):
+        gmlx.kld("m.gguf", txt, adapters="stage1.gguf", control_vectors=Path("cv.gguf"))
+    assert captured["adapter"] == [("stage1.gguf", 1.0)]
+    assert captured["control_vector"] == [("cv.gguf", 1.0)]
 
 
 def test_kld_builds_argv_and_calls_run(tmp_path: Path):
@@ -179,6 +211,32 @@ def test_train_lora_preload_guards_and_pathlike(tmp_path: Path):
     out_dir.mkdir()
     with pytest.raises(TrainRefused, match="not writable"):
         gmlx.train_lora(tmp_path / "m.gguf", data_dir, out_dir)
+
+
+@pytest.mark.parametrize(
+    "kwargs,pattern",
+    [
+        ({"rank": 0}, "--rank"),
+        ({"rank": -4}, "--rank"),
+        ({"scale": 0.0}, "--scale"),
+        ({"scale": float("nan")}, "--scale"),
+        ({"num_layers": -1}, "--num-layers"),
+        ({"val_batches": -2}, "--val-batches"),
+        ({"steps_per_report": 0}, "--steps-per-report"),
+        ({"steps_per_eval": 0}, "--steps-per-eval"),
+    ],
+)
+def test_train_lora_validates_knobs_before_load(tmp_path: Path, kwargs: dict, pattern: str):
+    import gmlx
+    from gmlx.commands.train import TrainRefused
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "train.jsonl").write_text('{"text": "hi"}\n', encoding="utf-8")
+    with pytest.raises(TrainRefused, match=pattern):
+        gmlx.train_lora(
+            tmp_path / "m.gguf", data_dir, tmp_path / "out.gguf", iters=1, **kwargs
+        )
 
 
 def test_top_level_exports_lazy_without_mlx():

@@ -96,6 +96,12 @@ def train_lora(gguf_path: str | os.PathLike[str], data: str | os.PathLike[str],
             warmup_steps=warmup_steps,
             min_lr_ratio=min_lr_ratio,
             grad_clip=grad_clip,
+            rank=rank,
+            scale=scale,
+            num_layers=num_layers,
+            val_batches=val_batches,
+            steps_per_report=steps_per_report,
+            steps_per_eval=steps_per_eval,
         )
     except SFTConfigError as e:
         raise TrainRefused(str(e)) from None
@@ -603,6 +609,12 @@ def cmd_train(argv: list[str], prog: str = "gmlx train") -> int:
             warmup_steps=a.warmup_steps,
             min_lr_ratio=a.min_lr_ratio,
             grad_clip=a.grad_clip,
+            rank=a.rank,
+            scale=a.scale,
+            num_layers=a.num_layers,
+            val_batches=a.val_batches,
+            steps_per_report=a.steps_per_report,
+            steps_per_eval=a.steps_per_eval,
         )
         gguf_path, data_arg, adapter_out, note = _resolve_and_check_train_paths(
             a.model, a.data, a.adapter_out, config=a.config

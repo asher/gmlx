@@ -110,6 +110,12 @@ def validate_sft_config(
     warmup_steps: int = 0,
     min_lr_ratio: float | None = None,
     grad_clip: float = 0.0,
+    rank: int | None = None,
+    scale: float | None = None,
+    num_layers: int | None = None,
+    val_batches: int | None = None,
+    steps_per_report: int | None = None,
+    steps_per_eval: int | None = None,
 ) -> tuple[tuple[str, ...] | None, float]:
     """Validate all SFT knobs before loading the base model.
 
@@ -125,6 +131,22 @@ def validate_sft_config(
     iters_i = _require_int(iters, "--iters", minimum=1)
     _require_int(batch_size, "--batch-size", minimum=1)
     _require_int(max_seq_length, "--max-seq-length", minimum=2)
+    if rank is not None:
+        _require_int(rank, "--rank", minimum=1)
+    if scale is not None:
+        sc = _require_float(scale, "--scale")
+        if sc <= 0.0:
+            raise SFTConfigError(
+                f"--scale must be finite and above 0, got {scale!r}"
+            )
+    if num_layers is not None:
+        _require_int(num_layers, "--num-layers", minimum=0)
+    if val_batches is not None:
+        _require_int(val_batches, "--val-batches", minimum=-1)
+    if steps_per_report is not None:
+        _require_int(steps_per_report, "--steps-per-report", minimum=1)
+    if steps_per_eval is not None:
+        _require_int(steps_per_eval, "--steps-per-eval", minimum=1)
     lr = _require_float(learning_rate, "--learning-rate")
     if lr <= 0.0:
         raise SFTConfigError(

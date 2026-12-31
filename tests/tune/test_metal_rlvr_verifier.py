@@ -1382,3 +1382,84 @@ def test_select_reasoning_controls_matches_sft_and_rl_across_templates():
     assert glm5["reasoning_effort"] is None, glm5
     q3 = select_reasoning_controls(templates["qwen3_template.jinja"], preferred_effort="low")
     assert q3["reasoning_effort"] is None and q3["thinking"] == "off", q3
+
+
+def test_summarize_split_eval_suite_and_hero_demo_helpers(tmp_path, monkeypatch, capsys):
+    """Exercise summarize_split, eval_suite, and show_hero_demo without loading weights."""
+    import gmlx
+    from metal_rlvr import demo, eval_harness as eh
+
+    fake_res = {
+        "label": "base",
+        "split": "test_ood",
+        "max_turns": 3,
+        "n": 2,
+        "pass_t0": 0,
+        "pass_t0_rate": 0.0,
+        "pass_t0_ci": [0.0, 0.65],
+        "pass_any": 0,
+        "pass_any_rate": 0.0,
+        "pass_any_ci": [0.0, 0.65],
+        "functional_pass_any": 0,
+        "mean_reward": 0.1,
+        "mean_turns": 2.0,
+        "mean_thinking_chars": 120.0,
+        "wall_s": 1.2,
+        "by_pillar": {"vjp": {"pass_t0": 0, "pass_any": 0, "n": 2}},
+        "items": [],
+    }
+    line = eh.summarize_split(fake_res)
+    assert "base test_ood:" in line and "vjp:0->0/2" in line
+
+    class _FakeModel:
+        def eval(self):
+            return None
+
+    monkeypatch.setattr(gmlx, "load_model", lambda _p: (_FakeModel(), {}, object()))
+    monkeypatch.setattr(eh, "load_exported_split", lambda _d, sp: [{"id": sp, "prompt": "p"}])
+    monkeypatch.setattr(eh, "eval_multiturn_split", lambda *_a, label="x", split_name="dev", **_k: {**fake_res, "label": label})
+    monkeypatch.setattr(eh, "eval_retention", lambda *_a, label="x", **_k: {"label": label, "n": 2, "passed": 2, "pass_rate": 1.0, "pass_ci": [0.34, 1.0], "mean_thinking_chars": 100.0, "wall_s": 0.5})
+    out = eh.eval_suite(
+        "m.gguf",
+        data_dir=tmp_path / "data",
+        work_dir=tmp_path / "work",
+        controls={"arch": "llama", "reasoning_effort": None, "thinking": None},
+        adapter_path=None,
+        label="base",
+        eval_ood=True,
+        n_seeds=1,
+    )
+    assert set(out) == {"dev", "test_ood", "retention"}
+    assert (tmp_path / "work" / "base_test_ood.json").is_file()
+
+    # Empty test_ood map must not raise IndexError.
+    empty_out = demo.show_hero_demo({"test_ood": {"items": []}}, {"test_ood": {"items": []}})
+    assert empty_out["flips"] == [] and empty_out["hero_vjp"] is None
+
+    # Non-empty flip summary prints side-by-side without running speed bench.
+    base_it = {
+        "task_id": "ood_vjp_qk_norm_dot",
+        "pillar": "vjp",
+        "family": "ood_vjp_reduce",
+        "has_speed_bench": False,
+        "passed_any": False,
+        "passed_t0": False,
+        "functional_pass_any": False,
+        "n_turns": 3,
+        "reward": 0.0,
+        "final_verify": {"stage": "err", "reason": "bad vjp"},
+        "turns": [],
+    }
+    after_it = {
+        **base_it,
+        "passed_any": True,
+        "passed_t0": True,
+        "functional_pass_any": True,
+        "n_turns": 1,
+        "reward": 1.0,
+        "turns": [{"turn": 0, "done": True, "reward": 1.0, "thinking_chars": 50, "code": "def f(): pass", "observation": "ok"}],
+    }
+    res_demo = demo.show_hero_demo({"test_ood": {"items": [base_it]}}, {"test_ood": {"items": [after_it]}})
+    assert res_demo["flips"] == ["ood_vjp_qk_norm_dot"]
+    assert res_demo["hero_vjp"] == "ood_vjp_qk_norm_dot"
+    assert "Hero Demo A" in capsys.readouterr().out

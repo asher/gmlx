@@ -115,7 +115,7 @@ def show_hero_demo(
         _show_side_by_side(hero_vjp, "Hero Demo A (Custom Metal Autograd .vjp Flip)")
     if hero_perf:
         _show_side_by_side(hero_perf, "Hero Demo B (Fast Metal Kernel / Multi-Turn Repair)")
-    if not hero_vjp and not hero_perf:
+    if not hero_vjp and not hero_perf and after_ood_map:
         _show_side_by_side(list(after_ood_map)[0], "Sample Episode")
 
     out: dict[str, Any] = {

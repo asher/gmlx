@@ -967,8 +967,8 @@ def kld(
     model: str | os.PathLike[str],
     texts: str | os.PathLike[str] | list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...],
     *,
-    adapters: list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...] | None = None,
-    control_vectors: list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...] | None = None,
+    adapters: str | os.PathLike[str] | list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...] | None = None,
+    control_vectors: str | os.PathLike[str] | list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...] | None = None,
     control_vector_layer_range: tuple[int, int] | None = None,
     control_vector_mode: str | None = None,
     reference: str | os.PathLike[str] | None = None,
@@ -1002,11 +1002,37 @@ def kld(
         argv.append(f"--chunks={chunks}")
     if config is not None:
         argv.append(f"--config={os.fspath(config)}")
-    for ad in (adapters or ()):
+    adapter_list = (
+        ()
+        if adapters is None
+        else (
+            [adapters]
+            if isinstance(adapters, (str, os.PathLike))
+            else list(adapters)
+        )
+    )
+    for ad in adapter_list:
         argv.append(f"--adapter={os.fspath(ad)}")
-    for cv in (control_vectors or ()):
+    cvec_list = (
+        ()
+        if control_vectors is None
+        else (
+            [control_vectors]
+            if isinstance(control_vectors, (str, os.PathLike))
+            else list(control_vectors)
+        )
+    )
+    for cv in cvec_list:
         argv.append(f"--control-vector={os.fspath(cv)}")
     if control_vector_layer_range is not None:
+        if (
+            isinstance(control_vector_layer_range, (str, bytes))
+            or not isinstance(control_vector_layer_range, (list, tuple))
+            or len(control_vector_layer_range) != 2
+        ):
+            raise Refusal(
+                "control_vector_layer_range must be a 2-tuple of (lo, hi) integers"
+            )
         lo, hi = control_vector_layer_range
         argv.extend(["--control-vector-layer-range", str(lo), str(hi)])
     if control_vector_mode is not None:
