@@ -116,6 +116,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         object.__setattr__(self, "_run_views", None)
         object.__setattr__(self, "_run_version", -1)
         object.__setattr__(self, "_split_deps", [])
+        object.__setattr__(self, "_extra_deps", [])
         object.__setattr__(self, "_dense_fallback", False)
         object.__setattr__(self, "_dense", None)
         from gmlx.cache.paged_kv import _copy_template_flags
@@ -183,7 +184,9 @@ class PagedQuantizedKVCache(QuantizedKVCache):
                     )
                 object.__setattr__(self, "_run_views", None)
                 object.__setattr__(self, "_run_version", -1)
-        deps.extend(dep_list)
+            deps.extend(dep_list)
+        else:
+            object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
     def _ensure_run_views(self) -> tuple[mx.array, ...]:
         lease: RowLease = self._lease
@@ -328,6 +331,10 @@ class PagedQuantizedKVCache(QuantizedKVCache):
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[Any, Any]:
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         if self._dense_fallback:
             return self._dense.update_and_fetch(keys, values)
 
@@ -647,6 +654,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         self._pool.commit_lease(self._lease, stream=stream)
 
     def release(self) -> None:
+        object.__getattribute__(self, "_extra_deps").clear()
         if not self._dense_fallback:
             self._lease.release()
             self._invalidate_run_view()
@@ -759,14 +767,19 @@ class PagedQuantizedKVCache(QuantizedKVCache):
     # ---- Eval, accounting, and cursor snapshots -----------------------------
 
     def pool_eval_arrays(self) -> list[mx.array]:
+        extra = [
+            a
+            for a in object.__getattribute__(self, "_extra_deps")
+            if isinstance(a, mx.array)
+        ]
         if self._dense_fallback:
             d = self._dense
-            out: list[mx.array] = []
+            out: list[mx.array] = list(extra)
             for side in (d.keys, d.values):
                 if isinstance(side, tuple):
                     out.extend(a for a in side if isinstance(a, mx.array))
             return out
-        out = []
+        out = list(extra)
         rv = object.__getattribute__(self, "_run_views")
         if rv is not None:
             out.extend(a for a in rv if isinstance(a, mx.array))
@@ -859,6 +872,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
             "run_views": object.__getattribute__(self, "_run_views"),
             "run_version": int(object.__getattribute__(self, "_run_version")),
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
+            "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
             "lease_write_deps": lease_write_deps,
@@ -886,6 +900,7 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         object.__setattr__(self, "_run_views", snap["run_views"])
         object.__setattr__(self, "_run_version", int(snap["run_version"]))
         object.__setattr__(self, "_split_deps", list(snap["split_deps"]))
+        object.__setattr__(self, "_extra_deps", list(snap.get("extra_deps") or ()))
         eid = int(snap.get("extent_id", -1))
         if eid >= 0:
             pool.restore_slab_write_dep(
@@ -964,6 +979,10 @@ class PagedQuantizedKVCache(QuantizedKVCache):
         populated rather than wiping them afterward.
         """
         off = int(offset)
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and off > 0 and keys:
+            keys = (mx.depends(keys[0], list(extra)), *keys[1:])
+            extra.clear()
         if self._dense_fallback:
             from gmlx.cache.kv_append import release as _release_kv
 
@@ -1758,6 +1777,14 @@ class PagedBatchQuantizedKVCache(_BaseCache):
                     x if x.dtype == st.dtype else x.astype(st.dtype)
                     for x, st in zip(raw_xs, streams)
                 ]
+                row_extra: list[mx.array] = []
+                for r in self.rows:
+                    red = object.__getattribute__(r, "_extra_deps")
+                    if red:
+                        row_extra.extend(red)
+                        red.clear()
+                if row_extra:
+                    xs[0] = mx.depends(xs[0], row_extra)
                 prev_offsets = [int(r.offset) for r in self.rows]
                 leases = [r.lease for r in self.rows]
                 res = self.pool.append_leases_layer(

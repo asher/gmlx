@@ -211,6 +211,7 @@ class PagedKVCache(KVCache):
         object.__setattr__(self, "_v_dtype", None)
         object.__setattr__(self, "_v_heads", None)
         object.__setattr__(self, "_split_deps", [])
+        object.__setattr__(self, "_extra_deps", [])
         object.__setattr__(self, "_dense_fallback", False)
         object.__setattr__(self, "_dense", None)
         # Copy custom policy flags from template KVCache (e.g. inkling2's
@@ -290,7 +291,9 @@ class PagedKVCache(KVCache):
                 object.__setattr__(self, "_run_k", None)
                 object.__setattr__(self, "_run_v", None)
                 object.__setattr__(self, "_run_version", -1)
-        deps.extend(dep_list)
+            deps.extend(dep_list)
+        else:
+            object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
     def _ensure_run_views(self) -> tuple[mx.array, mx.array | None]:
         lease: RowLease = self._lease
@@ -515,6 +518,10 @@ class PagedKVCache(KVCache):
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[mx.array, mx.array]:
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         if self._dense_fallback:
             return self._dense.update_and_fetch(keys, values)
 
@@ -818,6 +825,7 @@ class PagedKVCache(KVCache):
         self._pool.commit_lease(self._lease, stream=stream)
 
     def release(self) -> None:
+        object.__getattribute__(self, "_extra_deps").clear()
         if self._dense_fallback:
             return
         self._lease.release()
@@ -826,10 +834,15 @@ class PagedKVCache(KVCache):
         self._lease.set_admission_hint(prompt_tokens, max_tokens)
 
     def pool_eval_arrays(self) -> list[mx.array]:
+        extra = [
+            a
+            for a in object.__getattribute__(self, "_extra_deps")
+            if isinstance(a, mx.array)
+        ]
         if self._dense_fallback:
             d = self._dense
-            return [a for a in (d.keys, d.values) if isinstance(a, mx.array)]
-        out: list[mx.array] = []
+            return extra + [a for a in (d.keys, d.values) if isinstance(a, mx.array)]
+        out: list[mx.array] = list(extra)
         rk = object.__getattribute__(self, "_run_k")
         rv = object.__getattribute__(self, "_run_v")
         if isinstance(rk, mx.array):
@@ -955,6 +968,7 @@ class PagedKVCache(KVCache):
             "run_v": object.__getattribute__(self, "_run_v"),
             "run_version": int(object.__getattribute__(self, "_run_version")),
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
+            "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
             "lease_write_deps": lease_write_deps,
@@ -980,6 +994,7 @@ class PagedKVCache(KVCache):
         object.__setattr__(self, "_run_v", snap["run_v"])
         object.__setattr__(self, "_run_version", int(snap["run_version"]))
         object.__setattr__(self, "_split_deps", list(snap.get("split_deps") or ()))
+        object.__setattr__(self, "_extra_deps", list(snap.get("extra_deps") or ()))
         lease: RowLease = self._lease
         lease.invalidate_sibling_offset_cache()
         pool: PagePool = self._pool
@@ -1207,6 +1222,10 @@ class PagedKVCache(KVCache):
         wiping them afterward.
         """
         off = int(offset)
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and off > 0 and keys is not None and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         if self._dense_fallback:
             from gmlx.cache.kv_append import release as _release_kv
 
@@ -1461,7 +1480,8 @@ class PagedKVCache(KVCache):
         arrays = [a for a in copied if isinstance(a, mx.array)]
         if arrays:
             mx.async_eval(*arrays)
-        return KVCache.from_state(copied, meta_state)
+        dense_cls = type(cls())
+        return dense_cls.from_state(copied, meta_state)
 
     @classmethod
     def merge(
@@ -1502,7 +1522,10 @@ class PagedKVCache(KVCache):
             if any(getattr(c, "kv_policy_exempt", False) for c in caches):
                 setattr(merged, "kv_policy_exempt", True)
         if merged.keys is not None and merged.values is not None:
-            mx.async_eval(merged.keys, merged.values)
+            if int(merged.values.shape[-1]) > 0:
+                mx.async_eval(merged.keys, merged.values)
+            else:
+                mx.async_eval(merged.keys)
         return merged
 
     def prefix_cache_merge(
@@ -1560,7 +1583,10 @@ class PagedKVCache(KVCache):
         if any(getattr(r, "kv_policy_exempt", False) for r in rows):
             setattr(merged, "kv_policy_exempt", True)
         if merged.keys is not None and merged.values is not None:
-            mx.async_eval(merged.keys, merged.values)
+            if int(merged.values.shape[-1]) > 0:
+                mx.async_eval(merged.keys, merged.values)
+            else:
+                mx.async_eval(merged.keys)
         return merged
 
     def __deepcopy__(self, memo: dict[int, Any]) -> KVCache:
@@ -1895,6 +1921,14 @@ class PagedBatchKVCache(_BaseCache):
                 assert streams is not None
                 is_single = len(streams) == 1
                 k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
+                row_extra: list[mx.array] = []
+                for r in self.rows:
+                    red = object.__getattribute__(r, "_extra_deps")
+                    if red:
+                        row_extra.extend(red)
+                        red.clear()
+                if row_extra:
+                    k_in = mx.depends(k_in, row_extra)
                 if is_single:
                     xs_in = [k_in]
                 else:
@@ -2751,6 +2785,7 @@ class PagedWindowKVCache(RotatingKVCache):
         object.__setattr__(self, "_v_dtype", None)
         object.__setattr__(self, "_v_heads", None)
         object.__setattr__(self, "_split_deps", [])
+        object.__setattr__(self, "_extra_deps", [])
         object.__setattr__(self, "_dense_fallback", False)
         object.__setattr__(self, "_dense", None)
         if w > int(lease.window_size):
@@ -2859,7 +2894,9 @@ class PagedWindowKVCache(RotatingKVCache):
                 object.__setattr__(self, "_run_k", None)
                 object.__setattr__(self, "_run_v", None)
                 object.__setattr__(self, "_run_version", -1)
-        deps.extend(dep_list)
+            deps.extend(dep_list)
+        else:
+            object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
     def _ensure_run_views(self) -> tuple[mx.array, mx.array | None]:
         lease: RowLease = self._lease
@@ -3207,6 +3244,10 @@ class PagedWindowKVCache(RotatingKVCache):
         *,
         _max_auto_commit: int | None = None,
     ) -> tuple[mx.array, mx.array]:
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         if self._dense_fallback:
             dense = self._dense
             if isinstance(dense, BufferedRotatingKVCache):
@@ -3664,6 +3705,7 @@ class PagedWindowKVCache(RotatingKVCache):
         self._pool.commit_lease(self._lease, stream=stream)
 
     def release(self) -> None:
+        object.__getattribute__(self, "_extra_deps").clear()
         if self._dense_fallback:
             return
         self._lease.release()
@@ -3706,10 +3748,15 @@ class PagedWindowKVCache(RotatingKVCache):
         return None
 
     def pool_eval_arrays(self) -> list[mx.array]:
+        extra = [
+            a
+            for a in object.__getattribute__(self, "_extra_deps")
+            if isinstance(a, mx.array)
+        ]
         if self._dense_fallback:
             d = self._dense
-            return [a for a in (d.keys, d.values) if isinstance(a, mx.array)]
-        out: list[mx.array] = []
+            return extra + [a for a in (d.keys, d.values) if isinstance(a, mx.array)]
+        out: list[mx.array] = list(extra)
         rk = object.__getattribute__(self, "_run_k")
         rv = object.__getattribute__(self, "_run_v")
         if isinstance(rk, mx.array):
@@ -3833,6 +3880,7 @@ class PagedWindowKVCache(RotatingKVCache):
             "run_v": object.__getattribute__(self, "_run_v"),
             "run_version": int(object.__getattribute__(self, "_run_version")),
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
+            "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
             "lease_write_deps": lease_write_deps,
@@ -3872,6 +3920,7 @@ class PagedWindowKVCache(RotatingKVCache):
         object.__setattr__(self, "_run_v", snap["run_v"])
         object.__setattr__(self, "_run_version", int(snap["run_version"]))
         object.__setattr__(self, "_split_deps", list(snap.get("split_deps") or ()))
+        object.__setattr__(self, "_extra_deps", list(snap.get("extra_deps") or ()))
         lease: RowLease = self._lease
         lease.invalidate_sibling_offset_cache()
         pool: PagePool = self._pool
@@ -4068,6 +4117,10 @@ class PagedWindowKVCache(RotatingKVCache):
         """
         off = int(offset)
         L = int(keys.shape[2]) if keys is not None else 0
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and off > 0 and L > 0 and keys is not None:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         if off > 0 and keys is not None and values is not None and L > off:
             keys = keys[..., L - off :, :]
             values = values[..., L - off :, :]
@@ -4324,15 +4377,23 @@ class PagedWindowKVCache(RotatingKVCache):
                 if int(tk.shape[2]) > cap:
                     tk = tk[..., -cap:, :]
                     tv = tv[..., -cap:, :]
-                return self._build_dense_window_cache(
+                out = self._build_dense_window_cache(
                     self.max_size, tk, tv, int(d.offset)
                 )
-            return RotatingKVCache(max_size=self.max_size, keep=0)
+                _copy_template_flags(out, self)
+                return out
+            out = RotatingKVCache(max_size=self.max_size, keep=0)
+            _copy_template_flags(out, self)
+            return out
         k, v = self._read_window_kv()
         off = self.offset
         if k is None or v is None or off <= 0:
-            return RotatingKVCache(max_size=self.max_size, keep=0)
-        return self._build_dense_window_cache(self.max_size, k, v, off)
+            out = RotatingKVCache(max_size=self.max_size, keep=0)
+            _copy_template_flags(out, self)
+            return out
+        out = self._build_dense_window_cache(self.max_size, k, v, off)
+        _copy_template_flags(out, self)
+        return out
 
     def memory_profile(self, token_count: int = 0) -> Any:
         from gmlx.cache.kv_cache import CacheMemory
@@ -4478,7 +4539,10 @@ class PagedWindowKVCache(RotatingKVCache):
         ]
         merged = BatchRotatingKVCache.merge(dense_list)
         if merged.keys is not None and merged.values is not None:
-            mx.async_eval(merged.keys, merged.values)
+            if int(merged.values.shape[-1]) > 0:
+                mx.async_eval(merged.keys, merged.values)
+            else:
+                mx.async_eval(merged.keys)
         return merged
 
     def prefix_cache_merge(
@@ -4829,6 +4893,14 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     if keys.dtype == streams[0].dtype
                     else keys.astype(streams[0].dtype)
                 )
+                row_extra: list[mx.array] = []
+                for r in self.rows:
+                    red = object.__getattribute__(r, "_extra_deps")
+                    if red:
+                        row_extra.extend(red)
+                        red.clear()
+                if row_extra:
+                    k_in = mx.depends(k_in, row_extra)
                 if is_single:
                     xs_in = [k_in]
                 else:
@@ -5383,7 +5455,10 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         dense_rows = [r._detached_dense_copy() for r in self.rows]
         dense = BatchRotatingKVCache.merge(dense_rows)
         if dense.keys is not None and dense.values is not None:
-            mx.async_eval(dense.keys, dense.values)
+            if int(dense.values.shape[-1]) > 0:
+                mx.async_eval(dense.keys, dense.values)
+            else:
+                mx.async_eval(dense.keys)
         if any(
             int(r.offset) == 0 and int(qp) > 0
             for r, qp in zip(self.rows, self._query_left_pad)

@@ -50,7 +50,7 @@ class PagedHyV4KVCache(PagedKVCache, HyV4KVCache):
     ``kv_append_strided`` slab views work seamlessly.
     """
 
-    is_plain_kv = True
+    is_plain_kv = False
     is_paged = True
     is_paged_hy_v4 = True
     is_pooled = True
@@ -62,6 +62,11 @@ class PagedHyV4KVCache(PagedKVCache, HyV4KVCache):
     row_batch_merge = True
     to_batch = refusals.refuse_batch
     extract = refusals.no_extract
+
+    def prefix_cache_merge(
+        self, rows: list[Any], prefix_lens: list[int]
+    ) -> Any:
+        return None
 
     def __new__(cls, *args: Any, **kwargs: Any):
         if not args and not kwargs:
@@ -94,7 +99,7 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
     ``PagePool``, matching ``HyV4FlashKVCache``'s merge into ``BatchKVCache``.
     """
 
-    is_plain_kv = True
+    is_plain_kv = False
     is_paged = True
     is_paged_hy_v4_flash = True
     is_pooled = True
@@ -107,6 +112,11 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
     merge_entries = None
     to_batch = refusals.refuse_batch
     extract = refusals.no_extract
+
+    def prefix_cache_merge(
+        self, rows: list[Any], prefix_lens: list[int]
+    ) -> Any:
+        return None
 
     def __new__(cls, *args: Any, **kwargs: Any):
         if not args and not kwargs:
@@ -236,6 +246,7 @@ class PagedMSAKVCache(MSAKVCache):
         object.__setattr__(self, "_run_ik", None)
         object.__setattr__(self, "_run_version", -1)
         object.__setattr__(self, "_split_deps", [])
+        object.__setattr__(self, "_extra_deps", [])
         object.__setattr__(self, "_dense_fallback", False)
         object.__setattr__(self, "_dense", None)
         _copy_template_flags(self, template)
@@ -308,7 +319,9 @@ class PagedMSAKVCache(MSAKVCache):
                         deps.append(prev_a)
                     object.__setattr__(self, attr, None)
                 object.__setattr__(self, "_run_version", -1)
-        deps.extend(dep_list)
+            deps.extend(dep_list)
+        else:
+            object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
     def _fall_back_dense(self) -> MSAKVCache:
         if not self._dense_fallback:
@@ -551,6 +564,10 @@ class PagedMSAKVCache(MSAKVCache):
     def update_and_fetch_msa(
         self, keys: mx.array, values: mx.array, ik: mx.array
     ) -> tuple[mx.array, mx.array, mx.array]:
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         ok, new_off = self._append_msa_core(keys, values, ik)
         if not ok:
             return self._dense.update_and_fetch_msa(keys, values, ik)
@@ -569,6 +586,10 @@ class PagedMSAKVCache(MSAKVCache):
         """Append (keys, values, ik) and return zero-copy slab views on
         single-run rows or ``PagedKVView`` handles on split rows so dense MSA
         attention can dispatch directly onto ``sdpa_decode_gqa_pool``."""
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         ok, new_off = self._append_msa_core(keys, values, ik)
         if not ok:
             return self._dense.update_and_fetch_msa(keys, values, ik)
@@ -737,6 +758,7 @@ class PagedMSAKVCache(MSAKVCache):
         self._pool.commit_lease(self._lease, stream=stream)
 
     def release(self) -> None:
+        object.__getattribute__(self, "_extra_deps").clear()
         if self._dense_fallback:
             return
         self._lease.release()
@@ -745,12 +767,17 @@ class PagedMSAKVCache(MSAKVCache):
         self._lease.set_admission_hint(prompt_tokens, max_tokens)
 
     def pool_eval_arrays(self) -> list[mx.array]:
+        extra = [
+            a
+            for a in object.__getattribute__(self, "_extra_deps")
+            if isinstance(a, mx.array)
+        ]
         if self._dense_fallback:
             d = self._dense
-            return [
+            return extra + [
                 a for a in (d.keys, d.values, d.ik) if isinstance(a, mx.array)
             ]
-        out: list[mx.array] = []
+        out: list[mx.array] = list(extra)
         for attr in ("_run_k", "_run_v", "_run_ik"):
             a = object.__getattribute__(self, attr)
             if isinstance(a, mx.array):
@@ -840,6 +867,7 @@ class PagedMSAKVCache(MSAKVCache):
             "run_ik": object.__getattribute__(self, "_run_ik"),
             "run_version": int(object.__getattribute__(self, "_run_version")),
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
+            "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
             "lease_write_deps": lease_write_deps,
@@ -867,6 +895,7 @@ class PagedMSAKVCache(MSAKVCache):
         object.__setattr__(self, "_run_ik", snap["run_ik"])
         object.__setattr__(self, "_run_version", int(snap["run_version"]))
         object.__setattr__(self, "_split_deps", list(snap.get("split_deps") or ()))
+        object.__setattr__(self, "_extra_deps", list(snap.get("extra_deps") or ()))
         lease: RowLease = self._lease
         lease.invalidate_sibling_offset_cache()
         pool: PagePool = self._pool
@@ -1029,6 +1058,10 @@ class PagedMSAKVCache(MSAKVCache):
         offset: int,
     ) -> None:
         off = int(offset)
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and off > 0 and keys is not None and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         if self._dense_fallback:
             d = self._dense
             if off > 0 and keys is not None and values is not None and ik is not None:
@@ -1260,6 +1293,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         object.__setattr__(self, "_run_ik", None)
         object.__setattr__(self, "_run_version", -1)
         object.__setattr__(self, "_split_deps", [])
+        object.__setattr__(self, "_extra_deps", [])
         object.__setattr__(self, "_dense_fallback", False)
         object.__setattr__(self, "_dense", None)
         _copy_template_flags(self, template)
@@ -1337,7 +1371,9 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
                         deps.append(prev_a)
                     object.__setattr__(self, attr, None)
                 object.__setattr__(self, "_run_version", -1)
-        deps.extend(dep_list)
+            deps.extend(dep_list)
+        else:
+            object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
     def _fall_back_dense(self) -> NemochonkAttnCache:
         if not self._dense_fallback:
@@ -1526,6 +1562,10 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         return True
 
     def append(self, keys: mx.array, values: mx.array, ik: mx.array) -> bool:
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         cur_stream = mx.default_stream(mx.default_device())
         if not self._prepare_row_for_append(keys, values, ik, cur_stream):
             return self._dense.append(keys, values, ik)
@@ -1815,6 +1855,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         self._pool.commit_lease(self._lease, stream=stream)
 
     def release(self) -> None:
+        object.__getattribute__(self, "_extra_deps").clear()
         if self._dense_fallback:
             return
         self._lease.release()
@@ -1823,9 +1864,14 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         self._lease.set_admission_hint(prompt_tokens, max_tokens)
 
     def pool_eval_arrays(self) -> list[mx.array]:
+        extra = [
+            a
+            for a in object.__getattribute__(self, "_extra_deps")
+            if isinstance(a, mx.array)
+        ]
         if self._dense_fallback:
-            return self._dense.lazy_arrays()
-        out: list[mx.array] = []
+            return extra + self._dense.lazy_arrays()
+        out: list[mx.array] = list(extra)
         for attr in ("_run_k", "_run_v", "_run_ik"):
             a = object.__getattribute__(self, attr)
             if isinstance(a, mx.array):
@@ -1916,6 +1962,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
             "run_ik": object.__getattribute__(self, "_run_ik"),
             "run_version": int(object.__getattribute__(self, "_run_version")),
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
+            "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
             "lease_write_deps": lease_write_deps,
@@ -1946,6 +1993,7 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         object.__setattr__(self, "_run_ik", snap["run_ik"])
         object.__setattr__(self, "_run_version", int(snap["run_version"]))
         object.__setattr__(self, "_split_deps", list(snap.get("split_deps") or ()))
+        object.__setattr__(self, "_extra_deps", list(snap.get("extra_deps") or ()))
         lease: RowLease = self._lease
         lease.invalidate_sibling_offset_cache()
         pool: PagePool = self._pool
@@ -2117,6 +2165,10 @@ class PagedNemochonkAttnCache(NemochonkAttnCache):
         offset: int,
     ) -> None:
         off = int(offset)
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and off > 0 and keys is not None and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         if self._dense_fallback:
             d = self._dense
             d._kt = d._vt = d._it = None
@@ -2388,6 +2440,7 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         self.pool = pool
         self.layer_idx = int(layer_idx)
         self._batch_deps: list[mx.array] = []
+        self._extra_deps: list[mx.array] = []
 
     @classmethod
     def merge(cls, caches: Sequence[Any]) -> BatchNemochonkAttnCache:
@@ -2475,7 +2528,21 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                     if keys.dtype == streams[0].dtype
                     else keys.astype(streams[0].dtype)
                 )
-                if self._batch_deps:
+                if L > 0:
+                    all_deps: list[mx.array] = [
+                        *self._extra_deps,
+                        *self._batch_deps,
+                    ]
+                    self._extra_deps = []
+                    for r in self.rows:
+                        if isinstance(r, PagedNemochonkAttnCache):
+                            red = object.__getattribute__(r, "_extra_deps")
+                            if red:
+                                all_deps.extend(red)
+                                red.clear()
+                    if all_deps:
+                        k_in = mx.depends(k_in, all_deps)
+                elif self._batch_deps:
                     k_in = mx.depends(k_in, self._batch_deps)
                 v_in = (
                     values
@@ -2511,8 +2578,14 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                         layer_idx=self.layer_idx,
                     )
                 return
-        prev_deps = list(self._batch_deps)
+        prev_deps = (
+            [*self._extra_deps, *self._batch_deps]
+            if L > 0
+            else list(self._batch_deps)
+        )
         self._batch_deps = []
+        if L > 0:
+            self._extra_deps = []
         for b, r in enumerate(self.rows):
             kb = (
                 mx.depends(keys[b : b + 1], prev_deps)
@@ -2583,16 +2656,24 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                 "PagedBatchNemochonkAttnCache.extend requires compatible "
                 "active paged rows on the same pool and layer"
             )
-        if isinstance(other, PagedBatchNemochonkAttnCache) and other._batch_deps:
-            self._batch_deps.extend(other._batch_deps)
-            other._batch_deps = []
+        if isinstance(other, PagedBatchNemochonkAttnCache):
+            if other._batch_deps:
+                self._batch_deps.extend(other._batch_deps)
+                other._batch_deps = []
+            if other._extra_deps:
+                self._extra_deps.extend(other._extra_deps)
+                other._extra_deps = []
         self.rows.extend(other_rows)
         if isinstance(other, BatchNemochonkAttnCache):
             other.rows.clear()
 
     @property
     def state(self):
-        deps = tuple(a for a in self._batch_deps if isinstance(a, mx.array))
+        deps = tuple(
+            a
+            for a in (*self._extra_deps, *self._batch_deps)
+            if isinstance(a, mx.array)
+        )
         out = []
         for bi, r in enumerate(self.rows):
             if (
@@ -2622,6 +2703,8 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         dropped = [r for idx, r in enumerate(self.rows) if idx not in keep_set]
         self.rows = [self.rows[i] for i in keep]
         self._batch_deps = []
+        if not keep:
+            self._extra_deps = []
         if dropped:
             from gmlx.cache.kv_cache import release_prompt_cache
 
@@ -2652,13 +2735,17 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                 r.commit(stream=stream)
 
     def release(self) -> None:
+        self._batch_deps = []
+        self._extra_deps = []
         for r in self.rows:
             if isinstance(r, PagedNemochonkAttnCache):
                 r.release()
 
     def pool_eval_arrays(self) -> list[mx.array]:
         out: list[mx.array] = [
-            a for a in self._batch_deps if isinstance(a, mx.array)
+            a
+            for a in (*self._extra_deps, *self._batch_deps)
+            if isinstance(a, mx.array)
         ]
         for r in self.rows:
             if isinstance(r, PagedNemochonkAttnCache):
@@ -2683,7 +2770,7 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
                 depends_keys(r, dep_list)
                 attached = True
         if not attached:
-            self._batch_deps.extend(dep_list)
+            self._extra_deps.extend(dep_list)
 
     def lazy_arrays(self) -> list[mx.array]:
         return self.pool_eval_arrays()
@@ -2719,6 +2806,7 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
         return {
             "rows": [r.snapshot_cursor() for r in self.rows],
             "batch_deps": list(self._batch_deps),
+            "extra_deps": list(self._extra_deps),
             "layer_slabs": layer_slabs,
         }
 
@@ -2736,6 +2824,7 @@ class PagedBatchNemochonkAttnCache(BatchNemochonkAttnCache):
             ),
         )
         self._batch_deps = list(snap.get("batch_deps") or ())
+        self._extra_deps = list(snap.get("extra_deps") or ())
 
     def __reduce__(self):
         raise TypeError("PagedBatchNemochonkAttnCache cannot be pickled")

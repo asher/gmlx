@@ -1973,6 +1973,11 @@ class DiskBlockStore:
             c = lm_cache.RotatingKVCache(max_size=max_size, keep=keep)
             c.offset = offset
             c._idx = idx
+            # gmlx: restore kv policy markers saved on kind="rotating_kv".
+            if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+                c.kv_quant_unsupported = True
+            if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+                c.kv_policy_exempt = True
             if metadata.get(f"{prefix}_empty", "0") == "1":
                 return c
             k_entry = tensor_entries.get(f"{prefix}_k")
@@ -2200,6 +2205,11 @@ class DiskBlockStore:
                 )
             except Exception:  # gmlx: any failure to build or restore is a miss
                 return None
+            # gmlx: restore kv policy markers saved on kind="checkpoint".
+            if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+                cache.kv_quant_unsupported = True
+            if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+                cache.kv_policy_exempt = True
             eval_targets.extend(loaded_arrays)
             return cache
 
@@ -3179,18 +3189,81 @@ class DiskBlockStore:
             arrays[f"{prefix}_v"] = c.values[..., :off, :]
             return True
 
+        # gmlx: unwrap paged window caches to their dense rotating copy so
+        # synchronous disk spills never serialize live pool handles or
+        # uncanonicalized BufferedRotatingKVCache slack.
+        if getattr(c, "is_paged_window", False):
+            c = c._detached_dense_copy()
+
         if isinstance(c, lm_cache.RotatingKVCache):
-            metadata[f"{prefix}_kind"] = "rotating_kv"
-            metadata[f"{prefix}_keep"] = str(int(getattr(c, "keep", 0) or 0))
-            metadata[f"{prefix}_max_size"] = str(int(getattr(c, "max_size")))
-            metadata[f"{prefix}_offset"] = str(int(getattr(c, "offset", 0) or 0))
-            metadata[f"{prefix}_idx"] = str(int(getattr(c, "_idx", 0) or 0))
-            if c.keys is None or c.values is None:
-                metadata[f"{prefix}_empty"] = "1"
+            # gmlx: canonicalize keep == 0 BufferedRotatingKVCache on sync
+            # disk spills (full window -> rotating_kv, partial -> checkpoint).
+            if isinstance(c, lm_cache.BufferedRotatingKVCache) and not int(
+                getattr(c, "keep", 0) or 0
+            ):
+                max_sz_b = int(getattr(c, "max_size"))
+                off_b = int(getattr(c, "offset", 0) or 0)
+                idx_b = int(getattr(c, "_idx", 0) or 0)
+                if (
+                    c.keys is None
+                    or c.values is None
+                    or off_b <= 0
+                    or idx_b <= 0
+                ):
+                    metadata[f"{prefix}_kind"] = "rotating_kv"
+                    metadata[f"{prefix}_keep"] = "0"
+                    metadata[f"{prefix}_max_size"] = str(max_sz_b)
+                    metadata[f"{prefix}_offset"] = str(max(0, off_b))
+                    metadata[f"{prefix}_idx"] = "0"
+                    metadata[f"{prefix}_empty"] = "1"
+                    if getattr(c, "kv_quant_unsupported", False):
+                        metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+                    if getattr(c, "kv_policy_exempt", False):
+                        metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                    return True
+                start_b = getattr(c, "start_position", None)
+                if start_b is not None and int(start_b) != off_b - idx_b:
+                    return False
+                l_target = min(off_b, max_sz_b)
+                if idx_b >= l_target:
+                    metadata[f"{prefix}_kind"] = "rotating_kv"
+                    metadata[f"{prefix}_keep"] = "0"
+                    metadata[f"{prefix}_max_size"] = str(max_sz_b)
+                    metadata[f"{prefix}_offset"] = str(off_b)
+                    metadata[f"{prefix}_idx"] = str(l_target)
+                    if getattr(c, "kv_quant_unsupported", False):
+                        metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+                    if getattr(c, "kv_policy_exempt", False):
+                        metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                    arrays[f"{prefix}_k"] = c.keys[
+                        ..., idx_b - l_target : idx_b, :
+                    ]
+                    arrays[f"{prefix}_v"] = c.values[
+                        ..., idx_b - l_target : idx_b, :
+                    ]
+                    return True
+            else:
+                metadata[f"{prefix}_kind"] = "rotating_kv"
+                metadata[f"{prefix}_keep"] = str(
+                    int(getattr(c, "keep", 0) or 0)
+                )
+                metadata[f"{prefix}_max_size"] = str(
+                    int(getattr(c, "max_size"))
+                )
+                metadata[f"{prefix}_offset"] = str(
+                    int(getattr(c, "offset", 0) or 0)
+                )
+                metadata[f"{prefix}_idx"] = str(int(getattr(c, "_idx", 0) or 0))
+                if getattr(c, "kv_quant_unsupported", False):  # gmlx:
+                    metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+                if getattr(c, "kv_policy_exempt", False):  # gmlx:
+                    metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                if c.keys is None or c.values is None:
+                    metadata[f"{prefix}_empty"] = "1"
+                    return True
+                arrays[f"{prefix}_k"] = c.keys
+                arrays[f"{prefix}_v"] = c.values
                 return True
-            arrays[f"{prefix}_k"] = c.keys
-            arrays[f"{prefix}_v"] = c.values
-            return True
 
         if isinstance(c, lm_cache.ChunkedKVCache):
             metadata[f"{prefix}_kind"] = "chunked_kv"
@@ -3295,8 +3368,20 @@ class DiskBlockStore:
             return False
 
         structure = _encode_checkpoint_tree(payload, prefix, arrays, [0])
-        module_name = type(c).__module__
-        qualname = type(c).__qualname__
+        # gmlx: persist the dense cache class for paged wrappers so shards load
+        # before lazy paged_* modules are imported or when paging is off.
+        ckpt_cls = type(c)
+        if getattr(c, "is_paged", False):
+            try:
+                dense_probe = ckpt_cls()
+            except TypeError:
+                dense_probe = None
+            if dense_probe is not None and not getattr(
+                dense_probe, "is_paged", False
+            ):
+                ckpt_cls = type(dense_probe)
+        module_name = ckpt_cls.__module__
+        qualname = ckpt_cls.__qualname__
         if (
             structure is None
             or _resolve_checkpoint_class(module_name, qualname) is None
@@ -3306,6 +3391,10 @@ class DiskBlockStore:
         metadata[f"{prefix}_module"] = module_name
         metadata[f"{prefix}_qualname"] = qualname
         metadata[f"{prefix}_tree"] = json.dumps(structure, separators=(",", ":"))
+        if getattr(c, "kv_quant_unsupported", False):  # gmlx:
+            metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+        if getattr(c, "kv_policy_exempt", False):  # gmlx:
+            metadata[f"{prefix}_kv_policy_exempt"] = "1"
         return True
 
     def _write_exact_cache_snapshot(

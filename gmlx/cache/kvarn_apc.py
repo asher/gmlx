@@ -268,7 +268,7 @@ def install_kvarn_apc() -> None:
         # KVarNKVCache.from_state, whose meta arity the rotating subclass
         # does not match. Writing one would cost a disk record that can
         # only ever miss.
-        if type(c) is not KVarNKVCache:
+        if type(c) not in (KVarNKVCache, PagedKVarNKVCache):
             return stock_snap(self, c, prefix, arrays, metadata)
         metadata[f"{prefix}_kind"] = "kq_kvarn"
         metadata[f"{prefix}_meta"] = ",".join(c.meta_state)

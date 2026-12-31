@@ -4308,6 +4308,17 @@ class BufferedRotatingKVCache(RotatingKVCache):
             )
         self.buffer_size = vals[5] if len(vals) > 5 else 64
 
+    def prefix_cache_snapshot(self):
+        if not self.keep and self.keys is not None and self.values is not None:
+            return {
+                "state": (
+                    self.keys[..., : self._idx, :],
+                    self.values[..., : self._idx, :],
+                ),
+                "meta_state": self.meta_state,
+            }
+        return super().prefix_cache_snapshot()
+
     @classmethod
     def from_state(cls, state, meta_state):
         # gmlx: set meta_state before state so offset exists in state.setter.

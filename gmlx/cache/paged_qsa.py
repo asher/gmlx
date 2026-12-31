@@ -152,6 +152,7 @@ class PagedQSAKVCache(QSAKVCache):
         object.__setattr__(self, "_run_views", None)
         object.__setattr__(self, "_run_version", -1)
         object.__setattr__(self, "_split_deps", [])
+        object.__setattr__(self, "_extra_deps", [])
         object.__setattr__(self, "_dense_fallback", False)
         object.__setattr__(self, "_dense", None)
         object.__setattr__(
@@ -267,7 +268,9 @@ class PagedQSAKVCache(QSAKVCache):
                     )
                 object.__setattr__(self, "_run_views", None)
                 object.__setattr__(self, "_run_version", -1)
-        deps.extend(dep_list)
+            deps.extend(dep_list)
+        else:
+            object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
     def _fall_back_dense(self) -> QSAKVCache:
         if not self._dense_fallback:
@@ -523,6 +526,10 @@ class PagedQSAKVCache(QSAKVCache):
         ik: mx.array,
         pos: mx.array | None = None,
     ) -> bool:
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         cur_stream = mx.default_stream(mx.default_device())
         if not self._prepare_row_for_append(keys, values, ik, cur_stream):
             return self._dense.append_qsa(keys, values, ik, pos=pos)
@@ -1136,6 +1143,7 @@ class PagedQSAKVCache(QSAKVCache):
         self._pool.commit_lease(self._lease, stream=stream)
 
     def release(self) -> None:
+        object.__getattribute__(self, "_extra_deps").clear()
         if self._dense_fallback:
             return
         self._lease.release()
@@ -1144,9 +1152,14 @@ class PagedQSAKVCache(QSAKVCache):
         self._lease.set_admission_hint(prompt_tokens, max_tokens)
 
     def pool_eval_arrays(self) -> list[mx.array]:
+        extra = [
+            a
+            for a in object.__getattribute__(self, "_extra_deps")
+            if isinstance(a, mx.array)
+        ]
         if self._dense_fallback:
-            return self._dense.lazy_arrays()
-        out: list[mx.array] = []
+            return extra + self._dense.lazy_arrays()
+        out: list[mx.array] = list(extra)
         views = object.__getattribute__(self, "_run_views")
         if views is not None:
             for a in views:
@@ -1241,6 +1254,7 @@ class PagedQSAKVCache(QSAKVCache):
             "run_views": object.__getattribute__(self, "_run_views"),
             "run_version": int(object.__getattribute__(self, "_run_version")),
             "split_deps": list(object.__getattribute__(self, "_split_deps")),
+            "extra_deps": list(object.__getattribute__(self, "_extra_deps")),
             "extent_id": eid,
             "slab_dep": slab_dep,
             "lease_write_deps": lease_write_deps,
@@ -1276,6 +1290,7 @@ class PagedQSAKVCache(QSAKVCache):
         object.__setattr__(self, "_run_views", snap["run_views"])
         object.__setattr__(self, "_run_version", int(snap["run_version"]))
         object.__setattr__(self, "_split_deps", list(snap.get("split_deps") or ()))
+        object.__setattr__(self, "_extra_deps", list(snap.get("extra_deps") or ()))
         lease: RowLease = self._lease
         lease.invalidate_sibling_offset_cache()
         pool: PagePool = self._pool
@@ -1520,6 +1535,10 @@ class PagedQSAKVCache(QSAKVCache):
         pos: mx.array | None = None,
     ) -> None:
         off = int(offset)
+        extra = object.__getattribute__(self, "_extra_deps")
+        if extra and off > 0 and keys is not None and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            extra.clear()
         if self._dense_fallback:
             d = self._dense
             d._kt = d._vt = d._it = None
@@ -1868,6 +1887,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         self.layer_idx = int(layer_idx)
         self.ratio = int(rows[0].ratio) if rows else 4
         self._batch_deps: list[mx.array] = []
+        self._extra_deps: list[mx.array] = []
 
     @classmethod
     def merge(cls, caches: Sequence[Any]) -> BatchQSAKVCache:
@@ -1947,30 +1967,43 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 ik[b : b + 1],
                 cur_stream,
             ):
-                if self._batch_deps:
+                pending_fb = [*self._extra_deps, *self._batch_deps]
+                if pending_fb:
                     from gmlx.cache.kv_append import depends_keys
 
                     attached_fb = False
                     for r_fb in self.rows:
                         if isinstance(r_fb, PagedQSAKVCache) and not r_fb._dense_fallback:
                             if r_fb.lease.admitted and r_fb.lease.pages:
-                                r_fb.note_extra_deps(self._batch_deps)
+                                r_fb.note_extra_deps(pending_fb)
                                 attached_fb = True
                                 break
                         elif (
                             getattr(r_fb, "_kb", None) is not None
                             or getattr(r_fb, "_kt", None) is not None
                         ):
-                            depends_keys(r_fb, self._batch_deps)
+                            depends_keys(r_fb, pending_fb)
                             attached_fb = True
                             break
                     if attached_fb:
                         self._batch_deps = []
+                        self._extra_deps = []
                 return False
         streams = self.pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
         k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
-        if self._batch_deps:
+        if L > 0:
+            all_deps: list[mx.array] = [*self._extra_deps, *self._batch_deps]
+            self._extra_deps = []
+            for r in self.rows:
+                if isinstance(r, PagedQSAKVCache):
+                    red = object.__getattribute__(r, "_extra_deps")
+                    if red:
+                        all_deps.extend(red)
+                        red.clear()
+            if all_deps:
+                k_in = mx.depends(k_in, all_deps)
+        elif self._batch_deps:
             k_in = mx.depends(k_in, self._batch_deps)
         v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
         ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
@@ -2109,9 +2142,13 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 list(other_lpad) if other_lpad is not None else [0] * n_other
             )
             self._prefill_left_pad = lpad if any(p > 0 for p in lpad) else None
-        if isinstance(other, PagedBatchQSAKVCache) and other._batch_deps:
-            self._batch_deps.extend(other._batch_deps)
-            other._batch_deps = []
+        if isinstance(other, PagedBatchQSAKVCache):
+            if other._batch_deps:
+                self._batch_deps.extend(other._batch_deps)
+                other._batch_deps = []
+            if other._extra_deps:
+                self._extra_deps.extend(other._extra_deps)
+                other._extra_deps = []
         self.rows.extend(other_rows)
         if isinstance(other, BatchQSAKVCache):
             other.rows.clear()
@@ -2119,7 +2156,11 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
 
     @property
     def state(self):
-        deps = tuple(a for a in self._batch_deps if isinstance(a, mx.array))
+        deps = tuple(
+            a
+            for a in (*self._extra_deps, *self._batch_deps)
+            if isinstance(a, mx.array)
+        )
         out = []
         for bi, r in enumerate(self.rows):
             if (
@@ -2163,6 +2204,8 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         dropped = [r for idx, r in enumerate(self.rows) if idx not in keep_set]
         self.rows = [self.rows[i] for i in keep]
         self._batch_deps = []
+        if not keep:
+            self._extra_deps = []
         if self._prefill_left_pad is not None:
             lpad = [self._prefill_left_pad[i] for i in keep]
             self._prefill_left_pad = lpad if any(p > 0 for p in lpad) else None
@@ -2214,7 +2257,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 depends_keys(r, dep_list)
                 attached = True
         if not attached:
-            self._batch_deps.extend(dep_list)
+            self._extra_deps.extend(dep_list)
 
     def commit(self, *, stream: Any = None) -> None:
         for r in self.rows:
@@ -2222,13 +2265,17 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 r.commit(stream=stream)
 
     def release(self) -> None:
+        self._batch_deps = []
+        self._extra_deps = []
         for r in self.rows:
             if isinstance(r, PagedQSAKVCache):
                 r.release()
 
     def pool_eval_arrays(self) -> list[mx.array]:
         out: list[mx.array] = [
-            a for a in self._batch_deps if isinstance(a, mx.array)
+            a
+            for a in (*self._extra_deps, *self._batch_deps)
+            if isinstance(a, mx.array)
         ]
         for r in self.rows:
             if isinstance(r, PagedQSAKVCache):
@@ -2276,6 +2323,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 else None
             ),
             "batch_deps": list(self._batch_deps),
+            "extra_deps": list(self._extra_deps),
             "layer_slabs": layer_slabs,
         }
 
@@ -2295,6 +2343,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
         plp = snap.get("prefill_left_pad")
         self._prefill_left_pad = list(plp) if plp is not None else None
         self._batch_deps = list(snap.get("batch_deps") or ())
+        self._extra_deps = list(snap.get("extra_deps") or ())
 
     def __reduce__(self):
         raise TypeError("PagedBatchQSAKVCache cannot be pickled")
