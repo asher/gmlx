@@ -129,6 +129,10 @@ def test_display_unpaired_big_grows_with_its_script():
     assert _show(r"\frac{a}{b}\big|_{x=0}") == want
 
 
+def test_display_empty_big_leaves_the_next_box_alone():
+    assert "a" in _show(r"\big. \frac{a}{b} \big|")
+
+
 def test_display_box_in_a_fraction_keeps_its_rows():
     text = _show(r"\frac{\boxed{\dfrac{a}{b}}}{c}")
     assert [c for c in text if c.isalpha()] == ["a", "b", "c"]

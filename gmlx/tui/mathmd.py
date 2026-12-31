@@ -33,6 +33,8 @@ _REGEX_CLASS_RE = re.compile(
     r"(?<!\\)(?:\\\\)*\\(?:[dDwWsbB]|S(?!\s*\d))(?![A-Za-z])")
 _NOT_MATH = frozenset(["", "and", "or", "to", "PATH", "HOME", "USER", "PID", "PWD",
                        "SHELL"])
+# The end of a bold run right after a formula, with punctuation in or after it.
+_BOLD_END_RE = re.compile(r"[ \t]*([.,;:])?\*\*(?:[ \t]*([.,;:])(?=\s|$))?")
 _LIST_LINE_RE = re.compile(r"\n[ \t]*(?:[-*+]|\d+[.)])[ \t]")
 _TABLE_RULE_RE = re.compile(
     r"[ \t>]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*")
@@ -40,6 +42,8 @@ _LITERAL_PAREN_RE = re.compile(
     r"\s*(?:[A-Za-z][a-z]+(?:[\s,]+[a-z]{2,})+[.\s]*|[a-z]{4,}|x86|x64)\s*")
 _QUOTE_MARK_RE = re.compile(r"(?m)^[ \t]*(?:>[ \t]?)+")
 # The containers before a formula that starts its line.
+_QUOTE_TAIL_RE = re.compile(
+    r"((?:^|\n)[ \t]*(?:[-*+]|\d+[.)])?)[ \t]*(?:>[ \t]*)+$")
 _QUOTE_PREFIX_RE = re.compile(r"[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:>[ \t]*)+")
 # An even run of backslashes before the last command is row separators.
 _PARTIAL_TAIL_RE = re.compile(
@@ -375,6 +379,17 @@ def _with_punct(s: str, m: Math) -> tuple[str, int]:
     return (m.tex.rstrip() + p.group(1), p.end()) if p else (m.tex, m.end)
 
 
+def bold_is_open(text: str) -> bool:
+    """Whether a ``**`` in ``text`` has no partner there."""
+    return re.sub(r"`[^`]*`", "", text).count("**") % 2 == 1
+
+
+def close_bold(text: str) -> str:
+    """``text`` with its open bold run ended, or removed when it is empty."""
+    text = text.rstrip()
+    return text[:-2] if text.endswith("**") else text + "**"
+
+
 def split_display(src: str, live: bool = False) -> list[Segment]:
     """Cut a block at its display formulas."""
     out: list[Segment] = []
@@ -388,19 +403,20 @@ def split_display(src: str, live: bool = False) -> list[Segment]:
         marks = _QUOTE_PREFIX_RE.match(line)
         quoted = marks.group().count(">") if marks else 0
         head = again + src[pos:m.start].rstrip(" \t")
+        if quoted:
+            head = _QUOTE_TAIL_RE.sub(r"\1", head)
         tex, pos = _with_punct(src, m)
         again = ""
-        if head.count("**") % 2 and "**" in src[m.end:].partition("\n\n")[0]:
+        if bold_is_open(head) and "**" in src[m.end:].partition("\n\n")[0]:
             # A bold run spans the formula: close it before, reopen it after.
-            head = head[:-2] if head.endswith("**") else head + "**"
-            if src.startswith("**", pos):
-                p = _TRAILING_PUNCT_RE.match(src, pos + 2)
-                tex += p.group(1) if p else ""
-                pos = p.end() if p else pos + 2
+            head = close_bold(head)
+            p = _BOLD_END_RE.match(src, m.end)
+            if p:
+                tex = m.tex.rstrip() + (p.group(1) or p.group(2) or "")
+                pos = p.end()
             else:
                 again = "**"
         if quoted:
-            head = re.sub(r"[ \t]*(?:>[ \t]*)+$", "", head)
             tex = strip_quotes(tex, quoted)
         if head.strip():
             # A lone list marker needs its space to stay one.
@@ -459,12 +475,15 @@ def _block_rule(state, start: int, end: int, silent: bool) -> bool:
     tex, at = _with_punct(state.src, m)
     if state.src[at:].partition("\n")[0].strip():
         return False                    # text follows: _split_paragraphs has it
+    last = start + state.src[m.start:at].rstrip().count("\n") + 1
+    if last > end:
+        return False                    # it runs on past this quote or list
     if silent:
         return True
     token = state.push("math_block", "", 0)
     line = state.src[state.src.rfind("\n", 0, m.start) + 1:m.start]
     token.content = strip_quotes(tex, line.count(">")) if ">" in line else tex
-    state.line = min(end, start + state.src.count("\n", m.start, at) + 1)
+    state.line = last
     token.map = [start, state.line]
     return True
 
@@ -472,6 +491,8 @@ def _block_rule(state, start: int, end: int, silent: bool) -> bool:
 def _parse_inline(state) -> None:
     """markdown-it's inline pass. Only the last run of text in a live block
     can hold a formula that is still arriving."""
+    for token in state.tokens:
+        token.content = token.content.replace(_BAR, "|")
     runs = [t for t in state.tokens if t.type == "inline"]
     for token in runs:
         state.env["open"] = state.env["live"] and token is runs[-1]
@@ -564,33 +585,30 @@ def _rich_classes():
     return parser, MathMarkdown
 
 
-def _escape_table_bars(src: str) -> str:
-    """A ``|`` inside a formula in a table row would end the cell."""
+# Stands for a ``|`` inside a formula in a table row, where a real one would end
+# the cell. A control character never reaches the renderer.
+_BAR = "\x03"
+
+
+def _hide_table_bars(src: str) -> str:
     lines = src.split("\n")
     in_table = False
     for k, line in enumerate(lines):
         if "|" in line and _TABLE_RULE_RE.fullmatch(line):
             in_table = True
             if k:
-                lines[k - 1] = _escape_bars(lines[k - 1])
+                lines[k - 1] = _hide_bars(lines[k - 1])
         elif not line.strip(" \t>"):
             in_table = False
         elif in_table:
-            lines[k] = _escape_bars(line)
+            lines[k] = _hide_bars(line)
     return "\n".join(lines)
 
 
-def _escape_bars(line: str) -> str:
-    def name(m: re.Match) -> str:
-        if m.group() == "\\\\":
-            return m.group()            # a row break, not half of \\|
-        space = " " if m.string[m.end():m.end() + 1].isalpha() else ""
-        return ("\\vert" if m.group() == "|" else "\\Vert") + space
-
+def _hide_bars(line: str) -> str:
     out, pos = [], 0
     for m in iter_math(line):
-        out += [line[pos:m.start],
-                re.sub(r"\\\\|\\\||\|", name, line[m.start:m.end])]
+        out += [line[pos:m.start], line[m.start:m.end].replace("|", _BAR)]
         pos = m.end
     return "".join(out) + line[pos:]
 
@@ -600,7 +618,7 @@ def rich_markdown(src: str, code_theme: str, live: bool = False):
     parser, cls = _rich_classes()
     out = cls("", code_theme=code_theme)
     if "|" in src and not src.lstrip().startswith(("```", "~~~")):
-        src = _escape_table_bars(src)
+        src = _hide_table_bars(src)
     out.markup = src
     display = {m.start: m for m in iter_math(src, live) if m.display}
     out.parsed = parser.parse(src, {"live": live, "display": display})

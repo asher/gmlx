@@ -330,6 +330,17 @@ def _lite_math(tex: str, width: int, theme: Theme) -> list[str]:
             for ln in mathmd.display_lines(tex, width)]
 
 
+def _bold_ends(lines: list[str]) -> bool:
+    """Whether a bold run left open in a quote ends in its next lines."""
+    for line in lines:
+        q = _QUOTE_RE.match(line)
+        if not q or not q.group(2).strip():
+            return False
+        if mathmd.bold_is_open(q.group(2)):
+            return True
+    return False
+
+
 def _render_lite_text(
     src: str, width: int, theme: Theme, live: bool
 ) -> list[str]:
@@ -346,15 +357,20 @@ def _render_lite_text(
             out.extend(_wrap_runs(runs, width, theme))
             para.clear()
 
-    for line in raw_lines:
+    bold = False                        # a bold run goes on from the quote line above
+    for n, line in enumerate(raw_lines):
         line = line.rstrip("\n")
         q = _QUOTE_RE.match(line)
         if q:
             flush_para()
+            text = "**" * bold + q.group(2)
+            bold = mathmd.bold_is_open(text) and _bold_ends(raw_lines[n + 1:])
+            if bold:
+                text = mathmd.close_bold(text)
             gutter = "│ " * q.group(1).count(">")
             out.extend(
                 _wrap_runs(
-                    _inline_runs(q.group(2), theme, math),
+                    _inline_runs(text, theme, math),
                     width,
                     theme,
                     first_prefix=gutter,

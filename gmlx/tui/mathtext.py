@@ -818,8 +818,8 @@ def _entries(items: list, ctx: _Ctx, prev: str | None = None) -> list[_Entry]:
             gap = max(gap, pending)
         pending = 0
         prev = right
-        if node.kind == "big" or (
-                node.kind == "script" and node.items[0].kind == "big"):
+        if box.w and (node.kind == "big" or (
+                node.kind == "script" and node.items[0].kind == "big")):
             grow.append((len(out), node))
         if box.w:
             out.append(_Entry(box, left, right, gap))
@@ -829,8 +829,6 @@ def _entries(items: list, ctx: _Ctx, prev: str | None = None) -> list[_Entry]:
     if row_h > 1 and grow:              # an unpaired \big| spans the row
         ref = _hcat([e.box for e in out])
         for k, node in grow:
-            if k >= len(out):
-                continue
             big = node.items[0] if node.kind == "script" else node
             tall = replace(big, n=ref.h, base=ref.base)
             if big is not node:

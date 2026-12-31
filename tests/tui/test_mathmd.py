@@ -238,19 +238,35 @@ def test_rich_quoted_and_bare_table_bars(src):
     assert row.strip("▌ ").split() == ["|x|", "y"]
 
 
-def test_rich_table_keeps_a_row_break_before_a_bar():
+def test_rich_table_bars_keep_their_meaning():
     pytest.importorskip("rich")
-    out = _render("rich", "| a |\n|---|\n| $a\\\\|b$ |\n")
-    assert "a; |b" in out
+    out = _render("rich", "| a |\n|---|\n| $a\\\\|b$ |\n| $\\text{u | v}$ |\n"
+                          "| $\\|x\\|$ |\n")
+    assert [ln.strip() for ln in out.split("\n")][-3:] == ["a; |b", "u | v", "‖x‖"]
+    out = _render("rich", "- ```\n  a | $|x|$\n  ---|---\n  ```\n")
+    assert "a | $|x|$" in out
+
+
+def test_rich_formula_past_its_quote_is_not_repeated():
+    pytest.importorskip("rich")
+    out = _render("rich", "- > $$\n> x\n> > 0\n> $$\n")
+    assert out.count("x") == 1 and out.count("0") == 1
 
 
 @pytest.mark.parametrize("src, want", [
     ("**foo**$$x=1$$**bar**\n", "foo\n\n    x = 1\n\nbar"),
     ("**foo $$x=1$$ bar**\n", "foo\n\n    x = 1\n\nbar"),
     ("**$$x=1$$**.\n", "    x = 1."),
+    ("**$$x=1$$,**\n", "    x = 1,"),
+    ("> **foo\n> $$x=1$$ bar**\n", "│ foo\n│     x = 1\n│ bar"),
+    ("> **foo\n> bar $$x=1$$ baz\n> qux** end\n",
+     "│ foo\n│ bar\n│     x = 1\n│ baz\n│ qux end"),
+    ("> use `**` or\n> 2**3 $$x=1$$\n", "│ use ** or\n│ 2**3\n│     x = 1"),
+    ("> a > $$x=1$$\n", "│ a >\n│     x = 1"),
     ("> text $$x = 1$$ more\n", "│ text\n│     x = 1\n│ more"),
     ("> > so\n> > $$\n> > x = 1\n> > $$\n", "│ │ so\n│ │     x = 1"),
     ("- $$x = 1$$\n", "•\n\n    x = 1"),
+    ("- > $$\n  > x = 1\n  > $$\n", "•\n│     x = 1"),
 ])
 def test_lite_markup_around_a_display_formula(src, want):
     assert _render("lite", src) == want
