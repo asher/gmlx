@@ -181,9 +181,14 @@ overrides it:
 
 | Mode | Chosen when | Shows |
 |------|-------------|-------|
-| `rich` | Color terminal, `chat` extra installed | Tables, and code blocks with syntax colors |
-| `lite` | Color terminal, no extra | Markdown styles |
+| `rich` | Color terminal, `chat` extra installed | Tables, math, and code blocks with syntax colors |
+| `lite` | Color terminal, no extra | Markdown styles and math |
 | `plain` | Not a terminal, or `NO_COLOR` set | Raw text |
+
+Both color renderers show a model's LaTeX as Unicode math. Inline math
+stays in the sentence, and a display formula gets its own lines, with
+stacked fractions, sums, matrices and aligned equations. Code blocks keep
+their LaTeX, and so does `/copy`.
 
 ## Themes
 
@@ -208,7 +213,7 @@ themes:
 ```
 
 A theme has one slot for each kind of text: `thinking`, `heading`, `bold`,
-`italic`, `inline_code`, `code_block`, `code_border`, `bullet`,
+`italic`, `inline_code`, `code_block`, `code_border`, `math`, `bullet`,
 `blockquote`, `link`, `hr`, `stat`, `info` and `error`. It also takes
 `code_theme_cb`, the pygments style with `cb`, and `ptk_toolbar`, the
 toolbar's prompt_toolkit style. A theme with a built-in name replaces it.

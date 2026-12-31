@@ -104,6 +104,7 @@ _SLOTS = (
     "inline_code",
     "code_block",   # fence body
     "code_border",  # fence frame + language tag
+    "math",
     "bullet",       # list markers
     "blockquote",
     "link",
@@ -141,6 +142,7 @@ THEMES: dict[str, ThemeSpec] = {
             "inline_code": _s(fg16=33),               # yellow
             "code_block": _s(fg16=37),
             "code_border": _s(dim=True, fg16=36),
+            "math": _s(fg16=96),                      # bright cyan
             "bullet": _s(fg16=36),
             "blockquote": _s(dim=True, italic=True),
             "link": _s(underline=True, fg16=34),      # blue
@@ -161,6 +163,7 @@ THEMES: dict[str, ThemeSpec] = {
             "inline_code": _s(fg16=35),               # magenta reads on white
             "code_block": _s(fg16=30),
             "code_border": _s(dim=True, fg16=34),
+            "math": _s(fg16=34),
             "bullet": _s(fg16=34),
             "blockquote": _s(dim=True, italic=True),
             "link": _s(underline=True, fg16=34),
@@ -182,6 +185,7 @@ THEMES: dict[str, ThemeSpec] = {
             "inline_code": _s(bold=True, fg16=93),
             "code_block": _s(fg16=97),
             "code_border": _s(fg16=96),
+            "math": _s(fg16=96),
             "bullet": _s(bold=True, fg16=96),
             "blockquote": _s(fg16=96),
             "link": _s(bold=True, underline=True, fg16=94),
@@ -203,6 +207,7 @@ THEMES: dict[str, ThemeSpec] = {
             "inline_code": _s(rgb=(235, 203, 139)),
             "code_block": _s(rgb=(216, 222, 233)),
             "code_border": _s(rgb=(76, 86, 106)),
+            "math": _s(rgb=(143, 188, 187)),
             "bullet": _s(rgb=(129, 161, 193)),
             "blockquote": _s(italic=True, rgb=(143, 188, 187)),
             "link": _s(underline=True, rgb=(136, 192, 208)),
@@ -224,6 +229,7 @@ THEMES: dict[str, ThemeSpec] = {
             "inline_code": _s(rgb=(80, 250, 123)),
             "code_block": _s(rgb=(248, 248, 242)),
             "code_border": _s(rgb=(98, 114, 164)),
+            "math": _s(rgb=(139, 233, 253)),
             "bullet": _s(rgb=(255, 121, 198)),
             "blockquote": _s(italic=True, rgb=(98, 114, 164)),
             "link": _s(underline=True, rgb=(139, 233, 253)),
@@ -245,6 +251,7 @@ THEMES: dict[str, ThemeSpec] = {
             "inline_code": _s(rgb=(181, 137, 0)),
             "code_block": _s(rgb=(147, 161, 161)),
             "code_border": _s(rgb=(88, 110, 117)),
+            "math": _s(rgb=(42, 161, 152)),
             "bullet": _s(rgb=(42, 161, 152)),
             "blockquote": _s(italic=True, rgb=(88, 110, 117)),
             "link": _s(underline=True, rgb=(38, 139, 210)),
@@ -266,6 +273,7 @@ THEMES: dict[str, ThemeSpec] = {
             "inline_code": _s(rgb=(184, 187, 38)),
             "code_block": _s(rgb=(235, 219, 178)),
             "code_border": _s(rgb=(146, 131, 116)),
+            "math": _s(rgb=(142, 192, 124)),
             "bullet": _s(rgb=(254, 128, 25)),
             "blockquote": _s(italic=True, rgb=(146, 131, 116)),
             "link": _s(underline=True, rgb=(131, 165, 152)),
@@ -391,6 +399,7 @@ _CB_DARK = {
     "heading": _OI_SKY,
     "inline_code": _OI_YELLOW,
     "code_border": _OI_SKY,
+    "math": _OI_SKY,
     "bullet": _OI_ORANGE,
     "blockquote": _OI_SKY,
     "link": _OI_SKY,
@@ -400,6 +409,7 @@ _CB_LIGHT = {
     "heading": _OI_BLUE,
     "inline_code": _OI_VERMILLION,
     "code_border": _OI_BLUE,
+    "math": _OI_BLUE,
     "bullet": _OI_ORANGE,
     "blockquote": _OI_BLUE,
     "link": _OI_BLUE,
@@ -494,6 +504,7 @@ class Theme:
                 "markdown.link_url": conv("link"),
                 "markdown.hr": conv("hr"),
                 "markdown.code_block": conv("code_block"),
+                "markdown.math": conv("math"),
             }
         )
 

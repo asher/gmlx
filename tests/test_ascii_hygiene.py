@@ -16,6 +16,7 @@ _ALLOWED = {
     "gmlx/commands/menubar.py",            # status dots, emoji, HIG menu ellipses
     "gmlx/tui/reasoning.py",               # braille spinner, box drawing, check mark
     "gmlx/tui/render.py",                  # markdown rules, borders, bullets
+    "gmlx/tui/mathtext.py",                # math symbols, tall brackets, fraction bars
     "gmlx/tui/sessions.py",                # separators in exported markdown
     "gmlx/spinner.py",                     # braille frames
     "gmlx/talk/main.py",                   # VU-meter blocks, status glyphs
@@ -30,6 +31,8 @@ _ALLOWED = {
     "tests/commands/test_menubar.py",      # asserts menubar glyph labels
     "tests/tui/test_reasoning.py",         # asserts spinner/box output
     "tests/tui/test_render.py",            # asserts rendered rules; CJK width fixture
+    "tests/tui/test_mathtext.py",          # asserts rendered formulas
+    "tests/tui/test_mathmd.py",            # asserts rendered formulas
     "tests/serve/test_server_patches.py",  # multilingual tokenizer fixtures
     "tests/load/test_tokenizer.py",        # U+FFFD control-token / byte-level fixtures
     "tests/models/test_deepseek_v41_chat.py",  # asserts DSML and DeepSeek role tokens

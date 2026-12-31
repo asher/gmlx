@@ -10,6 +10,8 @@ Three modes behind one interface:
   plain - raw pass-through (non-TTY / NO_COLOR fallback),
   lite  - hand-rolled ANSI markdown (zero deps),
   rich  - per-block ``rich.Markdown`` (tables, syntax highlighting; optional dep).
+
+``lite`` and ``rich`` also render TeX math, through ``mathmd``.
 """
 from __future__ import annotations
 
@@ -18,8 +20,9 @@ import re
 import shutil
 import sys
 import time
-import unicodedata
 
+from . import mathmd
+from .mathtext import text_width as _visible_width
 from .theme import Theme, resolve_theme
 
 _rich_ok: bool | None = None
@@ -78,6 +81,7 @@ class BlockBuffer:
         self._lines: list[str] = []  # complete lines of the current block
         self._partial = ""           # text after the last newline
         self._fence: str | None = None  # opening fence marker inside a fence
+        self._math = mathmd.DisplayTracker()
 
     @property
     def current(self) -> str:
@@ -94,6 +98,7 @@ class BlockBuffer:
     def flush(self) -> str:
         src = self.current
         self._lines, self._partial, self._fence = [], "", None
+        self._math.reset()
         return src
 
     # one complete line
@@ -113,6 +118,13 @@ class BlockBuffer:
             self._fence = m.group(2)
             self._lines.append(line)
             return
+        if self._math.open:
+            if _HEADING_RE.match(line) or self._math.abandons(line):
+                self._complete(done)
+            else:
+                self._lines.append(line)
+                self._math.feed(line)
+                return
         if not stripped:
             if self._lines:
                 self._complete(done)
@@ -124,12 +136,14 @@ class BlockBuffer:
             self._complete(done)  # single-line block
             return
         self._lines.append(line)
+        self._math.feed(line)
 
     def _complete(self, done: list[str]) -> None:
         if self._lines:
             done.append("".join(self._lines))
         self._lines = []
         self._fence = None
+        self._math.reset()
 
 
 # -- lite renderer --------------------------------------------------------------
@@ -148,19 +162,11 @@ _ORDERED_RE = re.compile(r"^(\s*)(\d{1,3}[.)])\s+(.*)$")
 _QUOTE_RE = re.compile(r"^ {0,3}>\s?(.*)$")
 
 
-def _cw(ch: str) -> int:
-    """Display columns of one character."""
-    if unicodedata.combining(ch):
-        return 0
-    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-
-
-def _visible_width(text: str) -> int:
-    return sum(_cw(c) for c in text)
-
-
-def _inline_runs(text: str, theme: Theme) -> list[tuple[str, str]]:
-    """Split a line into ``(text, sgr_prefix)`` runs by inline markdown."""
+def _inline_runs(
+    text: str, theme: Theme, math: list[str] | None = None
+) -> list[tuple[str, str]]:
+    """Split a line into ``(text, sgr_prefix)`` runs by inline markdown.
+    ``math`` holds the formulas behind the marks in ``text``."""
     runs: list[tuple[str, str]] = []
     pos = 0
     for m in _INLINE_RE.finditer(text):
@@ -178,7 +184,16 @@ def _inline_runs(text: str, theme: Theme) -> list[tuple[str, str]]:
         pos = m.end()
     if pos < len(text):
         runs.append((text[pos:], ""))
-    return runs
+    if not math:
+        return runs
+    out: list[tuple[str, str]] = []
+    for piece, sgr in runs:
+        for k, part in enumerate(mathmd.MARK_RE.split(piece)):
+            if k % 2:
+                out.append((math[int(part)], sgr + theme.math))
+            elif part:
+                out.append((part, sgr))
+    return out
 
 
 def _wrap_runs(
@@ -191,11 +206,18 @@ def _wrap_runs(
     prefix_sgr: str = "",
 ) -> list[str]:
     """Greedy word-wrap styled runs to ``width`` display columns."""
-    words: list[tuple[str, str]] = []
+    # A word is the styled pieces between two spaces: "**bold**," is one word.
+    words: list[list[tuple[str, str]]] = []
+    glue = False
     for text, sgr in runs:
         for piece in re.split(r"(\s+)", text):
-            if piece:
-                words.append((piece, sgr))
+            if not piece:
+                continue
+            if glue and not piece.isspace():
+                words[-1].append((piece, sgr))
+            else:
+                words.append([(piece, sgr)])
+            glue = not piece.isspace()
 
     lines: list[str] = []
     cur: list[str] = []
@@ -215,30 +237,32 @@ def _wrap_runs(
         cur.append(f"{sgr}{word}{theme.reset}" if sgr else word)
         cur_w += _visible_width(word)
 
-    for word, sgr in words:
-        if word.isspace():
+    for pieces in words:
+        if pieces[0][0].isspace():
             if cur:
                 cur.append(" ")
                 cur_w += 1
             continue
-        w = _visible_width(word)
+        w = sum(_visible_width(word) for word, _ in pieces)
         if cur and cur_w + w > width:
             if cur[-1] == " ":
                 cur.pop()
                 cur_w -= 1
             emit()
-        if w > width:  # unbreakable overlong word (CJK, URLs): hard-split
-            piece = ""
-            for ch in word:
-                if cur_w + _visible_width(piece + ch) > width:
+        if cur_w + w > width:  # unbreakable overlong word (CJK, URLs): hard-split
+            for word, sgr in pieces:
+                piece = ""
+                for ch in word:
+                    if cur_w + _visible_width(piece + ch) > width:
+                        push(piece, sgr)
+                        emit()
+                        piece = ""
+                    piece += ch
+                if piece:
                     push(piece, sgr)
-                    emit()
-                    piece = ""
-                piece += ch
-            if piece:
-                push(piece, sgr)
             continue
-        push(word, sgr)
+        for word, sgr in pieces:
+            push(word, sgr)
     if cur or not lines:
         if cur and cur[-1] == " ":
             cur.pop()
@@ -246,7 +270,9 @@ def _wrap_runs(
     return lines
 
 
-def _render_lite(src: str, width: int, theme: Theme) -> list[str]:
+def _render_lite(
+    src: str, width: int, theme: Theme, live: bool = False
+) -> list[str]:
     raw_lines = src.split("\n")
     if raw_lines and raw_lines[-1] == "":
         raw_lines.pop()
@@ -255,12 +281,18 @@ def _render_lite(src: str, width: int, theme: Theme) -> list[str]:
 
     m = _FENCE_RE.match(raw_lines[0])
     if m:
+        if mathmd.is_math_fence(raw_lines[0]):
+            body = [ln for ln in raw_lines[1:] if not _FENCE_RE.match(ln)]
+            tex = "\n".join(body)
+            return _lite_math(mathmd.trim_partial(tex) if live else tex, width, theme)
         return _render_lite_fence(raw_lines, m.group(3).strip(), width, theme)
 
     first = raw_lines[0]
     if _HEADING_RE.match(first):
         level = len(first) - len(first.lstrip("#"))
-        text = first.strip().lstrip("#").strip()
+        marked, math = mathmd.extract_inline(
+            first.strip().lstrip("#").strip(), live)
+        text = mathmd.MARK_RE.sub(lambda m: math[int(m.group(1))], marked)
         line = theme.paint("heading", text)
         if level <= 2:
             under = theme.paint("hr", "─" * min(width, max(4, _visible_width(text))))
@@ -270,11 +302,42 @@ def _render_lite(src: str, width: int, theme: Theme) -> list[str]:
         return [theme.paint("hr", "─" * max(4, width // 2))]
 
     out: list[str] = []
+    quoted = False
+    for part in mathmd.split_display(src, live):
+        if part.math and part.quoted:
+            gutter = theme.paint("blockquote", "│ ")
+            lines = [gutter + ln
+                     for ln in _lite_math(part.text, width - 2, theme)]
+        elif part.math:
+            lines = _lite_math(part.text, width, theme)
+        else:
+            lines = _render_lite_text(part.text, width, theme, live)
+        if out and lines and not (part.quoted or quoted):
+            out.append("")
+        out += lines
+        quoted = part.quoted
+    return out
+
+
+def _lite_math(tex: str, width: int, theme: Theme) -> list[str]:
+    return [theme.paint("math", ln) if ln else ""
+            for ln in mathmd.display_lines(tex, width)]
+
+
+def _render_lite_text(
+    src: str, width: int, theme: Theme, live: bool
+) -> list[str]:
+    src, math = mathmd.extract_inline(src, live)
+    raw_lines = src.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+    out: list[str] = []
     para: list[str] = []
 
     def flush_para() -> None:
         if para:
-            out.extend(_wrap_runs(_inline_runs(" ".join(para), theme), width, theme))
+            runs = _inline_runs(" ".join(para), theme, math)
+            out.extend(_wrap_runs(runs, width, theme))
             para.clear()
 
     for line in raw_lines:
@@ -284,7 +347,7 @@ def _render_lite(src: str, width: int, theme: Theme) -> list[str]:
             flush_para()
             out.extend(
                 _wrap_runs(
-                    _inline_runs(q.group(1), theme),
+                    _inline_runs(q.group(1), theme, math),
                     width,
                     theme,
                     first_prefix="│ ",
@@ -302,7 +365,7 @@ def _render_lite(src: str, width: int, theme: Theme) -> list[str]:
             pad = " " * len(indent)
             out.extend(
                 _wrap_runs(
-                    _inline_runs(rest, theme),
+                    _inline_runs(rest, theme, math),
                     width,
                     theme,
                     first_prefix=f"{pad}{theme.paint('bullet', marker)}",
@@ -316,7 +379,7 @@ def _render_lite(src: str, width: int, theme: Theme) -> list[str]:
             pad = " " * len(indent)
             out.extend(
                 _wrap_runs(
-                    _inline_runs(rest, theme),
+                    _inline_runs(rest, theme, math),
                     width,
                     theme,
                     first_prefix=f"{pad}{theme.paint('bullet', num + ' ')}",
@@ -326,7 +389,7 @@ def _render_lite(src: str, width: int, theme: Theme) -> list[str]:
             continue
         if line.lstrip().startswith("|"):  # table rows: never reflow
             flush_para()
-            out.extend(_wrap_runs(_inline_runs(line, theme), width, theme))
+            out.extend(_wrap_runs(_inline_runs(line, theme, math), width, theme))
             continue
         para.append(line.strip())
     flush_para()
@@ -363,9 +426,8 @@ class _RichBackend:
         self._console = None
         self._width = None
 
-    def render(self, src: str, width: int) -> list[str]:
+    def render(self, src: str, width: int, live: bool = False) -> list[str]:
         from rich.console import Console
-        from rich.markdown import Markdown
 
         if self._console is None or self._width != width:
             depth_ok = "truecolor" in os.environ.get("COLORTERM", "").lower()
@@ -380,7 +442,7 @@ class _RichBackend:
             self._width = width
         with self._console.capture() as cap:
             self._console.print(
-                Markdown(src, code_theme=self._theme.code_theme), end=""
+                mathmd.rich_markdown(src, self._theme.code_theme, live), end=""
             )
         lines = cap.get().split("\n")
         while lines and not lines[-1].strip():
@@ -514,11 +576,13 @@ class StreamRenderer:
 
     # -- internals ----------------------------------------------------------------
 
-    def _render(self, src: str) -> list[str]:
+    def _render(self, src: str, live: bool = False) -> list[str]:
         width = max(20, self._size().columns - 1)
+        if live and self._buf._fence is None:
+            src = mathmd.hold_back(src)
         if self._backend is not None:
-            return self._backend.render(src, width)
-        return _render_lite(src, width, self.theme)
+            return self._backend.render(src, width, live)
+        return _render_lite(src, width, self.theme, live)
 
     def _trimmed(self, src: str) -> str:
         """Apply the live trim to a full block source: opening fence line plus
@@ -541,6 +605,7 @@ class StreamRenderer:
             buf._fence is not None
             and len(self._screen) > 4
             and body - self._src_skip > 2 * budget + 16
+            and not mathmd.is_math_fence(buf._lines[0])
         ):
             new_skip = body - (budget + 16)
             candidate = (
@@ -548,13 +613,13 @@ class StreamRenderer:
                 + "".join(buf._lines[1 + new_skip :])
                 + buf._partial
             )
-            rendered = self._render(candidate)
+            rendered = self._render(candidate, live=True)
             i = _find_last(rendered, self._screen[:-1])
             if i >= 0:
                 self._src_skip = new_skip
                 self._committed = i
                 return rendered
-        return self._render(self._trimmed(buf.current))
+        return self._render(self._trimmed(buf.current), live=True)
 
     def _finish_block(self, src: str) -> None:
         if self._frozen:
