@@ -2255,6 +2255,11 @@ class DiskBlockStore:
             return None
         if num_layers <= 0 or block_size <= 0:
             return None
+        # gmlx: restore zero-width MLA value tensor entries from shard metadata.
+        restored_entries = _restore_empty_tensor_entries(tensor_entries, file_metadata)
+        if restored_entries is None:
+            return None
+        tensor_entries = restored_entries
 
         token_start = start_idx * block_size
         token_end = token_start + len(block_indices) * block_size
@@ -2354,6 +2359,20 @@ class DiskBlockStore:
             except Exception as e:
                 logger.warning("APC disk shard load failed for %s: %s", shard_path, e)
                 return None
+            # gmlx: reconstruct zero-width MLA value tensors from shard metadata.
+            restored_entries = _restore_empty_tensor_entries(
+                _tensor_entries, file_metadata
+            )
+            if restored_entries is None:
+                return None
+            for _ename, _eent in restored_entries.items():
+                if (
+                    _eent.get(_EMPTY_TENSOR_MARKER) is True
+                    and _ename not in shard_arrays
+                ):
+                    shard_arrays[_ename] = mx.zeros(
+                        tuple(_eent["shape"]), dtype=_eent["mlx_dtype"]
+                    )
             if any(
                 f"{kind}{layer_idx}" not in shard_arrays
                 for layer_idx in range(shard_layers)
@@ -3413,13 +3432,26 @@ class DiskBlockStore:
         metadata["block_hashes"] = ",".join(str(int(b.block_hash)) for b in blocks)
         metadata["num_layers"] = str(len(layer_keys))
         metadata["block_size"] = str(int(block_size))
-        mx.eval(list(arrays.values()))
+        # gmlx: strip zero-width MLA value tensors into shard metadata before safetensors write.
+        empty_specs = _extract_empty_tensor_specs(arrays)
+        if empty_specs:
+            metadata[_EMPTY_TENSORS_METADATA] = json.dumps(
+                empty_specs, separators=(",", ":"), sort_keys=True
+            )
+        if arrays:
+            mx.eval(list(arrays.values()))
         # mx.save_safetensors only accepts ".safetensors"; route
         # the temp through a sibling that retains the suffix.
         tag = f"{os.getpid()}-{threading.get_ident()}"
         tmp = path.parent / f"{path.stem}.{tag}{self.SUFFIX}"
-        mx.save_safetensors(str(tmp), arrays, metadata=metadata)
-        os.replace(tmp, path)
+        try:
+            mx.save_safetensors(str(tmp), arrays, metadata=metadata)
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             self._disk_bytes += path.stat().st_size
         except OSError:

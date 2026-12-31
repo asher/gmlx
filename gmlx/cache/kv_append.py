@@ -156,6 +156,30 @@ def cache_arrays(cache) -> list:
     return arrays
 
 
+def _can_attach_deps(node) -> bool:
+    if node is None:
+        return False
+    subs = getattr(node, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        return any(_can_attach_deps(s) for s in subs)
+    if callable(getattr(node, "note_extra_deps", None)):
+        return True
+    if getattr(node, "holds_row_caches", False):
+        return any(_can_attach_deps(r) for r in (getattr(node, "rows", ()) or ()))
+    if hasattr(node, "stage_k"):
+        return node.stage_k is not None
+    if hasattr(node, "_kb") and hasattr(node, "_kt"):
+        return (getattr(node, "_tl", 0) > 0 and node._kt is not None) or (
+            node._kb is not None
+        )
+    k_c = getattr(node, "keys", None)
+    return (
+        isinstance(k_c, tuple)
+        and bool(k_c)
+        and isinstance(k_c[0], mx.array)
+    ) or isinstance(k_c, mx.array)
+
+
 def depends_keys(cache, deps) -> None:
     """``cache.keys = mx.depends(cache.keys, deps)``, keeping the append in
     place: the result shares the buffer of the keys it wraps."""
@@ -170,8 +194,10 @@ def depends_keys(cache, deps) -> None:
         return
     subs = getattr(cache, "caches", None)
     if isinstance(subs, (list, tuple)):
-        if subs:
-            depends_keys(subs[-1], dep_list)
+        for sub in reversed(subs):
+            if _can_attach_deps(sub):
+                depends_keys(sub, dep_list)
+                return
         return
     note = getattr(cache, "note_extra_deps", None)
     if callable(note):

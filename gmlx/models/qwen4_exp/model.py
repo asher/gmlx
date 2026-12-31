@@ -4823,6 +4823,7 @@ class Attention(nn.Module):
             if (not getattr(r, "is_paged_qsa", False)
                     or getattr(r, "_dense_fallback", False)
                     or getattr(r, "_has_pos", False)
+                    or getattr(getattr(r, "lease", None), "_pending_qsa_has_pos", False)
                     or r.pool is not cache.pool
                     or r.layer_idx != cache.layer_idx
                     or r.ratio != ratio
@@ -4895,6 +4896,7 @@ class Attention(nn.Module):
             if (not getattr(r, "is_paged_qsa", False)
                     or getattr(r, "_dense_fallback", False)
                     or getattr(r, "_has_pos", False)
+                    or getattr(getattr(r, "lease", None), "_pending_qsa_has_pos", False)
                     or r.pool is not cache.pool
                     or r.layer_idx != cache.layer_idx
                     or r.ratio != ratio

@@ -1931,6 +1931,7 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 isinstance(r, PagedQSAKVCache)
                 and not r._dense_fallback
                 and not r._has_pos
+                and not getattr(r.lease, "_pending_qsa_has_pos", False)
                 and r.pool is self.pool
                 and r.layer_idx == self.layer_idx
                 for r in self.rows
@@ -1946,11 +1947,25 @@ class PagedBatchQSAKVCache(BatchQSAKVCache):
                 ik[b : b + 1],
                 cur_stream,
             ):
-                if self._batch_deps and self.rows:
-                    r0_note = getattr(self.rows[0], "note_extra_deps", None)
-                    if callable(r0_note):
-                        r0_note(self._batch_deps)
-                self._batch_deps = []
+                if self._batch_deps:
+                    from gmlx.cache.kv_append import depends_keys
+
+                    attached_fb = False
+                    for r_fb in self.rows:
+                        if isinstance(r_fb, PagedQSAKVCache) and not r_fb._dense_fallback:
+                            if r_fb.lease.admitted and r_fb.lease.pages:
+                                r_fb.note_extra_deps(self._batch_deps)
+                                attached_fb = True
+                                break
+                        elif (
+                            getattr(r_fb, "_kb", None) is not None
+                            or getattr(r_fb, "_kt", None) is not None
+                        ):
+                            depends_keys(r_fb, self._batch_deps)
+                            attached_fb = True
+                            break
+                    if attached_fb:
+                        self._batch_deps = []
                 return False
         streams = self.pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5

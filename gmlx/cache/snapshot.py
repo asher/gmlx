@@ -1071,7 +1071,12 @@ def ckpt_layout(prompt_cache, block_size: int = 16):
             tags.append(_rot_tag(c))
         elif qsa is not None:
             tags.append(qsa)
-        elif hasattr(c, "update_and_fetch_msa"):
+        elif (
+            hasattr(c, "update_and_fetch_msa")
+            or getattr(c, "is_paged_hy_v4", False)
+            or getattr(c, "is_paged_hy_v4_flash", False)
+            or type(c).__name__ in ("HyV4KVCache", "HyV4FlashKVCache")
+        ):
             return None
         elif isinstance(c, KVCache):
             tags.append("kv")
@@ -1508,7 +1513,16 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                             disk_tail_len,
                             stream_indices=s_idx_t,
                         )
-                        tk, tv = gathered_t[0], gathered_t[1]
+                        if len(gathered_t) == 1:
+                            import mlx.core as mx
+
+                            tk = gathered_t[0]
+                            tv = mx.zeros(
+                                (int(tk.shape[0]), int(tk.shape[1]), int(tk.shape[2]), 0),
+                                dtype=tk.dtype,
+                            )
+                        else:
+                            tk, tv = gathered_t[0], gathered_t[1]
                         kc = KVCache()
                         kc.keys = tk
                         kc.values = tv
@@ -2756,7 +2770,23 @@ def ckpt_store(
                         orig_tail_len,
                         stream_indices=s_idx_t,
                     )
-                    tk, tv = g_t[0], g_t[1]
+                    if len(g_t) == 1:
+                        import mlx.core as mx
+
+                        tk = g_t[0]
+                        v_dt = getattr(c, "_v_dtype", None) or tk.dtype
+                        v_h = getattr(c, "_v_heads", None)
+                        tv = mx.zeros(
+                            (
+                                int(tk.shape[0]),
+                                int(v_h) if v_h is not None else int(tk.shape[1]),
+                                int(tk.shape[2]),
+                                0,
+                            ),
+                            dtype=v_dt,
+                        )
+                    else:
+                        tk, tv = g_t[0], g_t[1]
                     kc = KVCache()
                     kc.keys = tk
                     kc.values = tv
