@@ -194,7 +194,7 @@ def run(args) -> int:
         presence_penalty=args.presence_penalty or None,
         frequency_penalty=args.frequency_penalty or None,
     )
-    from gmlx.gen.generation import build_steering_processors
+    from gmlx.gen.generation import build_steering_processors, encode_prompt
     from gmlx.gen.thinking_budget import prompt_opens_thinking
 
     steering_start_in = prompt_opens_thinking(
@@ -203,6 +203,12 @@ def run(args) -> int:
         getattr(args, "thinking_end_token", None),
         tokenizer=tokenizer,
     )
+    sp_prompt_ids = None
+    if isinstance(prompt, str):
+        try:
+            sp_prompt_ids = encode_prompt(tokenizer, prompt)
+        except Exception:  # noqa: BLE001 - best-effort prompt encoding
+            sp_prompt_ids = None
     # speak.stream_speech applies logits_processors only on text slots, never
     # on interleaved audio frames.
     steering_procs = build_steering_processors(
@@ -221,6 +227,7 @@ def run(args) -> int:
         thinking_start_token=getattr(args, "thinking_start_token", None),
         thinking_end_token=getattr(args, "thinking_end_token", None),
         prompt=prompt,
+        prompt_ids=sp_prompt_ids,
     )
     if steering_procs:
         processors = list(processors) + steering_procs

@@ -473,11 +473,18 @@ class DRYPenalty:
 
         raw_len = _seq_len(tokens)
         if not self._init_done:
-            # Chunked-prefill callers (mlx_lm.generate_step, single-stream VLM)
-            # pass only [prompt_ids[-1]] on step 0, whereas serve and MTP pass
-            # the full turn prompt. On multi-turn cached chat, history_prefix
-            # holds the earlier turns missing from the current turn's input_ids.
-            if len(self._init_prompt_ids) >= 2 and raw_len == 1:
+            # Callers such as speak.stream_speech start with an empty token list,
+            # chunked-prefill callers (mlx_lm.generate_step, single-stream VLM)
+            # pass only [prompt_ids[-1]] on step 0, and serve/MTP pass the full
+            # turn prompt. On multi-turn cached chat, history_prefix holds the
+            # earlier turns missing from the current turn's input_ids.
+            if self._init_prompt_ids and raw_len == 0:
+                pref = self._init_prompt_ids
+                if self.penalty_last_n > 0 and len(pref) > self.penalty_last_n:
+                    pref = pref[-self.penalty_last_n :]
+                self._prefix = list(pref)
+                self._push_tokens(self._prefix)
+            elif len(self._init_prompt_ids) >= 2 and raw_len == 1:
                 first = _slice_range(tokens, 0, 1)
                 if first and first[0] == self._init_prompt_ids[-1]:
                     pref = self._init_prompt_ids[:-1]

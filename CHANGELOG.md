@@ -14,6 +14,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `dry_penalty_last_n`, `dry_sequence_breakers`) across CLI, profiles, serve, and MTP.
 - Thinking-loop damping (`thinking_loop_damping`) and soft thinking budget
   (`thinking_soft_budget`) across CLI, profiles, serve, and MTP.
+- Text-slot steering for spoken replies (`--speech-out`, `/speak`) and live
+  `/bias-rule`, `/dry`, `/thinking-loop-damping`, and `/thinking-soft-budget` chat commands.
 - Control-vector `project` and `clamp` modes (`--control-vector-mode`, `/cvec mode`)
   plus one-command `gmlx cvec preset` and `gmlx cvec auto` recipes.
 - Offline `gmlx tokenize` CLI subcommand for header-only GGUF tokenization,

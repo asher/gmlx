@@ -1215,7 +1215,9 @@ class ThinkingStateTracker:
         # pass only [prompt_ids[-1]] on step 0. Restore the real prompt tail
         # when prompt_ids was supplied so partial multi-token start markers and
         # boundary checks match full-history serve/MTP.
-        if (
+        if n == 0 and self._init_prompt_tail:
+            tail_seen = list(self._init_prompt_tail[-keep:])
+        elif (
             n == 1
             and len(self._init_prompt_tail) >= 2
             and tail_seen
@@ -1273,7 +1275,17 @@ class ThinkingStateTracker:
             return True, count + 1, block_id, last_closed_count
         if self.start_seq and self._tail_matches(tail, self.start_seq):
             self._block_epoch += 1
-            return True, 0, block_id + 1, last_closed_count
+            return True, 0, block_id + 1, -1
+        # Formats such as Inkling reuse the thinking close marker to end the
+        # answer. Clear last_closed_count so answer steering cannot reopen.
+        # Never match soft_end_seqs outside thinking (Harmony's
+        # <|start|>assistant is part of its answer-channel steer header).
+        closed_outside = (
+            self._tail_matches(tail, self.end_seq)
+            or any(self._tail_matches(tail, s) for s in self.alt_end_seqs)
+        )
+        if closed_outside:
+            return False, count, block_id, -1
         return False, count, block_id, last_closed_count
 
     def _restore_to(self, common: int) -> None:

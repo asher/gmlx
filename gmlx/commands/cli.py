@@ -2633,9 +2633,36 @@ def _apply_sampling_to_args(args, sampling, explicit: set,
                 if has_clear:
                     from gmlx.gen.bias_rules import normalize_bias_rules
 
+                    base_specs = list(normalize_bias_rules(value))
                     merged = merge_bias_rule_overrides(value, args.bias_rules)
-                    if merged != [r.to_dict() for r in normalize_bias_rules(value)]:
+                    if merged != [r.to_dict() for r in base_specs]:
                         applied.append(label)
+                    merged_specs = list(normalize_bias_rules(merged))
+                    for raw_ov in args.bias_rules:
+                        ov = parse_bias_rule(raw_ov)
+                        if (
+                            ov.bias == 0.0
+                            and ov.scope != "all"
+                            and any(
+                                r.scope == "all"
+                                and (
+                                    (ov.preset is not None and r.preset == ov.preset)
+                                    or (
+                                        ov.text is not None
+                                        and r.text == ov.text
+                                        and r.match == ov.match
+                                    )
+                                )
+                                for r in merged_specs
+                            )
+                        ):
+                            target = ov.preset if ov.preset is not None else repr(ov.text)
+                            print(
+                                f"note: --bias-rule cannot clear scope {ov.scope!r} "
+                                f"from all-scope rule {target}. Clear with scope 'all' "
+                                "or replace the rule.",
+                                file=sys.stderr,
+                            )
                     args.bias_rules = merged
             return
         setattr(args, attr, value)

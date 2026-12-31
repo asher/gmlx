@@ -398,12 +398,15 @@ These flags control generation:
 | `-v`, `--verbose` | Off | Print full load diagnostics instead of the spinner. |
 
 In `--bias-rule` and `--text-bias`, `scope` is `all`, `thinking` or `answer`,
-and `match` on text rules is `auto` or `exact`. Pass an inline JSON object to
-set a custom bias or surgically clear a rule from a profile's `bias_rules`,
-such as `--bias-rule '{"preset":"no_emoji","bias":0}'` (which drops `no_emoji`
-while keeping other profile rules such as `no_cjk`), or
+and `match` on text rules is `auto` or `exact`. On local `gmlx run` and
+`gmlx chat`, pass an inline JSON object to set a custom bias or clear a rule
+from a profile's `bias_rules`, such as
+`--bias-rule '{"preset":"no_emoji","bias":0}'` (which drops `no_emoji` while
+keeping other profile rules such as `no_cjk`), or
 `--bias-rule '{"text":"As an AI","bias":-100,"scope":"answer","match":"exact"}'`.
-Passing only non-zero `--bias-rule` flags replaces the profile list.
+Passing only non-zero `--bias-rule` flags replaces the profile list. With
+`gmlx chat --server` or `--assistant`, `--bias-rule` always replaces the
+server profile's `bias_rules` (including zero-bias entries).
 `--text-bias` accepts numbers or rule objects per key, such as
 `'{"Wait": {"bias": -1.5, "scope": "thinking"}, "As an AI": -100}'`.
 

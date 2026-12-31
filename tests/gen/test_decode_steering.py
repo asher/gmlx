@@ -2350,8 +2350,10 @@ def test_surgical_bias_rule_clear_and_chat_slash_commands():
     chat_mod._handle_slash("/bias-rule clear", st)
     assert st.bias_rules == ()
     assert st.assistant_extra["bias_rules"] == []
+    assert st.assistant_extra["text_bias"] == {}
     # Refuses clearing a single server-profile rule without local rules.
     st.assistant_extra.pop("bias_rules", None)
+    st.assistant_extra.pop("text_bias", None)
     chat_mod._handle_slash('/bias-rule {"preset":"no_emoji","bias":0}', st)
     assert "bias_rules" not in st.assistant_extra
 
@@ -2417,4 +2419,212 @@ def test_spec_row_processors_incremental_context_compaction():
     assert p2 is not None and p2.seq is not None
     assert rp._pending == []
     assert p2.seq.tolist() == [10, 11, 12, 20, 21] + extra + [999]
+
+
+def test_inkling_same_end_marker_does_not_reopen_answer():
+    """Formats like Inkling reuse <|end_message|> for both thinking and the
+    answer. After the answer closes with <|end_message|>, answer steering must
+    clear _last_closed_count and must not reopen another answer."""
+    from gmlx.gen.thinking_budget import make_thinking_steering_processor
+
+    pieces = [
+        "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+        "<|end_message|>", "thought", "Paris", "other",
+    ]
+    id_of = {p: i for i, p in enumerate(pieces)}
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)})
+    start = [id_of["<|message_model|>"], id_of["<|content_thinking|>"]]
+    steer = [id_of["<|message_model|>"], id_of["<|content_text|>"]]
+    end_id = id_of["<|end_message|>"]
+    base = mx.zeros((1, len(pieces)), dtype=mx.float32)
+    base = base.at[0, id_of["other"]].add(10.0)
+
+    proc = make_thinking_steering_processor(
+        tok,
+        thinking_soft_budget=2,
+        thinking_budget=10,
+        start_in_thinking=True,
+        start_token="<|message_model|><|content_thinking|>",
+        end_token="<|end_message|>",
+        steer_answer=True,
+    )
+    assert proc is not None
+    assert proc.answer_steer_seq == tuple(steer)
+
+    proc(mx.array([start], dtype=mx.int32), base)
+    seq = list(start) + [id_of["thought"], id_of["thought"], end_id]
+    # Steers once into <|message_model|><|content_text|>.
+    for expected in steer:
+        out = proc(mx.array([seq], dtype=mx.int32), base)
+        assert int(mx.argmax(out[0]).item()) == expected
+        seq.append(expected)
+    # Answer ends with the same <|end_message|>: steering must stop.
+    seq.extend([id_of["Paris"], end_id])
+    out_after = proc(mx.array([seq], dtype=mx.int32), base)
+    assert proc.tracker._last_closed_count == -1
+    assert int(mx.argmax(out_after[0]).item()) == id_of["other"]
+
+
+def test_dry_scans_prompt_ids_on_empty_first_call_and_spoken_passes_prompt(
+    tmp_path, monkeypatch
+):
+    """DRYPenalty attaches prompt_ids when step 0 receives an empty token list
+    (speak.stream_speech), and speech_run passes encoded prompt_ids."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.commands import speech_run
+    from gmlx.gen.penalties import DRYPenalty
+    from gmlx.load import loadlog, vlm
+    from gmlx.models.lfm3 import speak
+    from gmlx.stream import expert_streaming
+
+    dry = DRYPenalty(multiplier=2.0, allowed_length=2, prompt_ids=[1, 2, 3, 4])
+    logits = mx.zeros((1, 10), dtype=mx.float32)
+    dry(mx.array([], dtype=mx.int32), logits)
+    out = dry(mx.array([1, 2, 3], dtype=mx.int32), logits)
+    assert float(out[0, 4].item()) < 0.0
+
+    # Verify speech_run forwards encoded prompt_ids into DRYPenalty.
+    tok = _FakeTokenizer({0: "<eos>", 1: "hi", 2: "there"})
+    seen_procs: list = []
+
+    class _FakeSpeechModel:
+        def speech_capabilities(self):
+            return {"sample_rate": 16000}
+
+    monkeypatch.setattr(loadlog, "load_ui", lambda *_a, **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(
+        vlm,
+        "load_vlm_model",
+        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=tok)),
+    )
+    monkeypatch.setattr(cli_mod, "print_family_note", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_apply_placement", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "unfit_request", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "max_tokens_label", lambda *_a, **_kw: "4")
+    monkeypatch.setattr(cli_mod, "rope_override_from_args", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_media_inputs", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(expert_streaming, "_resolve_prefill_step", lambda *_a, **_kw: (16, True))
+    monkeypatch.setattr(speech_run, "_prompt", lambda *_a, **_kw: ("hi", "interleaved"))
+    monkeypatch.setattr(
+        speak,
+        "stream_speech",
+        lambda *_a, **kw: (
+            seen_procs.append(kw.get("logits_processors") or []),
+            iter([
+                SimpleNamespace(
+                    text="", audio=None, prompt_tokens=1, prompt_seconds=0.1,
+                    text_tokens=0, frames=0, generation_seconds=0.1,
+                    first_audio_seconds=0.0, peak_memory_gb=0.0,
+                    finish_reason="stop",
+                )
+            ]),
+        )[1],
+    )
+    import gmlx._vendor.mlx_lm.sample_utils as su
+
+    monkeypatch.setattr(su, "make_sampler", lambda **_kw: None)
+    monkeypatch.setattr(su, "make_logits_processors", lambda **_kw: [])
+    ns = SimpleNamespace(
+        gguf=str(tmp_path / "m.gguf"), mmproj=str(tmp_path / "p.gguf"),
+        hf_source=None, arch=None, no_zero_copy=False, verbose=False,
+        logit_bias=None, prefill_step_size=None, max_tokens=4,
+        repetition_penalty=0.0, repetition_context_size=20,
+        presence_penalty=0.0, frequency_penalty=0.0,
+        temp=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=None, tts=False,
+        max_kv_size=None, speech_out=str(tmp_path / "out.wav"),
+        bias_rules=None, text_bias=None, dry_multiplier=1.0,
+        dry_sequence_breakers=None, thinking_loop_damping=0.0,
+        thinking_soft_budget=None,
+    )
+    assert speech_run.run(ns) == 0
+    dry_p = next(p for p in seen_procs[0] if hasattr(p, "multiplier"))
+    assert dry_p._init_prompt_ids == (1,)
+
+
+def test_serve_steering_disables_answer_steer_for_tool_requests(monkeypatch):
+    """install_decode_steering disables Harmony answer-channel steering when
+    args._kq_has_tools is True."""
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx.serve.patches import sampling as sampling_mod
+
+    gen_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    orig_cls = gen_mod.ResponseGenerator
+    pieces = [
+        "<|channel|>", "analysis", "<|message|>", "<|end|>",
+        "<|start|>", "assistant", "final", "body",
+    ]
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)})
+
+    class _DummyRG:
+        tokenizer = tok
+
+        def _make_logits_processors(self, _args, input_ids=None):
+            return []
+
+    monkeypatch.setattr(gen_mod, "ResponseGenerator", _DummyRG)
+    monkeypatch.setattr(sampling_mod, "_install_gen_args_transform", lambda *_a, **_kw: None)
+    sampling_mod.install_decode_steering()
+    try:
+        rg = _DummyRG()
+        cfg = {
+            "bias_rules": [], "dry_multiplier": 0.0, "dry_base": 1.75,
+            "dry_allowed_length": 2, "dry_penalty_last_n": -1,
+            "dry_sequence_breakers": None, "thinking_loop_damping": 0.0,
+            "thinking_soft_budget": 4,
+        }
+        args_tools = SimpleNamespace(
+            _kq_decode_steering=cfg, _kq_has_tools=True,
+            thinking_start_token="<|channel|>analysis<|message|>",
+            thinking_end_token="<|end|>", thinking_budget=None,
+        )
+        args_plain = SimpleNamespace(
+            _kq_decode_steering=cfg, _kq_has_tools=False,
+            thinking_start_token="<|channel|>analysis<|message|>",
+            thinking_end_token="<|end|>", thinking_budget=None,
+        )
+        p_tools = rg._make_logits_processors(args_tools, input_ids=None)[0]
+        p_plain = rg._make_logits_processors(args_plain, input_ids=None)[0]
+        assert p_tools.answer_steer_seq == ()
+        assert p_plain.answer_steer_seq != ()
+    finally:
+        monkeypatch.setattr(gen_mod, "ResponseGenerator", orig_cls)
+
+
+def test_server_chat_status_and_scoped_all_clear_messages(capsys):
+    """Server-mode slash status reports when knobs are not set locally,
+    /bias-rule warns on replacing profile rules, and scoped zero-bias clearing
+    of an all-scope rule prints an explanation."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.tui import chat as chat_mod
+
+    st = chat_mod.ChatState()
+    st.assistant_brain = object()
+    st.assistant_extra = {}
+    chat_mod._handle_slash("/bias-rule", st)
+    chat_mod._handle_slash("/dry", st)
+    chat_mod._handle_slash("/thinking-loop-damping", st)
+    chat_mod._handle_slash("/thinking-soft-budget", st)
+    out = capsys.readouterr().out
+    assert out.count("not set locally (server profile applies)") == 4
+
+    chat_mod._handle_slash("/bias-rule add no_cjk", st)
+    assert "replaces server profile bias_rules" in capsys.readouterr().out
+
+    # Scoped clear on an all-scope rule prints a message in both chat and CLI.
+    st_local = chat_mod.ChatState()
+    chat_mod._handle_slash("/bias-rule no_emoji", st_local)
+    _ = capsys.readouterr()
+    chat_mod._handle_slash('/bias-rule {"preset":"no_emoji","scope":"thinking","bias":0}', st_local)
+    assert "scope 'all'" in capsys.readouterr().out
+
+    ns = SimpleNamespace(bias_rules=['{"preset":"no_emoji","scope":"thinking","bias":0}'])
+    cli_mod._apply_sampling_to_args(ns, {"bias_rules": ["no_emoji"]}, explicit={"bias_rules"})
+    assert "cannot clear scope 'thinking'" in capsys.readouterr().err
 

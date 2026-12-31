@@ -1663,13 +1663,31 @@ def _slash_bias_rule(cmd, arg, state):
 
     if not arg or arg == "show":
         rules = [r.to_dict() for r in state.bias_rules]
-        print(f"[chat] bias-rule = {rules if rules else 'off'}")
+        if state.assistant_brain is not None:
+            extra = state.assistant_extra or {}
+            if rules:
+                print(
+                    f"[chat] bias-rule = {rules} "
+                    "(replaces server profile bias_rules)"
+                )
+            elif "bias_rules" in extra:
+                print("[chat] bias-rule = off (clears server profile)")
+            else:
+                print("[chat] bias-rule = not set locally (server profile applies)")
+        else:
+            print(f"[chat] bias-rule = {rules if rules else 'off'}")
         return None
     if arg in ("clear", "off"):
         state.bias_rules = ()
         if state.assistant_brain is not None and state.assistant_extra is not None:
             state.assistant_extra["bias_rules"] = []
-        print("[chat] bias-rule = off (next reply)")
+            state.assistant_extra["text_bias"] = {}
+            print(
+                "[chat] bias-rule = off (clears server profile bias_rules and "
+                "text_bias for next reply)"
+            )
+        else:
+            print("[chat] bias-rule = off (next reply)")
         return None
     raw = arg[4:].strip() if arg.startswith("add ") else arg
     try:
@@ -1685,14 +1703,45 @@ def _slash_bias_rule(cmd, arg, state):
                 "rules or pass replacement rules explicitly"
             )
             return None
+        prev_rules = [r.to_dict() for r in state.bias_rules]
         merged = merge_bias_rule_overrides(state.bias_rules, [spec], where_override="/bias-rule")
+        if (
+            spec.bias == 0.0
+            and spec.scope != "all"
+            and merged == prev_rules
+            and any(
+                r.scope == "all"
+                and (
+                    (spec.preset is not None and r.preset == spec.preset)
+                    or (spec.text is not None and r.text == spec.text)
+                )
+                for r in state.bias_rules
+            )
+        ):
+            target = spec.preset if spec.preset is not None else repr(spec.text)
+            print(
+                f"[chat] /bias-rule: {target} has scope 'all', so clearing "
+                f"scope {spec.scope!r} had no effect. Clear with scope 'all' "
+                "or replace the rule"
+            )
+            return None
         state.bias_rules = normalize_bias_rules(merged)
     except ValueError as e:
         print(f"[chat] /bias-rule: {e}")
         return None
     if state.assistant_brain is not None and state.assistant_extra is not None:
         state.assistant_extra["bias_rules"] = [r.to_dict() for r in state.bias_rules]
-    print(f"[chat] bias-rule = {[r.to_dict() for r in state.bias_rules] or 'off'} (next reply)")
+        tb_note = (
+            ". Profile text_bias still applies unless cleared with '/bias-rule clear'"
+            if "text_bias" not in state.assistant_extra
+            else ""
+        )
+        print(
+            f"[chat] bias-rule = {[r.to_dict() for r in state.bias_rules] or 'off'} "
+            f"(replaces server profile bias_rules on next reply{tb_note})"
+        )
+    else:
+        print(f"[chat] bias-rule = {[r.to_dict() for r in state.bias_rules] or 'off'} (next reply)")
     return None
 
 
@@ -1700,10 +1749,16 @@ def _slash_dry(cmd, arg, state):
     from gmlx.gen.penalties import validate_dry_params
 
     if not arg:
-        print(
-            f"[chat] dry = {state.dry_mult:g} "
-            f"(base={state.dry_base:g}, allowed={state.dry_alen}, last_n={state.dry_last_n})"
-        )
+        if (
+            state.assistant_brain is not None
+            and "dry_multiplier" not in (state.assistant_extra or {})
+        ):
+            print("[chat] dry = not set locally (server profile applies)")
+        else:
+            print(
+                f"[chat] dry = {state.dry_mult:g} "
+                f"(base={state.dry_base:g}, allowed={state.dry_alen}, last_n={state.dry_last_n})"
+            )
         return None
     raw = "0" if arg == "off" else arg
     if "_" in raw:
@@ -1738,11 +1793,20 @@ def _slash_thinking_loop_damping(cmd, arg, state):
     from gmlx.gen.thinking_budget import validate_thinking_steering
 
     if not arg:
-        print(
-            f"[chat] thinking-loop-damping = {state.loop_damping:g}"
-            if state.loop_damping > 0.0
-            else "[chat] thinking-loop-damping = off"
-        )
+        if (
+            state.assistant_brain is not None
+            and "thinking_loop_damping" not in (state.assistant_extra or {})
+        ):
+            print(
+                "[chat] thinking-loop-damping = not set locally "
+                "(server profile applies)"
+            )
+        else:
+            print(
+                f"[chat] thinking-loop-damping = {state.loop_damping:g}"
+                if state.loop_damping > 0.0
+                else "[chat] thinking-loop-damping = off"
+            )
         return None
     raw = "0" if arg == "off" else arg
     if "_" in raw:
@@ -1775,10 +1839,19 @@ def _slash_thinking_soft_budget(cmd, arg, state):
     from gmlx.gen.thinking_budget import validate_thinking_steering
 
     if not arg:
-        print(
-            f"[chat] thinking-soft-budget = "
-            f"{state.soft_budget if state.soft_budget is not None else 'off'}"
-        )
+        if (
+            state.assistant_brain is not None
+            and "thinking_soft_budget" not in (state.assistant_extra or {})
+        ):
+            print(
+                "[chat] thinking-soft-budget = not set locally "
+                "(server profile applies)"
+            )
+        else:
+            print(
+                f"[chat] thinking-soft-budget = "
+                f"{state.soft_budget if state.soft_budget is not None else 'off'}"
+            )
         return None
     if arg == "off":
         soft_raw = -1
@@ -2741,9 +2814,17 @@ def _spoken_reply(state: ChatState, model, processor, prompt, images, audios,
     # on interleaved audio frames.
     vtok = think_tokenizer_for(processor)
     if vtok is not None:
+        from gmlx.gen.generation import encode_prompt
+
         sp_start_in = isinstance(prompt, str) and prompt_opens_thinking(
             prompt, state.thinking_start_token, state.thinking_end_token,
             tokenizer=vtok)
+        sp_prompt_ids = None
+        if isinstance(prompt, str):
+            try:
+                sp_prompt_ids = encode_prompt(vtok, prompt)
+            except Exception:  # noqa: BLE001 - best-effort prompt encoding
+                sp_prompt_ids = None
         steering = build_steering_processors(
             vtok,
             bias_rules=state.bias_rules or None,
@@ -2759,6 +2840,7 @@ def _spoken_reply(state: ChatState, model, processor, prompt, images, audios,
             thinking_start_token=state.thinking_start_token,
             thinking_end_token=state.thinking_end_token,
             prompt=prompt if isinstance(prompt, str) else None,
+            prompt_ids=sp_prompt_ids,
         )
         if steering:
             processors = list(processors) + steering
@@ -4016,6 +4098,12 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         )
         if bias_rules:
             assistant_extra["bias_rules"] = [r.to_dict() for r in bias_rules]
+            if args.bias_rules or args.text_bias:
+                print(
+                    "[chat] note: --bias-rule/--text-bias replaces the server "
+                    "profile's bias_rules (it cannot clear a single rule on the server)",
+                    file=sys.stderr,
+                )
         if dry_mult > 0.0 or "dry_multiplier" in explicit_cli:
             assistant_extra["dry_multiplier"] = dry_mult
         if dry_mult > 0.0 or "dry_base" in explicit_cli:
@@ -4554,11 +4642,22 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
     def _turn_dry_prompt(
         turn_ids: Any, starts_cache: bool
     ) -> tuple[list[int] | None, list[int]]:
+        from collections.abc import Mapping
+
         if starts_cache:
             dry_history_ids.clear()
-        if turn_ids is None:
+        if turn_ids is None or isinstance(
+            turn_ids, (Mapping, str, bytes, bytearray)
+        ):
             return None, []
-        ids_list = [int(t) for t in turn_ids]
+        try:
+            ids_list = []
+            for t in turn_ids:
+                if isinstance(t, (bool, float, str, bytes, bytearray)):
+                    return None, []
+                ids_list.append(int(t))
+        except (TypeError, ValueError):
+            return None, []
         if state.dry_mult <= 0.0:
             return None, ids_list
         return list(dry_history_ids) + ids_list, ids_list
