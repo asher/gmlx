@@ -232,6 +232,34 @@ def _restore_entry(c: Any, snap: Any) -> None:
             c.state = dense.state
             c.meta_state = dense.meta_state
             return
+        span_kind = getattr(span, "kind", "")
+        if span_kind in ("qsa", "msa", "nemochonk") and hasattr(
+            span, "materialize_streams"
+        ):
+            has_pos = bool(getattr(span, "has_pos", False))
+            s_idx = (
+                (0, 1, 2, 4)
+                if (span_kind == "qsa" and has_pos)
+                else (0, 1, 2)
+            )
+            arrs, off = span.materialize_streams(stream_indices=s_idx)
+            if len(arrs) < 3 or off <= 0:
+                c.state = (None, None, None)
+                return
+            k_m, v_m = arrs[0], arrs[1]
+            ik_m = arrs[2].reshape(1, int(off), -1)
+            if span_kind == "qsa":
+                if has_pos and len(arrs) >= 4:
+                    pos_m = arrs[3][0, :, : int(off), 0][:, None, :]
+                    mx.async_eval(k_m, v_m, ik_m, pos_m)
+                    c.state = (k_m, v_m, ik_m, pos_m)
+                else:
+                    mx.async_eval(k_m, v_m, ik_m)
+                    c.state = (k_m, v_m, ik_m)
+            else:
+                mx.async_eval(k_m, v_m, ik_m)
+                c.state = (k_m, v_m, ik_m)
+            return
         materialize = getattr(span, "materialize", None)
         if callable(materialize):
             keys, values, offset = materialize()
@@ -321,6 +349,22 @@ def _restore_entry(c: Any, snap: Any) -> None:
         return
     if isinstance(snap, tuple) and snap[0] == _STATE_TAG:
         _, state, meta_state = snap
+        restore_qsa = getattr(c, "restore_dense_qsa", None)
+        if callable(restore_qsa) and len(state) >= 3:
+            off_q = int(state[0].shape[2]) if state[0] is not None else 0
+            pos_q = state[3] if len(state) >= 4 else None
+            restore_qsa(state[0], state[1], state[2], off_q, pos=pos_q)
+            return
+        restore_msa = getattr(c, "restore_dense_msa", None)
+        if callable(restore_msa) and len(state) >= 3:
+            off_m = int(state[0].shape[2]) if state[0] is not None else 0
+            restore_msa(state[0], state[1], state[2], off_m)
+            return
+        restore_nm = getattr(c, "restore_dense_nemochonk", None)
+        if callable(restore_nm) and len(state) >= 3:
+            off_n = int(state[0].shape[2]) if state[0] is not None else 0
+            restore_nm(state[0], state[1], state[2], off_n)
+            return
         if meta_state:
             c.meta_state = meta_state  # before state: setters may re-derive
         c.state = tuple(mx.contiguous(a) for a in state)

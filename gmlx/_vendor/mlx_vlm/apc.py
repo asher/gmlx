@@ -2781,11 +2781,15 @@ class DiskBlockStore:
                     k_parts = []
                     v_parts = []
                     for r0, r1 in ranges:
+                        streams_li = pool.layer_streams(li)  # gmlx: handle 1/3/5-stream pools
+                        n_st = len(streams_li) if streams_li is not None else 2  # gmlx: handle 1/3/5-stream pools
+                        s_idx = (0, 1) if n_st in (3, 5) else None  # gmlx: gather only K/V for QSA/MSA/Nemochonk
                         gathered = pool.gather_pages_layer(
                             li,
                             page_span.pages,
                             int(page_span_row_offset) + r0 * bs,
                             (r1 - r0) * bs,
+                            stream_indices=s_idx,  # gmlx: stream subset for 3/5-stream pools
                         )
                         if len(gathered) == 6:  # gmlx: dequantize 6-stream uniform affine slab pages
                             qcfg = getattr(pool, "kv_quant_config", None) or {}
@@ -2798,6 +2802,11 @@ class DiskBlockStore:
                             gv = mx.dequantize(
                                 vw, vs, vb, group_size=q_gs, bits=q_bits
                             )
+                        elif len(gathered) == 1:  # gmlx: 1-stream width-0 V latent pool
+                            gk = gathered[0]  # gmlx: 1-stream width-0 V latent pool
+                            gv = mx.zeros(  # gmlx: 1-stream width-0 V latent pool
+                                (1, 0, int(gk.shape[2]), 0), dtype=gk.dtype  # gmlx: 1-stream width-0 V latent pool
+                            )  # gmlx: 1-stream width-0 V latent pool
                         else:
                             gk, gv = gathered[0], gathered[1]
                         k_parts.append(gk)
@@ -3775,9 +3784,15 @@ class APCManager:
                     resident -= _cache_nbytes(
                         self._exact_cache[next(iter(self._exact_cache))].prompt_cache
                     )
-                    # gmlx: release any paged PageSpan items held by evicted exact entries.
+                    # gmlx: release any paged PageSpan items (including inside CacheList) held by evicted exact entries.
                     _, _ev = self._exact_cache.popitem(last=False)
-                    for _it in getattr(_ev, "prompt_cache", ()) or ():
+                    _ev_stack = list(getattr(_ev, "prompt_cache", ()) or ())
+                    while _ev_stack:
+                        _it = _ev_stack.pop()
+                        _subs = getattr(_it, "caches", None)
+                        if isinstance(_subs, (list, tuple)):
+                            _ev_stack.extend(_subs)
+                            continue
                         _rel = getattr(_it, "release", None)
                         if callable(_rel):
                             _rel()
@@ -3849,11 +3864,18 @@ class APCManager:
                 for key, entry in self._exact_cache.items():
                     if entry.extra_hash != extra_hash:
                         continue
-                    # gmlx: skip paged exact entries because GmlxAPCManager._lookup_exact_paged owns them.
-                    if any(
-                        hasattr(c, "span") and hasattr(c, "layer_idx")
-                        for c in (entry.prompt_cache or ())
-                    ):
+                    # gmlx: skip paged exact entries (including nested CacheList leaves) because GmlxAPCManager._lookup_exact_paged owns them.
+                    _has_span = False
+                    _chk = list(entry.prompt_cache or ())
+                    while _chk:
+                        _node = _chk.pop()
+                        if hasattr(_node, "span") and hasattr(_node, "layer_idx"):
+                            _has_span = True
+                            break
+                        _subs_n = getattr(_node, "caches", None)
+                        if isinstance(_subs_n, (list, tuple)):
+                            _chk.extend(_subs_n)
+                    if _has_span:
                         continue
                     candidate_len = _checkpoint_match_len(
                         token_tuple,
@@ -5373,40 +5395,60 @@ def extract_prompt_cache_from_batch(
 ) -> Optional[List[Any]]:
     """Extract one row from batch-aware caches as single-row cache objects."""
 
+    from .models.cache import CacheList  # gmlx: recursive lazy paged extraction
+
     out: List[Any] = []
     eval_targets: List[mx.array] = []
-    for c in batch_caches:
+
+    def _extract_one(c: Any) -> Optional[Any]:  # gmlx: recursive CacheList + row-cache lazy borrow
         # gmlx: borrow remote stand-ins as row views when storing a snapshot
         # so the follower makes one snapshot clone instead of extract + clone.
         if lazy and getattr(c, "cluster_remote", False):
             row_view = getattr(c, "_row_view", None)
             if callable(row_view):
-                out.append(row_view(batch_idx))
-                continue
-        # gmlx: borrow live PagedKVCache row views when storing a snapshot so
+                return row_view(batch_idx)
+        # gmlx: recurse into CacheList when lazy so paged children borrow
+        # zero-copy row views instead of eagerly materializing to dense.
+        if lazy and isinstance(c, CacheList):
+            sub_out: List[Any] = []
+            for sub in c.caches:
+                got_sub = _extract_one(sub)
+                if got_sub is None:
+                    return None
+                sub_out.append(got_sub)
+            return CacheList(*sub_out)
+        # gmlx: borrow live paged row views when storing a snapshot so
         # _store_exact_paged captures a zero-copy PageSpan instead of copying
-        # the row to a dense KVCache (keeps hybrid multi-turn batches paged).
-        if lazy and getattr(c, "is_paged_batch", False):
+        # the row to dense (covers PagedBatch*, BatchQSA, BatchMSA, BatchHyV4,
+        # and BatchNemochonk).
+        if lazy and (
+            getattr(c, "is_paged_batch", False)
+            or getattr(c, "holds_row_caches", False)
+        ):
             row_cache = getattr(c, "row_cache", None)
             if callable(row_cache):
                 rc = row_cache(batch_idx)
                 if getattr(rc, "is_paged", False) and not getattr(
                     rc, "_dense_fallback", False
                 ):
-                    out.append(rc)
-                    continue
+                    return rc
                 # gmlx: reuse detached dense KVarN extraction instead of calling
                 # extract(batch_idx) a second time on shifted rows.
                 if getattr(c, "is_paged_kvarn", False) and rc is not None:
-                    out.append(rc)
                     _collect_mx_arrays(rc.state, eval_targets)
-                    continue
+                    return rc
         extract = getattr(c, "extract", None)
         if not callable(extract):
             return None
         extracted = extract(batch_idx)
-        out.append(extracted)
         _collect_mx_arrays(extracted.state, eval_targets)
+        return extracted
+
+    for c in batch_caches:
+        got = _extract_one(c)
+        if got is None:
+            return None
+        out.append(got)
     if eval_targets:
         mx.eval(eval_targets)
     return out
@@ -5548,14 +5590,20 @@ def harvest_blocks_from_batch_cache(
     (continuous-batching prefill). With ``batch_idx`` unset, harvests a
     single-request cache. Either way, adds the new prefix to APC.
     """
-    # gmlx: sliding-window and kvarn caches are not prefix-causal block-tier
-    # caches and must never be harvested into block-mode APC.
-    from .models.cache import BatchRotatingKVCache, RotatingKVCache
+    # gmlx: sliding-window, kvarn, composite, and custom auxiliary caches
+    # (QSA/MSA/HyV4/Nemochonk) are not prefix-causal block-tier caches and must
+    # never be harvested into block-mode APC.
+    from .models.cache import BatchRotatingKVCache, CacheList, RotatingKVCache
 
     if any(
         getattr(c, "is_paged_window", False)
         or getattr(c, "is_paged_kvarn", False)
-        or isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
+        or getattr(c, "is_paged_qsa", False)
+        or getattr(c, "is_paged_msa", False)
+        or getattr(c, "is_paged_hy_v4", False)
+        or getattr(c, "is_paged_nemochonk", False)
+        or getattr(c, "preserve_auxiliary_kv_state", False)
+        or isinstance(c, (RotatingKVCache, BatchRotatingKVCache, CacheList))
         for c in (batch_caches or ())
     ):
         return []

@@ -120,7 +120,7 @@ class TestPagedWindowModesAndBudget:
         assert paged_dense_enabled({"GMLX_KV_PAGED": "window"}) is False
         assert paged_window_enabled({"GMLX_KV_PAGED": "window"}) is True
         assert paged_kv_modes({"GMLX_KV_PAGED": "all"}) == frozenset(
-            ("dense", "window", "kv8", "kvarn")
+            ("dense", "window", "kv8", "kvarn", "latent", "qsa")
         )
         assert paged_dense_enabled({"GMLX_KV_PAGED": "all"}) is True
         assert paged_window_enabled({"GMLX_KV_PAGED": "all"}) is True
@@ -230,11 +230,11 @@ class TestPagedWindowModesAndBudget:
         assert p_ink is None
         assert any("reads_paged_kv=False" in r.message for r in caplog.records)
 
-        # MLA model skips all pools.
+        # MLA model skips dense/window pools when latent mode is not enabled.
         mla = tf.build("deepseek_v3")
         assert (
             build_page_pool_for_model(
-                mla, env={"GMLX_KV_PAGED": "all"}, context_length=1024
+                mla, env={"GMLX_KV_PAGED": "dense,window"}, context_length=1024
             )
             is None
         )
@@ -1152,13 +1152,18 @@ class TestM4ModelFamiliesAndSpec:
         model = TextOnlyModel(raw, config=dict(cfg_dict))
         _ensure_inner_config(model, _AttrDict(dict(cfg_dict)))
         _ensure_text_embedding_probe(model, raw)
+        if family in ("deepseek_v4", "hy_v4_flash", "deepseek_v41"):
+            # MLA families skip PagePool under dense,window without latent,
+            # and build a paged latent pool under GMLX_KV_PAGED=all (M6).
+            assert (
+                build_page_pool_for_model(
+                    model, env={"GMLX_KV_PAGED": "dense,window"}, context_length=512
+                )
+                is None
+            )
         pool = build_page_pool_for_model(
             model, env={"GMLX_KV_PAGED": "all"}, context_length=512
         )
-        if family in ("deepseek_v4", "hy_v4_flash", "deepseek_v41"):
-            # MLA families skip PagePool cleanly.
-            assert pool is None
-            return
         assert pool is not None
 
         class _StopCrit:
@@ -1219,10 +1224,11 @@ class TestM4ModelFamiliesAndSpec:
             got1 = _run(pool, [prompts[0]])
             assert got1 == ref1, f"{family} B=1 mismatch: {got1} != {ref1}"
 
-            # B=2 parity (gemma2 stays dense batch; all others use PagedBatchWindowKVCache)
-            ref2 = _run(None, prompts)
-            got2 = _run(pool, prompts)
-            assert got2 == ref2, f"{family} B=2 mismatch: {got2} != {ref2}"
+            # B=2 parity (deepseek_v4 and hy_v4_flash refuse B>1 prompt batches even on dense)
+            if family not in ("deepseek_v4", "hy_v4_flash"):
+                ref2 = _run(None, prompts)
+                got2 = _run(pool, prompts)
+                assert got2 == ref2, f"{family} B=2 mismatch: {got2} != {ref2}"
 
             for p in iter_pools(pool):
                 p.drain()

@@ -62,6 +62,10 @@ def copy_row(row):
         out.cache = [None if a is None else mx.contiguous(a)
                      for a in row.cache]
         return out
+    if getattr(row, "is_paged", False):
+        det = getattr(row, "_detached_dense_copy", None)
+        if callable(det):
+            return det()
     out = type(row)()
     if row.offset:
         from .kv_append import release_ring
@@ -78,6 +82,9 @@ def _held_arrays(c) -> list:
     inner = getattr(c, "caches", None)
     if isinstance(inner, (tuple, list)):
         return [a for m in inner for a in _held_arrays(m)]
+    pool_fn = getattr(c, "pool_eval_arrays", None)
+    if callable(pool_fn):
+        return list(pool_fn())
     out, seen = [], set()
     for v in (getattr(c, "__dict__", None) or {}).values():
         for a in (v if isinstance(v, (tuple, list)) else (v,)):
@@ -117,13 +124,29 @@ class RowBatchCache(_BaseCache):
         return cls(rows)
 
     def extend(self, other):
-        self.rows.extend(other.rows if isinstance(other, RowBatchCache)
-                         else [other])
+        if isinstance(other, RowBatchCache):
+            self.rows.extend(other.rows)
+            other.rows.clear()
+        else:
+            self.rows.append(other)
 
     def filter(self, batch_indices):
-        keep = (batch_indices.tolist() if isinstance(batch_indices, mx.array)
-                else list(batch_indices))
-        self.rows = [self.rows[int(i)] for i in keep]
+        keep_raw = (batch_indices.tolist() if isinstance(batch_indices, mx.array)
+                    else list(batch_indices))
+        n = len(self.rows)
+        keep = [int(i) + n if int(i) < 0 else int(i) for i in keep_raw]
+        keep_set = set(keep)
+        dropped = [r for idx, r in enumerate(self.rows) if idx not in keep_set]
+        self.rows = [self.rows[i] for i in keep]
+        if dropped:
+            from .kv_cache import release_prompt_cache
+
+            release_prompt_cache(dropped, exclude=self.rows)
+
+    def row_cache(self, idx):
+        """Return live row entry ``idx`` without copying (for zero-copy
+        paged retirement and inspection)."""
+        return self.rows[int(idx)]
 
     def extract(self, idx):
         return copy_row(self.rows[idx])

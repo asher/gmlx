@@ -159,11 +159,40 @@ def cache_arrays(cache) -> list:
 def depends_keys(cache, deps) -> None:
     """``cache.keys = mx.depends(cache.keys, deps)``, keeping the append in
     place: the result shares the buffer of the keys it wraps."""
+    if getattr(cache, "is_paged", False) and not getattr(
+        cache, "_dense_fallback", False
+    ):
+        note = getattr(cache, "note_extra_deps", None)
+        if callable(note):
+            note(deps)
+        else:
+            sd = getattr(cache, "_split_deps", None)
+            if isinstance(sd, list):
+                if isinstance(deps, mx.array):
+                    sd.append(deps)
+                elif isinstance(deps, (list, tuple)):
+                    sd.extend(a for a in deps if isinstance(a, mx.array))
+        return
     own = getattr(cache, "_kv_own", None)
     held = own is not None and own[1] is cache.keys
     cache.keys = mx.depends(cache.keys, deps)
     if held:
         cache._kv_own = (own[0], cache.keys, own[2])
+
+
+def depends_cache(dst, src) -> None:
+    """Record write-ordering dependencies from ``src`` onto ``dst`` without
+    materializing a split-row paged ``src`` via ``.keys`` / ``.values``."""
+    if dst is None or src is None:
+        return
+    if getattr(src, "is_paged", False) and not getattr(
+        src, "_dense_fallback", False
+    ):
+        arrs = src.pool_eval_arrays()
+        if arrs:
+            depends_keys(dst, arrs)
+        return
+    depends_keys(dst, (src.keys, src.values))
 
 
 @lru_cache(maxsize=64)
@@ -177,6 +206,10 @@ def root_values(cache) -> None:
     """Rebind a zero-width value slot to an evaluated array of its shape, and
     the append handle with it, so no unread write chains behind the slot
     until the step-block eval and the keys still append in place."""
+    if getattr(cache, "is_paged", False) and not getattr(
+        cache, "_dense_fallback", False
+    ):
+        return
     v = cache.values
     if not isinstance(v, mx.array) or v.shape[-1] != 0:
         return

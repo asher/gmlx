@@ -94,6 +94,11 @@ class PagedKVView:
         if streams:
             if len(streams) == 6:
                 return streams[1 if self.side == "k" else 4].dtype
+            if len(streams) == 1:
+                if self.side == "v":
+                    vdt = getattr(self.cache, "_v_dtype", None)
+                    return vdt if vdt is not None else streams[0].dtype
+                return streams[0].dtype
             idx = 0 if self.side == "k" else 1
             return streams[idx].dtype
         return mx.float16
@@ -108,6 +113,9 @@ class PagedKVView:
             heads = int(streams[s_idx].heads)
             gs = int(getattr(c, "group_size", 64) or 64)
             width = int(streams[sc_idx].width) * gs
+        elif streams and len(streams) == 1:
+            heads = int(streams[0].heads)
+            width = int(streams[0].width) if self.side == "k" else 0
         else:
             idx = 0 if self.side == "k" else 1
             heads = int(streams[idx].heads) if streams else 0
@@ -132,7 +140,23 @@ class PagedKVView:
 
     def materialize(self) -> Any:
         """Materialize dense [B, H, T, D] arrays (or packed 3-tuples) for callers that require them."""
-        return self.cache.keys if self.side == "k" else self.cache.values
+        c = self.cache
+        w = int(getattr(c, "window_size", 0) or 0)
+        if w > 0:
+            last_n = max(1, int(getattr(c, "_last_step_len", 1) or 1))
+            extra = max(0, last_n - 1)
+            if extra > 0:
+                mat = getattr(c, "_materialize_padded_kv", None)
+                if callable(mat):
+                    km, vm = mat(extra_tail=extra)
+                    if km is not None and vm is not None:
+                        return km if self.side == "k" else vm
+                rd = getattr(c, "_read_window_kv", None)
+                if callable(rd):
+                    rk, rv = rd(extra_tail=extra)
+                    if rk is not None and rv is not None:
+                        return rk if self.side == "k" else rv
+        return c.keys if self.side == "k" else c.values
 
     def _bypass(self, what: str) -> None:
         raise RuntimeError(
@@ -210,11 +234,18 @@ def _row_kv_for_fallback(
         start = max(valid_local, loc - need)
         take = max(0, loc - start)
         if lease.single_run:
-            rk, rv = row_cache._ensure_run_views()
-            return rk[..., start:loc, :], rv[..., start:loc, :]
-        return row_cache.pool.gather_lease_layer(
+            views = row_cache._ensure_run_views()
+            rk = views[0][..., start:loc, :]
+            rv = (
+                rk
+                if (len(views) == 1 or views[1] is None)
+                else views[1][..., start:loc, :]
+            )
+            return rk, rv
+        parts = row_cache.pool.gather_lease_layer(
             lease, row_cache.layer_idx, start, take
         )
+        return parts[0], (parts[0] if len(parts) == 1 else parts[1])
     if getattr(row_cache, "is_paged_quant", False):
         from gmlx.cache.kv_cache import _dequantize_uniform
 
@@ -246,12 +277,31 @@ def _row_kv_for_fallback(
         )
     off = int(row_cache.offset)
     if getattr(row_cache, "_dense_fallback", False):
-        return row_cache.keys[..., :off, :], row_cache.values[..., :off, :]
+        rk = row_cache.keys[..., :off, :]
+        rv = row_cache.values[..., :off, :]
+        if int(rv.shape[-1]) == 0:
+            rv = rk
+        return rk, rv
     lease = row_cache.lease
     if lease.single_run:
-        rk, rv = row_cache._ensure_run_views()
-        return rk[..., :off, :], rv[..., :off, :]
-    return row_cache.pool.gather_lease_layer(lease, row_cache.layer_idx, 0, off)
+        views = row_cache._ensure_run_views()
+        rk = views[0][..., :off, :]
+        rv = (
+            rk
+            if (len(views) == 1 or views[1] is None)
+            else views[1][..., :off, :]
+        )
+        return rk, rv
+    streams = row_cache.pool.layer_streams(row_cache.layer_idx)
+    s_idx = (
+        (0, 1)
+        if streams is not None and len(streams) >= 2
+        else (0,)
+    )
+    parts = row_cache.pool.gather_lease_layer(
+        lease, row_cache.layer_idx, 0, off, stream_indices=s_idx
+    )
+    return parts[0], (parts[0] if len(parts) == 1 else parts[1])
 
 
 def _slice_custom_row_mask(
@@ -384,6 +434,8 @@ def _per_row_fallback_attention(
             and b in last_step_dense_kv
         ):
             k_b, v_b = last_step_dense_kv[b]
+            if int(v_b.shape[-1]) == 0:
+                v_b = k_b
             w_cap = int(getattr(row_c, "max_size", 0) or 0)
             if w_cap > 0:
                 need_cap = max(0, w_cap - 1) + max(1, int(real_q))
@@ -877,26 +929,31 @@ def paged_attention(
             queries, rows, cache, scale, mask, sinks, query_pads, window
         )
 
-    # Check 2-stream dense/window pool kernel eligibility.
+    # Check 1-stream (K == V MLA), 2-stream (dense/window), or 3/5-stream (MSA/QSA/Nemochonk)
+    # pool kernel eligibility.
+    if streams is None or len(streams) not in (1, 2, 3, 5):
+        return _per_row_fallback_attention(
+            queries, rows, cache, scale, mask, sinks, query_pads, window, query_rpads
+        )
+    k_si = 0
+    v_si = 0 if len(streams) == 1 else 1
     if (
-        streams is None
-        or len(streams) != 2
-        or d not in _POOL_HEAD_DIMS
+        d not in _POOL_HEAD_DIMS
         or queries.dtype not in _POOL_DTYPES
-        or streams[0].dtype != queries.dtype
-        or streams[1].dtype != queries.dtype
-        or streams[0].width != d
-        or streams[1].width != d
-        or streams[0].heads != streams[1].heads
-        or hq % streams[0].heads != 0
+        or streams[k_si].dtype != queries.dtype
+        or streams[v_si].dtype != queries.dtype
+        or streams[k_si].width != d
+        or streams[v_si].width != d
+        or streams[k_si].heads != streams[v_si].heads
+        or hq % streams[k_si].heads != 0
         or any(length < q_len for length in lengths)
         or not _is_standard_causal_mask(mask, q_len, cache)
     ):
         return _per_row_fallback_attention(
-            queries, rows, cache, scale, mask, sinks, query_pads, window
+            queries, rows, cache, scale, mask, sinks, query_pads, window, query_rpads
         )
 
-    n_kv_heads = int(streams[0].heads)
+    n_kv_heads = int(streams[k_si].heads)
     gqa = hq // n_kv_heads
     kq = pool._kq
     max_fa_rows = 32 if d == 512 else 64
@@ -937,6 +994,8 @@ def paged_attention(
             float(scale),
             sinks=sinks,
             max_kv_len=max(1, max_kv_len),
+            k_stream_idx=k_si,
+            v_stream_idx=v_si,
         )
 
     # Narrow verify (qL 2..4, gqa*qL < 18, no window) or sinks present:
@@ -949,6 +1008,8 @@ def paged_attention(
             float(scale),
             sinks=sinks,
             max_kv_len=max(1, max_kv_len),
+            k_stream_idx=k_si,
+            v_stream_idx=v_si,
         )
 
     fa_cand = (
@@ -985,6 +1046,8 @@ def paged_attention(
             q_len,
             window=int(window),
             max_kv_len=max(1, max_kv_len),
+            k_stream_idx=k_si,
+            v_stream_idx=v_si,
         )
         return out.reshape(b_size, hq, q_len, d)
 
@@ -998,8 +1061,10 @@ def paged_attention(
             float(scale),
             sinks=sinks,
             max_kv_len=max(1, max_kv_len),
+            k_stream_idx=k_si,
+            v_stream_idx=v_si,
         )
 
     return _per_row_fallback_attention(
-        queries, rows, cache, scale, mask, sinks, query_pads, window
+        queries, rows, cache, scale, mask, sinks, query_pads, window, query_rpads
     )

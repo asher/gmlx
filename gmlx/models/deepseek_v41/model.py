@@ -1236,14 +1236,21 @@ _prefill_decay.register_transient_declaration(
 
 def _batch_left_padding(local_cache, B: int) -> Optional[mx.array]:
     """Per-row int32 left padding for an unrotated left-padded batch cache
-    (``BatchRotatingKVCache`` with no right-padding lengths active), else
-    None."""
+    (``BatchRotatingKVCache`` or unwrapped ``PagedBatchWindowKVCache`` with no
+    right-padding lengths active), else None."""
     if (
         local_cache is None
         or getattr(local_cache, "rotated", False)
         or getattr(local_cache, "_lengths", None) is not None
     ):
         return None
+    if getattr(local_cache, "is_paged_window", False) and getattr(
+        local_cache, "is_paged_batch", False
+    ):
+        if int(getattr(local_cache, "_idx", 0)) > int(
+            getattr(local_cache, "max_size", 0)
+        ):
+            return None
     lp = getattr(local_cache, "left_padding", None)
     if not isinstance(lp, mx.array) or lp.shape != (B,):
         return None
@@ -1258,6 +1265,8 @@ class DeepseekV41Attention(nn.Module):
     a kv-source layer does, and the layers after it read that pool and
     the top-k their index source published. (reference Attention)
     """
+
+    reads_paged_kv = True
 
     def __init__(self, config: ModelArgs, layer_idx: int):
         super().__init__()
@@ -1537,6 +1546,8 @@ class DeepseekV41Attention(nn.Module):
             )
             return _ret(out, False)
         pmask = _pool_mask(streams.pool_cache, plen, L, offset, streams.ratio)
+        if hasattr(kv, "materialize"):
+            kv = kv.materialize()
         if plen <= self.index_topk:
             if not self.training and isinstance(kv, mx.array) and _nax_sparse_decode_ok(q):
                 idx = mx.broadcast_to(
@@ -1796,6 +1807,8 @@ class DeepseekV41Attention(nn.Module):
                     _rope_q_fallback(), kv, mask, local_cache, sinks, banded, block
                 )
         else:
+            if hasattr(kv, "materialize"):
+                kv = kv.materialize()
             pmask = _pool_mask(streams.pool_cache, plen, n_full, q0, streams.ratio)
             if plen <= self.index_topk:
                 # Every reachable position fits, so the gather would select
@@ -2501,7 +2514,14 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         """A never-written tail window cache gets an empty state (the
         generation loop evaluates every cache after a chunk). Its offset
         counts the rows it holds, as the rotating cache expects."""
-        if local is not None and getattr(local, "keys", None) is None:
+        if local is None:
+            return
+        is_empty = (
+            local.empty()
+            if getattr(local, "is_paged", False)
+            else getattr(local, "keys", None) is None
+        )
+        if is_empty:
             local.update_and_fetch(
                 mx.zeros((B, 1, 0, self.args.head_dim), dtype=dtype),
                 mx.zeros((B, 1, 0, 0)),

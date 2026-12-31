@@ -108,6 +108,18 @@ def _store_helpers():
     return _HELPERS
 
 
+def _iter_cache_leaves(items):
+    """Yield leaf cache / span entries, unwrapping any nested CacheList."""
+    stack = list(reversed(items or ()))
+    while stack:
+        node = stack.pop()
+        subs = getattr(node, "caches", None)
+        if isinstance(subs, (list, tuple)):
+            stack.extend(reversed(subs))
+            continue
+        yield node
+
+
 def _release_exact_entry(entry) -> None:
     """Release any PageSpan / LayerPageSpan held by an exact-tier entry."""
     if entry is None:
@@ -115,7 +127,7 @@ def _release_exact_entry(entry) -> None:
     pc = getattr(entry, "prompt_cache", None)
     if not pc:
         return
-    for item in pc:
+    for item in _iter_cache_leaves(pc):
         rel = getattr(item, "release", None)
         if callable(rel):
             try:
@@ -130,7 +142,10 @@ def _exact_entry_is_paged(entry) -> bool:
         return False
     from .page_pool import KVarNPageSpan, LayerPageSpan
 
-    return any(isinstance(item, (LayerPageSpan, KVarNPageSpan)) for item in pc)
+    return any(
+        isinstance(item, (LayerPageSpan, KVarNPageSpan))
+        for item in _iter_cache_leaves(pc)
+    )
 
 
 class GmlxAPCManager(_apc.APCManager):
@@ -548,12 +563,15 @@ class GmlxAPCManager(_apc.APCManager):
             dp = pool_for_kind(kv_pool, "dense")
             wp = pool_for_kind(kv_pool, "window")
             kp = pool_for_kind(kv_pool, "kvarn")
+            qp = pool_for_kind(kv_pool, "qsa")
             if dp is not None:
                 snap["kv_pool"] = _pool_snap(dp)
             if wp is not None:
                 snap["window_kv_pool"] = _pool_snap(wp)
             if kp is not None:
                 snap["kvarn_kv_pool"] = _pool_snap(kp)
+            if qp is not None:
+                snap["qsa_kv_pool"] = _pool_snap(qp)
         return snap
 
     def reset_stats(self) -> None:
@@ -623,7 +641,7 @@ class GmlxAPCManager(_apc.APCManager):
                     if h is not None and not getattr(h, "is_paged", False):
                         total += b.resident_bytes()
             for e in self._exact_cache.values():
-                for c in e.prompt_cache:
+                for c in _iter_cache_leaves(e.prompt_cache):
                     if has_pool and isinstance(c, LayerPageSpan):
                         continue
                     if has_pool and isinstance(c, KVarNPageSpan):
@@ -735,7 +753,7 @@ class GmlxAPCManager(_apc.APCManager):
                         continue
                     total += b.resident_bytes()
             for e in self._exact_cache.values():
-                for c in e.prompt_cache:
+                for c in _iter_cache_leaves(e.prompt_cache):
                     if has_pool and isinstance(c, LayerPageSpan):
                         continue
                     if has_pool and isinstance(c, KVarNPageSpan):
@@ -833,7 +851,7 @@ class GmlxAPCManager(_apc.APCManager):
 
         os_b = 0
         elig_paged_b = 0
-        for c in prompt_cache:
+        for c in _iter_cache_leaves(prompt_cache):
             nb = getattr(c, "nbytes", 0)
             nb_i = int(nb) if isinstance(nb, int) else 0
             if has_pool and isinstance(c, LayerPageSpan):
@@ -1178,6 +1196,7 @@ class GmlxAPCManager(_apc.APCManager):
                         continue
                     trimmable = all(
                         isinstance(c, LayerPageSpan)
+                        and not getattr(c, "kind", "")
                         and not (
                             c.span.window_size > 0
                             and (
@@ -1205,7 +1224,7 @@ class GmlxAPCManager(_apc.APCManager):
                     return None, 0
                 seen_s: set[int] = set()
                 pin_ok = True
-                for item in best_entry.prompt_cache:
+                for item in _iter_cache_leaves(best_entry.prompt_cache):
                     if isinstance(item, KVarNPageSpan):
                         if id(item) not in seen_s:
                             seen_s.add(id(item))
@@ -1245,83 +1264,154 @@ class GmlxAPCManager(_apc.APCManager):
             ok = False
             retry_stale = False
             leases_by_span: dict[Any, Any] = {}
-            try:
-                for item in stored_items:
-                    if isinstance(item, LayerPageSpan):
-                        sp = item.span
-                        lease = leases_by_span.get(id(sp))
-                        if lease is None:
-                            lease = sp.pool.create_lease(window_size=sp.window_size)
-                            leases_by_span[id(sp)] = lease
-                        if sp.window_size > 0:
-                            w_c = int(getattr(item, "max_size", 0) or sp.window_size)
-                            pc: Any = PagedWindowKVCache.create(
-                                sp.pool, lease, item.layer_idx, w_c
-                            )
-                        elif int(getattr(item, "bits", 0) or 0) > 0:
-                            pc = PagedQuantizedKVCache.create(
-                                sp.pool,
-                                lease,
-                                item.layer_idx,
-                                group_size=int(getattr(item, "group_size", 64) or 64),
-                                bits=int(item.bits),
-                            )
-                        else:
-                            pc = PagedKVCache.create(sp.pool, lease, item.layer_idx)
-                        pc.set_pending_span(sp, prefix_len)
-                        warm.append(pc)
-                    elif isinstance(item, KVarNPageSpan):
-                        kpool = (
-                            item.span.pool
-                            if item.span is not None
-                            else item.pool
-                        )
-                        if kpool is None:
-                            warm.append(item.to_dense_kvarn())
-                            continue
-                        k_key = (
-                            "kvarn",
-                            id(kpool),
-                            id(item.span) if item.span is not None else 0,
-                        )
-                        lease = leases_by_span.get(k_key)
-                        if lease is None:
-                            lease = kpool.create_lease()
-                            leases_by_span[k_key] = lease
-                        meta = item.meta_state
-                        k_bits = int(meta[4])
-                        v_bits = int(meta[5])
-                        sink_cap = int(meta[6])
-                        tail_cap = int(meta[7])
-                        pc_k = PagedKVarNKVCache.create(
-                            kpool,
+            from .kv_cache import CacheList
+
+            def _restore_exact_item(item: Any) -> Any:
+                nonlocal retry_stale
+                if isinstance(item, CacheList):
+                    subs_out: list[Any] = []
+                    for sub in item.caches:
+                        got_sub = _restore_exact_item(sub)
+                        if got_sub is None:
+                            return None
+                        subs_out.append(got_sub)
+                    return CacheList(*subs_out)
+                if isinstance(item, LayerPageSpan):
+                    sp = item.span
+                    lease = leases_by_span.get(id(sp))
+                    if lease is None:
+                        lease = sp.pool.create_lease(window_size=sp.window_size)
+                        leases_by_span[id(sp)] = lease
+                    kind = getattr(item, "kind", "") or ""
+                    if kind == "qsa":
+                        from .paged_qsa import PagedQSAKVCache
+
+                        pc: Any = PagedQSAKVCache.create(
+                            sp.pool,
                             lease,
                             item.layer_idx,
-                            k_bits=k_bits,
-                            v_bits=v_bits,
-                            tail_tokens=tail_cap,
-                            sink_tokens=sink_cap,
+                            ratio=int(getattr(item, "ratio", 4) or 4),
                         )
-                        pc_k.restore_kvarn_span(item)
-                        warm.append(pc_k)
+                        pc.set_pending_span(
+                            sp,
+                            prefix_len,
+                            has_pos=bool(getattr(item, "has_pos", False)),
+                            n_blocks=int(getattr(item, "n_blocks", 0) or 0),
+                        )
+                        return pc
+                    if kind == "hy_v4":
+                        from .paged_latent import PagedHyV4KVCache
+
+                        pc = PagedHyV4KVCache.create(sp.pool, lease, item.layer_idx)
+                        if getattr(item, "v_dtype", None) is not None:
+                            object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                        pc.set_pending_span(sp, prefix_len)
+                        return pc
+                    if kind == "hy_v4_flash":
+                        from .paged_latent import PagedHyV4FlashKVCache
+
+                        pc = PagedHyV4FlashKVCache.create(
+                            sp.pool, lease, item.layer_idx
+                        )
+                        if getattr(item, "v_dtype", None) is not None:
+                            object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                        pc.set_pending_span(sp, prefix_len)
+                        return pc
+                    if kind == "msa":
+                        from .paged_latent import PagedMSAKVCache
+
+                        pc = PagedMSAKVCache.create(sp.pool, lease, item.layer_idx)
+                        pc.set_pending_span(sp, prefix_len)
+                        return pc
+                    if kind == "nemochonk":
+                        from .paged_latent import PagedNemochonkAttnCache
+
+                        pc = PagedNemochonkAttnCache.create(
+                            sp.pool, lease, item.layer_idx
+                        )
+                        pc.set_pending_span(sp, prefix_len)
+                        return pc
+                    if sp.window_size > 0:
+                        w_c = int(getattr(item, "max_size", 0) or sp.window_size)
+                        pc = PagedWindowKVCache.create(
+                            sp.pool, lease, item.layer_idx, w_c
+                        )
+                        if getattr(item, "v_dtype", None) is not None:
+                            object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                    elif int(getattr(item, "bits", 0) or 0) > 0:
+                        pc = PagedQuantizedKVCache.create(
+                            sp.pool,
+                            lease,
+                            item.layer_idx,
+                            group_size=int(getattr(item, "group_size", 64) or 64),
+                            bits=int(item.bits),
+                        )
                     else:
-                        cloned = _apc._clone_cache_entry_for_apc(
-                            item,
-                            min_capacity_tokens=len(token_tuple),
-                            eval_targets=pending_clones,
-                        )
-                        if cloned is None:
-                            evicted_stale = None
-                            with self.lock:
-                                if self._exact_cache.get(best_key) is best_entry:
-                                    evicted_stale = self._exact_cache.pop(best_key, None)
-                            if evicted_stale is not None:
-                                _release_exact_entry(evicted_stale)
-                            failed_entries.append(best_entry)
-                            failed_ids.add(id(best_entry))
-                            retry_stale = True
-                            break
-                        warm.append(cloned)
+                        pc = PagedKVCache.create(sp.pool, lease, item.layer_idx)
+                        if getattr(item, "v_dtype", None) is not None:
+                            object.__setattr__(pc, "_v_dtype", item.v_dtype)
+                    pc.set_pending_span(sp, prefix_len)
+                    return pc
+                if isinstance(item, KVarNPageSpan):
+                    kpool = (
+                        item.span.pool
+                        if item.span is not None
+                        else item.pool
+                    )
+                    if kpool is None:
+                        return item.to_dense_kvarn()
+                    k_key = (
+                        "kvarn",
+                        id(kpool),
+                        id(item.span) if item.span is not None else 0,
+                    )
+                    lease = leases_by_span.get(k_key)
+                    if lease is None:
+                        lease = kpool.create_lease()
+                        leases_by_span[k_key] = lease
+                    meta = item.meta_state
+                    k_bits = int(meta[4])
+                    v_bits = int(meta[5])
+                    sink_cap = int(meta[6])
+                    tail_cap = int(meta[7])
+                    pc_k = PagedKVarNKVCache.create(
+                        kpool,
+                        lease,
+                        item.layer_idx,
+                        k_bits=k_bits,
+                        v_bits=v_bits,
+                        tail_tokens=tail_cap,
+                        sink_tokens=sink_cap,
+                    )
+                    pc_k.restore_kvarn_span(item)
+                    return pc_k
+                cloned = _apc._clone_cache_entry_for_apc(
+                    item,
+                    min_capacity_tokens=len(token_tuple),
+                    eval_targets=pending_clones,
+                )
+                if cloned is None:
+                    evicted_stale = None
+                    with self.lock:
+                        if (
+                            best_key is not None
+                            and self._exact_cache.get(best_key) is best_entry
+                        ):
+                            evicted_stale = self._exact_cache.pop(best_key, None)
+                    if evicted_stale is not None:
+                        _release_exact_entry(evicted_stale)
+                    failed_entries.append(best_entry)
+                    failed_ids.add(id(best_entry))
+                    retry_stale = True
+                    return None
+                return cloned
+
+            try:
+                for item in stored_items:
+                    restored = _restore_exact_item(item)
+                    if retry_stale or restored is None:
+                        break
+                    warm.append(restored)
                 if not retry_stale:
                     if pending_clones:
                         import mlx.core as mx
@@ -1350,7 +1440,10 @@ class GmlxAPCManager(_apc.APCManager):
 
     def store_exact_cache(self, token_ids, prompt_cache, *, extra_hash=0,
                           materialize=None, retire: bool = False):
-        if any(getattr(c, "is_paged_batch", False) for c in prompt_cache):
+        if any(
+            getattr(c, "is_paged_batch", False)
+            for c in _iter_cache_leaves(prompt_cache)
+        ):
             return False
         salt = salt_at(extra_hash, len(token_ids)) ^ self._exact_extra_salt
         has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
@@ -1367,7 +1460,7 @@ class GmlxAPCManager(_apc.APCManager):
             watch_prefix_cache(self, prompt_cache)
         if materialize is None and any(
             getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
-            for c in prompt_cache
+            for c in _iter_cache_leaves(prompt_cache)
         ):
             out = self._store_exact_paged(
                 token_ids, prompt_cache, extra_hash=extra_hash, salt=salt,
@@ -1431,12 +1524,15 @@ class GmlxAPCManager(_apc.APCManager):
         can_disk = self.disk is not None and not has_remote
         if (self._exact_cache_max <= 0 and not can_disk) or not token_ids:
             return False
-        if any(getattr(c, "is_paged_batch", False) for c in prompt_cache):
+        if any(
+            getattr(c, "is_paged_batch", False)
+            for c in _iter_cache_leaves(prompt_cache)
+        ):
             return False
-        # Group active paged layers by (pool, lease) and refuse multiple distinct
-        # leases on the same pool (ambiguous ownership).
+        # Group active paged leaves (including inside CacheList) by (pool, lease)
+        # and refuse multiple distinct leases on the same pool.
         groups: dict[int, tuple[Any, Any, list[Any]]] = {}
-        for c in prompt_cache:
+        for c in _iter_cache_leaves(prompt_cache):
             if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
                 pid = id(c.pool)
                 grp = groups.get(pid)
@@ -1450,7 +1546,13 @@ class GmlxAPCManager(_apc.APCManager):
             return False
         token_tuple = tuple(int(t) for t in token_ids)
         plen = len(token_tuple)
-        from .kv_cache import KVCache, QuantizedKVCache, RotatingKVCache, is_truncatable_kv_layer
+        from .kv_cache import (
+            CacheList,
+            KVCache,
+            QuantizedKVCache,
+            RotatingKVCache,
+            is_truncatable_kv_layer,
+        )
 
         all_plain_kv = all(is_truncatable_kv_layer(c) for c in prompt_cache)
         for _pid, (_pool, _lease, layers) in groups.items():
@@ -1458,7 +1560,7 @@ class GmlxAPCManager(_apc.APCManager):
             if len(offsets) != 1:
                 return False
             layer_off = next(iter(offsets))
-            if getattr(_pool, "pool_kind", "dense") == "kvarn":
+            if getattr(_pool, "pool_kind", "dense") in ("kvarn", "qsa"):
                 if layer_off != plen:
                     return False
             elif _lease.window_size > 0:
@@ -1554,115 +1656,153 @@ class GmlxAPCManager(_apc.APCManager):
                 if retire and not was_retired:
                     retire_undos.append((pool, lease))
 
-            for c in prompt_cache:
-                if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+            def _exact_offset_ok(entry: Any) -> bool:
+                subs = getattr(entry, "caches", None)
+                if subs is not None:
+                    return all(_exact_offset_ok(sub) for sub in subs)
+                # Only token-indexed KV caches have offset equal to token count;
+                # pooled caches (e.g. DS4PoolingCache) count pooled blocks.
+                if isinstance(entry, (KVCache, RotatingKVCache, QuantizedKVCache)):
+                    off_e = getattr(entry, "offset", None)
+                    if isinstance(off_e, int):
+                        return off_e == plen
+                return True
+
+            def _store_exact_item(c: Any) -> Any:
+                if isinstance(c, CacheList):
+                    sub_items: list[Any] = []
+                    for sub in c.caches:
+                        got = _store_exact_item(sub)
+                        if got is None:
+                            for prev in _iter_cache_leaves(sub_items):
+                                if isinstance(prev, (LayerPageSpan, KVarNPageSpan)):
+                                    prev.release()
+                            return None
+                        sub_items.append(got)
+                    return CacheList(*sub_items)
+                if getattr(c, "is_paged", False) and not getattr(
+                    c, "_dense_fallback", False
+                ):
                     sp = spans_by_pool[id(c.pool)]
                     if getattr(c, "is_paged_kvarn", False):
-                        ksp = c.capture_kvarn_span(
+                        return c.capture_kvarn_span(
                             retire=bool(retire),
                             shared_records_span=sp,
                         )
-                        if ksp is None:
-                            return False
-                        stored_items.append(ksp)
-                    else:
-                        sp.add_holder_ref()
-                        stored_items.append(
-                            LayerPageSpan(
-                                sp,
-                                c.layer_idx,
-                                max_size=int(getattr(c, "max_size", 0) or 0),
-                                bits=(
-                                    int(getattr(c, "bits", 0) or 0)
-                                    if getattr(c, "is_paged_quant", False)
-                                    else 0
-                                ),
-                                group_size=(
-                                    int(getattr(c, "group_size", 64) or 64)
-                                    if getattr(c, "is_paged_quant", False)
-                                    else 64
-                                ),
-                            )
+                    sp.add_holder_ref()
+                    kind = ""
+                    ratio_v = 0
+                    has_pos_v = False
+                    n_blocks_v = 0
+                    if getattr(c, "is_paged_qsa", False):
+                        kind = "qsa"
+                        ratio_v = int(getattr(c, "ratio", 4) or 4)
+                        has_pos_v = bool(getattr(c, "_has_pos", False))
+                        n_blocks_v = min(
+                            int(getattr(c, "_n_blocks", 0) or 0),
+                            plen // max(1, ratio_v),
                         )
-                else:
-                    miss_flag: list[bool] = []
-                    cloned = _apc._clone_cache_entry_for_apc(
-                        c,
-                        min_capacity_tokens=None,
-                        eval_targets=pending_clones,
-                        _remote_miss=miss_flag,
+                    elif getattr(c, "is_paged_hy_v4", False):
+                        kind = "hy_v4"
+                    elif getattr(c, "is_paged_hy_v4_flash", False):
+                        kind = "hy_v4_flash"
+                    elif getattr(c, "is_paged_msa", False):
+                        kind = "msa"
+                    elif getattr(c, "is_paged_nemochonk", False):
+                        kind = "nemochonk"
+                    return LayerPageSpan(
+                        sp,
+                        c.layer_idx,
+                        max_size=int(getattr(c, "max_size", 0) or 0),
+                        bits=(
+                            int(getattr(c, "bits", 0) or 0)
+                            if getattr(c, "is_paged_quant", False)
+                            else 0
+                        ),
+                        group_size=(
+                            int(getattr(c, "group_size", 64) or 64)
+                            if getattr(c, "is_paged_quant", False)
+                            else 64
+                        ),
+                        kind=kind,
+                        ratio=ratio_v,
+                        has_pos=has_pos_v,
+                        n_blocks=n_blocks_v,
+                        v_dtype=getattr(c, "_v_dtype", None),
                     )
-                    if cloned is None:
-                        with self.lock:
-                            if miss_flag:
-                                self.stats.record_reject(
-                                    "remote_unavailable",
-                                    token_len=len(token_tuple),
+                miss_flag: list[bool] = []
+                cloned = _apc._clone_cache_entry_for_apc(
+                    c,
+                    min_capacity_tokens=None,
+                    eval_targets=pending_clones,
+                    _remote_miss=miss_flag,
+                )
+                if cloned is None:
+                    with self.lock:
+                        if miss_flag:
+                            self.stats.record_reject(
+                                "remote_unavailable",
+                                token_len=len(token_tuple),
+                            )
+                        else:
+                            self.stats.record_reject(
+                                "unclonable",
+                                types=[type(x).__name__ for x in prompt_cache],
+                                token_len=len(token_tuple),
+                            )
+                    return None
+                is_trunc_plain = (
+                    all_plain_kv
+                    and isinstance(cloned, KVCache)
+                    and is_truncatable_kv_layer(cloned)
+                )
+                if isinstance(cloned, RotatingKVCache):
+                    if int(getattr(cloned, "offset", 0) or 0) != plen:
+                        return None
+                elif is_trunc_plain:
+                    cl_off = int(getattr(cloned, "offset", 0) or 0)
+                    if cl_off > plen:
+                        import mlx.core as mx
+
+                        if (
+                            type(cloned) is KVCache
+                            and cloned.keys is not None
+                            and cloned.values is not None
+                        ):
+                            tk = mx.contiguous(cloned.keys[..., :plen, :])
+                            tv = mx.contiguous(cloned.values[..., :plen, :])
+                            cloned.keys = tk
+                            cloned.values = tv
+                            cloned.offset = plen
+                            pending_clones.extend((tk, tv))
+                        else:
+                            if int(cloned.trim(cl_off - plen)) != cl_off - plen:
+                                return None
+                            st = cloned.state
+                            if isinstance(st, tuple):
+                                compacted = tuple(
+                                    mx.contiguous(a)
+                                    if isinstance(a, mx.array)
+                                    else a
+                                    for a in st
                                 )
-                            else:
-                                self.stats.record_reject(
-                                    "unclonable",
-                                    types=[type(x).__name__ for x in prompt_cache],
-                                    token_len=len(token_tuple),
+                                cloned.state = compacted
+                                pending_clones.extend(
+                                    a
+                                    for a in compacted
+                                    if isinstance(a, mx.array)
                                 )
-                        return False
-                    plen = len(token_tuple)
+                    elif cl_off != plen:
+                        return None
+                elif not _exact_offset_ok(cloned):
+                    return None
+                return cloned
 
-                    def _exact_offset_ok(entry: Any) -> bool:
-                        subs = getattr(entry, "caches", None)
-                        if subs is not None:
-                            return all(_exact_offset_ok(sub) for sub in subs)
-                        off_e = getattr(entry, "offset", None)
-                        if isinstance(off_e, int):
-                            return off_e == plen
-                        return True
-
-                    is_trunc_plain = (
-                        all_plain_kv
-                        and isinstance(cloned, KVCache)
-                        and is_truncatable_kv_layer(cloned)
-                    )
-                    if isinstance(cloned, RotatingKVCache):
-                        if int(getattr(cloned, "offset", 0) or 0) != plen:
-                            return False
-                    elif is_trunc_plain:
-                        cl_off = int(getattr(cloned, "offset", 0) or 0)
-                        if cl_off > plen:
-                            import mlx.core as mx
-
-                            if (
-                                type(cloned) is KVCache
-                                and cloned.keys is not None
-                                and cloned.values is not None
-                            ):
-                                tk = mx.contiguous(cloned.keys[..., :plen, :])
-                                tv = mx.contiguous(cloned.values[..., :plen, :])
-                                cloned.keys = tk
-                                cloned.values = tv
-                                cloned.offset = plen
-                                pending_clones.extend((tk, tv))
-                            else:
-                                if int(cloned.trim(cl_off - plen)) != cl_off - plen:
-                                    return False
-                                st = cloned.state
-                                if isinstance(st, tuple):
-                                    compacted = tuple(
-                                        mx.contiguous(a)
-                                        if isinstance(a, mx.array)
-                                        else a
-                                        for a in st
-                                    )
-                                    cloned.state = compacted
-                                    pending_clones.extend(
-                                        a
-                                        for a in compacted
-                                        if isinstance(a, mx.array)
-                                    )
-                        elif cl_off != plen:
-                            return False
-                    elif not _exact_offset_ok(cloned):
-                        return False
-                    stored_items.append(cloned)
+            for c in prompt_cache:
+                got_item = _store_exact_item(c)
+                if got_item is None:
+                    return False
+                stored_items.append(got_item)
             if pending_clones:
                 import mlx.core as mx
 
@@ -1673,7 +1813,7 @@ class GmlxAPCManager(_apc.APCManager):
                     if any(
                         getattr(c, "cluster_remote", False)
                         and getattr(c, "evicted", False)
-                        for c in stored_items
+                        for c in _iter_cache_leaves(stored_items)
                     ):
                         self.stats.record_reject(
                             "remote_unavailable",
@@ -1697,7 +1837,7 @@ class GmlxAPCManager(_apc.APCManager):
                     stored_mem = True
                     if can_disk and self.disk is not None:
                         seen_dp: set[int] = set()
-                        for item in stored_items:
+                        for item in _iter_cache_leaves(stored_items):
                             if isinstance(item, KVarNPageSpan) and id(item) not in seen_dp:
                                 seen_dp.add(id(item))
                                 if item.pin():
@@ -1722,47 +1862,119 @@ class GmlxAPCManager(_apc.APCManager):
 
                     from .kv_cache import KVCache, RotatingKVCache
 
-                    disk_cache = []
                     disk_eval: list[Any] = []
-                    for item in stored_items:
+
+                    def _to_disk_item(item: Any) -> Any:
+                        if isinstance(item, CacheList):
+                            return CacheList(
+                                *[_to_disk_item(sub) for sub in item.caches]
+                            )
                         if isinstance(item, KVarNPageSpan):
                             dkv = item.to_dense_kvarn()
                             disk_eval.extend(dkv.state)
-                            disk_cache.append(dkv)
-                        elif isinstance(item, LayerPageSpan):
+                            return dkv
+                        if isinstance(item, LayerPageSpan):
+                            kind = getattr(item, "kind", "") or ""
+                            if kind == "qsa":
+                                from gmlx.models.qwen4_exp.model import QSAKVCache
+
+                                hp = bool(getattr(item, "has_pos", False))
+                                s_idx = (0, 1, 2, 4) if hp else (0, 1, 2)
+                                arrs, off = item.materialize_streams(
+                                    stream_indices=s_idx
+                                )
+                                qc_q = QSAKVCache(int(getattr(item, "ratio", 4) or 4))
+                                if off > 0 and len(arrs) >= 3:
+                                    k_q, v_q = arrs[0], arrs[1]
+                                    ik_q = arrs[2].reshape(1, int(off), -1)
+                                    if hp and len(arrs) >= 4:
+                                        pos_q = arrs[3][0, :, : int(off), 0][:, None, :]
+                                        disk_eval.extend((k_q, v_q, ik_q, pos_q))
+                                        qc_q.state = (k_q, v_q, ik_q, pos_q)
+                                    else:
+                                        disk_eval.extend((k_q, v_q, ik_q))
+                                        qc_q.state = (k_q, v_q, ik_q)
+                                return qc_q
+                            if kind == "msa":
+                                from gmlx.models.minimax_m3 import MSAKVCache
+
+                                arrs, off = item.materialize_streams(
+                                    stream_indices=(0, 1, 2)
+                                )
+                                mc = MSAKVCache()
+                                if off > 0 and len(arrs) >= 3:
+                                    k_m, v_m = arrs[0], arrs[1]
+                                    ik_m = arrs[2].reshape(1, int(off), -1)
+                                    disk_eval.extend((k_m, v_m, ik_m))
+                                    mc.state = (k_m, v_m, ik_m)
+                                return mc
+                            if kind == "nemochonk":
+                                from gmlx.models.nemochonk.cache import (
+                                    NemochonkAttnCache,
+                                )
+
+                                arrs, off = item.materialize_streams(
+                                    stream_indices=(0, 1, 2)
+                                )
+                                nc = NemochonkAttnCache()
+                                if off > 0 and len(arrs) >= 3:
+                                    k_n, v_n = arrs[0], arrs[1]
+                                    ik_n = arrs[2].reshape(1, int(off), -1)
+                                    disk_eval.extend((k_n, v_n, ik_n))
+                                    nc.state = (k_n, v_n, ik_n)
+                                return nc
                             k, v, off = item.materialize()
                             if isinstance(k, tuple):
                                 disk_eval.extend(k)
                                 disk_eval.extend(v)
                                 qc = QuantizedKVCache(
-                                    group_size=int(getattr(item, "group_size", 64) or 64),
+                                    group_size=int(
+                                        getattr(item, "group_size", 64) or 64
+                                    ),
                                     bits=int(getattr(item, "bits", 8) or 8),
                                 )
                                 qc.keys = k
                                 qc.values = v
                                 qc.offset = off
-                                disk_cache.append(qc)
-                            else:
-                                disk_eval.extend((k, v))
-                                if item.span.window_size > 0:
-                                    w_c = int(
-                                        getattr(item, "max_size", 0)
-                                        or item.span.window_size
-                                    )
-                                    rc = RotatingKVCache(max_size=w_c, keep=0)
-                                    rc.keys = k
-                                    rc.values = v
-                                    rc.offset = off
-                                    rc._idx = int(k.shape[2])
-                                    disk_cache.append(rc)
-                                else:
-                                    kc = KVCache()
-                                    kc.keys = k
-                                    kc.values = v
-                                    kc.offset = off
-                                    disk_cache.append(kc)
-                        else:
-                            disk_cache.append(item)
+                                return qc
+                            disk_eval.extend((k, v))
+                            if kind == "hy_v4":
+                                from gmlx.models.hy_v4.model import HyV4KVCache
+
+                                hc = HyV4KVCache()
+                                hc.keys = k
+                                hc.values = v
+                                hc.offset = off
+                                return hc
+                            if kind == "hy_v4_flash":
+                                from gmlx.models.hy_v4_flash.model import (
+                                    HyV4FlashKVCache,
+                                )
+
+                                hfc = HyV4FlashKVCache()
+                                hfc.keys = k
+                                hfc.values = v
+                                hfc.offset = off
+                                return hfc
+                            if item.span.window_size > 0:
+                                w_c = int(
+                                    getattr(item, "max_size", 0)
+                                    or item.span.window_size
+                                )
+                                rc = RotatingKVCache(max_size=w_c, keep=0)
+                                rc.keys = k
+                                rc.values = v
+                                rc.offset = off
+                                rc._idx = int(k.shape[2])
+                                return rc
+                            kc = KVCache()
+                            kc.keys = k
+                            kc.values = v
+                            kc.offset = off
+                            return kc
+                        return item
+
+                    disk_cache = [_to_disk_item(item) for item in stored_items]
                     if disk_eval:
                         guard.eval(
                             *disk_eval,
@@ -1783,7 +1995,7 @@ class GmlxAPCManager(_apc.APCManager):
                 except Exception:  # noqa: S110 - best-effort unpin on cleanup
                     pass
             if not stored_mem:
-                for item in stored_items:
+                for item in _iter_cache_leaves(stored_items):
                     if isinstance(item, (LayerPageSpan, KVarNPageSpan)):
                         item.release()
                 for pool, lease in retire_undos:
@@ -1817,6 +2029,11 @@ class GmlxAPCManager(_apc.APCManager):
         if any(
             getattr(c, "is_paged_window", False)
             or getattr(c, "is_paged_kvarn", False)
+            or getattr(c, "is_paged_qsa", False)
+            or getattr(c, "is_paged_msa", False)
+            or getattr(c, "is_paged_hy_v4", False)
+            or getattr(c, "is_paged_nemochonk", False)
+            or getattr(c, "preserve_auxiliary_kv_state", False)
             or getattr(c, "is_paged_batch", False)
             for c in paged_caches
         ):

@@ -1128,25 +1128,16 @@ def _extend_cache(cache_a, cache_b):
     # dense rows into the pool so the live paged batch avoids copying every row
     # to dense (falls back to to_dense_batch on OOM or mismatch).
     ingested_b = None
+    from gmlx.cache.paged_kv import (  # gmlx: recursive CacheList + M6 paged join
+        _entry_has_active_paged,
+        _reconcile_paged_extend_pair,
+        ingest_dense_stack_for_paged_batch,
+    )
+
     if any(
-        (
-            (
-                getattr(ca, "is_paged_batch", False)
-                or getattr(ca, "is_paged", False)
-            )
-            and not getattr(ca, "_dense_fallback", False)
-        )
-        and not (
-            (
-                getattr(cb, "is_paged_batch", False)
-                or getattr(cb, "is_paged", False)
-            )
-            and not getattr(cb, "_dense_fallback", False)
-        )
+        _entry_has_active_paged(ca) and not _entry_has_active_paged(cb)
         for ca, cb in zip(cache_a, cache_b)
     ):
-        from gmlx.cache.paged_kv import ingest_dense_stack_for_paged_batch
-
         ingested_b = ingest_dense_stack_for_paged_batch(list(cache_a), list(cache_b))
     src_b = ingested_b if ingested_b is not None else cache_b
     # gmlx: snapshot pre-extend cache_a identities so partial-failure unwind
@@ -1247,29 +1238,12 @@ def _extend_cache(cache_a, cache_b):
             for entry in (ca, cb):
                 if not callable(getattr(entry, "extend", None)):
                     raise ValueError(f"{type(entry)} does not yet support batching")
-            # gmlx: mixed paged-batch + dense-batch join demotes the paged side to a
-            # submitted dense BatchKVCache before extend() so source leases release cleanly.
-            # Also unwrap any _dense_fallback paged batch when its partner is dense or demoted.
-            ca_paged = getattr(ca, "is_paged_batch", False) and not getattr(
-                ca, "_dense_fallback", False
-            )
-            cb_paged = getattr(cb, "is_paged_batch", False) and not getattr(
-                cb, "_dense_fallback", False
-            )
-            if ca_paged != cb_paged:
-                if ca_paged:
-                    ca = ca.to_dense_batch()
-                if cb_paged:
-                    cb = cb.to_dense_batch()
-            if not (ca_paged and cb_paged):
-                if getattr(ca, "is_paged_batch", False) and getattr(
-                    ca, "_dense_fallback", False
-                ):
-                    ca = ca.to_dense_batch()
-                if getattr(cb, "is_paged_batch", False) and getattr(
-                    cb, "_dense_fallback", False
-                ):
-                    cb = cb.to_dense_batch()
+            # gmlx: reconcile paged/dense and supports_paged_view=False batch
+            # pairs recursively across CacheList wrappers before extend().
+            ca, cb, _dem = _reconcile_paged_extend_pair(ca, cb)
+            for _d in _dem:
+                if _d is not ca and _d is not cb:
+                    replaced.append(_d)
             extended.append(ca)
             if ca is ca_orig:
                 _record_mutated_targets(ca)

@@ -313,7 +313,7 @@ class TestPagedQuantModesAndBuilder:
             ("window", "kvarn")
         )
         assert paged_kv_modes({"GMLX_KV_PAGED": "all"}) == frozenset(
-            ("dense", "window", "kv8", "kvarn")
+            ("dense", "window", "kv8", "kvarn", "latent", "qsa")
         )
         assert paged_kv8_enabled({"GMLX_KV_PAGED": "kv8"}) is True
         assert paged_kv8_enabled({"GMLX_KV_PAGED": "dense"}) is False

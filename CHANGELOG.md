@@ -19,7 +19,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Offline `gmlx tokenize` CLI subcommand for header-only GGUF tokenization,
   decoding, chat-template inspection, and bias-rule previews.
 - Opt-in paged KV cache (`GMLX_KV_PAGED`) for full-attention, window, 8-bit
-  uniform, and KVarN serve caches with shared prefix pages (needs `mlx-kquant==0.7.4`).
+  uniform, KVarN, MLA latent, indexer, and QSA serve caches (needs `mlx-kquant==0.7.4`).
 - `gmlx rl` and `gmlx.tune.rl.train_rl` accept `--reasoning-effort`
   (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
 - `gmlx train` adds `--mask-prompt`, `--thinking`, `--reasoning-effort`,

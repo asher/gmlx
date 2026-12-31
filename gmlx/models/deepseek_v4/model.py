@@ -329,6 +329,10 @@ def _materialize_cache_arrays(cache: Optional[Any]) -> None:
         for leaf in leaves:
             if leaf is None:
                 continue
+            pool_fn = getattr(leaf, "pool_eval_arrays", None)
+            if callable(pool_fn):
+                cache_arrays.extend(pool_fn())
+                continue
             for value in vars(leaf).values():
                 if isinstance(value, mx.array):
                     cache_arrays.append(value)
@@ -2431,6 +2435,8 @@ class Indexer(nn.Module):
 class LocalAttention(nn.Module):
     """DeepSeek V4 attention with no KV compression."""
 
+    reads_paged_kv = True
+
     def __init__(self, config: ModelArgs, layer_idx: int):
         super().__init__()
         self.config = config
@@ -2508,11 +2514,12 @@ class LocalAttention(nn.Module):
         if (
             _dsa_probe("window")
             and isinstance(offset, int)
+            and isinstance(kv, mx.array)
             and _kernels_allowed(image_rows)
         ):
             out = _kernel_window_attention(self, q, kv, None, sinks, offset, 0)
             from_kernel = out is not None
-        if out is None and _COMPILE_DENSE and L <= 4:
+        if out is None and _COMPILE_DENSE and L <= 4 and isinstance(kv, mx.array):
             if mask is None and kv.shape[2] == self.config.sliding_window:
                 out = _dense_sinks_attention_c(q, kv, sinks, self.scale)
             elif (
@@ -2567,6 +2574,8 @@ class LocalAttention(nn.Module):
 
 class CompressedAttention(nn.Module):
     """DeepSeek V4 attention with pooled KV compression."""
+
+    reads_paged_kv = True
 
     def __init__(self, config: ModelArgs, layer_idx: int):
         super().__init__()
@@ -2652,6 +2661,7 @@ class CompressedAttention(nn.Module):
         if (
             _dsa_probe("window")
             and isinstance(offset, int)
+            and isinstance(kv, mx.array)
             and _kernels_allowed(image_rows)
         ):
             out = _kernel_window_attention(
@@ -2664,7 +2674,7 @@ class CompressedAttention(nn.Module):
                 self.compress_ratio,
             )
             from_kernel = out is not None
-        if out is None and _COMPILE_DENSE and L <= 4:
+        if out is None and _COMPILE_DENSE and L <= 4 and isinstance(kv, mx.array):
             if mask is None and kv.shape[2] == self.config.sliding_window:
                 # mask None leaves only the pooled validity mask, which a
                 # batch makes when its rows hold different pooled lengths.
@@ -2711,6 +2721,8 @@ class CompressedAttention(nn.Module):
         if out is None:
             pooled_mask = None
             if pooled.shape[1] > 0:
+                if hasattr(kv, "materialize"):
+                    kv = kv.materialize()
                 pooled_mask = (
                     pool_cache.make_mask(L, offset)
                     if pool_cache is not None
@@ -2776,6 +2788,8 @@ class CompressedAttention(nn.Module):
 
 class SparseCompressedAttention(nn.Module):
     """DeepSeek V4 attention with sparse indexed pooled KV compression."""
+
+    reads_paged_kv = True
 
     def __init__(self, config: ModelArgs, layer_idx: int):
         super().__init__()
@@ -2874,7 +2888,12 @@ class SparseCompressedAttention(nn.Module):
         # Local attention
         if plen == 0:
             out = None
-            if _dsa_probe("window") and isinstance(offset, int) and kernels_ok:
+            if (
+                _dsa_probe("window")
+                and isinstance(offset, int)
+                and isinstance(kv, mx.array)
+                and kernels_ok
+            ):
                 out = _kernel_window_attention(
                     self, q, kv, None, sinks, offset, 0
                 )
@@ -2908,6 +2927,8 @@ class SparseCompressedAttention(nn.Module):
         elif plen <= self.indexer.index_topk:
             if not fetch:
                 pooled = comp_cache.pooled
+            if hasattr(kv, "materialize"):
+                kv = kv.materialize()
             out = None
             if _dsa_probe("window") and isinstance(offset, int) and kernels_ok:
                 out = _kernel_window_attention(
@@ -2949,6 +2970,8 @@ class SparseCompressedAttention(nn.Module):
 
         # Sparse compressed attention
         else:
+            if hasattr(kv, "materialize"):
+                kv = kv.materialize()
             out = None
             if (
                 fetch
@@ -3270,7 +3293,9 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
             if isinstance(cache_item, CacheList):
                 cache_item = cache_item[0]
             if cache_item is not None:
-                cache_item.keys = mx.depends(cache_item.keys, h)
+                from gmlx.cache.kv_append import depends_keys
+
+                depends_keys(cache_item, [h])
 
         if pipeline_size > 1:
             h = mx.distributed.all_gather(h)[: h.shape[0]]

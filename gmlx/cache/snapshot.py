@@ -1496,10 +1496,17 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                     from .kv_cache import KVCache
 
                     disk_tails = []
+                    is_qsa_sp = getattr(sp.pool, "pool_kind", "") == "qsa"
+                    s_idx_t = (0, 1) if is_qsa_sp else None
                     for li in layer_ids:
-                        tk, tv = sp.pool.gather_pages_layer(
-                            li, sp.pages, disk_b_full, disk_tail_len
+                        gathered_t = sp.pool.gather_pages_layer(
+                            li,
+                            sp.pages,
+                            disk_b_full,
+                            disk_tail_len,
+                            stream_indices=s_idx_t,
                         )
+                        tk, tv = gathered_t[0], gathered_t[1]
                         kc = KVCache()
                         kc.keys = tk
                         kc.values = tv
@@ -1577,13 +1584,53 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                         "APC paged window replay stand-in disk save failed",
                         exc_info=True,
                     )
+            disk_qsa_arg = snap.qsa
+            if (
+                pinned_kv_span is not None
+                and getattr(pinned_kv_span.pool, "pool_kind", "") == "qsa"
+                and snap.qsa
+                and isinstance(snap.qsa[0], tuple)
+                and snap.qsa[0][0] == "paged_qsa"
+            ):
+                from gmlx.eval_guard import guard
+
+                q_lids = (
+                    pinned_kv_span.layer_indices
+                    if getattr(pinned_kv_span, "layer_indices", None)
+                    else tuple(range(len(snap.qsa)))
+                )
+                disk_qsa_arg = []
+                eval_q_s = []
+                for li_q, qmeta in zip(q_lids, snap.qsa):
+                    _, ratio_q, has_pos_q, _nb_q = qmeta
+                    s_idx_q = (2, 4) if has_pos_q else (2,)
+                    q_arrs = pinned_kv_span.pool.gather_pages_layer(
+                        li_q,
+                        pinned_kv_span.pages,
+                        0,
+                        snap.p,
+                        stream_indices=s_idx_q,
+                    )
+                    ik_d = q_arrs[0].reshape(1, int(snap.p), -1)
+                    eval_q_s.append(ik_d)
+                    pos_d = None
+                    if has_pos_q and len(q_arrs) >= 2:
+                        pos_d = q_arrs[1][0, :, : int(snap.p), 0][:, None, :]
+                        eval_q_s.append(pos_d)
+                    disk_qsa_arg.append((ik_d, pos_d, int(ratio_q)))
+                if eval_q_s:
+                    guard.eval(
+                        *eval_q_s,
+                        site="ckpt-replay-standin-qsa",
+                        owner="scratch",
+                    )
             _ckpt_disk_write(manager, list(snap.ids), prompt_cache,
                              snap.layout, snap.p, disk_b_full,
                              disk_tail_len,
                              disk_states_override if disk_states_override is not None else snap.states,
                              disk_tails,
                              ckpt_extra_hash(snap.extra_hash),
-                             qsa_streams=snap.qsa)
+                             qsa_streams=disk_qsa_arg)
         return True
     except Exception:
         _log.warning("APC ckpt replay stand-in failed; storing p=N",
@@ -2513,20 +2560,33 @@ def ckpt_store(
         inline_caches = [c for c in prompt_cache
                          if not isinstance(c, (KVCache, RotatingKVCache))]
 
-        all_paged_kv = (
+        has_qsa_kv = any(hasattr(c, "update_and_fetch_qsa") for c in kv_caches)
+        all_paged_qsa = (
             bool(kv_caches)
+            and has_qsa_kv
+            and all(
+                getattr(c, "is_paged_qsa", False)
+                and not getattr(c, "_dense_fallback", False)
+                for c in kv_caches
+            )
+            and len({id(c.pool) for c in kv_caches}) == 1
+            and len({id(c.lease) for c in kv_caches}) == 1
+        )
+        all_paged_kv = all_paged_qsa or (
+            bool(kv_caches)
+            and not has_qsa_kv
             and all(
                 getattr(c, "is_paged", False)
                 and not getattr(c, "_dense_fallback", False)
                 for c in kv_caches
             )
-            and not any(hasattr(c, "update_and_fetch_qsa") for c in kv_caches)
             and len({id(c.pool) for c in kv_caches}) == 1
             and len({id(c.lease) for c in kv_caches}) == 1
         )
         orig_b_full = b_full
         orig_tail_len = tail_len
         disk_paged_tails: list[Any] | None = None
+        disk_paged_qsa_streams: list[Any] | None = None
 
         store_blocks = getattr(manager, "store_ckpt_blocks", None)
         # The disk writer thread reads evaluated arrays only. A copy in
@@ -2685,10 +2745,16 @@ def ckpt_store(
                 from gmlx.eval_guard import guard
 
                 disk_paged_tails = []
+                s_idx_t = (0, 1) if all_paged_qsa else None
                 for c in kv_caches:
-                    tk, tv = pool.gather_pages_layer(
-                        c.layer_idx, kv_span.pages, orig_b_full, orig_tail_len
+                    g_t = pool.gather_pages_layer(
+                        c.layer_idx,
+                        kv_span.pages,
+                        orig_b_full,
+                        orig_tail_len,
+                        stream_indices=s_idx_t,
                     )
+                    tk, tv = g_t[0], g_t[1]
                     kc = KVCache()
                     kc.keys = tk
                     kc.values = tv
@@ -2699,6 +2765,34 @@ def ckpt_store(
                     site="ckpt-store-paged-tails",
                     owner="scratch",
                 )
+            if skeleton_disk and getattr(manager, "disk", None) is not None and all_paged_qsa:
+                from gmlx.eval_guard import guard
+
+                disk_paged_qsa_streams = []
+                eval_dq = []
+                for c in kv_caches:
+                    has_pos_q = bool(getattr(c, "_has_pos", False))
+                    s_idx_q = (2, 4) if has_pos_q else (2,)
+                    q_arrs = pool.gather_pages_layer(
+                        c.layer_idx,
+                        kv_span.pages,
+                        0,
+                        p,
+                        stream_indices=s_idx_q,
+                    )
+                    ik_d = q_arrs[0].reshape(1, p, -1)
+                    eval_dq.append(ik_d)
+                    pos_d = None
+                    if has_pos_q and len(q_arrs) >= 2:
+                        pos_d = q_arrs[1][0, :, :p, 0][:, None, :]
+                        eval_dq.append(pos_d)
+                    disk_paged_qsa_streams.append((ik_d, pos_d, int(c.ratio)))
+                if eval_dq:
+                    guard.eval(
+                        *eval_dq,
+                        site="ckpt-store-paged-qsa-streams",
+                        owner="scratch",
+                    )
         elif b_full > 0 and kv_caches:
             lk = [c.keys[..., :b_full, :] for c in kv_caches]
             lv = [c.values[..., :b_full, :] for c in kv_caches]
@@ -2951,10 +3045,21 @@ def ckpt_store(
                     return 0
                 states.append(st_c)
         # QSA layers: the chain carries only k/v, so the indexer key
-        # stream (and mrope positions) ride the record whole. ik is one
-        # raw key per token; a 3k-token 12-layer store runs ~10 MB.
+        # stream (and mrope positions) ride the record whole. For paged QSA
+        # checkpoints, kv_span on qsa_pool already holds all 5 streams so the
+        # in-RAM record stores lightweight metadata only (zero dense copy).
         qsa_streams = None
-        if any(hasattr(c, "update_and_fetch_qsa") for c in kv_caches):
+        if all_paged_qsa:
+            qsa_streams = [
+                (
+                    "paged_qsa",
+                    int(c.ratio),
+                    bool(getattr(c, "_has_pos", False)),
+                    min(int(getattr(c, "_n_blocks", 0) or 0), p // int(c.ratio)),
+                )
+                for c in kv_caches
+            ]
+        elif has_qsa_kv:
             import mlx.core as mx
             qsa_streams = []
             for c in kv_caches:
@@ -3077,7 +3182,11 @@ def ckpt_store(
                     states,
                     disk_paged_tails if all_paged_kv else tails,
                     salted,
-                    qsa_streams=qsa_streams,
+                    qsa_streams=(
+                        disk_paged_qsa_streams
+                        if all_paged_qsa
+                        else qsa_streams
+                    ),
                 )
         finally:
             for ksp_p in disk_pin_spans:
@@ -3260,8 +3369,6 @@ def _assemble_from_record(manager, rec, geometry_check=None):
     try:
         if n_kv:
             if kv_span is not None:
-                from .paged_kv import PagedKVCache
-
                 pool = kv_span.pool
                 lease = pool.create_lease()
                 kv_lease_alloc = lease
@@ -3271,10 +3378,45 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                     if getattr(kv_span, "layer_indices", None)
                     else tuple(range(n_kv))
                 )
-                for li in layer_ids:
-                    pc = PagedKVCache.create(pool, lease, li)
-                    pc.set_pending_span(kv_span, rec.p)
-                    paged_kv_layers.append(pc)
+                if getattr(pool, "pool_kind", "dense") == "qsa":
+                    from .paged_qsa import PagedQSAKVCache
+
+                    qsa_meta_list = rec.qsa or ()
+                    for idx_q, li in enumerate(layer_ids):
+                        qmeta = (
+                            qsa_meta_list[idx_q]
+                            if idx_q < len(qsa_meta_list)
+                            else None
+                        )
+                        if (
+                            isinstance(qmeta, tuple)
+                            and len(qmeta) >= 4
+                            and qmeta[0] == "paged_qsa"
+                        ):
+                            ratio_q = int(qmeta[1])
+                            has_pos_q = bool(qmeta[2])
+                            nb_q = int(qmeta[3])
+                        else:
+                            q_tags = [t for t in rec.layout if _is_qsa(t)]
+                            ratio_q = (
+                                int(q_tags[idx_q].split(":")[1])
+                                if idx_q < len(q_tags)
+                                else 4
+                            )
+                            has_pos_q = False
+                            nb_q = 0
+                        pq = PagedQSAKVCache.create(pool, lease, li, ratio=ratio_q)
+                        pq.set_pending_span(
+                            kv_span, rec.p, has_pos=has_pos_q, n_blocks=nb_q
+                        )
+                        paged_kv_layers.append(pq)
+                else:
+                    from .paged_kv import PagedKVCache
+
+                    for li in layer_ids:
+                        pc = PagedKVCache.create(pool, lease, li)
+                        pc.set_pending_span(kv_span, rec.p)
+                        paged_kv_layers.append(pc)
             else:
                 if rec.b_full > 0:
                     if block_layers(rec.main_blocks[0]) != n_kv:
@@ -3356,13 +3498,20 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                     warm.append(kc)
                 kv_i += 1
             elif _is_qsa(tag):
-                ik, qpos, ratio = rec.qsa[qsa_i]
-                st = layer_kv[kv_i] + ((ik,) if qpos is None else (ik, qpos))
-                qc = _qsa_cache_cls()(ratio)
-                qc.state = st
-                if qc.offset != rec.p:
-                    return None
-                warm.append(qc)
+                if (
+                    paged_kv_layers is not None
+                    and kv_span is not None
+                    and getattr(kv_span.pool, "pool_kind", "") == "qsa"
+                ):
+                    warm.append(paged_kv_layers[kv_i])
+                else:
+                    ik, qpos, ratio = rec.qsa[qsa_i]
+                    st = layer_kv[kv_i] + ((ik,) if qpos is None else (ik, qpos))
+                    qc = _qsa_cache_cls()(ratio)
+                    qc.state = st
+                    if qc.offset != rec.p:
+                        return None
+                    warm.append(qc)
                 kv_i += 1
                 qsa_i += 1
             elif _is_rot(tag):
@@ -3878,6 +4027,9 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
         warm: list[Any] = []
         plain_kv_slots: list[int] = []
         plain_kv_states: list[tuple[mx.array, mx.array]] = []
+        qsa_disk_slots: list[
+            tuple[int, int, mx.array, mx.array, mx.array, mx.array | None]
+        ] = []
         kvarn_disk_slots: list[tuple[int, Any]] = []
         kv_i = rot_i = 0
         ok_warm = False
@@ -3920,16 +4072,26 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                                 "APC ckpt disk miss: qsa ik %d != %d",
                                 0 if ik is None else int(ik.shape[1]), p)
                             return None, 0
-                        st = kv_state + (ik[:, :p],)
-                        if getattr(e, "pos", None) is not None:
-                            st = st + (e.pos[:, :, :p],)
-                        kc = _qsa_cache_cls()(int(tag.split(":")[1]))
-                        kc.state = st
-                        if kc.offset != p:
+                        if int(kv_state[0].shape[2]) != p:
                             _log.info("APC ckpt disk miss: kv assembled %d != %d",
-                                      kc.offset, p)
+                                      int(kv_state[0].shape[2]), p)
                             return None, 0
-                        warm.append(kc)
+                        pos_e = (
+                            e.pos[:, :, :p]
+                            if getattr(e, "pos", None) is not None
+                            else None
+                        )
+                        qsa_disk_slots.append(
+                            (
+                                len(warm),
+                                int(tag.split(":")[1]),
+                                kv_state[0],
+                                kv_state[1],
+                                ik[:, :p],
+                                pos_e,
+                            )
+                        )
+                        warm.append(None)
                     else:
                         plain_kv_slots.append(len(warm))
                         plain_kv_states.append(kv_state)
@@ -3948,6 +4110,72 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                     warm.append(None)
                 else:
                     warm.append(e)
+            if qsa_disk_slots:
+                from .page_pool import PagePoolOutOfMemoryError, pool_for_kind
+                from .paged_kv import commit_prompt_cache
+
+                qsa_pool = pool_for_kind(
+                    getattr(manager, "kv_pool", None), "qsa"
+                )
+                paged_qsa_d: list[Any] | None = None
+                if qsa_pool is not None:
+                    from .paged_qsa import PagedQSAKVCache
+
+                    qlease_d = None
+                    try:
+                        qsa_pool.ensure_num_layers(len(qsa_disk_slots))
+                        qlease_d = qsa_pool.create_lease()
+                        built_q: list[Any] = []
+                        for li_q, (_, ratio_q, kq_a, vq_a, ik_a, pos_a) in enumerate(
+                            qsa_disk_slots
+                        ):
+                            pq = PagedQSAKVCache.create(
+                                qsa_pool, qlease_d, li_q, ratio=ratio_q
+                            )
+                            pq.restore_dense_qsa(kq_a, vq_a, ik_a, p, pos=pos_a)
+                            if pq._dense_fallback:
+                                raise PagePoolOutOfMemoryError(
+                                    "qsa PagePool exhausted during disk restore"
+                                )
+                            built_q.append(pq)
+                        eval_q = [
+                            a for pq in built_q for a in pq.pool_eval_arrays()
+                        ]
+                        if eval_q:
+                            from gmlx.eval_guard import guard
+
+                            guard.eval(
+                                *eval_q,
+                                site="ckpt-disk-qsa-paged",
+                                owner="scratch",
+                            )
+                        commit_prompt_cache(built_q)
+                        paged_qsa_d = built_q
+                    except BaseException as exc:
+                        if qlease_d is not None:
+                            qlease_d.release()
+                        if not isinstance(exc, (PagePoolOutOfMemoryError, ValueError)):
+                            raise
+                        paged_qsa_d = None
+                if paged_qsa_d is not None:
+                    for (slot_i, *_), pq in zip(qsa_disk_slots, paged_qsa_d):
+                        warm[slot_i] = pq
+                else:
+                    for slot_i, ratio_q, kq_a, vq_a, ik_a, pos_a in qsa_disk_slots:
+                        kc = _qsa_cache_cls()(ratio_q)
+                        st_q = (
+                            (kq_a, vq_a, ik_a)
+                            if pos_a is None
+                            else (kq_a, vq_a, ik_a, pos_a)
+                        )
+                        kc.state = st_q
+                        if kc.offset != p:
+                            _log.info(
+                                "APC ckpt disk miss: kv assembled %d != %d",
+                                kc.offset, p,
+                            )
+                            return None, 0
+                        warm[slot_i] = kc
             paged_kv_k: list[Any] | None = None
             if kvarn_disk_slots:
                 from .page_pool import PagePoolOutOfMemoryError, pool_for_kind
@@ -4803,6 +5031,40 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
             ):
                 # A batched QSA row: the tick took no snapshot of it.
                 return None
+            if (
+                getattr(c, "is_paged_qsa", False)
+                and not getattr(c, "_dense_fallback", False)
+            ):
+                if int(c.offset) < p:
+                    return None
+                from .paged_qsa import PagedQSAKVCache
+
+                lid = id(c.lease)
+                sp = kv_spans_by_lease.get(lid)
+                if sp is None:
+                    sp = c.pool.capture_span(
+                        c.lease, p, retire=False, holder_refs=1
+                    )
+                    if sp is None:
+                        return None
+                    kv_spans_by_lease[lid] = sp
+                    kv_lease = sp.pool.create_lease()
+                    kv_leases_by_lease[lid] = kv_lease
+                else:
+                    kv_lease = kv_leases_by_lease[lid]
+                pq = PagedQSAKVCache.create(
+                    sp.pool, kv_lease, int(c.layer_idx), ratio=int(c.ratio)
+                )
+                pq.set_pending_span(
+                    sp,
+                    p,
+                    has_pos=bool(getattr(c, "_has_pos", False)),
+                    n_blocks=min(
+                        int(getattr(c, "_n_blocks", 0) or 0), p // int(c.ratio)
+                    ),
+                )
+                out.append(pq)
+                continue
             if _qsa_tag(c) is not None:
                 if int(c.offset) < p:
                     return None
