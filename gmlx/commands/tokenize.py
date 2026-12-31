@@ -242,6 +242,7 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
         dropped_phrases = 0
         dropped_scopes: list[str] = []
         dropped_guards = 0
+        dropped_completion_guards = 0
         for pv in previews:
             is_preset = pv.rule.preset is not None
             if pv.rule.scope != "all":
@@ -250,6 +251,8 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
                 dropped_phrases += len(pv.phrase_sequences)
             if pv.has_utf8_guard:
                 dropped_guards += 1
+            if pv.has_completion_guard:
+                dropped_completion_guards += 1
             for tid, _piece, bias in pv.static_tokens:
                 key = str(tid)
                 if is_preset:
@@ -268,6 +271,8 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
             )
         if dropped_guards:
             notes.append("UTF-8 byte-fallback continuation guard omitted")
+        if dropped_completion_guards:
+            notes.append("byte-suffix guard omitted")
         if notes:
             print(
                 "note: --export-logit-bias writes a static token-id map only ("
@@ -288,6 +293,8 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
                 "phrase_count": len(pv.phrase_sequences),
                 "has_utf8_guard": pv.has_utf8_guard,
                 "utf8_guard_prefixes": pv.utf8_guard_prefixes,
+                "has_completion_guard": pv.has_completion_guard,
+                "completion_prefixes": pv.completion_prefixes,
                 "static_sample": [
                     {"id": tid, "text": piece, "bias": bias}
                     for tid, piece, bias in rows
@@ -311,11 +318,17 @@ def _cmd_preview(args: argparse.Namespace, tok: Any) -> int:
             if pv.rule.preset is not None
             else f"text={pv.rule.text!r}"
         )
-        guard_str = (
-            f", utf8_guard={pv.utf8_guard_prefixes} prefixes"
-            if pv.has_utf8_guard
-            else ""
-        )
+        guard_parts: list[str] = []
+        if pv.has_utf8_guard:
+            guard_parts.append(f"utf8_guard={pv.utf8_guard_prefixes} prefixes")
+        if pv.has_completion_guard:
+            if pv.completion_prefixes:
+                guard_parts.append(
+                    f"completion_guard={pv.completion_prefixes} prefixes"
+                )
+            else:
+                guard_parts.append("completion_guard=boundary-only")
+        guard_str = f", {', '.join(guard_parts)}" if guard_parts else ""
         print(
             f"rule {label} (scope={pv.rule.scope}, bias={pv.rule.bias:g}): "
             f"{len(pv.static_tokens)} static token(s), "

@@ -540,9 +540,16 @@ its value is a bias number or `{bias, scope, match}`. `scope` is `all`
 (default), `thinking`, or `answer`. For text rules, `match` is `auto` (default,
 expanding leading space and newline prefixes plus lowercase, uppercase,
 first-letter-lowercase such as `"As an AI"` -> `"as an AI"`, and sentence-case
-variants) or `exact` (matching only the literal text string). The `no_emoji`
-preset blocks Unicode emoji, pictograph, and dingbat blocks, including symbols
-such as check marks, stars, and checkboxes.
+variants) or `exact` (matching only the literal text string). Negative text
+rules match the decoded byte stream across any tokenization split (such as
+`J` + `up` + `iter` or punctuation-prefixed tokens like `(Jupiter)`) by
+biasing the completing token once at runtime. In `auto` mode they enforce word boundaries so `"part"` survives a ban
+on `"art"`, while `exact` skips case variants and boundary checks. A hard ban
+on a word the model strongly favors blocks that exact spelling, though the
+model can still emit a near-miss misspelling. Positive text rules use canonical
+token matching so partial suffixes are not boosted. The `no_emoji` preset
+blocks Unicode emoji, pictograph, and dingbat blocks, including symbols such
+as check marks, stars, and checkboxes.
 
 ```yaml
 profiles:

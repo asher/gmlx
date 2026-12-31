@@ -631,12 +631,36 @@ class VocabTable:
         }
         self._preset_cache: dict[str, tuple[tuple[int, ...], dict[bytes, tuple[int, ...]]]] = {}
         self._word_index: dict[str, tuple[int, ...]] | None = None
+        self._sorted_bytes: tuple[tuple[bytes, ...], tuple[int, ...]] | None = None
         self._text_rule_cache: OrderedDict[
             tuple[str, str],
             tuple[tuple[int, ...], tuple[tuple[tuple[int, ...], int], ...]],
         ] = OrderedDict()
+        self._byte_rule_cache: OrderedDict[
+            tuple[str, str], _CompiledByteRule
+        ] = OrderedDict()
         self._dry_breaker_cache: dict[tuple[str, ...], frozenset[int]] = {}
         self._thinking_tables_cache: dict[int | None, Any] = {}
+
+    def sorted_bytes_index(self) -> tuple[tuple[bytes, ...], tuple[int, ...]]:
+        """Lazy index of ``(raw_bytes, token_id)`` sorted by bytes for
+        non-special tokens, enabling bisect prefix queries."""
+        with _VOCAB_LOCK:
+            if self._sorted_bytes is not None:
+                return self._sorted_bytes
+        pairs = sorted(
+            (rb, tid)
+            for tid, rb in self.raw_bytes.items()
+            if rb and tid not in self.special_ids
+        )
+        built = (
+            tuple(rb for rb, _ in pairs),
+            tuple(tid for _, tid in pairs),
+        )
+        with _VOCAB_LOCK:
+            if self._sorted_bytes is None:
+                self._sorted_bytes = built
+            return self._sorted_bytes
 
     def word_index(self) -> dict[str, tuple[int, ...]]:
         """Lazy index mapping whitespace-stripped token text -> sorted non-special
@@ -929,6 +953,186 @@ def compile_text_rule(
 
 
 # ---------------------------------------------------------------------------
+# Byte-suffix completion matching for negative text rules
+# ---------------------------------------------------------------------------
+
+
+def _byte_prefix_upper_bound(rem: bytes) -> bytes | None:
+    """Return the exclusive upper bound for byte strings starting with ``rem``,
+    or ``None`` when ``rem`` is all ``0xFF`` bytes."""
+    for i in range(len(rem) - 1, -1, -1):
+        if rem[i] < 0xFF:
+            return rem[:i] + bytes([rem[i] + 1])
+    return None
+
+
+def _is_ascii_word_byte(b: int) -> bool:
+    return (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122) or b == 95
+
+
+def _is_word_byte_before(buf: bytes, pos: int) -> bool:
+    if pos <= 0:
+        return False
+    b = buf[pos - 1]
+    if b < 0x80:
+        return _is_ascii_word_byte(b)
+    start = pos - 1
+    while start > 0 and pos - start < 4 and (buf[start] & 0xC0) == 0x80:
+        start -= 1
+    try:
+        ch = buf[start:pos].decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return len(ch) == 1 and (ch.isalnum() or ch == "_")
+
+
+def _is_word_byte_after(buf: bytes, pos: int) -> bool:
+    n = len(buf)
+    if pos >= n:
+        return False
+    b = buf[pos]
+    if b < 0x80:
+        return _is_ascii_word_byte(b)
+    if (b & 0xE0) == 0xC0:
+        width = 2
+    elif (b & 0xF0) == 0xE0:
+        width = 3
+    elif (b & 0xF8) == 0xF0:
+        width = 4
+    else:
+        return True
+    end = pos + width
+    if end > n:
+        return True
+    try:
+        ch = buf[pos:end].decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return len(ch) == 1 and (ch.isalnum() or ch == "_")
+
+
+@dataclass(frozen=True)
+class _CompiledByteRule:
+    """Bias-independent byte-suffix completion tables for one text rule."""
+
+    by_prefix: dict[tuple[bytes, bool], tuple[int, ...]]
+    static_ids: tuple[int, ...]
+    max_word_len: int
+
+
+def _compile_byte_suffix_rule(
+    tokenizer: Any,
+    text: str,
+    *,
+    match: str = "auto",
+    table: VocabTable | None = None,
+) -> _CompiledByteRule:
+    """Compile a negative text rule into byte-suffix completion tables cached
+    on ``table``. In ``auto`` mode, expands case variants and checks word
+    boundaries. In ``exact`` mode, matches literal UTF-8 bytes without case
+    expansion or boundary checks."""
+    tbl = table or vocab_table(tokenizer)
+    cache_key = (text, match)
+    with _VOCAB_LOCK:
+        cached = tbl._byte_rule_cache.get(cache_key)
+        if cached is not None:
+            tbl._byte_rule_cache.move_to_end(cache_key)
+            return cached
+
+    if not text:
+        empty = _CompiledByteRule(by_prefix={}, static_ids=(), max_word_len=0)
+        with _VOCAB_LOCK:
+            tbl._byte_rule_cache[cache_key] = empty
+            tbl._byte_rule_cache.move_to_end(cache_key)
+        return empty
+    if match == "exact":
+        raw_words = [text]
+        use_bounds = False
+    else:
+        stripped_variants = [
+            v.strip() for v in expand_text_variants(text, match=match) if v.strip()
+        ]
+        if stripped_variants:
+            raw_words = stripped_variants
+            use_bounds = True
+        else:
+            raw_words = [text] if text else []
+            use_bounds = False
+
+    word_entries: list[tuple[bytes, bool, bool]] = []
+    seen_words: set[bytes] = set()
+    for w_str in raw_words:
+        wb = w_str.encode("utf-8")
+        if not wb or wb in seen_words:
+            continue
+        seen_words.add(wb)
+        lead_b = use_bounds and _is_word_byte_after(wb, 0)
+        trail_b = use_bounds and _is_word_byte_before(wb, len(wb))
+        word_entries.append((wb, lead_b, trail_b))
+
+    if not word_entries:
+        empty = _CompiledByteRule(by_prefix={}, static_ids=(), max_word_len=0)
+        with _VOCAB_LOCK:
+            tbl._byte_rule_cache[cache_key] = empty
+            tbl._byte_rule_cache.move_to_end(cache_key)
+        return empty
+
+    keys, tids = tbl.sorted_bytes_index()
+    prefix_sets: dict[tuple[bytes, bool], set[int]] = {}
+    static_set: set[int] = set()
+
+    for wb, lead_b, trail_b in word_entries:
+        wlen = len(wb)
+        # k = 0 covers tokens starting with the word itself (boundary-checked
+        # against the preceding decoded bytes at runtime).
+        for k in range(wlen):
+            rem = wb[k:]
+            rlen = len(rem)
+            lo = bisect.bisect_left(keys, rem)
+            hi_bound = _byte_prefix_upper_bound(rem)
+            hi = len(keys) if hi_bound is None else bisect.bisect_left(keys, hi_bound)
+            if lo >= hi:
+                continue
+            pkey = (wb[:k], lead_b)
+            slot = prefix_sets.setdefault(pkey, set())
+            if not trail_b:
+                slot.update(tids[lo:hi])
+            else:
+                for i in range(lo, hi):
+                    b = keys[i]
+                    if len(b) == rlen or not _is_word_byte_after(b, rlen):
+                        slot.add(tids[i])
+
+        # Also catch full occurrences starting inside a single token (j >= 1).
+        for b, tid in zip(keys, tids):
+            if len(b) <= wlen:
+                continue
+            pos = 1
+            while True:
+                j = b.find(wb, pos)
+                if j < 0:
+                    break
+                if (not lead_b or not _is_word_byte_before(b, j)) and (
+                    not trail_b or not _is_word_byte_after(b, j + wlen)
+                ):
+                    static_set.add(tid)
+                    break
+                pos = j + 1
+
+    compiled = _CompiledByteRule(
+        by_prefix={pk: tuple(sorted(ids)) for pk, ids in prefix_sets.items() if ids},
+        static_ids=tuple(sorted(static_set)),
+        max_word_len=max(len(wb) for wb, _lb, _tb in word_entries),
+    )
+    with _VOCAB_LOCK:
+        tbl._byte_rule_cache[cache_key] = compiled
+        tbl._byte_rule_cache.move_to_end(cache_key)
+        while len(tbl._byte_rule_cache) > _TEXT_RULE_CACHE_MAX:
+            tbl._byte_rule_cache.popitem(last=False)
+    return compiled
+
+
+# ---------------------------------------------------------------------------
 # Runtime logits processors (stateless/history-based for MTP compatibility)
 # ---------------------------------------------------------------------------
 
@@ -1104,6 +1308,131 @@ class PrefixTrieBiasProcessor:
                 idx, val = idx[:cut], val[:cut]
             logits = logits.at[..., idx].add(_safe_bias_array(val, logits.dtype))
         return logits
+
+
+_CACHE_MISS = object()
+
+
+class ByteSuffixBiasProcessor:
+    """Stateless byte-suffix completion matcher for negative text biases.
+
+    Inspects the trailing decoded bytes (stopping at special tokens) and biases
+    only the completing token of any tokenization split, merging static and
+    completion matches per rule so overlapping hits count once. Works
+    identically on plain decode, batched serve, and MTP speculative verify.
+    """
+
+    _CACHE_MAX = 512
+
+    def __init__(
+        self,
+        raw_bytes: Mapping[int, bytes],
+        special_ids: frozenset[int],
+        rules: Sequence[tuple[_CompiledByteRule, float]],
+    ):
+        self._raw_bytes = raw_bytes
+        self._special_ids = special_ids
+        self._rules: tuple[tuple[_CompiledByteRule, float], ...] = tuple(
+            (r, float(b)) for r, b in rules if b != 0.0 and (r.by_prefix or r.static_ids)
+        )
+        # Keep up to max_word_len + 4 bytes so a preceding UTF-8 character is
+        # never truncated during boundary checks.
+        self._max_buf_bytes = (
+            max((r.max_word_len for r, _b in self._rules), default=0) + 4
+        )
+        self._cache: dict[
+            tuple[tuple[tuple[bytes, bool], ...], ...],
+            tuple[mx.array, mx.array, tuple[int, ...], int] | None,
+        ] = {}
+
+    def clone(self) -> ByteSuffixBiasProcessor:
+        out = object.__new__(ByteSuffixBiasProcessor)
+        out._raw_bytes = self._raw_bytes
+        out._special_ids = self._special_ids
+        out._rules = self._rules
+        out._max_buf_bytes = self._max_buf_bytes
+        out._cache = {}
+        return out
+
+    def _compile_entry(
+        self, hit_key: tuple[tuple[tuple[bytes, bool], ...], ...]
+    ) -> tuple[mx.array, mx.array, tuple[int, ...], int] | None:
+        import mlx.core as mx
+
+        merged: dict[int, float] = {}
+        for (rule, bias), matched in zip(self._rules, hit_key):
+            if not matched and not rule.static_ids:
+                continue
+            ids: set[int] = set(rule.static_ids)
+            for mk in matched:
+                ids.update(rule.by_prefix[mk])
+            for tid in ids:
+                merged[tid] = max(-MAX_BIAS, min(MAX_BIAS, merged.get(tid, 0.0) + bias))
+        items = sorted((k, v) for k, v in merged.items() if v != 0.0)
+        if not items:
+            return None
+        id_list = tuple(k for k, _ in items)
+        return (
+            mx.array(list(id_list), dtype=mx.int32),
+            mx.array([v for _, v in items], dtype=mx.float32),
+            id_list,
+            id_list[-1],
+        )
+
+    def __call__(self, tokens: Any, logits: mx.array) -> mx.array:
+        if not self._rules:
+            return logits
+        buf = b""
+        raw_bytes = self._raw_bytes
+        special_ids = self._special_ids
+        limit = self._max_buf_bytes
+        for tid in reversed(_tail_ids(tokens, limit)):
+            if tid in special_ids:
+                break
+            rb = raw_bytes.get(tid, b"")
+            if rb:
+                buf = rb + buf
+                if len(buf) >= limit:
+                    break
+        buf_len = len(buf)
+        hit_parts: list[tuple[tuple[bytes, bool], ...]] = []
+        any_hit = False
+        for rule, _bias in self._rules:
+            matched: list[tuple[bytes, bool]] = []
+            for pkey in rule.by_prefix:
+                pref, lead_b = pkey
+                plen = len(pref)
+                if buf_len >= plen and (plen == 0 or buf.endswith(pref)):
+                    if (
+                        not lead_b
+                        or buf_len == plen
+                        or not _is_word_byte_before(buf, buf_len - plen)
+                    ):
+                        matched.append(pkey)
+            if matched or rule.static_ids:
+                any_hit = True
+            hit_parts.append(tuple(matched))
+        if not any_hit:
+            return logits
+        hit_key = tuple(hit_parts)
+        entry_raw: Any = self._cache.get(hit_key, _CACHE_MISS)
+        if entry_raw is _CACHE_MISS:
+            entry = self._compile_entry(hit_key)
+            if len(self._cache) >= self._CACHE_MAX:
+                self._cache.clear()
+            self._cache[hit_key] = entry
+        else:
+            entry = entry_raw
+        if entry is None:
+            return logits
+        idx, val, id_list, max_id = entry
+        vocab = logits.shape[-1]
+        if max_id >= vocab:
+            cut = bisect.bisect_left(id_list, vocab)
+            if cut == 0:
+                return logits
+            idx, val = idx[:cut], val[:cut]
+        return logits.at[..., idx].add(_safe_bias_array(val, logits.dtype))
 
 
 def _tail_ids(tokens: Any, k: int) -> list[int]:
@@ -1508,6 +1837,8 @@ class RulePreview:
     phrase_sequences: tuple[tuple[tuple[int, ...], int, str, float], ...]
     has_utf8_guard: bool
     utf8_guard_prefixes: int
+    has_completion_guard: bool = False
+    completion_prefixes: int = 0
 
 
 def preview_bias_rule(tokenizer: Any, raw_rule: Any) -> RulePreview:
@@ -1529,6 +1860,29 @@ def preview_bias_rule(tokenizer: Any, raw_rule: Any) -> RulePreview:
             utf8_guard_prefixes=len(guard) if active_guard else 0,
         )
     assert spec.text is not None
+    if spec.bias < 0.0:
+        compiled = _compile_byte_suffix_rule(
+            tokenizer, spec.text, match=spec.match, table=tbl
+        )
+        merged_static = sorted(
+            set(compiled.static_ids)
+            | set(compiled.by_prefix.get((b"", True), ()))
+            | set(compiled.by_prefix.get((b"", False), ()))
+        )
+        static_rows = tuple(
+            (tid, tbl.texts.get(tid, ""), spec.bias) for tid in merged_static
+        )
+        non_empty = {pref for pref, _lb in compiled.by_prefix if pref}
+        has_guard = bool(non_empty) or bool(compiled.by_prefix.get((b"", True)))
+        return RulePreview(
+            rule=spec,
+            static_tokens=static_rows,
+            phrase_sequences=(),
+            has_utf8_guard=False,
+            utf8_guard_prefixes=0,
+            has_completion_guard=has_guard,
+            completion_prefixes=len(non_empty),
+        )
     static_map, phrases = compile_text_rule(
         tokenizer, spec.text, spec.bias, match=spec.match, table=tbl
     )
@@ -1593,8 +1947,10 @@ def make_bias_rule_processors(
     """Compile symbolic ``bias_rules`` and ``text_bias`` into logits processors.
 
     Rules sharing a ``scope`` are coalesced into at most one static processor,
-    one UTF-8 byte-guard processor (per bias value), and one prefix-trie
-    processor per scope so decode overhead stays minimal.
+    one UTF-8 byte-guard processor (per bias value), one prefix-trie processor
+    for positive multi-token text rules, and one byte-suffix completion
+    processor for negative text rules per scope so decode overhead stays
+    minimal.
     """
     specs = normalize_bias_rules(bias_rules, text_bias)
     if not specs:
@@ -1603,6 +1959,7 @@ def make_bias_rule_processors(
     tbl = vocab_table(tokenizer)
     by_scope_static: dict[str, dict[int, float]] = {}
     by_scope_phrases: dict[str, list[tuple[tuple[int, ...], int, float]]] = {}
+    by_scope_suffix: dict[str, list[tuple[_CompiledByteRule, float]]] = {}
     by_scope_guards: dict[tuple[str, float], dict[bytes, set[int]]] = {}
 
     for spec in specs:
@@ -1620,6 +1977,13 @@ def make_bias_rule_processors(
                 gslot = by_scope_guards.setdefault((scope, spec.bias), {})
                 for prefix, ids in guard.items():
                     gslot.setdefault(prefix, set()).update(ids)
+        elif spec.bias < 0.0:
+            assert spec.text is not None
+            compiled = _compile_byte_suffix_rule(
+                tokenizer, spec.text, match=spec.match, table=tbl
+            )
+            if compiled.by_prefix or compiled.static_ids:
+                by_scope_suffix.setdefault(scope, []).append((compiled, spec.bias))
         else:
             assert spec.text is not None
             s_map, p_list = compile_text_rule(
@@ -1637,6 +2001,7 @@ def make_bias_rule_processors(
         for sc in (
             set(by_scope_static)
             | set(by_scope_phrases)
+            | set(by_scope_suffix)
             | {sc for sc, _b in by_scope_guards}
         )
     )
@@ -1683,6 +2048,14 @@ def make_bias_rule_processors(
         p_list = by_scope_phrases.get(scope)
         if p_list:
             wrapped = _wrap(PrefixTrieBiasProcessor(p_list), scope)
+            if wrapped is not None:
+                procs.append(wrapped)
+        sf_list = by_scope_suffix.get(scope)
+        if sf_list:
+            wrapped = _wrap(
+                ByteSuffixBiasProcessor(tbl.raw_bytes, tbl.special_ids, sf_list),
+                scope,
+            )
             if wrapped is not None:
                 procs.append(wrapped)
 

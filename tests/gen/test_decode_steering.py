@@ -299,23 +299,39 @@ def test_text_bias_word_expansion_and_phrase_trie_no_collateral():
         tok, text_bias={"Wait": -2.5, "As an AI": -50.0}
     )
 
-    # Plain context: "Wait" variants (28, 29, 30, 31) penalized; "awaiting" (32),
-    # "As" (33), " an" (34), and " AI" (35) untouched!
+    # After ["Hello", " world"] (ends in word char 'd'): space-prefixed "Wait"
+    # variants (29, 31) are penalized, bare "Wait"/"wait" (28, 30) survive
+    # mid-word boundary check, and "awaiting"/"As"/" an"/" AI" are untouched.
     logits = mx.zeros((1, V))
     for p in procs:
         logits = p(mx.array([3, 4]), logits)
     vals = logits.reshape(-1).tolist()
-    for tid in (28, 29, 30, 31):
+    assert vals[28] == 0.0
+    assert vals[30] == 0.0
+    for tid in (29, 31):
         assert vals[tid] == pytest.approx(-2.5)
     assert vals[32] == 0.0  # "awaiting" NOT poisoned
     assert vals[33] == 0.0  # "As" NOT poisoned
     assert vals[34] == 0.0  # " an" NOT poisoned
     assert vals[35] == 0.0  # " AI" NOT poisoned out of context
 
-    # After ["As", " an"] (33, 34): " AI" (35) gets -50.0!
+    # After punctuation "." (5): all four "Wait" variants (28..31) penalized.
+    logits_punct = mx.zeros((1, V))
+    for p in procs:
+        logits_punct = p(mx.array([3, 4, 5]), logits_punct)
+    vp = logits_punct.reshape(-1).tolist()
+    for tid in (28, 29, 30, 31):
+        assert vp[tid] == pytest.approx(-2.5)
+
+    # Mid-word ["\u2581Hello", "As", " an"] has no leading boundary before "As".
+    # After "\n" (6) -> ["\u2581Hello", "\n", "As", " an"], " AI" (35) gets -50.0.
+    logits_mid = mx.zeros((1, V))
+    for p in procs:
+        logits_mid = p(mx.array([3, 33, 34]), logits_mid)
+    assert logits_mid.reshape(-1).tolist()[35] == 0.0
     logits_phrase = mx.zeros((1, V))
     for p in procs:
-        logits_phrase = p(mx.array([3, 33, 34]), logits_phrase)
+        logits_phrase = p(mx.array([3, 6, 33, 34]), logits_phrase)
     assert logits_phrase.reshape(-1).tolist()[35] == pytest.approx(-50.0)
 
 
@@ -339,11 +355,13 @@ def test_scoped_bias_rules_thinking_vs_answer_and_mtp_parity():
     assert out0.reshape(-1).tolist()[28] == pytest.approx(-3.0)
     assert out0.reshape(-1).tolist()[7] == 0.0
 
-    # Step 1 (still inside thinking after token 4): same.
+    # Step 1 (still inside thinking after token 4, "\u2581world"): space-prefixed
+    # Wait (29) is penalized. Bare Wait (28) is skipped after word char 'd'.
     out1 = mx.zeros((1, V))
     for p in procs:
         out1 = p(mx.array(prompt + [4]), out1)
-    assert out1.reshape(-1).tolist()[28] == pytest.approx(-3.0)
+    assert out1.reshape(-1).tolist()[28] == 0.0
+    assert out1.reshape(-1).tolist()[29] == pytest.approx(-3.0)
     assert out1.reshape(-1).tolist()[7] == 0.0
 
     # Step 2 (after </think>, token 2 -> in answer): Wait restored, emoji banned!
@@ -351,6 +369,7 @@ def test_scoped_bias_rules_thinking_vs_answer_and_mtp_parity():
     for p in procs:
         out2 = p(mx.array(prompt + [4, 2]), out2)
     assert out2.reshape(-1).tolist()[28] == 0.0
+    assert out2.reshape(-1).tolist()[29] == 0.0
     assert out2.reshape(-1).tolist()[7] <= BAN_BIAS / 2
 
     # MTP SpecRowProcessors parity with a rejected draft that crosses </think>!
@@ -373,19 +392,23 @@ def test_scoped_bias_rules_thinking_vs_answer_and_mtp_parity():
     plan = rows.plan([2, 3])
     assert plan is not None
     ver = rows.apply(mx.zeros((3, V)), plan)
-    assert ver[0, 28].item() == pytest.approx(-3.0)
+    assert ver[0, 28].item() == 0.0
+    assert ver[0, 29].item() == pytest.approx(-3.0)
     assert ver[0, 7].item() == 0.0
     assert ver[1, 28].item() == 0.0
+    assert ver[1, 29].item() == 0.0
     assert ver[1, 7].item() <= BAN_BIAS / 2
     assert ver[2, 28].item() == 0.0
+    assert ver[2, 29].item() == 0.0
     assert ver[2, 7].item() <= BAN_BIAS / 2
 
-    # Reject draft 2 (</think>) and commit 5 (still inside thinking!): must roll back cleanly!
+    # Reject draft 2 (</think>) and commit 5 (".", still inside thinking!): must roll back cleanly!
     rows.commit([5])
     plan2 = rows.plan([])
     assert plan2 is not None
     ver2 = rows.apply(mx.zeros((1, V)), plan2)
     assert ver2[0, 28].item() == pytest.approx(-3.0)
+    assert ver2[0, 29].item() == pytest.approx(-3.0)
     assert ver2[0, 7].item() == 0.0
 
 
@@ -2858,4 +2881,235 @@ def test_apply_sampling_clears_profile_text_bias_and_blocked_match(capsys):
             ns_bad, {"text_bias": {"Wait": -1.5}}, explicit={"bias_rules"}
         )
         assert ns_bad.bias_rules == list(items)
+
+
+def test_negative_text_bias_byte_suffix_splits_boundaries_and_mtp(capsys):
+    """Negative text rules block any split at the completing token, respect
+    boundaries in auto mode, skip case/bounds in exact mode, reset across
+    special tokens, count overlaps once, preserve positive biases and loop
+    damping tables, match MTP rollback, and report completion guards in
+    preview."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import tokenize as tok_mod
+    from gmlx.gen.bias_rules import (
+        ByteSuffixBiasProcessor,
+        _byte_prefix_upper_bound,
+        compile_text_rule,
+        preview_bias_rule,
+    )
+    from gmlx.gen.thinking_budget import _compile_thinking_steering_tables
+
+    assert _byte_prefix_upper_bound(b"\xff") is None
+    assert _byte_prefix_upper_bound(b"\x01\xff") == b"\x02"
+
+    vocab = {
+        0: "<eos>",
+        1: "\u2581Jupiter",
+        2: "\u2581J",
+        3: "J",
+        4: "upiter",
+        5: "up",
+        6: "iter",
+        7: "iter.",
+        8: "iterate",
+        9: "**",
+        10: "**Jupiter**",
+        11: "jupiter",
+        12: "p",
+        13: "art",
+        14: "\u2581art",
+        15: "a",
+        16: "rt",
+        17: "part",
+        18: "par",
+        19: "t",
+        20: "icle",
+        21: "my",
+        22: "iter\u2581Jupiter",
+        23: "\u2014",
+        24: "\u00e9",
+        25: "x\u2581Jupiter",
+        26: "x",
+        27: "Jupiter",
+        28: "Wait",
+        29: "Hmm",
+        30: "\u2581Wait",
+        31: "aa",
+        32: "foo",
+        33: "foo Jupiter",
+        34: "article",
+        35: "part art",
+    }
+    tok = _FakeTokenizer(vocab, special_ids={0}, eos_token_ids={0})
+    t = {v: k for k, v in vocab.items()}
+    V = len(vocab)
+
+    def _run_logits(procs, seq, *, dtype=mx.float32, vocab_w=V):
+        out = mx.zeros((1, vocab_w), dtype=dtype)
+        arr = mx.array(seq, dtype=mx.int32)
+        for p in procs:
+            out = p(arr, out)
+        return out[0]
+
+    # Jupiter splits: " J" + "upiter", "J" + "upiter", "J" + "up" + "iter",
+    # "**Jupiter**", "**" + "J" + "up" + "iter", em-dash + "J" + "upiter".
+    jup_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": -100.0})
+    assert len(jup_procs) == 1 and isinstance(jup_procs[0], ByteSuffixBiasProcessor)
+
+    v_start = _run_logits(jup_procs, [0])
+    assert v_start[t["\u2581Jupiter"]].item() == pytest.approx(-100.0)
+    assert v_start[t["**Jupiter**"]].item() == pytest.approx(-100.0)
+    assert v_start[t["x\u2581Jupiter"]].item() == pytest.approx(-100.0)
+    assert v_start[t["foo Jupiter"]].item() == pytest.approx(-100.0)
+    assert v_start[t["Jupiter"]].item() == pytest.approx(-100.0)
+    assert v_start[t["jupiter"]].item() == pytest.approx(-100.0)
+    # "my" + "Jupiter" is not a word boundary in auto mode.
+    assert _run_logits(jup_procs, [0, t["my"]])[t["Jupiter"]].item() == 0.0
+    # " J" + "upiter" and "J" + "upiter" are both blocked.
+    assert _run_logits(jup_procs, [0, t["\u2581J"]])[t["upiter"]].item() == pytest.approx(-100.0)
+    assert _run_logits(jup_procs, [0, t["J"]])[t["upiter"]].item() == pytest.approx(-100.0)
+    # "J" + "up" + "iter" (and "iter."), while "up" and "iterate" stay allowed.
+    v_j = _run_logits(jup_procs, [0, t["J"]])
+    assert v_j[t["up"]].item() == 0.0
+    v_jup = _run_logits(jup_procs, [0, t["J"], t["up"]])
+    assert v_jup[t["iter"]].item() == pytest.approx(-100.0)
+    assert v_jup[t["iter."]].item() == pytest.approx(-100.0)
+    assert v_jup[t["iterate"]].item() == 0.0
+    # "**" + "J" + "up" + "iter" and em-dash + "J" + "upiter" are blocked.
+    v_bold = _run_logits(jup_procs, [0, t["**"], t["J"], t["up"]])
+    assert v_bold[t["iter"]].item() == pytest.approx(-100.0)
+    v_dash = _run_logits(jup_procs, [0, t["\u2014"], t["J"]])
+    assert v_dash[t["upiter"]].item() == pytest.approx(-100.0)
+    # Overlap between static_ids ("iter Jupiter") and completion ("iter...") counts once.
+    assert v_jup[t["iter\u2581Jupiter"]].item() == pytest.approx(-100.0)
+    # Special token in the middle resets the match.
+    assert _run_logits(jup_procs, [t["J"], t["up"], 0])[t["iter"]].item() == 0.0
+    assert _run_logits(jup_procs, [t["J"], 0])[t["upiter"]].item() == 0.0
+    # Narrow vocab and float16 remain safe (including BAN_BIAS clipping).
+    v_narrow = _run_logits(jup_procs, [0, t["J"]], vocab_w=5)
+    assert v_narrow[t["upiter"]].item() == pytest.approx(-100.0)
+    ban_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": BAN_BIAS})
+    v_f16 = _run_logits(ban_procs, [0, t["J"]], dtype=mx.float16)
+    assert v_f16.dtype == mx.float16
+    assert mx.isfinite(v_f16[t["upiter"]]).item()
+    assert v_f16[t["upiter"]].item() < -1000.0
+    # clone() gets an independent cache dict.
+    clone_p = jup_procs[0].clone()
+    assert clone_p._cache == {} and clone_p._cache is not jup_procs[0]._cache
+
+    # "part" and "article" survive a ban on "art", while " art", "art", and
+    # "part art" (second match passes boundary) hit.
+    art_procs = make_bias_rule_processors(tok, text_bias={"art": -50.0})
+    v_art0 = _run_logits(art_procs, [0])
+    assert v_art0[t["\u2581art"]].item() == pytest.approx(-50.0)
+    assert v_art0[t["art"]].item() == pytest.approx(-50.0)
+    assert v_art0[t["part"]].item() == 0.0
+    assert v_art0[t["article"]].item() == 0.0
+    assert v_art0[t["part art"]].item() == pytest.approx(-50.0)
+    assert _run_logits(art_procs, [0, t["p"]])[t["art"]].item() == 0.0
+    assert _run_logits(art_procs, [0, t["par"]])[t["t"]].item() == 0.0
+    assert _run_logits(art_procs, [0, t["p"], t["a"]])[t["rt"]].item() == 0.0
+    # Accented letter before "art" is a word character, not a boundary.
+    assert _run_logits(art_procs, [0, t["\u00e9"]])[t["art"]].item() == 0.0
+    # Self-overlapping exact pattern "aa" after "aa" matches both k=0 and k=1
+    # prefixes on token "aa" and must count once per token.
+    aa_procs = make_bias_rule_processors(
+        tok, bias_rules=[{"text": "aa", "bias": -10.0, "match": "exact"}]
+    )
+    assert _run_logits(aa_procs, [0, t["aa"]])[t["aa"]].item() == pytest.approx(-10.0)
+
+    # exact mode skips case variants and boundary checks.
+    exact_procs = make_bias_rule_processors(
+        tok,
+        bias_rules=[{"text": "Jupiter", "bias": -40.0, "match": "exact"}],
+    )
+    v_ex = _run_logits(exact_procs, [0, t["my"]])
+    assert v_ex[t["Jupiter"]].item() == pytest.approx(-40.0)
+    assert v_ex[t["jupiter"]].item() == 0.0
+    assert _run_logits(exact_procs, [0, t["J"], t["up"]])[t["iter"]].item() == pytest.approx(-40.0)
+
+    # Positive bias stays canonical and does not boost "iter" or "iterate".
+    pos_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": 5.0})
+    assert not any(isinstance(p, ByteSuffixBiasProcessor) for p in pos_procs)
+    v_pos = _run_logits(pos_procs, [0, t["J"], t["up"]])
+    assert v_pos[t["iter"]].item() == 0.0
+    assert v_pos[t["iterate"]].item() == 0.0
+
+    # Loop-damping tables still come from compile_text_rule and are unchanged.
+    _b, _sb, _sep, _de, _ws, pivot_ids, _pp = _compile_thinking_steering_tables(
+        tok, None
+    )
+    wait_static, _wait_phrases = compile_text_rule(tok, "Wait", -1.0)
+    assert set(wait_static.keys()).issubset(set(pivot_ids))
+
+    # Plain decode and MTP SpecRowProcessors rollback agree.
+    prompt = [0, t["J"]]
+    mtp_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": -100.0})
+    rows = SpecRowProcessors.from_processors(mtp_procs, prompt)
+    assert rows is not None
+    plan = rows.plan([t["up"]])
+    assert plan is not None
+    ver = rows.apply(mx.zeros((2, V)), plan)
+    assert ver[0, t["upiter"]].item() == pytest.approx(-100.0)
+    assert ver[0, t["iter"]].item() == 0.0
+    assert ver[1, t["iter"]].item() == pytest.approx(-100.0)
+    assert ver[1, t["iterate"]].item() == 0.0
+    # Roll back rejected draft and commit "x" instead: "upiter" must clear.
+    rows.commit([t["x"]])
+    plan2 = rows.plan([])
+    assert plan2 is not None
+    ver2 = rows.apply(mx.zeros((1, V)), plan2)
+    assert ver2[0, t["upiter"]].item() == 0.0
+
+    # preview_bias_rule and gmlx tokenize report the completion guard.
+    pv = preview_bias_rule(tok, {"text": "Jupiter", "bias": -100.0})
+    assert pv.has_completion_guard is True
+    assert pv.completion_prefixes > 0
+    assert pv.phrase_sequences == ()
+    assert any(tid == t["\u2581Jupiter"] for tid, _tx, _b in pv.static_tokens)
+    ns_prev = SimpleNamespace(
+        preview_rule=['{"text":"Jupiter","bias":-100}'],
+        text_bias=None,
+        limit=10,
+        export_logit_bias=False,
+        json=False,
+    )
+    assert tok_mod._cmd_preview(ns_prev, tok) == 0
+    assert "completion_guard=" in capsys.readouterr().out
+    ns_exp = SimpleNamespace(
+        preview_rule=['{"text":"Jupiter","bias":-100}'],
+        text_bias=None,
+        limit=10,
+        export_logit_bias=True,
+        json=False,
+    )
+    assert tok_mod._cmd_preview(ns_exp, tok) == 0
+    captured = capsys.readouterr()
+    assert "byte-suffix guard" in captured.err
+    assert str(t["\u2581Jupiter"]) in captured.out
+
+    # 1-byte auto rule reports boundary-only guard. JSON exposes guard fields.
+    ns_one = SimpleNamespace(
+        preview_rule=['{"text":"J","bias":-10}'],
+        text_bias=None,
+        limit=10,
+        export_logit_bias=False,
+        json=False,
+    )
+    assert tok_mod._cmd_preview(ns_one, tok) == 0
+    assert "completion_guard=boundary-only" in capsys.readouterr().out
+    ns_json = SimpleNamespace(
+        preview_rule=['{"text":"Jupiter","bias":-100}'],
+        text_bias=None,
+        limit=10,
+        export_logit_bias=False,
+        json=True,
+    )
+    assert tok_mod._cmd_preview(ns_json, tok) == 0
+    import json as _json
+
+    payload = _json.loads(capsys.readouterr().out)
+    assert payload[0]["has_completion_guard"] is True
+    assert payload[0]["completion_prefixes"] > 0
 
