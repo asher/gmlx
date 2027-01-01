@@ -27,6 +27,7 @@ from gmlx.cache.page_pool import (
 from gmlx.cache.paged_base import (
     PagedCacheBase,
     PagedRowBatchBase,
+    attach_or_eval_deps,
     merge_template_flags,
 )
 from gmlx.cache.paged_kv import (
@@ -46,18 +47,7 @@ from gmlx.models.nemochonk.cache import (
 def _attach_deps_to_dense_nemochonk_batch(
     batch: BatchNemochonkAttnCache, deps: Sequence[mx.array]
 ) -> None:
-    dep_list = [a for a in deps if isinstance(a, mx.array)]
-    if not dep_list:
-        return
-    from gmlx.cache.kv_append import depends_keys
-
-    attached = False
-    for r in batch.rows:
-        if int(getattr(r, "offset", 0) or 0) > 0:
-            depends_keys(r, dep_list)
-            attached = True
-    if not attached:
-        mx.async_eval(*dep_list)
+    attach_or_eval_deps(batch, deps)
 
 
 class PagedHyV4KVCache(PagedKVCache, HyV4KVCache):
@@ -93,6 +83,9 @@ class PagedHyV4KVCache(PagedKVCache, HyV4KVCache):
 
     def _new_dense_copy(self) -> HyV4KVCache:
         return HyV4KVCache()
+
+    def capture_l0_span(self) -> LayerPageSpan | None:
+        return self._capture_l0_span_core(kind="hy_v4")
 
     def to_quantized(self, group_size: int = 64, bits: int = 4):
         raise NotImplementedError(
@@ -143,6 +136,9 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
 
     def _new_dense_copy(self) -> HyV4FlashKVCache:
         return HyV4FlashKVCache()
+
+    def capture_l0_span(self) -> LayerPageSpan | None:
+        return self._capture_l0_span_core(kind="hy_v4_flash")
 
     def to_quantized(self, group_size: int = 64, bits: int = 4):
         raise NotImplementedError(
@@ -239,11 +235,7 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
                 dense_list.append(c)
         out_b = BatchKVCache.merge(dense_list)
         if merged_batch_deps or merged_extra_deps:
-            all_m_deps = [*merged_batch_deps, *merged_extra_deps]
-            if out_b.keys is not None:
-                out_b.keys = mx.depends(out_b.keys, all_m_deps)
-            else:
-                out_b._extra_deps = all_m_deps
+            attach_or_eval_deps(out_b, [*merged_batch_deps, *merged_extra_deps])
         merge_template_flags(out_b, *caches)
         return out_b
 
@@ -390,6 +382,8 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 3
         k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
+        if n > 0:
+            k_in = self._drain_extra_deps(k_in)
         v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
         ik_in = ik if ik.dtype == streams[2].dtype else ik.astype(streams[2].dtype)
 
@@ -441,8 +435,6 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
     def update_and_fetch_msa(
         self, keys: mx.array, values: mx.array, ik: mx.array
     ) -> tuple[mx.array, mx.array, mx.array]:
-        if int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         new_off = self._append_msa_core(keys, values, ik)
         lease: RowLease = self._lease
         if lease.single_run:
@@ -459,8 +451,6 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
         """Append (keys, values, ik) and return zero-copy slab views on
         single-run rows or ``PagedKVView`` handles on split rows so dense MSA
         attention can dispatch directly onto ``sdpa_decode_gqa_pool``."""
-        if int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         new_off = self._append_msa_core(keys, values, ik)
         lease: RowLease = self._lease
         if lease.single_run:
@@ -582,8 +572,6 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
         offset: int,
     ) -> None:
         off = int(offset)
-        if off > 0 and keys is not None and int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         lease: RowLease = self._lease
         pool: PagePool = self._pool
         other_sib_populated = self._prepare_dense_restore_siblings()
@@ -621,6 +609,7 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
             streams = pool.layer_streams(self.layer_idx)
             assert streams is not None and len(streams) == 3
             k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
+            k_in = self._drain_extra_deps(k_in)
             v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
             ik_in = ik_in if ik_in.dtype == streams[2].dtype else ik_in.astype(streams[2].dtype)
             if lease.single_run:
@@ -662,7 +651,7 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
         out = self._finalize_dense_copy(MSAKVCache())
         off = self.offset
         if off <= 0:
-            return out
+            return self._attach_pending_deps_to_dense(out)
         lease: RowLease = self._lease
         if not lease.admitted:
             span = lease.pending_span
@@ -672,21 +661,23 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
                 or plen <= 0
                 or self._pool.layer_streams(self.layer_idx) is None
             ):
-                return out
+                return self._attach_pending_deps_to_dense(out)
             dk, dv, dik = self._pool.gather_pages_layer(
                 self.layer_idx, span.pages, 0, plen
             )
-            mx.async_eval(dk, dv, dik)
             out.keys, out.values, out.ik = dk, dv, dik
             out.offset = plen
+            self._attach_pending_deps_to_dense(out, eval_now=False)
+            mx.async_eval(out.keys, out.values, out.ik)
             return out
         k, v, ik = self._read_msa_triple()
         if k is None or v is None or ik is None:
-            return out
+            return self._attach_pending_deps_to_dense(out)
         kc, vc, ikc = owned_copy(k), owned_copy(v), owned_copy(ik)
-        mx.async_eval(kc, vc, ikc)
         out.keys, out.values, out.ik = kc, vc, ikc
         out.offset = off
+        self._attach_pending_deps_to_dense(out, eval_now=False)
+        mx.async_eval(out.keys, out.values, out.ik)
         return out
 
     def prefix_cache_snapshot(self) -> dict[str, Any]:
@@ -847,8 +838,6 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
         )
 
     def append(self, keys: mx.array, values: mx.array, ik: mx.array) -> bool:
-        if int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         cur_stream = mx.default_stream(mx.default_device())
         prev = self._prepare_row_for_append(keys, values, ik, cur_stream)
         pool: PagePool = self._pool
@@ -858,6 +847,8 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 3
         k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
+        if n > 0:
+            k_in = self._drain_extra_deps(k_in)
         v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
         ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
         ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
@@ -1076,8 +1067,6 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
         offset: int,
     ) -> None:
         off = int(offset)
-        if off > 0 and keys is not None and int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         lease: RowLease = self._lease
         pool: PagePool = self._pool
         other_sib_populated = self._prepare_dense_restore_siblings()
@@ -1115,6 +1104,7 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
             streams = pool.layer_streams(self.layer_idx)
             assert streams is not None and len(streams) == 3
             k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
+            k_in = self._drain_extra_deps(k_in)
             v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
             ik_4d = ik_3d[:, None, :, :]
             ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
@@ -1157,7 +1147,7 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
         out = self._finalize_dense_copy(NemochonkAttnCache(self._tail_cap))
         off = self.offset
         if off <= 0:
-            return out
+            return self._attach_pending_deps_to_dense(out)
         lease: RowLease = self._lease
         if not lease.admitted:
             span = lease.pending_span
@@ -1167,21 +1157,23 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
                 or plen <= 0
                 or self._pool.layer_streams(self.layer_idx) is None
             ):
-                return out
+                return self._attach_pending_deps_to_dense(out)
             dk, dv, dik4 = self._pool.gather_pages_layer(
                 self.layer_idx, span.pages, 0, plen
             )
             dik = dik4.reshape(1, plen, -1)
-            mx.async_eval(dk, dv, dik)
             out._kb, out._vb, out._ib = dk, dv, dik
             out.offset = plen
+            self._attach_pending_deps_to_dense(out, eval_now=False)
+            mx.async_eval(out._kb, out._vb, out._ib)
             return out
         k, v = self.kv_full()
         ik = self.ik_full()
         kc, vc, ikc = owned_copy(k), owned_copy(v), owned_copy(ik)
-        mx.async_eval(kc, vc, ikc)
         out._kb, out._vb, out._ib = kc, vc, ikc
         out.offset = off
+        self._attach_pending_deps_to_dense(out, eval_now=False)
+        mx.async_eval(out._kb, out._vb, out._ib)
         return out
 
     def prefix_cache_snapshot(self) -> dict[str, Any]:
@@ -1352,14 +1344,15 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
                 if keys.dtype == streams[0].dtype
                 else keys.astype(streams[0].dtype)
             )
+            n_ed = len(self._extra_deps)
+            row_extra_counts: list[tuple[list[mx.array], int]] = []
             all_deps: list[mx.array] = [*self._extra_deps, *self._batch_deps]
-            self._extra_deps = []
             for r in self.rows:
                 if isinstance(r, PagedNemochonkAttnCache):
                     red = object.__getattribute__(r, "_extra_deps")
                     if red:
                         all_deps.extend(red)
-                        red.clear()
+                        row_extra_counts.append((red, len(red)))
             if all_deps:
                 k_in = mx.depends(k_in, all_deps)
             v_in = (
@@ -1382,6 +1375,10 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
                 prev_offsets,
                 stream=cur_stream,
             )
+            if n_ed:
+                del self._extra_deps[:n_ed]
+            for red, cnt in row_extra_counts:
+                del red[:cnt]
             self._batch_deps = list(res)
             for r, prev in zip(self.rows, prev_offsets):
                 assert isinstance(r, PagedNemochonkAttnCache)
@@ -1396,13 +1393,19 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
                     layer_idx=self.layer_idx,
                 )
             return
-        prev_deps = [*self._extra_deps, *self._batch_deps]
-        self._batch_deps = []
-        self._extra_deps = []
-        if prev_deps:
-            keys = mx.depends(keys, prev_deps)
         for b, r in enumerate(self.rows):
-            r.append(keys[b : b + 1], values[b : b + 1], ik[b : b + 1])
+            if isinstance(r, PagedNemochonkAttnCache):
+                r._prepare_row_for_append(
+                    keys[b : b + 1], values[b : b + 1], ik[b : b + 1], cur_stream
+                )
+        n_ed = len(self._extra_deps)
+        prev_deps = [*self._extra_deps, *self._batch_deps]
+        keys_dep = mx.depends(keys, prev_deps) if prev_deps else keys
+        for b, r in enumerate(self.rows):
+            r.append(keys_dep[b : b + 1], values[b : b + 1], ik[b : b + 1])
+        if n_ed:
+            del self._extra_deps[:n_ed]
+        self._batch_deps = []
 
     @classmethod
     def ingest_dense_nemochonk_for_batch(
@@ -1496,18 +1499,9 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
             release_prompt_cache(dropped, exclude=self.rows)
 
     def extract(self, idx: int) -> NemochonkAttnCache:
-        row = self.rows[int(idx)]
-        out = row._detached_dense_copy()
-        pending = [
-            a
-            for a in (*self._extra_deps, *self._batch_deps)
-            if isinstance(a, mx.array)
-        ]
-        if pending and int(out.offset) > 0:
-            from gmlx.cache.kv_append import depends_keys
-
-            depends_keys(out, pending)
-        return out
+        ri = int(idx)
+        out = self.rows[ri]._detached_dense_copy()
+        return self._attach_pending_deps_to_dense(out, row_idx=ri)
 
     def to_dense_batch(self) -> BatchNemochonkAttnCache:
         out = self._finalize_dense_batch(

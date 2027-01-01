@@ -2073,18 +2073,18 @@ def kvarn_batch_row(batch, cache, *, lease=None):
         if lease is not None or batch.pool.num_layers <= 1:
             own_lease = lease is None
             row_lease = lease if lease is not None else batch.pool.create_lease()
-            row_lease.set_hit_route("batch")
-            row = PagedKVarNKVCache.create(
-                batch.pool,
-                row_lease,
-                batch.layer_idx,
-                k_bits=batch.k_bits,
-                v_bits=batch.v_bits,
-                tail_tokens=batch.tail_cap,
-                sink_tokens=batch.sink_cap,
-                template=cache,
-            )
             try:
+                row_lease.set_hit_route("batch")
+                row = PagedKVarNKVCache.create(
+                    batch.pool,
+                    row_lease,
+                    batch.layer_idx,
+                    k_bits=batch.k_bits,
+                    v_bits=batch.v_bits,
+                    tail_tokens=batch.tail_cap,
+                    sink_tokens=batch.sink_cap,
+                    template=cache,
+                )
                 if (
                     isinstance(cache, KVarNKVCache)
                     and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
@@ -2112,6 +2112,12 @@ def kvarn_batch_row(batch, cache, *, lease=None):
                 if not own_lease:
                     raise
                 row_lease.release()
+            except BaseException:
+                if own_lease:
+                    row_lease.release()
+                raise
+
+    from gmlx.cache.paged_base import copy_template_flags
 
     if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
         cache = cache.extract(0)
@@ -2120,7 +2126,7 @@ def kvarn_batch_row(batch, cache, *, lease=None):
         cache = cache._detached_dense_copy()
     if type(cache) is KVarNKVCache:
         if (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap) == params:
-            return BatchKVarNKVCache.merge([cache])
+            return copy_template_flags(BatchKVarNKVCache.merge([cache]), cache)
         keys, values = cache._raw_single()
     else:
         off = int(getattr(cache, "offset", 0) or 0)
@@ -2129,15 +2135,18 @@ def kvarn_batch_row(batch, cache, *, lease=None):
             keys, values = keys[:, :, :off], values[:, :, :off]
         else:
             keys = values = None
-    row = KVarNKVCache(
-        k_bits=batch.k_bits,
-        v_bits=batch.v_bits,
-        tail_tokens=batch.tail_cap,
-        sink_tokens=batch.sink_cap,
+    row = copy_template_flags(
+        KVarNKVCache(
+            k_bits=batch.k_bits,
+            v_bits=batch.v_bits,
+            tail_tokens=batch.tail_cap,
+            sink_tokens=batch.sink_cap,
+        ),
+        cache,
     )
     if keys is not None and keys.shape[2]:
         row.update_and_fetch(keys, values)
-    return BatchKVarNKVCache.merge([row])
+    return copy_template_flags(BatchKVarNKVCache.merge([row]), cache)
 
 def ensure_registered():
     """Register the kvarn cache classes (gmlx.cache.bind.register), so

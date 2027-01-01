@@ -36,6 +36,7 @@ from gmlx.cache.page_pool import (
 from gmlx.cache.paged_base import (
     PagedCacheBase,
     PagedRowBatchBase,
+    attach_or_eval_deps,
     merge_template_flags,
 )
 from gmlx.cache.paged_kv import (
@@ -66,24 +67,7 @@ def _identity_pos_slab(start: int, count: int) -> mx.array:
 def _attach_deps_to_dense_qsa_batch(
     batch: Any, deps: Sequence[mx.array]
 ) -> None:
-    dep_list = [a for a in deps if isinstance(a, mx.array)]
-    if not dep_list:
-        return
-    from gmlx.cache.kv_append import depends_keys
-
-    if isinstance(batch, BatchQSAKVCache):
-        attached = False
-        for r in batch.rows:
-            if int(getattr(r, "offset", 0) or 0) > 0:
-                depends_keys(r, dep_list)
-                attached = True
-        if not attached:
-            mx.async_eval(*dep_list)
-        return
-    if getattr(batch, "keys", None) is not None:
-        batch.keys = mx.depends(batch.keys, dep_list)
-    else:
-        mx.async_eval(*dep_list)
+    attach_or_eval_deps(batch, deps)
 
 
 def _merge_qsa_rows_to_batch_kv(
@@ -345,8 +329,6 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         ik: mx.array,
         pos: mx.array | None = None,
     ) -> bool:
-        if int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         cur_stream = mx.default_stream(mx.default_device())
         prev = self._prepare_row_for_append(keys, values, ik, cur_stream)
         pool: PagePool = self._pool
@@ -355,10 +337,6 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         new_off = prev + n
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
-        k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
-        v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
-        ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
-        ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
 
         has_pos = bool(
             object.__getattribute__(self, "_has_pos")
@@ -390,6 +368,13 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 if pos is not None
                 else _identity_pos_slab(prev, n)
             )
+
+        k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
+        if n > 0:
+            k_in = self._drain_extra_deps(k_in)
+        v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
+        ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
+        ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
 
         if lease.single_run:
             rk, rv, rik, rblk, rpos = self._ensure_run_views()
@@ -838,8 +823,6 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         pos: mx.array | None = None,
     ) -> None:
         off = int(offset)
-        if off > 0 and keys is not None and int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         lease: RowLease = self._lease
         pool: PagePool = self._pool
         other_sib_populated = self._prepare_dense_restore_siblings()
@@ -880,6 +863,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             streams = pool.layer_streams(self.layer_idx)
             assert streams is not None and len(streams) == 5
             k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
+            k_in = self._drain_extra_deps(k_in)
             v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
             ik_4d = ik_3d[:, None, :, :]
             ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
@@ -934,7 +918,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         out = self._finalize_dense_copy(QSAKVCache(self.ratio))
         off = self.offset
         if off <= 0:
-            return out
+            return self._attach_pending_deps_to_dense(out)
         lease: RowLease = self._lease
         if not lease.admitted:
             span = lease.pending_span
@@ -944,7 +928,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 or plen <= 0
                 or self._pool.layer_streams(self.layer_idx) is None
             ):
-                return out
+                return self._attach_pending_deps_to_dense(out)
             has_pos = bool(
                 object.__getattribute__(self, "_has_pos")
                 or getattr(lease, "_pending_qsa_has_pos", False)
@@ -960,15 +944,16 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             dk = arrs[0]
             dv = arrs[1]
             dik = arrs[2].reshape(1, plen, -1)
-            if has_pos:
-                dpos = _pos_from_slab(arrs[3], plen)
-                mx.async_eval(dk, dv, dik, dpos)
-                out.pos = dpos
-            else:
-                mx.async_eval(dk, dv, dik)
-                out.pos = None
             out._kb, out._vb, out._ib = dk, dv, dik
             out.offset = plen
+            self._attach_pending_deps_to_dense(out, eval_now=False)
+            if has_pos:
+                dpos = _pos_from_slab(arrs[3], plen)
+                out.pos = dpos
+                mx.async_eval(out._kb, out._vb, out._ib, out.pos)
+            else:
+                out.pos = None
+                mx.async_eval(out._kb, out._vb, out._ib)
             return out
         with self._pool._lock:
             self._pool._flush_active_bound_sessions_locked()
@@ -976,14 +961,15 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         ik = self.ik_full()
         p = self.pos
         kc, vc, ikc = owned_copy(k), owned_copy(v), owned_copy(ik)
-        if p is not None:
-            pc = owned_copy(p)
-            mx.async_eval(kc, vc, ikc, pc)
-            out.pos = pc
-        else:
-            mx.async_eval(kc, vc, ikc)
         out._kb, out._vb, out._ib = kc, vc, ikc
         out.offset = off
+        self._attach_pending_deps_to_dense(out, eval_now=False)
+        if p is not None:
+            pc = owned_copy(p)
+            out.pos = pc
+            mx.async_eval(out._kb, out._vb, out._ib, out.pos)
+        else:
+            mx.async_eval(out._kb, out._vb, out._ib)
         return out
 
     def prefix_cache_snapshot(self) -> dict[str, Any]:
@@ -1197,14 +1183,15 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
         streams = self.pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
         k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
+        n_ed = len(self._extra_deps)
+        row_extra_counts: list[tuple[list[mx.array], int]] = []
         all_deps: list[mx.array] = [*self._extra_deps, *self._batch_deps]
-        self._extra_deps = []
         for r in self.rows:
             if isinstance(r, PagedQSAKVCache):
                 red = object.__getattribute__(r, "_extra_deps")
                 if red:
                     all_deps.extend(red)
-                    red.clear()
+                    row_extra_counts.append((red, len(red)))
         if all_deps:
             k_in = mx.depends(k_in, all_deps)
         v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
@@ -1220,6 +1207,10 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
             stream=cur_stream,
             stream_indices=(0, 1, 2),
         )
+        if n_ed:
+            del self._extra_deps[:n_ed]
+        for red, cnt in row_extra_counts:
+            del red[:cnt]
         self._batch_deps = list(res)
         for r, prev in zip(self.rows, prev_offsets):
             assert isinstance(r, PagedQSAKVCache)
@@ -1380,18 +1371,9 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
             release_prompt_cache(dropped, exclude=self.rows)
 
     def extract(self, idx: int) -> QSAKVCache:
-        row = self.rows[int(idx)]
-        out = row._detached_dense_copy()
-        pending = [
-            a
-            for a in (*self._extra_deps, *self._batch_deps)
-            if isinstance(a, mx.array)
-        ]
-        if pending and int(out.offset) > 0:
-            from gmlx.cache.kv_append import depends_keys
-
-            depends_keys(out, pending)
-        return out
+        ri = int(idx)
+        out = self.rows[ri]._detached_dense_copy()
+        return self._attach_pending_deps_to_dense(out, row_idx=ri)
 
     def to_dense_batch(self) -> Any:
         dense_rows = [r._detached_dense_copy() for r in self.rows]

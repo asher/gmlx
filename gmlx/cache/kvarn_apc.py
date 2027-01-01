@@ -201,22 +201,16 @@ def install_kvarn_apc() -> None:
     def clone_entry(c, *, min_capacity_tokens, eval_targets):
         # min_capacity_tokens is a K/V-padding hint; kvarn grows its own
         # region buffers, so it is ignored here.
+        from gmlx.cache.paged_base import copy_template_flags
+
         if isinstance(c, BatchKVarNKVCache):
             if c.left_padding.shape[0] != 1:
                 return None
-            out = c.extract(0)
-            if getattr(c, "kv_quant_unsupported", False):
-                out.kv_quant_unsupported = True
-            if getattr(c, "kv_policy_exempt", False):
-                out.kv_policy_exempt = True
+            out = copy_template_flags(c.extract(0), c)
             eval_targets.extend(out.state)
             return out
         if isinstance(c, PagedKVarNKVCache):
-            out = c._detached_dense_copy()
-            if getattr(c, "kv_quant_unsupported", False):
-                out.kv_quant_unsupported = True
-            if getattr(c, "kv_policy_exempt", False):
-                out.kv_policy_exempt = True
+            out = copy_template_flags(c._detached_dense_copy(), c)
             eval_targets.extend(out.state)
             return out
         if not isinstance(c, KVarNKVCache):
@@ -225,8 +219,6 @@ def install_kvarn_apc() -> None:
                 min_capacity_tokens=min_capacity_tokens,
                 eval_targets=eval_targets,
             )
-        from gmlx.cache.paged_base import copy_template_flags
-
         state = tuple(_copy(a) for a in c.state)
         out = copy_template_flags(type(c).from_state(state, c.meta_state), c)
         eval_targets.extend(state)

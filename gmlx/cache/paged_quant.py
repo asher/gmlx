@@ -193,8 +193,6 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[Any, Any]:
-        if int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         if _quant_shape_refusal(keys, values, self.group_size, self.bits):
             raise ValueError(
                 f"PagedQuantizedKVCache layer {self.layer_idx} incompatible with "
@@ -229,6 +227,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             x if x.dtype == st.dtype else x.astype(st.dtype)
             for x, st in zip(raw_xs, streams)
         ]
+        xs[0] = self._drain_extra_deps(xs[0])
 
         if lease.single_run:
             views = self._ensure_run_views()
@@ -431,13 +430,14 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             QuantizedKVCache(group_size=self.group_size, bits=self.bits)
         )
         if off <= 0:
-            return out
+            return self._attach_pending_deps_to_dense(out)
         kt, vt = self._read_kv_tuples()
         if kt is None or vt is None:
-            return out
+            return self._attach_pending_deps_to_dense(out)
         out.keys = tuple(owned_copy(a[..., :off, :]) for a in kt)
         out.values = tuple(owned_copy(a[..., :off, :]) for a in vt)
         out.offset = off
+        self._attach_pending_deps_to_dense(out, eval_now=False)
         mx.async_eval(*out.keys, *out.values)
         return out
 
@@ -454,8 +454,6 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
         populated rather than wiping them afterward.
         """
         off = int(offset)
-        if off > 0 and keys:
-            keys = (self._drain_extra_deps(keys[0]), *keys[1:])
         pool: PagePool = self._pool
         lease: RowLease = self._lease
         self._prepare_dense_restore_siblings()
@@ -491,6 +489,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             x if x.dtype == st.dtype else x.astype(st.dtype)
             for x, st in zip(raw_xs, streams)
         ]
+        xs[0] = self._drain_extra_deps(xs[0])
         if lease.single_run:
             views = self._ensure_run_views()
             object.__getattribute__(self, "_split_deps").clear()
@@ -997,9 +996,6 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         cur_stream = mx.default_stream(mx.default_device())
         ed = object.__getattribute__(self, "_extra_deps")
         extra_deps = list(ed) if ed else []
-        if extra_deps:
-            ed.clear()
-            keys = mx.depends(keys, extra_deps)
         has_qpad = any(qp > 0 for qp in self._query_left_pad)
         valid_ends = object.__getattribute__(self, "_valid_ends")
         has_rpad_cap = valid_ends is not None and any(
@@ -1017,11 +1013,14 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
             and self._right_padding is None
         ):
             r0 = self.rows[0]
+            k_a = mx.depends(keys, extra_deps) if extra_deps else keys
+            out_k, out_v = r0.update_and_fetch(k_a, values)
+            if extra_deps:
+                del ed[: len(extra_deps)]
             object.__getattribute__(self, "_batch_deps").clear()
             object.__setattr__(self, "_last_step_query_pads", None)
             object.__setattr__(self, "_last_step_query_right_pads", None)
             object.__setattr__(self, "_last_step_len", n)
-            out_k, out_v = r0.update_and_fetch(keys, values)
             object.__setattr__(self, "_idx", int(self._idx) + n)
             self._rebind_offset()
             return out_k, out_v
@@ -1047,9 +1046,6 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
             and self.pool.supports_paged_view
             and kq_has_paged_batch_ops(self.pool._kq)
         ):
-            object.__setattr__(self, "_last_step_query_pads", None)
-            object.__setattr__(self, "_last_step_query_right_pads", None)
-            object.__setattr__(self, "_last_step_len", n)
             q_keys = tuple(
                 mx.quantize(keys, group_size=self.group_size, bits=self.bits)
             )
@@ -1067,19 +1063,27 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                 x if x.dtype == st.dtype else x.astype(st.dtype)
                 for x, st in zip(raw_xs, streams)
             ]
-            row_extra: list[mx.array] = []
+            row_extra_counts: list[tuple[list[mx.array], int]] = []
+            all_extra: list[mx.array] = list(extra_deps)
             for r in self.rows:
                 red = object.__getattribute__(r, "_extra_deps")
                 if red:
-                    row_extra.extend(red)
-                    red.clear()
-            if row_extra:
-                xs[0] = mx.depends(xs[0], row_extra)
+                    all_extra.extend(red)
+                    row_extra_counts.append((red, len(red)))
+            if all_extra:
+                xs[0] = mx.depends(xs[0], all_extra)
             prev_offsets = [int(r.offset) for r in self.rows]
             leases = [r.lease for r in self.rows]
             res = self.pool.append_leases_layer(
                 leases, self.layer_idx, xs, prev_offsets, stream=cur_stream
             )
+            if extra_deps:
+                del ed[: len(extra_deps)]
+            for red, cnt in row_extra_counts:
+                del red[:cnt]
+            object.__setattr__(self, "_last_step_query_pads", None)
+            object.__setattr__(self, "_last_step_query_right_pads", None)
+            object.__setattr__(self, "_last_step_len", n)
             object.__setattr__(self, "_batch_deps", list(res))
             for r, prev in zip(self.rows, prev_offsets):
                 new_off = prev + n
@@ -1101,19 +1105,16 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
             return PagedKVView(self, "k"), PagedKVView(self, "v")
 
         # Per-row path: left-padded prefill or right-padded warm rows.
-        object.__getattribute__(self, "_batch_deps").clear()
+        # Pre-prepare every writing row before mutating cursors or appending so
+        # mid-batch OOM leaves state transactional.
         step_pads = [min(n, qp) for qp in self._query_left_pad]
         step_rpads = [0] * len(self.rows)
-        object.__setattr__(
-            self, "_last_step_query_pads", step_pads if any(step_pads) else None
-        )
-        object.__setattr__(self, "_last_step_len", n)
-        skipped_rp = object.__getattribute__(self, "_skipped_right_pad")
-        wrote_any = False
+        plan: list[tuple[int, PagedQuantizedKVCache, int, int, int]] = []
         for b, row_c in enumerate(self.rows):
             skip = step_pads[b]
-            self._query_left_pad[b] -= skip
             rem_n = n - skip
+            take = 0
+            rpad_b = 0
             if rem_n > 0:
                 cap_c = (
                     valid_ends[b]
@@ -1123,23 +1124,51 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                 take = rem_n
                 if cap_c is not None:
                     take = min(rem_n, max(0, int(cap_c) - int(row_c.offset)))
-                    if take < rem_n:
-                        if skipped_rp is None:
-                            skipped_rp = [0] * len(self.rows)
-                            object.__setattr__(
-                                self, "_skipped_right_pad", skipped_rp
-                            )
-                        rpad_b = rem_n - take
-                        skipped_rp[b] += rpad_b
-                        step_rpads[b] = rpad_b
-                if take > 0:
-                    wrote_any = True
-                    row_c.update_and_fetch(
-                        keys[b : b + 1, :, skip : skip + take, :],
-                        values[b : b + 1, :, skip : skip + take, :],
+                    rpad_b = rem_n - take
+                    step_rpads[b] = rpad_b
+            plan.append((b, row_c, skip, take, rpad_b))
+        for b, row_c, skip, take, _ in plan:
+            if take > 0:
+                k_sl = keys[b : b + 1, :, skip : skip + take, :]
+                v_sl = values[b : b + 1, :, skip : skip + take, :]
+                if _quant_shape_refusal(k_sl, v_sl, self.group_size, self.bits):
+                    raise ValueError(
+                        f"PagedQuantizedKVCache layer {self.layer_idx} incompatible with "
+                        f"K {tuple(k_sl.shape)} / V {tuple(v_sl.shape)} "
+                        f"(bits={self.bits}, group_size={self.group_size}); "
+                        "route to dense QuantizedKVCache up front"
                     )
-        if extra_deps and not wrote_any:
-            ed.extend(extra_deps)
+                kq_sl = tuple(
+                    mx.quantize(k_sl, group_size=self.group_size, bits=self.bits)
+                )
+                vq_sl = tuple(
+                    mx.quantize(v_sl, group_size=self.group_size, bits=self.bits)
+                )
+                self._prepare_row_for_append(row_c, kq_sl, vq_sl, take, cur_stream)
+        keys_dep = mx.depends(keys, extra_deps) if extra_deps else keys
+        wrote_any = False
+        for b, row_c, skip, take, _ in plan:
+            if take > 0:
+                wrote_any = True
+                row_c.update_and_fetch(
+                    keys_dep[b : b + 1, :, skip : skip + take, :],
+                    values[b : b + 1, :, skip : skip + take, :],
+                )
+        if extra_deps and wrote_any:
+            del ed[: len(extra_deps)]
+        object.__getattribute__(self, "_batch_deps").clear()
+        for b, _, skip, _, rpad_b in plan:
+            self._query_left_pad[b] -= skip
+            if rpad_b > 0:
+                skipped_rp = object.__getattribute__(self, "_skipped_right_pad")
+                if skipped_rp is None:
+                    skipped_rp = [0] * len(self.rows)
+                    object.__setattr__(self, "_skipped_right_pad", skipped_rp)
+                skipped_rp[b] += rpad_b
+        object.__setattr__(
+            self, "_last_step_query_pads", step_pads if any(step_pads) else None
+        )
+        object.__setattr__(self, "_last_step_len", n)
         object.__setattr__(
             self,
             "_last_step_query_right_pads",
@@ -1600,10 +1629,14 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         return batch
 
     def extract(self, idx: int) -> QuantizedKVCache:
-        return self.rows[int(idx)]._detached_dense_copy()
+        ri = int(idx)
+        out = self.rows[ri]._detached_dense_copy()
+        return self._attach_pending_deps_to_dense(out, row_idx=ri)
 
     def _row_view(self, idx: int) -> QuantizedKVCache:
-        return self.rows[int(idx)]._detached_dense_copy()
+        ri = int(idx)
+        out = self.rows[ri]._detached_dense_copy()
+        return self._attach_pending_deps_to_dense(out, row_idx=ri)
 
     def to_dense_batch(self) -> BatchQuantizedKVCache:
         if all(int(r.offset) == 0 for r in self.rows):
@@ -1617,7 +1650,7 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
             stamp = getattr(self, "_gmlx_cascade", None)
             if stamp is not None:
                 dense._gmlx_cascade = stamp
-            return dense
+            return self._attach_pending_deps_to_dense(dense)
         # BatchQuantizedKVCache does not carry _row_ends, so when uneven
         # _row_ends are active right-align each row to _idx (preserving any
         # unconsumed query_left_pad on cold rows).
@@ -1643,7 +1676,7 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         stamp = getattr(self, "_gmlx_cascade", None)
         if stamp is not None:
             dense._gmlx_cascade = stamp
-        return dense
+        return self._attach_pending_deps_to_dense(dense)
 
     def _materialize_padded_kv(
         self,

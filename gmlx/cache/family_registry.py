@@ -33,6 +33,7 @@ class CacheFamilySpec:
     is_recurrent: bool = False
     apc_capability: str = "checkpoint"  # pageable|windowed|checkpoint|composite|unsupported
     block_eligible: bool = False
+    block_eligible_dense_batch: bool = True
     exact_trimmable: bool = False
     exact_offset_must_match: bool = True
     supports_ckpt_tier: bool = False
@@ -138,7 +139,14 @@ def family_spec_for_span(item: Any) -> CacheFamilySpec | None:
         return None
     kind = str(getattr(item, "kind", "") or "kv")
     if kind in ("", "kv"):
-        if int(getattr(item, "max_size", 0) or 0) > 0:
+        if (
+            int(
+                getattr(item, "max_size", 0)
+                or getattr(getattr(item, "span", None), "window_size", 0)
+                or 0
+            )
+            > 0
+        ):
             return _SPECS_BY_NAME.get("window")
         if int(getattr(item, "bits", 0) or 0) > 0:
             return _SPECS_BY_NAME.get("quant")
@@ -402,7 +410,11 @@ def is_block_tier_eligible(c: Any) -> bool:
         return False
     spec = family_spec_for(c, exact=True)
     if spec is not None:
-        return spec.block_eligible
+        if not spec.block_eligible:
+            return False
+        if not spec.block_eligible_dense_batch and type(c) is kc.BatchKVCache:
+            return False
+        return True
     if getattr(c, "is_paged", False):
         spec_mro = family_spec_for(c)
         if spec_mro is not None:
@@ -417,8 +429,9 @@ def is_block_harvest_eligible(c: Any) -> bool:
 
     Rejects every registered non-block-eligible cache family, non-block paged
     cache, container, windowed cache, and KVCache subclass carrying auxiliary
-    state, while keeping duck-typed plain KV stand-ins with ``keys`` and
-    ``values`` compatible with ``harvest_blocks_from_batch_cache``.
+    state, while allowing plain BatchKVCache rows and duck-typed plain KV
+    stand-ins with ``keys`` and ``values`` compatible with
+    ``harvest_blocks_from_batch_cache``.
     """
     if is_block_tier_eligible(c):
         return True
@@ -428,6 +441,8 @@ def is_block_harvest_eligible(c: Any) -> bool:
         c, "is_paged", False
     ):
         return False
+    if type(c) is kc.BatchKVCache:
+        return True
     if family_spec_for(c, exact=True) is not None:
         return False
     if isinstance(
@@ -477,18 +492,18 @@ def exact_offset_must_match(entry: Any) -> bool:
 
 def exact_entry_is_paged(entry: Any) -> bool:
     """True if an exact-tier prompt-cache list holds any LayerPageSpan or
-    KVarNPageSpan (including inside nested CacheLists)."""
-    for item in getattr(entry, "prompt_cache", ()) or ():
+    KVarNPageSpan (including inside nested CacheLists or tuples)."""
+    stack = list(getattr(entry, "prompt_cache", ()) or ())
+    while stack:
+        item = stack.pop()
         if getattr(item, "is_kvarn_span", False) or (
             hasattr(item, "span") and hasattr(item, "layer_idx")
         ):
             return True
         if isinstance(item, kc.CacheList):
-            for sub in item.caches:
-                if getattr(sub, "is_kvarn_span", False) or (
-                    hasattr(sub, "span") and hasattr(sub, "layer_idx")
-                ):
-                    return True
+            stack.extend(item.caches)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
     return False
 
 
@@ -573,7 +588,7 @@ def demote_paged_to_dense(c: Any) -> Any:
     paged leaves) into a detached real dense cache copy."""
     if isinstance(c, kc.CacheList):
         sub = [demote_paged_to_dense(x) for x in c.caches]
-        return kc.CacheList(*sub)
+        return copy_template_flags(kc.CacheList(*sub), c)
     if getattr(c, "is_paged_batch", False) and hasattr(c, "to_dense_batch"):
         return c.to_dense_batch()
     if getattr(c, "is_paged", False) and hasattr(c, "_detached_dense_copy"):
@@ -634,7 +649,7 @@ def promote_single_to_batch(c: Any) -> Any:
         return PagedBatchKVarNKVCache.merge([c])
     if type(c) is kc.QuantizedKVCache:
         b = kc.BatchQuantizedKVCache([0], group_size=c.group_size, bits=c.bits)
-        if c.keys is not None:
+        if c.keys is not None and int(getattr(c, "offset", 0)) > 0:
             b.keys = c.keys
             b.values = c.values
             b._idx = c.offset
@@ -669,7 +684,7 @@ def materialize_span_to_dense(
             ds, ev = materialize_span_to_dense(s, eval_copy=eval_copy)
             subs.append(ds)
             evals.extend(ev)
-        return kc.CacheList(*subs), evals
+        return copy_template_flags(kc.CacheList(*subs), item), evals
 
     if getattr(item, "is_kvarn_span", False):
         dk = item.to_dense_kvarn(eval_arrays=eval_copy)
@@ -798,7 +813,7 @@ def restore_exact_span_item(
         ]
         if any(x is None for x in sub):
             return None
-        return kc.CacheList(*sub)
+        return copy_template_flags(kc.CacheList(*sub), item)
 
     if getattr(item, "is_kvarn_span", False):
         kp = item.span.pool if item.span is not None else item.pool
@@ -951,7 +966,7 @@ def capture_exact_span_item(
                         cur.release()
                 return None
             sub.append(got)
-        return kc.CacheList(*sub)
+        return copy_template_flags(kc.CacheList(*sub), c)
 
     if getattr(c, "is_paged_kvarn", False):
         sp_k = span_by_pool.get(id(c.pool))
@@ -981,10 +996,7 @@ def capture_exact_span_item(
                     ratio=ratio_v,
                     has_pos=bool(getattr(c, "_has_pos", False)),
                     n_blocks=nb_v,
-                    kv_quant_unsupported=meta.kv_quant_unsupported,
-                    kv_policy_exempt=meta.kv_policy_exempt,
-                    kvarn_refused=meta.kvarn_refused,
-                    dense_lift=meta.dense_lift,
+                    **meta.span_kwargs(),
                 )
             if fam in ("hy_v4", "hy_v4_flash", "msa", "nemochonk"):
                 return LayerPageSpan(
@@ -993,9 +1005,7 @@ def capture_exact_span_item(
                     kind=fam,
                     v_dtype=meta.v_dtype,
                     v_heads=meta.v_heads,
-                    kv_quant_unsupported=meta.kv_quant_unsupported,
-                    kv_policy_exempt=meta.kv_policy_exempt,
-                    kvarn_refused=meta.kvarn_refused,
+                    **meta.span_kwargs(),
                 )
             if fam == "quant":
                 return LayerPageSpan(
@@ -1003,9 +1013,7 @@ def capture_exact_span_item(
                     c.layer_idx,
                     bits=int(c.bits),
                     group_size=int(c.group_size),
-                    kv_quant_unsupported=meta.kv_quant_unsupported,
-                    kv_policy_exempt=meta.kv_policy_exempt,
-                    kvarn_refused=meta.kvarn_refused,
+                    **meta.span_kwargs(),
                 )
             if fam == "window":
                 return LayerPageSpan(
@@ -1014,18 +1022,14 @@ def capture_exact_span_item(
                     max_size=int(c.max_size),
                     v_dtype=meta.v_dtype,
                     v_heads=meta.v_heads,
-                    kv_quant_unsupported=meta.kv_quant_unsupported,
-                    kv_policy_exempt=meta.kv_policy_exempt,
-                    kvarn_refused=meta.kvarn_refused,
+                    **meta.span_kwargs(),
                 )
             return LayerPageSpan(
                 sp,
                 c.layer_idx,
                 v_dtype=meta.v_dtype,
                 v_heads=meta.v_heads,
-                kv_quant_unsupported=meta.kv_quant_unsupported,
-                kv_policy_exempt=meta.kv_policy_exempt,
-                kvarn_refused=meta.kvarn_refused,
+                **meta.span_kwargs(),
             )
 
     cloned = clone_fn(c)
@@ -1048,6 +1052,7 @@ register_family(
         span_kind="kv",
         apc_capability="pageable",
         block_eligible=True,
+        block_eligible_dense_batch=False,
         exact_trimmable=True,
         supports_ckpt_tier=True,
         ckpt_span_slot="kv",
@@ -1353,6 +1358,13 @@ register_family(
             ("gmlx.models.", "SwitchRouterCache"),
             ("gmlx.models.", "SwitchRouterBatchCache"),
         ),
+        copied_bytes_single=_copied_bytes_kv,
+        copied_bytes_batch=_copied_bytes_batch_kv,
+        snapshot_owner_names=((_KC_MOD, "_BaseCache"), (_KC_MOD, "KVCache")),
+        extract_owner_name=(
+            "gmlx.models.granite_switch.model",
+            "SwitchRouterBatchCache",
+        ),
     )
 )
 
@@ -1481,6 +1493,8 @@ register_family(
         exact_trimmable=False,
         supports_ckpt_tier=False,
         class_keys=(("gmlx._vendor.", "RingSlidingKVCache"),),
+        copied_bytes_single=_copied_bytes_kv,
+        snapshot_owner_names=((_KC_MOD, "_BaseCache"), (_KC_MOD, "KVCache")),
     )
 )
 

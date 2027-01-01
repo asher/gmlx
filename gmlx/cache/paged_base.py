@@ -13,10 +13,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypedDict
 
 import mlx.core as mx
 
+from gmlx.cache.kv_cache import _POLICY_FLAG_ATTRS as TEMPLATE_POLICY_FLAGS
 from gmlx.cache.page_pool import (
     LayerPageSpan,
     PagePool,
@@ -25,14 +26,13 @@ from gmlx.cache.page_pool import (
     RowLease,
 )
 
-# Policy flags copied across cache wrapping, batching, extraction, and restore.
-TEMPLATE_POLICY_FLAGS: tuple[str, ...] = (
-    "kv_quant_unsupported",
-    "kv_policy_exempt",
-    "_kvarn_refused",
-    "preserve_auxiliary_kv_state",
-    "dense_lift",
-)
+
+class _SpanPolicyKwargs(TypedDict):
+    kv_quant_unsupported: bool
+    kv_policy_exempt: bool
+    kvarn_refused: bool
+    preserve_auxiliary_kv_state: bool
+    dense_lift: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +138,69 @@ class LayerCacheMeta:
         if self.v_heads is not None and hasattr(dst, "_v_heads"):
             object.__setattr__(dst, "_v_heads", int(self.v_heads))
         return dst
+
+    def span_kwargs(self) -> _SpanPolicyKwargs:
+        """Policy flag keyword arguments shared by LayerPageSpan and KVarNPageSpan."""
+        return {
+            "kv_quant_unsupported": self.kv_quant_unsupported,
+            "kv_policy_exempt": self.kv_policy_exempt,
+            "kvarn_refused": self.kvarn_refused,
+            "preserve_auxiliary_kv_state": self.preserve_auxiliary_kv_state,
+            "dense_lift": self.dense_lift,
+        }
+
+
+def _attached_dep_targets(node: Any) -> list[mx.array]:
+    if node is None:
+        return []
+    subs = getattr(node, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        out: list[mx.array] = []
+        for s in subs:
+            out.extend(_attached_dep_targets(s))
+        return out
+    if getattr(node, "holds_row_caches", False):
+        out = []
+        for r in getattr(node, "rows", ()) or ():
+            out.extend(_attached_dep_targets(r))
+        return out
+    if hasattr(node, "stage_k") and isinstance(node.stage_k, mx.array):
+        return [node.stage_k]
+    if hasattr(node, "_kb") and hasattr(node, "_kt"):
+        if getattr(node, "_tl", 0) > 0 and isinstance(node._kt, mx.array):
+            return [node._kt]
+        if isinstance(node._kb, mx.array):
+            return [node._kb]
+        return []
+    k_c = getattr(node, "keys", None)
+    if isinstance(k_c, tuple) and k_c and isinstance(k_c[0], mx.array):
+        return [k_c[0]]
+    if isinstance(k_c, mx.array):
+        return [k_c]
+    return []
+
+
+def attach_or_eval_deps(
+    cache: Any, deps: Sequence[Any], *, eval_now: bool = True
+) -> None:
+    """Attach pending write-ordering deps onto ``cache`` (and submit via
+    mx.async_eval when ``eval_now`` is True), or submit ``deps`` directly when
+    ``cache`` has no allocated arrays to carry them."""
+    dep_list = [a for a in deps if isinstance(a, mx.array)]
+    if not dep_list:
+        return
+    from gmlx.cache.kv_append import _can_attach_deps, depends_keys
+
+    if _can_attach_deps(cache):
+        depends_keys(cache, dep_list)
+        if eval_now:
+            targets = _attached_dep_targets(cache)
+            if targets:
+                mx.async_eval(*targets)
+            else:
+                mx.async_eval(*dep_list)
+    else:
+        mx.async_eval(*dep_list)
 
 
 def copy_template_flags(dst: Any, src: Any) -> Any:
@@ -368,6 +431,15 @@ class PagedCacheBase:
             deps.extend(dep_list)
             return
         object.__getattribute__(self, "_extra_deps").extend(dep_list)
+
+    def _attach_pending_deps_to_dense(
+        self, out: Any, *, eval_now: bool = True
+    ) -> Any:
+        """Preserve queued write-ordering deps when materializing a dense copy."""
+        ed = object.__getattribute__(self, "_extra_deps")
+        if ed:
+            attach_or_eval_deps(out, ed, eval_now=eval_now)
+        return out
 
     def pool_eval_arrays(self) -> list[mx.array]:
         """Arrays whose evaluation submits this layer's pending pool writes."""
@@ -609,10 +681,7 @@ class PagedCacheBase:
             n_blocks=n_blocks,
             v_dtype=meta.v_dtype,
             v_heads=meta.v_heads,
-            kv_quant_unsupported=meta.kv_quant_unsupported,
-            kv_policy_exempt=meta.kv_policy_exempt,
-            kvarn_refused=meta.kvarn_refused,
-            dense_lift=meta.dense_lift,
+            **meta.span_kwargs(),
         )
 
     def _other_siblings_populated(self) -> bool:
@@ -957,6 +1026,36 @@ class PagedRowBatchBase(PagedBatchBase):
             other_ed.clear()
             self.note_extra_deps(ed_copy)
 
+    def _collect_pending_batch_deps(
+        self, *, row_idx: int | None = None
+    ) -> list[mx.array]:
+        deps: list[mx.array] = [
+            a
+            for a in (
+                *object.__getattribute__(self, "_extra_deps"),
+                *object.__getattribute__(self, "_batch_deps"),
+            )
+            if isinstance(a, mx.array)
+        ]
+        rows = [self.rows[row_idx]] if row_idx is not None else list(self.rows)
+        for r in rows:
+            red = getattr(r, "_extra_deps", None)
+            if red:
+                deps.extend(a for a in red if isinstance(a, mx.array))
+        return deps
+
+    def _attach_pending_deps_to_dense(
+        self,
+        out: Any,
+        *,
+        row_idx: int | None = None,
+        eval_now: bool = True,
+    ) -> Any:
+        pending = self._collect_pending_batch_deps(row_idx=row_idx)
+        if pending:
+            attach_or_eval_deps(out, pending, eval_now=eval_now)
+        return out
+
     def pool_eval_arrays(self) -> list[mx.array]:
         out: list[mx.array] = list(object.__getattribute__(self, "_extra_deps"))
         out.extend(object.__getattribute__(self, "_batch_deps"))
@@ -1066,6 +1165,7 @@ __all__ = [
     "PagedCacheBase",
     "PagedRowBatchBase",
     "TEMPLATE_POLICY_FLAGS",
+    "attach_or_eval_deps",
     "copy_template_flags",
     "iter_paged_caches",
     "merge_template_flags",

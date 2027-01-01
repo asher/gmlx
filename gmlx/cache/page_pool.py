@@ -52,6 +52,15 @@ REGION_MAX_ELEMS = (1 << 31) - 1
 # 8-byte uint64 slab element divisibility).
 REGION_ALIGN_BYTES = 64
 
+# Allocator-refusal RuntimeError markers from MLX / Metal (excludes non-memory
+# command-buffer timeouts or faults, which must stay RuntimeError).
+_METAL_OOM_MARKS = (
+    "metal::malloc",
+    "Insufficient Memory",
+    "Attempting to allocate",
+    "kIOGPUCommandBufferCallbackErrorOutOfMemory",
+)
+
 # Page states.
 PAGE_FREE = 0
 PAGE_LIVE = 1
@@ -672,6 +681,7 @@ class LayerPageSpan:
         "kv_quant_unsupported",
         "kv_policy_exempt",
         "kvarn_refused",
+        "preserve_auxiliary_kv_state",
         "dense_lift",
         "_released",
     )
@@ -693,6 +703,7 @@ class LayerPageSpan:
         kv_quant_unsupported: bool = False,
         kv_policy_exempt: bool = False,
         kvarn_refused: bool = False,
+        preserve_auxiliary_kv_state: bool = False,
         dense_lift: bool = False,
     ) -> None:
         self.span = span
@@ -709,6 +720,7 @@ class LayerPageSpan:
         self.kv_quant_unsupported = bool(kv_quant_unsupported)
         self.kv_policy_exempt = bool(kv_policy_exempt)
         self.kvarn_refused = bool(kvarn_refused)
+        self.preserve_auxiliary_kv_state = bool(preserve_auxiliary_kv_state)
         self.dense_lift = bool(dense_lift)
         self._released = False
 
@@ -778,6 +790,8 @@ class KVarNPageSpan:
         "kv_quant_unsupported",
         "kv_policy_exempt",
         "kvarn_refused",
+        "preserve_auxiliary_kv_state",
+        "dense_lift",
         "_released",
         "_pins",
         "_pending_release",
@@ -799,6 +813,8 @@ class KVarNPageSpan:
         kv_quant_unsupported: bool = False,
         kv_policy_exempt: bool = False,
         kvarn_refused: bool = False,
+        preserve_auxiliary_kv_state: bool = False,
+        dense_lift: bool = False,
     ) -> None:
         self.span = span
         self.pool = span.pool if span is not None else pool
@@ -813,6 +829,8 @@ class KVarNPageSpan:
         self.kv_quant_unsupported = bool(kv_quant_unsupported)
         self.kv_policy_exempt = bool(kv_policy_exempt)
         self.kvarn_refused = bool(kvarn_refused)
+        self.preserve_auxiliary_kv_state = bool(preserve_auxiliary_kv_state)
+        self.dense_lift = bool(dense_lift)
         self._released = False
         self._pins = 0
         self._pending_release = False
@@ -912,6 +930,7 @@ class KVarNPageSpan:
         """Materialize a standalone dense KVarNKVCache (wire-compatible with
         existing kind='kq_kvarn' disk shards and dense fallback restores)."""
         from gmlx.cache.kvarn_cache import GROUP, KVarNKVCache
+        from gmlx.cache.paged_base import LayerCacheMeta
 
         if self._released:
             raise RuntimeError("cannot materialize a released KVarNPageSpan")
@@ -936,11 +955,7 @@ class KVarNPageSpan:
                 tail_tokens=tail_cap,
                 sink_tokens=sink_cap,
             )
-            if self.kv_quant_unsupported:
-                out_empty.kv_quant_unsupported = True
-            if self.kv_policy_exempt:
-                out_empty.kv_policy_exempt = True
-            return out_empty
+            return LayerCacheMeta.from_cache(self).apply_to(out_empty)
         h = int(self.stage_k.shape[1])
         d = int(self.stage_k.shape[3])
         slices = d // GROUP
@@ -971,11 +986,7 @@ class KVarNPageSpan:
         if eval_arrays:
             mx.async_eval(*state)
         out = KVarNKVCache.from_state(state, meta)
-        if self.kv_quant_unsupported:
-            out.kv_quant_unsupported = True
-        if self.kv_policy_exempt:
-            out.kv_policy_exempt = True
-        return out
+        return LayerCacheMeta.from_cache(self).apply_to(out)
 
 
 class PagedBlockHandle:
@@ -1943,7 +1954,10 @@ class PagePool:
                 self._layer_streams[li] = None
                 self._refresh_bound_flag()
                 mx.clear_cache()
-                if isinstance(exc, MemoryError):
+                if isinstance(exc, MemoryError) or (
+                    isinstance(exc, RuntimeError)
+                    and any(m in str(exc) for m in _METAL_OOM_MARKS)
+                ):
                     raise PagePoolOutOfMemoryError(
                         f"layer {li} slab allocation failed: {exc}"
                     ) from exc

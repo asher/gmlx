@@ -1374,6 +1374,8 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                             s.span is not None and pinned_kvarn_span is None
                         ):
                             return False
+                        from gmlx.cache.paged_base import LayerCacheMeta
+
                         cloned_states.append(
                             KVarNPageSpan(
                                 pinned_kvarn_span if s.span is not None else None,
@@ -1386,12 +1388,7 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                                 tail_v=s.tail_v,
                                 meta_state=s.meta_state,
                                 pool=s.pool,
-                                kv_quant_unsupported=bool(
-                                    getattr(s, "kv_quant_unsupported", False)
-                                ),
-                                kv_policy_exempt=bool(
-                                    getattr(s, "kv_policy_exempt", False)
-                                ),
+                                **LayerCacheMeta.from_cache(s).span_kwargs(),
                             )
                         )
                     else:
@@ -4931,19 +4928,17 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
                         tick_spans[lid] = sp
                     else:
                         sp.add_holder_ref()
+                    from gmlx.cache.paged_base import LayerCacheMeta
+
+                    c_meta = LayerCacheMeta.from_cache(c_src)
                     states.append(
                         LayerPageSpan(
                             sp,
                             c_src.layer_idx,
                             max_size=int(getattr(c_src, "max_size", 0) or 0),
-                            v_dtype=getattr(c_src, "_v_dtype", None),
-                            v_heads=getattr(c_src, "_v_heads", None),
-                            kv_quant_unsupported=bool(
-                                getattr(c_src, "kv_quant_unsupported", False)
-                            ),
-                            kv_policy_exempt=bool(
-                                getattr(c_src, "kv_policy_exempt", False)
-                            ),
+                            v_dtype=c_meta.v_dtype,
+                            v_heads=c_meta.v_heads,
+                            **c_meta.span_kwargs(),
                         )
                     )
                     continue

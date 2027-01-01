@@ -7921,25 +7921,45 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
             assert kv_alloc._batch_deps == []
         kv_alloc.release()
 
-        # Empty mixed dense merge preserves pending deps on BatchKVarNKVCache and BatchKVCache.
-        h_kf = mx.ones((1, 2), dtype=mx.float32)
-        kv_fb_a = PagedKVarNKVCache.create(
-            kv_pool, kv_pool.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
-        )
-        kv_fb_b = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128)
-        kv_fb_a._extra_deps.append(h_kf)
-        merged_kfb = PagedBatchKVarNKVCache.merge([kv_fb_a, kv_fb_b])
-        assert any(a is h_kf for a in merged_kfb.__dict__.get("_extra_deps", ()))
-        kv_fb_a.release()
+        # Empty mixed dense merge submits pending deps via mx.async_eval
+        # without parking unread _extra_deps on dense BatchKVarNKVCache / BatchKVCache.
+        import gmlx.cache.paged_base as _pbase
 
-        h_hf = mx.ones((1, 2), dtype=mx.float32)
-        fh_a = PagedHyV4FlashKVCache.create(n_pool, n_pool.create_lease(), 0)
-        fh_b = HyV4FlashKVCache()
-        pbf_e = PagedBatchKVCache(n_pool, 0, [fh_a])
-        object.__setattr__(pbf_e, "_batch_deps", [h_hf])
-        merged_hf = PagedHyV4FlashKVCache.merge([pbf_e, fh_b])
-        assert any(a is h_hf for a in merged_hf.__dict__.get("_extra_deps", ()))
-        pbf_e.release()
+        evaled_empty_deps = []
+        orig_pb_mx = _pbase.mx
+
+        class _SpyAsyncEvalMx:
+            def __getattr__(self, name):
+                return getattr(orig_pb_mx, name)
+
+            def async_eval(self, *args):
+                evaled_empty_deps.extend(args)
+                return orig_pb_mx.async_eval(*args)
+
+        _pbase.mx = _SpyAsyncEvalMx()  # type: ignore[assignment]
+        try:
+            h_kf = mx.ones((1, 2), dtype=mx.float32)
+            kv_fb_a = PagedKVarNKVCache.create(
+                kv_pool, kv_pool.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
+            )
+            kv_fb_b = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128)
+            kv_fb_a._extra_deps.append(h_kf)
+            merged_kfb = PagedBatchKVarNKVCache.merge([kv_fb_a, kv_fb_b])
+            assert any(a is h_kf for a in evaled_empty_deps)
+            assert "_extra_deps" not in merged_kfb.__dict__
+            kv_fb_a.release()
+
+            h_hf = mx.ones((1, 2), dtype=mx.float32)
+            fh_a = PagedHyV4FlashKVCache.create(n_pool, n_pool.create_lease(), 0)
+            fh_b = HyV4FlashKVCache()
+            pbf_e = PagedBatchKVCache(n_pool, 0, [fh_a])
+            object.__setattr__(pbf_e, "_batch_deps", [h_hf])
+            merged_hf = PagedHyV4FlashKVCache.merge([pbf_e, fh_b])
+            assert any(a is h_hf for a in evaled_empty_deps)
+            assert "_extra_deps" not in merged_hf.__dict__
+            pbf_e.release()
+        finally:
+            _pbase.mx = orig_pb_mx
 
         for p in (qs_pool, n_pool, d_pool, w_pool, q_pool, kv_pool):
             p.drain()

@@ -4961,21 +4961,38 @@ class Attention(nn.Module):
         if lpad is not None and any(p > 0 for p in lpad):
             # Left-padded batched prefill: each row attends only its own real
             # tokens starting at RoPE offset 0 so zero padding enters QSAKVCache.
-            if getattr(cache, "is_paged_qsa", False) and any(p < L for p in lpad):
-                prev_deps = [
-                    *(getattr(cache, "_extra_deps", ()) or ()),
-                    *(getattr(cache, "_batch_deps", ()) or ()),
-                ]
+            is_pqsa = bool(getattr(cache, "is_paged_qsa", False))
+            writing_rows = [
+                (i, row, min(lpad[i], L))
+                for i, row in enumerate(rows)
+                if min(lpad[i], L) < L
+            ]
+            if is_pqsa and writing_rows and ik is not None:
+                cur_stream = mx.default_stream(mx.default_device())
+                for i, row, drop in writing_rows:
+                    if getattr(row, "is_paged_qsa", False):
+                        s_i = slice(i, i + 1)
+                        t_s = slice(drop, L)
+                        row._prepare_row_for_append(
+                            k[s_i, :, t_s],
+                            v[s_i, :, t_s],
+                            ik[s_i, t_s],
+                            cur_stream,
+                        )
+            n_ed = 0
+            k_in = k
+            if is_pqsa and writing_rows:
+                ed_list = getattr(cache, "_extra_deps", None) or []
+                bd_list = getattr(cache, "_batch_deps", None) or []
+                n_ed = len(ed_list)
+                prev_deps = [*ed_list, *bd_list]
                 if prev_deps:
-                    cache._extra_deps = []
-                    cache._batch_deps = []
-                    k = mx.depends(k, prev_deps)
+                    k_in = mx.depends(k, prev_deps)
             H, D = self.num_attention_heads, self.head_dim
+            new_lpad = [p - min(p, L) for p in lpad]
             outs = []
             for i, row in enumerate(rows):
-                p = lpad[i]
-                drop = min(p, L)
-                lpad[i] = p - drop
+                drop = min(lpad[i], L)
                 if drop >= L:
                     outs.append(mx.zeros((1, H, L, D), dtype=q.dtype))
                     continue
@@ -4983,7 +5000,7 @@ class Attention(nn.Module):
                 t_s = slice(drop, L)
                 xi = x[s_i, t_s]
                 out_i = self._attend(
-                    xi, q[s_i, :, t_s], k[s_i, :, t_s], v[s_i, :, t_s],
+                    xi, q[s_i, :, t_s], k_in[s_i, :, t_s], v[s_i, :, t_s],
                     None if ik is None else ik[s_i, t_s],
                     create_attention_mask(xi, row), row,
                     None if positions is None else positions[:, s_i, t_s],
@@ -4992,6 +5009,11 @@ class Attention(nn.Module):
                     pad_z = mx.zeros((1, H, drop, D), dtype=out_i.dtype)
                     out_i = mx.concatenate([pad_z, out_i], axis=2)
                 outs.append(out_i)
+            lpad[:] = new_lpad
+            if is_pqsa and writing_rows:
+                if n_ed:
+                    del cache._extra_deps[:n_ed]
+                cache._batch_deps = []
             if not any(p > 0 for p in lpad):
                 cache._prefill_left_pad = None
             return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
@@ -5032,24 +5054,35 @@ class Attention(nn.Module):
                 or (r.offset + L) // self.ratio > self.indexer.block_topk
                 for r in rows)))
         iq = _indexer_proj_rows(self.indexer.q_proj, x) if need_iq else None
-        if getattr(cache, "is_paged_qsa", False) and L > 0:
-            prev_deps = [
-                *(getattr(cache, "_extra_deps", ()) or ()),
-                *(getattr(cache, "_batch_deps", ()) or ()),
-            ]
+        is_pqsa_tail = bool(getattr(cache, "is_paged_qsa", False)) and L > 0
+        if is_pqsa_tail and ik is not None:
+            cur_stream = mx.default_stream(mx.default_device())
+            for i, row in enumerate(rows):
+                if getattr(row, "is_paged_qsa", False):
+                    s = slice(i, i + 1)
+                    row._prepare_row_for_append(k[s], v[s], ik[s], cur_stream)
+        n_ed_tail = 0
+        k_tail = k
+        if is_pqsa_tail:
+            ed_list = getattr(cache, "_extra_deps", None) or []
+            bd_list = getattr(cache, "_batch_deps", None) or []
+            n_ed_tail = len(ed_list)
+            prev_deps = [*ed_list, *bd_list]
             if prev_deps:
-                cache._extra_deps = []
-                cache._batch_deps = []
-                k = mx.depends(k, prev_deps)
+                k_tail = mx.depends(k, prev_deps)
         outs = []
         for i, row in enumerate(rows):
             s = slice(i, i + 1)
             xi = x[s]
             outs.append(self._attend(
-                xi, q[s], k[s], v[s], None if ik is None else ik[s],
+                xi, q[s], k_tail[s], v[s], None if ik is None else ik[s],
                 create_attention_mask(xi, row), row,
                 None if positions is None else positions[:, s],
                 roped=roped, iq=None if iq is None else iq[s]))
+        if is_pqsa_tail:
+            if n_ed_tail:
+                del cache._extra_deps[:n_ed_tail]
+            cache._batch_deps = []
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
 
     def _attend(self, x, q, k, v, ik, mask, cache, positions,

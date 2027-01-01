@@ -38,6 +38,7 @@ from gmlx.cache.paged_base import (
     LayerCacheMeta,
     PagedBatchBase,
     PagedCacheBase,
+    attach_or_eval_deps,
     copy_template_flags,
     merge_template_flags,
 )
@@ -391,8 +392,6 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             raise
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
-        if int(keys.shape[2]) > 0:
-            keys = self._drain_extra_deps(keys)
         self._check_kv(keys, values)
         if int(keys.shape[0]) != 1:
             raise ValueError(
@@ -400,13 +399,7 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             )
         h = int(keys.shape[1])
         d = int(keys.shape[-1])
-        if not self._allocated():
-            self._alloc_side_buffers(h, d)
-            sdeps = object.__getattribute__(self, "_split_deps")
-            if sdeps:
-                self.stage_k = mx.depends(self.stage_k, list(sdeps))
-                sdeps.clear()
-        elif int(self.stage_k.shape[1]) != h:
+        if self._allocated() and int(self.stage_k.shape[1]) != h:
             raise RuntimeError("[kvarn] cache head count changed mid-stream.")
 
         cur_stream = mx.default_stream(mx.default_device())
@@ -417,6 +410,15 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
         if new_g > old_g:
             self._bind_records_if_needed(h, d)
             self._ensure_lease_capacity(old_g, new_g, cur_stream)
+
+        if not self._allocated():
+            self._alloc_side_buffers(h, d)
+            sdeps = object.__getattribute__(self, "_split_deps")
+            if sdeps:
+                self.stage_k = mx.depends(self.stage_k, list(sdeps))
+                sdeps.clear()
+        if t > 0:
+            keys = self._drain_extra_deps(keys)
 
         views = self._ingest(keys, values)
         self.offset += t
@@ -718,9 +720,7 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             tail_v=sides["tail_v"],
             meta_state=self.meta_state,
             pool=self._pool,
-            kv_quant_unsupported=meta.kv_quant_unsupported,
-            kv_policy_exempt=meta.kv_policy_exempt,
-            kvarn_refused=meta.kvarn_refused,
+            **meta.span_kwargs(),
         )
 
     def restore_kvarn_span(self, kspan: KVarNPageSpan) -> None:
@@ -1120,7 +1120,7 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
         override_len: int = 0,
     ) -> KVarNKVCache:
         if not self._allocated():
-            return self._finalize_dense_copy(
+            out_empty = self._finalize_dense_copy(
                 KVarNKVCache(
                     k_bits=self.k_bits,
                     v_bits=self.v_bits,
@@ -1128,6 +1128,7 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
                     sink_tokens=self.sink_cap,
                 )
             )
+            return self._attach_pending_deps_to_dense(out_empty)
         h = int(self.stage_k.shape[1])
         d = self.head_dim
         slices = d // GROUP
@@ -1165,10 +1166,12 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             owned_copy(self._side_content("tail_k")),
             owned_copy(self._side_content("tail_v")),
         )
-        mx.async_eval(*state)
-        return self._finalize_dense_copy(
+        out = self._finalize_dense_copy(
             KVarNKVCache.from_state(state, self.meta_state)
         )
+        self._attach_pending_deps_to_dense(out, eval_now=False)
+        mx.async_eval(*(getattr(out, f) for f in out._STATE_FIELDS))
+        return out
 
     @property
     def state(self):
@@ -1434,17 +1437,12 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 f"[kvarn] batch size {keys.shape[0]} does not match "
                 f"left_padding ({len(self.ends)} rows)."
             )
-        if int(keys.shape[2]) > 0:
-            deps = self._drain_pending_batch_deps()
-            if deps:
-                keys = mx.depends(keys, deps)
-        if not self._allocated() or int(self.stage_k.shape[1]) != int(keys.shape[1]):
-            if self._pos:
-                raise RuntimeError("[kvarn] cache head count changed mid-stream.")
-            self._alloc(int(keys.shape[0]), int(keys.shape[1]), int(keys.shape[-1]))
-            deps = self._drain_pending_batch_deps()
-            if deps:
-                self.stage_k = mx.depends(self.stage_k, deps)
+        if (
+            self._allocated()
+            and int(self.stage_k.shape[1]) != int(keys.shape[1])
+            and self._pos
+        ):
+            raise RuntimeError("[kvarn] cache head count changed mid-stream.")
         cur_stream = mx.default_stream(mx.default_device())
         self._ensure_all_pending_admitted(cur_stream)
         t = int(keys.shape[2])
@@ -1471,6 +1469,15 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                         "inside droppable graph build"
                     ) from None
                 raise
+        if not self._allocated() or int(self.stage_k.shape[1]) != h:
+            self._alloc(int(keys.shape[0]), h, d)
+            deps = self._drain_pending_batch_deps()
+            if deps:
+                self.stage_k = mx.depends(self.stage_k, deps)
+        if t > 0:
+            deps = self._drain_pending_batch_deps()
+            if deps:
+                keys = mx.depends(keys, deps)
         views = self._ingest(keys, values)
         self.ends = [e + t for e in self.ends]
         self._idx += t
@@ -2010,6 +2017,7 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             self,
         )
         if e - s <= 0:
+            attach_or_eval_deps(out, (*self._extra_deps, *self._batch_deps))
             return out
         if s == 0:
             g = self.n_sealed_row(idx)
@@ -2047,10 +2055,16 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             out.tail_start = self.tail_start_row(idx)
             out.tail_end = self.tail_ends[idx]
             out.horizon_valid = self.horizon_valid[idx]
+            attach_or_eval_deps(
+                out, (*self._extra_deps, *self._batch_deps), eval_now=False
+            )
             mx.async_eval(*(getattr(out, f) for f in out._STATE_FIELDS))
             return out
         rk, rv = self._raw_row(idx)
         out.update_and_fetch(rk[:, :, s:], rv[:, :, s:])
+        attach_or_eval_deps(
+            out, (*self._extra_deps, *self._batch_deps), eval_now=False
+        )
         if out._allocated():
             mx.async_eval(*(getattr(out, f) for f in out._STATE_FIELDS))
         return out
@@ -2072,6 +2086,7 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             out.horizon_valid = list(self.horizon_valid)
             out._idx = int(self._idx)
             out._set_pads(list(self._pads))
+            attach_or_eval_deps(out, (*self._extra_deps, *self._batch_deps))
             return out
         b_size = len(self.ends)
         h = int(self.stage_k.shape[1])
@@ -2185,17 +2200,20 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 for c in caches
             )
         ):
-            dense_rows = [
-                c._detached_dense_copy() if isinstance(c, PagedKVarNKVCache) else c
-                for c in caches
-            ]
+            dense_rows: list[Any] = []
+            for c in caches:
+                if isinstance(c, PagedBatchKVarNKVCache):
+                    dense_rows.extend(c.extract(i) for i in range(len(c.leases)))
+                elif isinstance(c, BatchKVarNKVCache):
+                    dense_rows.extend(c.extract(i) for i in range(len(c.ends)))
+                elif isinstance(c, PagedKVarNKVCache):
+                    dense_rows.append(c._detached_dense_copy())
+                else:
+                    dense_rows.append(c)
             merged = BatchKVarNKVCache.merge(dense_rows)
             _clear_collected_deps()
             if pending_deps:
-                if merged._allocated():
-                    merged.stage_k = mx.depends(merged.stage_k, pending_deps)
-                else:
-                    merged._extra_deps = list(pending_deps)
+                attach_or_eval_deps(merged, pending_deps)
             merge_template_flags(merged, *caches)
             return merged
         lengths = [int(c.offset) for c in caches]

@@ -5127,7 +5127,7 @@ class TestPagedQuantAndKVarNRegressions:
 
         # 7. BatchKVCache / PagedBatchKVCache / PagedBatchQuantizedKVCache
         # filter() with _row_ends never produces negative _row_ends or _idx;
-        # PagedWindowKVCache.restore_dense_kv slices L > off on _dense_fallback;
+        # PagedWindowKVCache.restore_dense_kv slices L > off cleanly;
         # PagedBatchWindowKVCache.extend validates max_size before num_layers;
         # paged_sdpa q_len == 1 does not probe _fa_pool_ok when decode_pool runs.
         bk_re = BatchKVCache([20, 20, 0])
@@ -6315,11 +6315,11 @@ class TestPagedQuantAndKVarNRegressions:
             finally:
                 kp_pg.close()
 
-        # 4. _extend_cache unwind handles PagedBatchKVarNKVCache(_dense_fallback=True)
-        # in cache_a and CacheList(ArraysCache, PagedBatchKVCache) with both cold
-        # and allocated incoming ArraysCache without leaking or deleting live rows,
-        # plus prev_b == 0 empty filter on BatchRotatingKVCache / BatchTurboQuantKVCache
-        # and 1-layer dense extend() mid-loop cleanup.
+        # 4. _extend_cache unwind handles CacheList(ArraysCache, PagedBatchKVCache)
+        # with both cold and allocated incoming ArraysCache without leaking or
+        # deleting live rows, plus prev_b == 0 empty filter on
+        # BatchRotatingKVCache / BatchTurboQuantKVCache and 1-layer dense
+        # extend() mid-loop cleanup.
         br_empty = BatchRotatingKVCache(max_size=32, left_padding=[0])
         k8_64, v8_64 = _rand_kv(1, 2, 8, 64, seed=1409)
         br_empty.update_and_fetch(k8_64, v8_64)
