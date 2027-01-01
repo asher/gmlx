@@ -5009,7 +5009,11 @@ class Attention(nn.Module):
                                 and getattr(row, "is_paged_qsa", False)
                                 and (
                                     getattr(row, "_has_pos", False)
-                                    or getattr(row, "_pending_qsa_has_pos", False)
+                                    or getattr(
+                                        getattr(row, "lease", None),
+                                        "_pending_qsa_has_pos",
+                                        False,
+                                    )
                                 )
                             ):
                                 row_ed = object.__getattribute__(row, "_extra_deps")
@@ -5127,7 +5131,11 @@ class Attention(nn.Module):
                     for row in rows:
                         if getattr(row, "is_paged_qsa", False) and (
                             getattr(row, "_has_pos", False)
-                            or getattr(row, "_pending_qsa_has_pos", False)
+                            or getattr(
+                                getattr(row, "lease", None),
+                                "_pending_qsa_has_pos",
+                                False,
+                            )
                         ):
                             row_ed = object.__getattribute__(row, "_extra_deps")
                             seen_r = {id(a) for a in row_ed}

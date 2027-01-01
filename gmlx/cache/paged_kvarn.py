@@ -881,6 +881,14 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
                 hv = owned_copy(kspan.horizon_v)
                 tk = owned_copy(kspan.tail_k)
                 tv = owned_copy(kspan.tail_v)
+                extra = self._pop_extra_deps()
+                if extra:
+                    sk = mx.depends(sk, extra)
+                    sv = mx.depends(sv, extra)
+                    hk = mx.depends(hk, extra)
+                    hv = mx.depends(hv, extra)
+                    tk = mx.depends(tk, extra)
+                    tv = mx.depends(tv, extra)
                 guard.async_eval(
                     sk,
                     sv,
@@ -894,10 +902,6 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
                 self.stage_k, self.stage_v = sk, sv
                 self.horizon_k, self.horizon_v = hk, hv
                 self.tail_k, self.tail_v = tk, tv
-                extra = self._pop_extra_deps()
-                if extra:
-                    self.stage_k = mx.depends(self.stage_k, extra)
-                    self.stage_v = mx.depends(self.stage_v, extra)
             else:
                 for f in _SIDE_FIELDS:
                     setattr(self, f, None)

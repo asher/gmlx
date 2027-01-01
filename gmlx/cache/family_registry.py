@@ -652,6 +652,15 @@ def paged_extend_compatible(ca: Any, cb: Any) -> bool:
     return True
 
 
+def _carry_force_dense(dst: Any, src: Any) -> Any:
+    if getattr(src, "_kq_force_dense", False):
+        try:
+            setattr(dst, "_kq_force_dense", True)
+        except (AttributeError, TypeError):
+            pass
+    return dst
+
+
 def promote_single_to_batch(c: Any) -> Any:
     """Promote a single-row cache into its 1-row batch counterpart, preserving
     per-layer policy metadata."""
@@ -662,10 +671,10 @@ def promote_single_to_batch(c: Any) -> Any:
         ):
             out_cl = type(c).merge([c])
             copy_template_flags(out_cl, c)
-            return out_cl
+            return _carry_force_dense(out_cl, c)
         out_cl = kc.CacheList(*(promote_single_to_batch(x) for x in c.caches))
         copy_template_flags(out_cl, c)
-        return out_cl
+        return _carry_force_dense(out_cl, c)
     if getattr(c, "is_paged_batch", False):
         return c
     if getattr(c, "is_paged_kvarn", False):
@@ -680,7 +689,7 @@ def promote_single_to_batch(c: Any) -> Any:
             b._idx = c.offset
             b.offset = mx.array([c.offset])
         copy_template_flags(b, c)
-        return b
+        return _carry_force_dense(b, c)
     if getattr(c, "kv_quant_scheme", None) == "kvarn" and not hasattr(
         c, "ends"
     ):
@@ -688,12 +697,12 @@ def promote_single_to_batch(c: Any) -> Any:
 
         out = BatchKVarNKVCache.merge([c])
         copy_template_flags(out, c)
-        return out
+        return _carry_force_dense(out, c)
     merge_fn = getattr(c, "merge", None)
     if callable(merge_fn):
         out = merge_fn([c])
         copy_template_flags(out, c)
-        return out
+        return _carry_force_dense(out, c)
     return c
 
 

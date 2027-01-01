@@ -4149,8 +4149,79 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
                 a.shape == det_pend.pos.shape and a.dtype == mx.int32
                 for a in fenced_pend
             )
+            # Text -> VLM transition (prev > 0, _has_pos=False -> pos is not None)
+            # fences the [0, prev) identity-pos backfill written by _write_pos_range.
+            q_t2v = PagedQSAKVCache.create(qpool, qpool.create_lease(), 0, ratio=4)
+            q_t2v.append_qsa(
+                mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                mx.ones((1, 4, 16), dtype=mx.float16),
+            )
+            mx.eval(*q_t2v.pool_eval_arrays())
+            assert q_t2v._has_pos is False
+            dep_bf = mx.ones((1,), dtype=mx.float16)
+            object.__getattribute__(q_t2v, "_extra_deps").append(dep_bf)
+            fenced_bf: list[Any] = []
+
+            def _spy_bf(arr, deps):
+                if any(
+                    d is dep_bf
+                    for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+                ):
+                    fenced_bf.append(arr)
+                return orig_dep(arr, deps)
+
+            monkeypatch.setattr(mx, "depends", _spy_bf)
+            try:
+                q_t2v.append_qsa(
+                    mx.ones((1, 2, 2, 32), dtype=mx.float16),
+                    mx.ones((1, 2, 2, 32), dtype=mx.float16),
+                    mx.ones((1, 2, 16), dtype=mx.float16),
+                    pos=mx.arange(4, 6, dtype=mx.int32).reshape(1, 1, 2)
+                    * mx.ones((3, 1, 2), dtype=mx.int32),
+                )
+            finally:
+                monkeypatch.setattr(mx, "depends", orig_dep)
+            assert any(
+                a.dtype == mx.int32 and int(a.shape[2]) == 4 for a in fenced_bf
+            )
+            assert any(
+                a.dtype == mx.int32 and int(a.shape[2]) == 2 for a in fenced_bf
+            )
+            # Unattached sibling layer on a pending-span VLM lease exposes
+            # _pending_qsa_has_pos on row.lease (not row); verify qwen4_exp
+            # _attend_rows tail loop forwards prev_deps onto row._extra_deps
+            # when positions is None.
+            qpool2 = _make_pool_for("qsa", num_layers=2)
+            try:
+                src_l = qpool2.create_lease()
+                q_s0 = PagedQSAKVCache.create(qpool2, src_l, 0, ratio=4)
+                q_s1 = PagedQSAKVCache.create(qpool2, src_l, 1, ratio=4)
+                for qs in (q_s0, q_s1):
+                    qs.append_qsa(
+                        mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                        mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                        mx.ones((1, 4, 16), dtype=mx.float16),
+                        pos=pos4,
+                    )
+                mx.eval(*q_s0.pool_eval_arrays(), *q_s1.pool_eval_arrays())
+                sp2 = qpool2.capture_span(src_l, 4, retire=False)
+                assert sp2 is not None
+                pend_l = qpool2.create_lease()
+                q_p0 = PagedQSAKVCache.create(qpool2, pend_l, 0, ratio=4)
+                q_p1 = PagedQSAKVCache.create(qpool2, pend_l, 1, ratio=4)
+                q_p0.set_pending_span(sp2, 4, has_pos=True)
+                assert q_p1._has_pos is False
+                assert getattr(q_p1, "_pending_qsa_has_pos", False) is False
+                assert getattr(q_p1.lease, "_pending_qsa_has_pos", False) is True
+                sp2.release()
+                release_prompt_cache([q_s0, q_s1, q_p0, q_p1])
+                qpool2.drain()
+            finally:
+                qpool2.close()
+
             sp_vlm.release()
-            release_prompt_cache([q_vlm, q_pend])
+            release_prompt_cache([q_vlm, q_pend, q_t2v])
             qpool.drain()
         finally:
             qpool.close()
@@ -4305,8 +4376,63 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
             assert getattr(out_fd, "_kq_force_dense", False) is True
             assert len(created_ls) == 0
 
-            release_prompt_cache([pbk])
+            # restore_kvarn_span fences all 6 side buffers with queued _extra_deps.
+            kspan = pk.capture_kvarn_span(retire=False)
+            assert kspan is not None
+            pk_rest = PagedKVarNKVCache.create(
+                kp, kp.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=128
+            )
+            dep_rk = mx.ones((1,), dtype=mx.float16)
+            pk_rest.note_extra_deps([dep_rk])
+            fenced_rk: list[Any] = []
+
+            def _spy_rk(arr, deps):
+                if any(
+                    d is dep_rk
+                    for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+                ):
+                    fenced_rk.append(arr)
+                return orig_dep(arr, deps)
+
+            monkeypatch.setattr(mx, "depends", _spy_rk)
+            try:
+                pk_rest.restore_kvarn_span(kspan)
+            finally:
+                monkeypatch.setattr(mx, "depends", orig_dep)
+            assert len(fenced_rk) == 6
+            kspan.release()
+
+            # kvarn_batch_row hitting PagePoolContextLimitError stamps _kq_force_dense.
+            from gmlx.cache.page_pool import PagePoolContextLimitError as _CtxErr
+
+            def _raise_ctx(*_a, **_kw):
+                raise _CtxErr("over context limit")
+
+            monkeypatch.setattr(
+                PagedKVarNKVCache, "restore_dense_kvarn", _raise_ctx
+            )
+            out_ctx = kvarn_batch_row(
+                pbk, KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            )
+            assert type(out_ctx) is BatchKVarNKVCache
+            assert getattr(out_ctx, "_kq_force_dense", False) is True
+
+            release_prompt_cache([pbk, pk_rest])
             kp.drain()
             assert kp.live_page_count() == 0
         finally:
             kp.close()
+
+    # 7. promote_single_to_batch preserves _kq_force_dense across cache types.
+    from gmlx.cache.family_registry import promote_single_to_batch
+    from gmlx.cache.kv_cache import CacheList, QuantizedKVCache
+
+    kv_fd = KVCache()
+    kv_fd._kq_force_dense = True
+    assert getattr(promote_single_to_batch(kv_fd), "_kq_force_dense", False) is True
+    q_fd = QuantizedKVCache(group_size=64, bits=8)
+    q_fd._kq_force_dense = True
+    assert getattr(promote_single_to_batch(q_fd), "_kq_force_dense", False) is True
+    cl_fd_s = CacheList(kv_fd)
+    cl_fd_s._kq_force_dense = True
+    assert getattr(promote_single_to_batch(cl_fd_s), "_kq_force_dense", False) is True

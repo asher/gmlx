@@ -2060,7 +2060,10 @@ def kvarn_batch_row(batch, cache, *, lease=None):
     admission into ``batch``. A single-stream kvarn cache with the same
     parameters adopts its buffers/lease bit-exactly; an fp16 row or a kvarn row
     at other widths ingests its recovered K/V into a fresh row."""
-    from gmlx.cache.page_pool import PagePoolOutOfMemoryError
+    from gmlx.cache.page_pool import (
+        PagePoolContextLimitError,
+        PagePoolOutOfMemoryError,
+    )
     from gmlx.cache.paged_kv import kq_has_paged_kvarn_ops
     from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
 
@@ -2135,6 +2138,11 @@ def kvarn_batch_row(batch, cache, *, lease=None):
                 if own_lease and not getattr(merged, "is_paged_kvarn", False):
                     row_lease.release()
                 return merged
+            except PagePoolContextLimitError:
+                if not own_lease:
+                    raise
+                row_lease.release()
+                force_dense = True
             except (PagePoolOutOfMemoryError, ValueError):
                 if not own_lease:
                     raise

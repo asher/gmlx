@@ -419,6 +419,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
 
         has_pos = bool(pre_has_pos or object.__getattribute__(self, "_has_pos"))
         pos_in: mx.array | None = None
+        extra: list[mx.array] = []
         if need_pos:
             if not has_pos:
                 if prev > 0:
@@ -440,9 +441,12 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                                     "droppable graph build"
                                 ) from None
                             raise
-                    self._write_pos_range(
-                        _identity_pos_slab(0, prev), 0, cur_stream
-                    )
+                    if n > 0:
+                        extra = self._pop_extra_deps()
+                    backfill = _identity_pos_slab(0, prev)
+                    if extra:
+                        backfill = mx.depends(backfill, extra)
+                    self._write_pos_range(backfill, 0, cur_stream)
             object.__setattr__(self, "_has_pos", True)
             pos_in = (
                 _pos_to_slab(pos)
@@ -450,7 +454,8 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 else _identity_pos_slab(prev, n)
             )
 
-        extra = self._pop_extra_deps() if n > 0 else []
+        if not extra and n > 0:
+            extra = self._pop_extra_deps()
         ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
         if extra:
             keys = mx.depends(keys, extra)
