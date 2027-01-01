@@ -82,6 +82,9 @@ def supported(processors) -> bool:
     return True
 
 
+_CONTEXT_COMPACT_THRESHOLD = 256
+
+
 class SpecRowProcessors:
     """One row's processor chain, driven by verified rounds."""
 
@@ -91,6 +94,7 @@ class SpecRowProcessors:
         self.grammar = grammar
         self.started = False
         self._context_arr = None
+        self._pending: list[int] = []
 
     @classmethod
     def from_processors(cls, processors, context) -> SpecRowProcessors | None:
@@ -148,7 +152,8 @@ class SpecRowProcessors:
             return
         n = len(self.context)
         self.context.extend(tokens)
-        self._context_arr = None
+        if self._context_arr is not None:
+            self._pending.extend(tokens)
         for step in self.steps:
             gate = step.gate
             if gate is None and isinstance(step.fn, OutputPenalty):
@@ -196,10 +201,17 @@ class SpecRowProcessors:
         if any_fn:
             if self._context_arr is None:
                 self._context_arr = mx.array(self.context, dtype=mx.int32)
+                self._pending.clear()
+            elif len(self._pending) >= _CONTEXT_COMPACT_THRESHOLD:
+                self._context_arr = mx.concatenate(
+                    [self._context_arr, mx.array(self._pending, dtype=mx.int32)]
+                )
+                mx.eval(self._context_arr)
+                self._pending.clear()
             seq = self._context_arr
-            if drafts:
-                seq = mx.concatenate(
-                    [seq, mx.array(drafts, dtype=mx.int32)])
+            tail = (self._pending + drafts) if self._pending else drafts
+            if tail:
+                seq = mx.concatenate([seq, mx.array(tail, dtype=mx.int32)])
         return RoundPlan(masks=masks, starts=starts, seq=seq, n_context=n_ctx)
 
     def apply(self, logits: mx.array, plan: RoundPlan) -> mx.array:

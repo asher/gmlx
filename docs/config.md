@@ -537,12 +537,21 @@ for a model whose reasoning text gmlx does not detect.
 In `bias_rules`, a rule object takes `{preset, bias, scope}` or
 `{text, bias, scope, match}`. In `text_bias`, each key is the text string and
 its value is a bias number or `{bias, scope, match}`. `scope` is `all`
-(default), `thinking`, or `answer`. For text rules, `match` is `auto` (default,
-expanding leading space and newline prefixes plus lowercase, uppercase,
-first-letter-lowercase such as `"As an AI"` -> `"as an AI"`, and sentence-case
-variants) or `exact` (matching only the literal text string). The `no_emoji`
-preset blocks Unicode emoji, pictograph, and dingbat blocks, including symbols
-such as check marks, stars, and checkboxes.
+(default), `thinking`, or `answer`. The `no_emoji` preset blocks Unicode emoji,
+pictograph, and dingbat blocks, including symbols such as check marks, stars,
+and checkboxes.
+
+| `match` | Negative text rules | Positive text rules |
+|---|---|---|
+| `auto` (default) | Matches any tokenization split across case variants (such as `"As an AI"` -> `"as an AI"`), strips outer whitespace, and enforces word boundaries. | Canonical token match with case variants plus leading space and newline prefixes, so partial suffixes are not boosted. |
+| `exact` | Matches any tokenization split of the literal text (keeping outer whitespace) and enforces word boundaries. | Canonical token match of the literal text only. |
+
+Word boundaries keep `"part"` safe from a ban on `"art"`, while scripts without
+word spaces or with unspaced particles (such as CJK, Thai, and Hangul) count as
+boundaries so mid-sentence bans still fire. Because `_` counts as a word
+character, `my_art` survives a ban on `"art"`, and `_Jupiter_` survives a ban
+on `"Jupiter"`. A hard ban on a strongly favored word blocks that exact
+spelling, though the model can still emit a near-miss misspelling.
 
 ```yaml
 profiles:
@@ -568,10 +577,10 @@ of `thinking_budget` (or set `thinking_soft_budget` alone when you want no
 hard cutoff). Unlike `thinking_budget`, `thinking_soft_budget` and
 `thinking_loop_damping` run as logits processors, so they stay active in
 batched `gmlx serve` requests and under the default owned MTP engine. Spoken
-output (`gmlx run --speech-out` and `/speak` in `gmlx chat`, which warn) and
-diffusion models such as DiffusionGemma (silently) do not run autoregressive
-text logits processors and ignore `bias_rules`, `text_bias`, `dry_*`,
-`thinking_loop_damping` and `thinking_soft_budget`.
+output (`gmlx run --speech-out` and `/speak` in `gmlx chat`) applies these
+processors only to text slots (leaving audio frames untouched), whereas
+diffusion models such as DiffusionGemma silently ignore `bias_rules`,
+`text_bias`, `dry_*`, `thinking_loop_damping` and `thinking_soft_budget`.
 
 ## Model loading
 

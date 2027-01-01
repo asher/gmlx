@@ -483,6 +483,14 @@ class ChatState:
     thinking_off_budget: bool = False  # the budget is /thinking off's
     thinking_start_token: str | None = None
     thinking_end_token: str | None = None
+    bias_rules: tuple = ()
+    dry_mult: float = 0.0
+    dry_base: float = 1.75
+    dry_alen: int = 2
+    dry_last_n: int = -1
+    dry_breakers: tuple = ("\n", ":", '"', "*")
+    loop_damping: float = 0.0
+    soft_budget: int | None = None
     template_kwargs: dict | None = None  # live per-turn render kwargs (/thinking)
     template_text: str = ""              # template source, for switch mapping
     thinking_prefill: str = ""           # appended to each turn's render
@@ -925,6 +933,10 @@ def _print_shim_help(state: ChatState) -> None:
     )
     print("- '/thinking [on|off|adaptive|default]' the model's reasoning switch")
     print("- '/thinking-budget [N|off]' cap thinking tokens per reply")
+    print("- '/thinking-soft-budget [N|off]' nudge thinking close near N tokens")
+    print("- '/thinking-loop-damping [F|off]' damp repeated backtrack pivots")
+    print("- '/dry [MULT|off]' set DRY repetition penalty multiplier")
+    print("- '/bias-rule [show|add RULE|RULE|clear|off]' show, add, clear, or override bias rules")
     print("- '/adapter [on|off|STRENGTH]' set the --adapter strength live")
     print("- '/cvec [on|off|STRENGTH|mode add|project|clamp]' set --control-vector live")
     print(
@@ -1642,6 +1654,229 @@ def _slash_thinking_budget(cmd, arg, state):
     return None
 
 
+def _slash_bias_rule(cmd, arg, state):
+    from gmlx.gen.bias_rules import (
+        blocked_scoped_clears,
+        merge_bias_rule_overrides,
+        normalize_bias_rules,
+        parse_bias_rule,
+    )
+
+    if not arg or arg == "show":
+        rules = [r.to_dict() for r in state.bias_rules]
+        if state.assistant_brain is not None:
+            extra = state.assistant_extra or {}
+            if rules:
+                print(
+                    f"[chat] bias-rule = {rules} "
+                    "(replaces server profile bias_rules)"
+                )
+            elif "bias_rules" in extra:
+                print("[chat] bias-rule = off (clears server profile)")
+            else:
+                print("[chat] bias-rule = not set locally (server profile applies)")
+        else:
+            print(f"[chat] bias-rule = {rules if rules else 'off'}")
+        return None
+    if arg in ("clear", "off"):
+        state.bias_rules = ()
+        if state.assistant_brain is not None and state.assistant_extra is not None:
+            state.assistant_extra["bias_rules"] = []
+            state.assistant_extra["text_bias"] = {}
+            print(
+                "[chat] bias-rule = off (clears server profile bias_rules and "
+                "text_bias for next reply)"
+            )
+        else:
+            print("[chat] bias-rule = off (next reply)")
+        return None
+    raw = arg[4:].strip() if arg.startswith("add ") else arg
+    try:
+        spec = parse_bias_rule(raw, where="/bias-rule")
+        if (
+            spec.bias == 0.0
+            and not state.bias_rules
+            and state.assistant_brain is not None
+        ):
+            print(
+                "[chat] /bias-rule cannot clear a single server-profile rule "
+                "without local rules. Use '/bias-rule clear' to clear all "
+                "rules or pass replacement rules explicitly"
+            )
+            return None
+        prev_rules = [r.to_dict() for r in state.bias_rules]
+        merged = merge_bias_rule_overrides(state.bias_rules, [spec], where_override="/bias-rule")
+        blocked = blocked_scoped_clears(merged, [spec], where_override="/bias-rule")
+        if blocked and merged == prev_rules:
+            target, sc = blocked[0]
+            print(
+                f"[chat] /bias-rule: {target} has scope 'all', so clearing "
+                f"scope {sc!r} had no effect. Clear with scope 'all' "
+                "or replace the rule"
+            )
+            return None
+        state.bias_rules = normalize_bias_rules(merged)
+        if blocked:
+            target, sc = blocked[0]
+            print(
+                f"[chat] /bias-rule: removed scope {sc!r} entry for {target}, "
+                "but scope 'all' remains active"
+            )
+    except ValueError as e:
+        print(f"[chat] /bias-rule: {e}")
+        return None
+    if state.assistant_brain is not None and state.assistant_extra is not None:
+        state.assistant_extra["bias_rules"] = [r.to_dict() for r in state.bias_rules]
+        tb_note = (
+            ". Profile text_bias still applies unless cleared with '/bias-rule clear'"
+            if "text_bias" not in state.assistant_extra
+            else ""
+        )
+        print(
+            f"[chat] bias-rule = {[r.to_dict() for r in state.bias_rules] or 'off'} "
+            f"(replaces server profile bias_rules on next reply{tb_note})"
+        )
+    else:
+        print(f"[chat] bias-rule = {[r.to_dict() for r in state.bias_rules] or 'off'} (next reply)")
+    return None
+
+
+def _slash_dry(cmd, arg, state):
+    from gmlx.gen.penalties import validate_dry_params
+
+    if not arg:
+        if state.assistant_brain is not None:
+            if "dry_multiplier" not in (state.assistant_extra or {}):
+                print("[chat] dry = not set locally (server profile applies)")
+            else:
+                print(f"[chat] dry = {state.dry_mult:g}")
+        else:
+            print(
+                f"[chat] dry = {state.dry_mult:g} "
+                f"(base={state.dry_base:g}, allowed={state.dry_alen}, last_n={state.dry_last_n})"
+            )
+        return None
+    raw = "0" if arg == "off" else arg
+    if "_" in raw:
+        print(f"[chat] /dry needs a finite number >= 0 or 'off', got {arg!r}")
+        return None
+    try:
+        mult_val = float(raw)
+        mult, base, alen, last_n, breakers = validate_dry_params(
+            dry_multiplier=mult_val,
+            dry_base=state.dry_base,
+            dry_allowed_length=state.dry_alen,
+            dry_penalty_last_n=state.dry_last_n,
+            dry_sequence_breakers=state.dry_breakers,
+        )
+    except ValueError as e:
+        print(f"[chat] /dry needs a finite number >= 0 or 'off': {e}")
+        return None
+    if mult == 0.0:
+        mult = 0.0
+    state.dry_mult = mult
+    state.dry_base = base
+    state.dry_alen = alen
+    state.dry_last_n = last_n
+    state.dry_breakers = breakers
+    if state.assistant_brain is not None and state.assistant_extra is not None:
+        state.assistant_extra["dry_multiplier"] = mult
+    print(f"[chat] dry = {mult:g} (next reply)" if mult > 0.0 else "[chat] dry = off (next reply)")
+    return None
+
+
+def _slash_thinking_loop_damping(cmd, arg, state):
+    from gmlx.gen.thinking_budget import validate_thinking_steering
+
+    if not arg:
+        if (
+            state.assistant_brain is not None
+            and "thinking_loop_damping" not in (state.assistant_extra or {})
+        ):
+            print(
+                "[chat] thinking-loop-damping = not set locally "
+                "(server profile applies)"
+            )
+        else:
+            print(
+                f"[chat] thinking-loop-damping = {state.loop_damping:g}"
+                if state.loop_damping > 0.0
+                else "[chat] thinking-loop-damping = off"
+            )
+        return None
+    raw = "0" if arg == "off" else arg
+    if "_" in raw:
+        print(
+            f"[chat] /thinking-loop-damping needs a finite number >= 0 or 'off', got {arg!r}"
+        )
+        return None
+    try:
+        damping, _ = validate_thinking_steering(
+            thinking_loop_damping=float(raw),
+            thinking_soft_budget=state.soft_budget,
+        )
+    except ValueError as e:
+        print(f"[chat] /thinking-loop-damping needs a finite number >= 0 or 'off': {e}")
+        return None
+    if damping == 0.0:
+        damping = 0.0
+    state.loop_damping = damping
+    if state.assistant_brain is not None and state.assistant_extra is not None:
+        state.assistant_extra["thinking_loop_damping"] = damping
+    print(
+        f"[chat] thinking-loop-damping = {damping:g} (next reply)"
+        if damping > 0.0
+        else "[chat] thinking-loop-damping = off (next reply)"
+    )
+    return None
+
+
+def _slash_thinking_soft_budget(cmd, arg, state):
+    from gmlx.gen.thinking_budget import validate_thinking_steering
+
+    if not arg:
+        if (
+            state.assistant_brain is not None
+            and "thinking_soft_budget" not in (state.assistant_extra or {})
+        ):
+            print(
+                "[chat] thinking-soft-budget = not set locally "
+                "(server profile applies)"
+            )
+        else:
+            print(
+                f"[chat] thinking-soft-budget = "
+                f"{state.soft_budget if state.soft_budget is not None else 'off'}"
+            )
+        return None
+    if arg == "off":
+        soft_raw = -1
+    elif "_" in arg:
+        print(f"[chat] /thinking-soft-budget needs an int or 'off', got {arg!r}")
+        return None
+    else:
+        try:
+            soft_raw = int(arg)
+        except ValueError:
+            print(f"[chat] /thinking-soft-budget needs an int or 'off', got {arg!r}")
+            return None
+    try:
+        _, soft = validate_thinking_steering(
+            thinking_loop_damping=state.loop_damping,
+            thinking_soft_budget=soft_raw,
+        )
+    except ValueError as e:
+        print(f"[chat] /thinking-soft-budget: {e}")
+        return None
+    state.soft_budget = soft
+    if state.assistant_brain is not None and state.assistant_extra is not None:
+        state.assistant_extra["thinking_soft_budget"] = -1 if soft is None else soft
+    print(
+        f"[chat] thinking-soft-budget = {soft if soft is not None else 'off'} (next reply)"
+    )
+    return None
+
+
 def _slash_copy(cmd, arg, state):
     _copy_last_answer(state)
     return None
@@ -1899,6 +2134,10 @@ _SLASH_HANDLERS = {
     "/memory": _slash_memory,
     "/thinking": _slash_thinking,
     "/thinking-budget": _slash_thinking_budget,
+    "/thinking-soft-budget": _slash_thinking_soft_budget,
+    "/thinking-loop-damping": _slash_thinking_loop_damping,
+    "/dry": _slash_dry,
+    "/bias-rule": _slash_bias_rule,
     "/copy": _slash_copy,
     "/save": _slash_save,
     "/export": _slash_export,
@@ -1960,6 +2199,13 @@ def _completion_options(buf: str, text: str,
                 if o.startswith(text)]
     if buf.startswith("/thinking-budget "):
         return [o for o in ("off",) if o.startswith(text)]
+    if buf.startswith(("/thinking-soft-budget ", "/thinking-loop-damping ", "/dry ")):
+        return [o for o in ("off",) if o.startswith(text)]
+    if buf.startswith("/bias-rule "):
+        return [
+            o for o in ("show", "clear", "off", "no_emoji", "ascii_only", "no_cjk")
+            if o.startswith(text)
+        ]
     if buf.startswith("/load-session "):
         from .sessions import list_sessions
 
@@ -2544,6 +2790,8 @@ def _spoken_reply(state: ChatState, model, processor, prompt, images, audios,
     Returns ``(text, canceled)`` as :func:`_stream_reply` does."""
     from gmlx._vendor.mlx_lm.sample_utils import (make_logits_processors,
                                                   make_sampler)
+    from gmlx.gen.generation import build_steering_processors
+    from gmlx.gen.thinking_budget import prompt_opens_thinking, think_tokenizer_for
     from gmlx.models.lfm3 import speak
 
     from . import chat_speech
@@ -2552,6 +2800,46 @@ def _spoken_reply(state: ChatState, model, processor, prompt, images, audios,
         model.speech_capabilities()["sample_rate"],
         state.speak_player if state.speak_play else None)
     rep = sampling["repetition_penalty"]
+    processors = make_logits_processors(
+        logit_bias=logit_bias or None,
+        repetition_penalty=None if rep in (0.0, 1.0) else rep,
+        repetition_context_size=sampling["repetition_context_size"],
+        presence_penalty=sampling["presence_penalty"] or None,
+        frequency_penalty=sampling["frequency_penalty"] or None)
+    # speak.stream_speech applies logits_processors only on text slots, never
+    # on interleaved audio frames.
+    vtok = think_tokenizer_for(processor)
+    if vtok is not None:
+        from gmlx.gen.generation import encode_prompt
+
+        sp_start_in = isinstance(prompt, str) and prompt_opens_thinking(
+            prompt, state.thinking_start_token, state.thinking_end_token,
+            tokenizer=vtok)
+        sp_prompt_ids = None
+        if isinstance(prompt, str):
+            try:
+                sp_prompt_ids = encode_prompt(vtok, prompt)
+            except Exception:  # noqa: BLE001 - best-effort prompt encoding
+                sp_prompt_ids = None
+        steering = build_steering_processors(
+            vtok,
+            bias_rules=state.bias_rules or None,
+            dry_multiplier=state.dry_mult,
+            dry_base=state.dry_base,
+            dry_allowed_length=state.dry_alen,
+            dry_penalty_last_n=state.dry_last_n,
+            dry_sequence_breakers=state.dry_breakers,
+            thinking_loop_damping=state.loop_damping,
+            thinking_soft_budget=state.soft_budget,
+            thinking_budget=state.thinking_budget,
+            start_in_thinking=sp_start_in,
+            thinking_start_token=state.thinking_start_token,
+            thinking_end_token=state.thinking_end_token,
+            prompt=prompt if isinstance(prompt, str) else None,
+            prompt_ids=sp_prompt_ids,
+        )
+        if steering:
+            processors = list(processors) + steering
     extra = {} if resize_shape is None else {"resize_shape": resize_shape}
     events = speak.stream_speech(
         model, processor, prompt, image=list(images) or None,
@@ -2559,12 +2847,7 @@ def _spoken_reply(state: ChatState, model, processor, prompt, images, audios,
         max_tokens=sampling["max_tokens"],
         sampler=make_sampler(temp=sampling["temp"], top_p=sampling["top_p"],
                              top_k=sampling["top_k"], min_p=sampling["min_p"]),
-        logits_processors=make_logits_processors(
-            logit_bias=logit_bias or None,
-            repetition_penalty=None if rep in (0.0, 1.0) else rep,
-            repetition_context_size=sampling["repetition_context_size"],
-            presence_penalty=sampling["presence_penalty"] or None,
-            frequency_penalty=sampling["frequency_penalty"] or None),
+        logits_processors=processors,
         prefill_step_size=(kv_kwargs.get("prefill_step_size")
                            or speak.DEFAULT_PREFILL_STEP),
         max_kv_size=kv_kwargs.get("max_kv_size"), **extra)
@@ -3811,6 +4094,12 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         )
         if bias_rules:
             assistant_extra["bias_rules"] = [r.to_dict() for r in bias_rules]
+            if args.bias_rules or args.text_bias:
+                print(
+                    "[chat] note: --bias-rule/--text-bias replaces the server "
+                    "profile's bias_rules (it cannot clear a single rule on the server)",
+                    file=sys.stderr,
+                )
         if dry_mult > 0.0 or "dry_multiplier" in explicit_cli:
             assistant_extra["dry_multiplier"] = dry_mult
         if dry_mult > 0.0 or "dry_base" in explicit_cli:
@@ -4059,6 +4348,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
 
     state = _wire_input(no_history=args.no_history)
     state.vlm = args.mmproj is not None
+    state.bias_rules = tuple(bias_rules)
+    state.dry_mult = dry_mult
+    state.dry_base = dry_base
+    state.dry_alen = dry_alen
+    state.dry_last_n = dry_last_n
+    state.dry_breakers = tuple(dry_breakers)
+    state.loop_damping = loop_damping
+    state.soft_budget = soft_budget
     state.speak_refusal = _speak_refusal(args, vlm_mtp)
     if args.adapter:
         import gmlx.lora_rows as lora_rows
@@ -4337,22 +4634,34 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
     cached_clips = 0
     # Full conversation token history for DRY across cached multi-turn paths.
     dry_history_ids: list[int] = []
-    spoken_steering_warned = False
 
     def _turn_dry_prompt(
         turn_ids: Any, starts_cache: bool
     ) -> tuple[list[int] | None, list[int]]:
-        if dry_mult <= 0.0:
-            return None, []
+        from collections.abc import Mapping
+
         if starts_cache:
             dry_history_ids.clear()
-        if turn_ids is None:
+        if turn_ids is None or isinstance(
+            turn_ids, (Mapping, str, bytes, bytearray)
+        ):
             return None, []
-        ids_list = [int(t) for t in turn_ids]
+        try:
+            ids_list = []
+            for t in turn_ids:
+                if isinstance(t, (bool, float, str, bytes, bytearray)):
+                    return None, []
+                ids_list.append(int(t))
+        except (TypeError, ValueError):
+            return None, []
+        if state.dry_mult <= 0.0:
+            return None, ids_list
         return list(dry_history_ids) + ids_list, ids_list
 
     def _record_dry_turn(turn_ids_list: list[int], reply_text: str) -> None:
-        if dry_mult <= 0.0 or not turn_ids_list:
+        # Always track turn tokens so enabling /dry mid-session (or toggling it
+        # off and back on) never drops earlier turns or splices across gaps.
+        if not turn_ids_list:
             return
         dry_history_ids.extend(turn_ids_list)
         if reply_text:
@@ -4754,14 +5063,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                         presence_penalty=s["presence_penalty"],
                         frequency_penalty=s["frequency_penalty"],
                         logit_bias=logit_bias,
-                        bias_rules=bias_rules or None,
-                        dry_multiplier=dry_mult,
-                        dry_base=dry_base,
-                        dry_allowed_length=dry_alen,
-                        dry_penalty_last_n=dry_last_n,
-                        dry_sequence_breakers=dry_breakers,
-                        thinking_loop_damping=loop_damping,
-                        thinking_soft_budget=soft_budget,
+                        bias_rules=state.bias_rules or None,
+                        dry_multiplier=state.dry_mult,
+                        dry_base=state.dry_base,
+                        dry_allowed_length=state.dry_alen,
+                        dry_penalty_last_n=state.dry_last_n,
+                        dry_sequence_breakers=state.dry_breakers,
+                        thinking_loop_damping=state.loop_damping,
+                        thinking_soft_budget=state.soft_budget,
                         draft_block_size=args.draft_block_size,
                         thinking_budget=state.thinking_budget,
                         thinking_start_token=state.thinking_start_token,
@@ -4862,19 +5171,6 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             vlm_audios.extend(auds)
             first_turn = False
             if speaking:
-                if not spoken_steering_warned and (
-                    any(r.bias != 0.0 for r in bias_rules)
-                    or dry_mult > 0.0
-                    or loop_damping > 0.0
-                    or soft_budget is not None
-                ):
-                    spoken_steering_warned = True
-                    print(
-                        "[chat] warning: spoken replies ignore --bias-rule, "
-                        "--text-bias, --dry-*, --thinking-loop-damping, and "
-                        "--thinking-soft-budget",
-                        file=sys.stderr,
-                    )
                 reply, _canceled = _spoken_reply(
                     state, model, processor, prompt, vlm_images, vlm_audios,
                     turn_sampling, logit_bias, resize_shape, kv_kwargs,
@@ -4913,14 +5209,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 state.thinking_end_token, tokenizer=vtok)
             vlm_procs = build_steering_processors(
                 vtok,
-                bias_rules=bias_rules or None,
-                dry_multiplier=dry_mult,
-                dry_base=dry_base,
-                dry_allowed_length=dry_alen,
-                dry_penalty_last_n=dry_last_n,
-                dry_sequence_breakers=dry_breakers,
-                thinking_loop_damping=loop_damping,
-                thinking_soft_budget=soft_budget,
+                bias_rules=state.bias_rules or None,
+                dry_multiplier=state.dry_mult,
+                dry_base=state.dry_base,
+                dry_allowed_length=state.dry_alen,
+                dry_penalty_last_n=state.dry_last_n,
+                dry_sequence_breakers=state.dry_breakers,
+                thinking_loop_damping=state.loop_damping,
+                thinking_soft_budget=state.soft_budget,
                 thinking_budget=state.thinking_budget,
                 start_in_thinking=vlm_start_in,
                 thinking_start_token=state.thinking_start_token,
@@ -5022,14 +5318,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     presence_penalty=s["presence_penalty"],
                     frequency_penalty=s["frequency_penalty"],
                     logit_bias=logit_bias,
-                    bias_rules=bias_rules or None,
-                    dry_multiplier=dry_mult,
-                    dry_base=dry_base,
-                    dry_allowed_length=dry_alen,
-                    dry_penalty_last_n=dry_last_n,
-                    dry_sequence_breakers=dry_breakers,
-                    thinking_loop_damping=loop_damping,
-                    thinking_soft_budget=soft_budget,
+                    bias_rules=state.bias_rules or None,
+                    dry_multiplier=state.dry_mult,
+                    dry_base=state.dry_base,
+                    dry_allowed_length=state.dry_alen,
+                    dry_penalty_last_n=state.dry_last_n,
+                    dry_sequence_breakers=state.dry_breakers,
+                    thinking_loop_damping=state.loop_damping,
+                    thinking_soft_budget=state.soft_budget,
                     draft_block_size=args.draft_block_size,
                     thinking_budget=state.thinking_budget,
                     thinking_start_token=state.thinking_start_token,
@@ -5159,14 +5455,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         )
         steering_procs = build_steering_processors(
             tok,
-            bias_rules=bias_rules or None,
-            dry_multiplier=dry_mult,
-            dry_base=dry_base,
-            dry_allowed_length=dry_alen,
-            dry_penalty_last_n=dry_last_n,
-            dry_sequence_breakers=dry_breakers,
-            thinking_loop_damping=loop_damping,
-            thinking_soft_budget=soft_budget,
+            bias_rules=state.bias_rules or None,
+            dry_multiplier=state.dry_mult,
+            dry_base=state.dry_base,
+            dry_allowed_length=state.dry_alen,
+            dry_penalty_last_n=state.dry_last_n,
+            dry_sequence_breakers=state.dry_breakers,
+            thinking_loop_damping=state.loop_damping,
+            thinking_soft_budget=state.soft_budget,
             thinking_budget=state.thinking_budget,
             start_in_thinking=_chat_start_in,
             thinking_start_token=state.thinking_start_token,

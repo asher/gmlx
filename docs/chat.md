@@ -67,6 +67,10 @@ Ctrl-T require a local model (pass `--local` for a configured model).
 | `/model`, `/stats` | The model card and the session totals. With a server model, `/model <id>` switches models. |
 | `/adapter [on\|off\|STRENGTH]` | Prints the `--adapter` strength, sets it, or goes back to the command-line strength (`on`) or to 0 (`off`) |
 | `/cvec [on\|off\|STRENGTH\|mode add\|project\|clamp]` | Prints `--control-vector` strengths (and mode when not solely `add`), sets strength or mode, or goes back to the command-line strength (`on`) or to 0 (`off`) |
+| `/bias-rule [show\|add RULE\|RULE\|clear\|off]` | Shows, adds, overrides, or clears symbolic bias rules live |
+| `/dry [MULT\|off]` | Shows or sets the DRY repetition penalty multiplier live |
+| `/thinking-loop-damping [F\|off]` | Shows or sets backtrack-pivot damping inside thinking blocks live |
+| `/thinking-soft-budget [N\|off]` | Shows or sets the soft thinking-budget wrap-up threshold live |
 | `/history [on\|off\|clear]` | Prompt history saving |
 | `/save [name]`, `/sessions`, `/load-session <name\|N>` | Saves, lists and restores sessions |
 | `/export [file.md]` | Writes the conversation as markdown |
@@ -87,7 +91,8 @@ Tab completes command names. After a command, it completes the argument:
 | After | Tab offers |
 |-------|------------|
 | `/history`, `/reasoning`, `/render`, `/thinking` | That command's values |
-| `/thinking-budget` | `off` |
+| `/thinking-budget`, `/thinking-soft-budget`, `/thinking-loop-damping`, `/dry` | `off` |
+| `/bias-rule` | `show`, `clear`, `off`, and preset names |
 | `/load-session` | The names of saved sessions |
 | `/theme` | Theme names, and then `cb` |
 | `/load`, `/image`, `/audio`, `/export`, `/!` | File paths |

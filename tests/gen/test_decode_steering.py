@@ -299,23 +299,39 @@ def test_text_bias_word_expansion_and_phrase_trie_no_collateral():
         tok, text_bias={"Wait": -2.5, "As an AI": -50.0}
     )
 
-    # Plain context: "Wait" variants (28, 29, 30, 31) penalized; "awaiting" (32),
-    # "As" (33), " an" (34), and " AI" (35) untouched!
+    # After ["Hello", " world"] (ends in word char 'd'): space-prefixed "Wait"
+    # variants (29, 31) are penalized, bare "Wait"/"wait" (28, 30) survive
+    # mid-word boundary check, and "awaiting"/"As"/" an"/" AI" are untouched.
     logits = mx.zeros((1, V))
     for p in procs:
         logits = p(mx.array([3, 4]), logits)
     vals = logits.reshape(-1).tolist()
-    for tid in (28, 29, 30, 31):
+    assert vals[28] == 0.0
+    assert vals[30] == 0.0
+    for tid in (29, 31):
         assert vals[tid] == pytest.approx(-2.5)
     assert vals[32] == 0.0  # "awaiting" NOT poisoned
     assert vals[33] == 0.0  # "As" NOT poisoned
     assert vals[34] == 0.0  # " an" NOT poisoned
     assert vals[35] == 0.0  # " AI" NOT poisoned out of context
 
-    # After ["As", " an"] (33, 34): " AI" (35) gets -50.0!
+    # After punctuation "." (5): all four "Wait" variants (28..31) penalized.
+    logits_punct = mx.zeros((1, V))
+    for p in procs:
+        logits_punct = p(mx.array([3, 4, 5]), logits_punct)
+    vp = logits_punct.reshape(-1).tolist()
+    for tid in (28, 29, 30, 31):
+        assert vp[tid] == pytest.approx(-2.5)
+
+    # Mid-word ["\u2581Hello", "As", " an"] has no leading boundary before "As".
+    # After "\n" (6) -> ["\u2581Hello", "\n", "As", " an"], " AI" (35) gets -50.0.
+    logits_mid = mx.zeros((1, V))
+    for p in procs:
+        logits_mid = p(mx.array([3, 33, 34]), logits_mid)
+    assert logits_mid.reshape(-1).tolist()[35] == 0.0
     logits_phrase = mx.zeros((1, V))
     for p in procs:
-        logits_phrase = p(mx.array([3, 33, 34]), logits_phrase)
+        logits_phrase = p(mx.array([3, 6, 33, 34]), logits_phrase)
     assert logits_phrase.reshape(-1).tolist()[35] == pytest.approx(-50.0)
 
 
@@ -339,11 +355,13 @@ def test_scoped_bias_rules_thinking_vs_answer_and_mtp_parity():
     assert out0.reshape(-1).tolist()[28] == pytest.approx(-3.0)
     assert out0.reshape(-1).tolist()[7] == 0.0
 
-    # Step 1 (still inside thinking after token 4): same.
+    # Step 1 (still inside thinking after token 4, "\u2581world"): space-prefixed
+    # Wait (29) is penalized. Bare Wait (28) is skipped after word char 'd'.
     out1 = mx.zeros((1, V))
     for p in procs:
         out1 = p(mx.array(prompt + [4]), out1)
-    assert out1.reshape(-1).tolist()[28] == pytest.approx(-3.0)
+    assert out1.reshape(-1).tolist()[28] == 0.0
+    assert out1.reshape(-1).tolist()[29] == pytest.approx(-3.0)
     assert out1.reshape(-1).tolist()[7] == 0.0
 
     # Step 2 (after </think>, token 2 -> in answer): Wait restored, emoji banned!
@@ -351,6 +369,7 @@ def test_scoped_bias_rules_thinking_vs_answer_and_mtp_parity():
     for p in procs:
         out2 = p(mx.array(prompt + [4, 2]), out2)
     assert out2.reshape(-1).tolist()[28] == 0.0
+    assert out2.reshape(-1).tolist()[29] == 0.0
     assert out2.reshape(-1).tolist()[7] <= BAN_BIAS / 2
 
     # MTP SpecRowProcessors parity with a rejected draft that crosses </think>!
@@ -373,19 +392,23 @@ def test_scoped_bias_rules_thinking_vs_answer_and_mtp_parity():
     plan = rows.plan([2, 3])
     assert plan is not None
     ver = rows.apply(mx.zeros((3, V)), plan)
-    assert ver[0, 28].item() == pytest.approx(-3.0)
+    assert ver[0, 28].item() == 0.0
+    assert ver[0, 29].item() == pytest.approx(-3.0)
     assert ver[0, 7].item() == 0.0
     assert ver[1, 28].item() == 0.0
+    assert ver[1, 29].item() == 0.0
     assert ver[1, 7].item() <= BAN_BIAS / 2
     assert ver[2, 28].item() == 0.0
+    assert ver[2, 29].item() == 0.0
     assert ver[2, 7].item() <= BAN_BIAS / 2
 
-    # Reject draft 2 (</think>) and commit 5 (still inside thinking!): must roll back cleanly!
+    # Reject draft 2 (</think>) and commit 5 (".", still inside thinking!): must roll back cleanly!
     rows.commit([5])
     plan2 = rows.plan([])
     assert plan2 is not None
     ver2 = rows.apply(mx.zeros((1, V)), plan2)
     assert ver2[0, 28].item() == pytest.approx(-3.0)
+    assert ver2[0, 29].item() == pytest.approx(-3.0)
     assert ver2[0, 7].item() == 0.0
 
 
@@ -1733,9 +1756,10 @@ def test_dry_prompt_ids_separates_dry_history_from_thinking_prompt():
     assert pv.utf8_guard_prefixes == 0
 
 
-def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch, capsys):
+def test_chat_dry_history_spans_turns_and_steers_spoken(tmp_path, monkeypatch, capsys):
     """Multi-turn cached chat keeps prior turns in dry_prompt_ids across turns
-    and warns once when steering flags are set on spoken replies."""
+    (including in-place /undo, /reset, and enabling /dry mid-session) and
+    passes steering processors to speak.stream_speech on spoken replies."""
     from types import SimpleNamespace
 
     from gmlx.commands import cli as cli_mod
@@ -1818,20 +1842,21 @@ def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch,
     monkeypatch.setattr(chat_mod, "_load_chat_backend", lambda *_a, **_kw: _FakeBackend())
     monkeypatch.setattr(chat_mod, "_trim_to", _fake_trim)
     monkeypatch.setattr(chat_mod, "_cache_tokens", lambda c: len(c) if isinstance(c, list) else 0)
-    inputs = iter(["u1", "u2", "/undo", "u2", "/reset", "u1", "/quit"])
+    inputs = iter(["u1", "/dry 1.0", "u2", "/undo", "u2", "/reset", "u1", "/quit"])
     monkeypatch.setattr(chat_mod, "_read_input", lambda *_a, **_kw: next(inputs))
-    rc = chat_mod.cmd_chat([str(gguf), "--no-chat-template", "--dry-multiplier", "1.0"])
+    rc = chat_mod.cmd_chat([str(gguf), "--no-chat-template"])
     assert rc == 0
     assert trimmed == [2]
     assert seen_dry == [
-        [t["u1"]],
+        None,
         [t["u1"], t["a1"], t["u2"]],
         [t["u1"], t["a1"], t["u2"]],
         [t["u1"]],
     ]
     _ = capsys.readouterr()
 
-    # Verify spoken VLM replies emit a warning when steering flags are active.
+    # Verify spoken VLM replies pass steering processors to speak.stream_speech
+    # (text slots only) with no ignore warning.
     import gmlx._vendor.mlx_vlm.prompt_utils as vlm_pu
     import gmlx.models.lfm3.speak as speak_mod
 
@@ -1839,10 +1864,22 @@ def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch,
         vlm_pu, "get_chat_template", lambda _proc, history, **_kw: str(history)
     )
     monkeypatch.setattr(speak_mod, "INTERLEAVED_SYSTEM", "speak", raising=False)
-    monkeypatch.setattr(chat_mod, "_spoken_reply", lambda *_a, **_kw: ("hi", False))
     monkeypatch.setattr(chat_mod, "_speech_context", lambda *_a, **_kw: 0)
+    seen_spoken_procs: list = []
+
+    def _fake_stream_speech(*_a, **kwargs):
+        seen_spoken_procs.append(kwargs.get("logits_processors") or [])
+        return iter([])
+
+    monkeypatch.setattr(speak_mod, "stream_speech", _fake_stream_speech)
+    monkeypatch.setattr(chat_mod, "_stream_reply", lambda *_a, **_kw: ("hi", False))
 
     class _FakeVlmBackend(_FakeBackend):
+        class _CapModel:
+            def speech_capabilities(self):
+                return {"sample_rate": 16000}
+
+        model = _CapModel()
         processor = SimpleNamespace(tokenizer=tok)
         model_type = "lfm3"
 
@@ -1864,7 +1901,10 @@ def test_chat_dry_history_spans_turns_and_warns_on_spoken(tmp_path, monkeypatch,
         str(gguf), "--mmproj", str(gguf), "--dry-multiplier", "1.0",
     ])
     assert rc2 == 0
-    assert "spoken replies ignore" in capsys.readouterr().err
+    assert seen_spoken_procs and any(
+        hasattr(p, "multiplier") for p in seen_spoken_procs[0]
+    )
+    assert "spoken replies ignore" not in capsys.readouterr().err
 
 
 def test_dry_history_passthrough_on_drafter_paths(tmp_path, monkeypatch):
@@ -2036,9 +2076,10 @@ def test_dry_history_passthrough_on_drafter_paths(tmp_path, monkeypatch):
     ]
 
 
-def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsys):
-    """gmlx run --speech-out warns on stderr when active steering flags are set
-    and stays silent for zero-bias rules."""
+def test_speech_run_wires_text_slot_steering_processors(tmp_path, monkeypatch, capsys):
+    """gmlx run --speech-out passes steering processors into speak.stream_speech
+    (which runs logits_processors only on text slots) and stays silent for
+    zero-bias rules."""
     from types import SimpleNamespace
 
     from gmlx.commands import cli as cli_mod
@@ -2053,11 +2094,14 @@ def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsy
 
     import contextlib
 
+    tok = _FakeTokenizer({0: "<eos>", 1: "a", 2: "\u2600", 3: ";", 4: "\n"})
+    seen_procs: list = []
+
     monkeypatch.setattr(loadlog, "load_ui", lambda *_a, **_kw: contextlib.nullcontext())
     monkeypatch.setattr(
         vlm,
         "load_vlm_model",
-        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=object())),
+        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=tok)),
     )
     monkeypatch.setattr(cli_mod, "print_family_note", lambda *_a, **_kw: None)
     monkeypatch.setattr(cli_mod, "_apply_placement", lambda *_a, **_kw: None)
@@ -2067,10 +2111,10 @@ def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(cli_mod, "_media_inputs", lambda *_a, **_kw: ([], []))
     monkeypatch.setattr(expert_streaming, "_resolve_prefill_step", lambda *_a, **_kw: (16, True))
     monkeypatch.setattr(speech_run, "_prompt", lambda *_a, **_kw: ("hi", "interleaved"))
-    monkeypatch.setattr(
-        speak,
-        "stream_speech",
-        lambda *_a, **_kw: iter([
+
+    def _fake_stream(*_a, **kwargs):
+        seen_procs.append(kwargs.get("logits_processors") or [])
+        return iter([
             SimpleNamespace(
                 text="",
                 audio=None,
@@ -2083,13 +2127,15 @@ def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsy
                 peak_memory_gb=0.0,
                 finish_reason="stop",
             )
-        ]),
-    )
+        ])
+
+    monkeypatch.setattr(speak, "stream_speech", _fake_stream)
     import gmlx._vendor.mlx_lm.sample_utils as su
 
     monkeypatch.setattr(su, "make_sampler", lambda **_kw: None)
     monkeypatch.setattr(su, "make_logits_processors", lambda **_kw: [])
 
+    dry_sequence_breakers = [";"]
     base_ns = dict(
         gguf=str(tmp_path / "m.gguf"),
         mmproj=str(tmp_path / "p.gguf"),
@@ -2114,14 +2160,1033 @@ def test_speech_run_warns_on_ignored_steering_flags(tmp_path, monkeypatch, capsy
         speech_out=str(tmp_path / "out.wav"),
         bias_rules=["no_emoji"],
         text_bias=None,
-        dry_multiplier=0.0,
+        dry_multiplier=1.0,
+        dry_sequence_breakers=dry_sequence_breakers,
         thinking_loop_damping=0.0,
         thinking_soft_budget=None,
     )
     assert speech_run.run(SimpleNamespace(**base_ns)) == 0
-    assert "--speech-out ignores" in capsys.readouterr().err
-
-    quiet_ns = dict(base_ns, bias_rules=['{"preset":"no_emoji","bias":0}'])
-    assert speech_run.run(SimpleNamespace(**quiet_ns)) == 0
     assert "--speech-out ignores" not in capsys.readouterr().err
+    assert any(isinstance(p, StaticBiasProcessor) for p in seen_procs[0])
+    dry_p = next(p for p in seen_procs[0] if hasattr(p, "multiplier"))
+    assert 3 in dry_p.breaker_ids and 4 not in dry_p.breaker_ids
+
+    # Invalid steering flags fail before load_vlm_model runs.
+    def _boom_load(*_a, **_kw):
+        raise AssertionError("load_vlm_model must not run on invalid flags")
+
+    monkeypatch.setattr(vlm, "load_vlm_model", _boom_load)
+    bad_ns = dict(base_ns, dry_multiplier=-1.0)
+    assert speech_run.run(SimpleNamespace(**bad_ns)) == 2
+    monkeypatch.setattr(
+        vlm,
+        "load_vlm_model",
+        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=tok)),
+    )
+
+    quiet_ns = dict(
+        base_ns,
+        bias_rules=['{"preset":"no_emoji","bias":0}'],
+        dry_multiplier=0.0,
+    )
+    assert speech_run.run(SimpleNamespace(**quiet_ns)) == 0
+    assert seen_procs[1] == []
+
+
+def test_non_ascii_punctuation_strict_and_loose_boundaries():
+    """CJK/fullwidth sentence punctuation obeys strict close vs loose damping
+    rules (including fullwidth digits before fullwidth colon)."""
+    from gmlx.gen.thinking_budget import make_thinking_steering_processor
+
+    pieces = [
+        "<think>", "</think>",
+        "foo", "Wait", " ", "\n",
+        "\u3002", "\uff01", "\uff1f", "\uff1a",
+        "\uff16", "\uff16\uff1a", "foo\u3002", "foo\uff01\u300d",
+    ]
+    id_of = {p: i for i, p in enumerate(pieces)}
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)})
+    proc = make_thinking_steering_processor(
+        tok,
+        thinking_loop_damping=1.0,
+        thinking_soft_budget=1,
+        thinking_budget=20,
+        start_in_thinking=True,
+        start_token="<think>",
+        end_token="</think>",
+    )
+    assert proc is not None
+    base = mx.zeros((1, len(pieces)), dtype=mx.float32)
+
+    # CJK full stop and fullwidth question mark are strict close boundaries.
+    for seq in ([id_of["foo"], id_of["\u3002"]], [id_of["foo\u3002"]], [id_of["foo"], id_of["\uff1f"]]):
+        p = proc.clone()
+        p(mx.array([[id_of["<think>"]]], dtype=mx.int32), base)
+        out = p(mx.array([[id_of["<think>"]] + seq], dtype=mx.int32), base)
+        assert float(out[0, id_of["</think>"]].item()) > 0.0
+
+    # Fullwidth exclamation (with or without closing bracket) and fullwidth
+    # colon after a fullwidth digit do NOT trigger soft close, while keeping
+    # loose damping active.
+    for seq in (
+        [id_of["foo"], id_of["\uff01"]],
+        [id_of["foo\uff01\u300d"]],
+        [id_of["foo"], id_of["\uff16\uff1a"]],
+        [id_of["\uff16"], id_of["\uff1a"]],
+    ):
+        p = proc.clone()
+        p(mx.array([[id_of["<think>"]]], dtype=mx.int32), base)
+        out = p(mx.array([[id_of["<think>"]] + seq], dtype=mx.int32), base)
+        assert float(out[0, id_of["</think>"]].item()) == 0.0
+        assert p._hits_prev_boundary is True
+
+
+def test_harmony_soft_close_steers_to_final_channel_when_no_tools():
+    """On Harmony models, closing thinking at or past soft_budget steers the
+    next tokens into <|start|>assistant<|channel|>final<|message|> when
+    steer_answer=True, skips steering on short natural closes, and disables
+    steering when steer_answer=False (tool-calling requests)."""
+    from gmlx.gen.thinking_budget import make_thinking_steering_processor
+
+    pieces = [
+        "<|channel|>", "analysis", "<|message|>", "<|end|>",
+        "<|start|>", "assistant", "final", "body", "other",
+    ]
+    id_of = {p: i for i, p in enumerate(pieces)}
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)})
+    hdr = [id_of["<|channel|>"], id_of["analysis"], id_of["<|message|>"]]
+    steer_seq = [
+        id_of["<|start|>"], id_of["assistant"], id_of["<|channel|>"],
+        id_of["final"], id_of["<|message|>"],
+    ]
+    base = mx.zeros((1, len(pieces)), dtype=mx.float32)
+    base = base.at[0, id_of["other"]].add(10.0)
+
+    proc = make_thinking_steering_processor(
+        tok,
+        thinking_soft_budget=2,
+        thinking_budget=10,
+        start_in_thinking=True,
+        start_token="<|channel|>analysis<|message|>",
+        end_token="<|end|>",
+        steer_answer=True,
+    )
+    assert proc is not None
+    assert proc.answer_steer_seq == tuple(steer_seq)
+
+    # Short natural close (< soft_budget) must NOT force <|start|>.
+    p_short = proc.clone()
+    p_short(mx.array([hdr], dtype=mx.int32), base)
+    out_short = p_short(
+        mx.array([hdr + [id_of["body"], id_of["<|end|>"]]], dtype=mx.int32), base
+    )
+    assert float(out_short[0, id_of["<|start|>"]].item()) == 0.0
+
+    # Close at >= soft_budget walks through all 5 final-channel header tokens.
+    p_long = proc.clone()
+    p_long(mx.array([hdr], dtype=mx.int32), base)
+    seq = list(hdr) + [id_of["body"], id_of["body"], id_of["<|end|>"]]
+    for expected in steer_seq:
+        out = p_long(mx.array([seq], dtype=mx.int32), base)
+        assert int(mx.argmax(out[0]).item()) == expected
+        seq.append(expected)
+    # Once the full answer header is emitted, steering stops.
+    out_done = p_long(mx.array([seq], dtype=mx.int32), base)
+    assert int(mx.argmax(out_done[0]).item()) == id_of["other"]
+
+    # Rollback across the close boundary restores pre-close state cleanly.
+    out_rb = p_long(
+        mx.array([hdr + [id_of["body"]]], dtype=mx.int32), base
+    )
+    assert int(mx.argmax(out_rb[0]).item()) == id_of["other"]
+    out_short_after = p_long(
+        mx.array([hdr + [id_of["body"], id_of["<|end|>"]]], dtype=mx.int32), base
+    )
+    assert float(out_short_after[0, id_of["<|start|>"]].item()) == 0.0
+
+    # Tool-calling requests (steer_answer=False) skip answer-header steering.
+    p_tools = make_thinking_steering_processor(
+        tok,
+        thinking_soft_budget=2,
+        thinking_budget=10,
+        start_in_thinking=True,
+        start_token="<|channel|>analysis<|message|>",
+        end_token="<|end|>",
+        steer_answer=False,
+    )
+    assert p_tools is not None
+    assert p_tools.answer_steer_seq == ()
+
+
+def test_surgical_bias_rule_clear_and_chat_slash_commands():
+    """Zero-bias --bias-rule surgically clears only matching profile rules,
+    non-zero CLI rules still replace, and chat slash commands update state and
+    server assistant_extra cleanly."""
+    from types import SimpleNamespace
+    import math
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.gen.bias_rules import merge_bias_rule_overrides
+    from gmlx.tui import chat as chat_mod
+
+    merged = merge_bias_rule_overrides(
+        ["no_emoji", "no_cjk"],
+        ['{"preset":"no_emoji","bias":0}'],
+    )
+    assert merged == [{"preset": "no_cjk"}]
+
+    # Scoped clear removes only that scope.
+    scoped = merge_bias_rule_overrides(
+        ["no_emoji:answer", "no_emoji:thinking"],
+        ['{"preset":"no_emoji","scope":"answer","bias":0}'],
+    )
+    assert scoped == [{"preset": "no_emoji", "scope": "thinking"}]
+
+    # _apply_sampling_to_args keeps no_cjk when clearing no_emoji.
+    ns = SimpleNamespace(bias_rules=['{"preset":"no_emoji","bias":0}'])
+    cli_mod._apply_sampling_to_args(
+        ns,
+        {"bias_rules": ["no_emoji", "no_cjk"]},
+        explicit={"bias_rules"},
+    )
+    assert ns.bias_rules == [{"preset": "no_cjk"}]
+
+    # Non-zero CLI --bias-rule replaces the profile list as before.
+    ns_rep = SimpleNamespace(bias_rules=["ascii_only"])
+    cli_mod._apply_sampling_to_args(
+        ns_rep,
+        {"bias_rules": ["no_emoji", "no_cjk"]},
+        explicit={"bias_rules"},
+    )
+    assert ns_rep.bias_rules == ["ascii_only"]
+
+    # Live chat slash commands mutate both local state and assistant_extra.
+    st = chat_mod.ChatState()
+    st.assistant_brain = object()
+    st.assistant_extra = {}
+    chat_mod._handle_slash("/bias-rule no_emoji", st)
+    chat_mod._handle_slash("/bias-rule no_cjk", st)
+    assert [r.preset for r in st.bias_rules] == ["no_emoji", "no_cjk"]
+    chat_mod._handle_slash('/bias-rule {"preset":"no_emoji","bias":0}', st)
+    assert [r.preset for r in st.bias_rules] == ["no_cjk"]
+    assert st.assistant_extra["bias_rules"] == [{"preset": "no_cjk"}]
+    chat_mod._handle_slash("/bias-rule clear", st)
+    assert st.bias_rules == ()
+    assert st.assistant_extra["bias_rules"] == []
+    assert st.assistant_extra["text_bias"] == {}
+    # Refuses clearing a single server-profile rule without local rules.
+    st.assistant_extra.pop("bias_rules", None)
+    st.assistant_extra.pop("text_bias", None)
+    chat_mod._handle_slash('/bias-rule {"preset":"no_emoji","bias":0}', st)
+    assert "bias_rules" not in st.assistant_extra
+
+    chat_mod._handle_slash("/dry 0.8", st)
+    assert st.dry_mult == 0.8
+    assert st.assistant_extra["dry_multiplier"] == 0.8
+    chat_mod._handle_slash("/dry 1_0", st)
+    assert st.dry_mult == 0.8
+    chat_mod._handle_slash("/dry -0.0", st)
+    assert st.dry_mult == 0.0 and math.copysign(1.0, st.dry_mult) > 0.0
+    chat_mod._handle_slash("/dry off", st)
+    assert st.dry_mult == 0.0
+    assert st.assistant_extra["dry_multiplier"] == 0.0
+
+    chat_mod._handle_slash("/thinking-loop-damping 1.5", st)
+    assert st.loop_damping == 1.5
+    assert st.assistant_extra["thinking_loop_damping"] == 1.5
+    chat_mod._handle_slash("/thinking-loop-damping 0_5", st)
+    assert st.loop_damping == 1.5
+    chat_mod._handle_slash("/thinking-loop-damping -0.0", st)
+    assert st.loop_damping == 0.0 and math.copysign(1.0, st.loop_damping) > 0.0
+    chat_mod._handle_slash("/thinking-loop-damping off", st)
+    assert st.loop_damping == 0.0
+    assert st.assistant_extra["thinking_loop_damping"] == 0.0
+
+    chat_mod._handle_slash("/thinking-soft-budget 200", st)
+    assert st.soft_budget == 200
+    assert st.assistant_extra["thinking_soft_budget"] == 200
+    chat_mod._handle_slash("/thinking-soft-budget 1_00", st)
+    assert st.soft_budget == 200
+    chat_mod._handle_slash("/thinking-soft-budget off", st)
+    assert st.soft_budget is None
+    assert st.assistant_extra["thinking_soft_budget"] == -1
+
+
+def test_spec_row_processors_incremental_context_compaction():
+    """SpecRowProcessors preserves exact context + drafts slices across pending
+    commits and threshold compaction without rebuilding the full array."""
+    from gmlx.spec.row_procs import SpecRowProcessors, _CONTEXT_COMPACT_THRESHOLD
+
+    def _noop(_tokens, logits):
+        return logits
+
+    rp = SpecRowProcessors.from_processors([_noop], [10, 11, 12])
+    assert rp is not None
+    # First plan materializes base context.
+    p0 = rp.plan([20, 21])
+    assert p0 is not None and p0.seq is not None
+    assert p0.seq.tolist() == [10, 11, 12, 20, 21]
+    base_arr = rp._context_arr
+
+    # Small commit stays in _pending without discarding base _context_arr.
+    rp.commit([20, 21])
+    assert rp._context_arr is base_arr
+    p1 = rp.plan([22])
+    assert p1 is not None and p1.seq is not None
+    assert p1.seq.tolist() == [10, 11, 12, 20, 21, 22]
+
+    # Crossing compaction threshold folds _pending into _context_arr cleanly.
+    extra = list(range(100, 100 + _CONTEXT_COMPACT_THRESHOLD))
+    rp.commit(extra)
+    p2 = rp.plan([999])
+    assert p2 is not None and p2.seq is not None
+    assert rp._pending == []
+    assert p2.seq.tolist() == [10, 11, 12, 20, 21] + extra + [999]
+
+
+def test_inkling_same_end_marker_does_not_reopen_answer():
+    """Formats like Inkling reuse <|end_message|> for both thinking and the
+    answer. After the answer closes with <|end_message|>, answer steering must
+    clear _last_closed_count and must not reopen another answer."""
+    from gmlx.gen.thinking_budget import make_thinking_steering_processor
+
+    pieces = [
+        "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+        "<|end_message|>", "thought", "Paris", "other",
+    ]
+    id_of = {p: i for i, p in enumerate(pieces)}
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)})
+    start = [id_of["<|message_model|>"], id_of["<|content_thinking|>"]]
+    steer = [id_of["<|message_model|>"], id_of["<|content_text|>"]]
+    end_id = id_of["<|end_message|>"]
+    base = mx.zeros((1, len(pieces)), dtype=mx.float32)
+    base = base.at[0, id_of["other"]].add(10.0)
+
+    proc = make_thinking_steering_processor(
+        tok,
+        thinking_soft_budget=2,
+        thinking_budget=10,
+        start_in_thinking=True,
+        start_token="<|message_model|><|content_thinking|>",
+        end_token="<|end_message|>",
+        steer_answer=True,
+    )
+    assert proc is not None
+    assert proc.answer_steer_seq == tuple(steer)
+
+    proc(mx.array([start], dtype=mx.int32), base)
+    seq = list(start) + [id_of["thought"], id_of["thought"], end_id]
+    # Steers once into <|message_model|><|content_text|>.
+    for expected in steer:
+        out = proc(mx.array([seq], dtype=mx.int32), base)
+        assert int(mx.argmax(out[0]).item()) == expected
+        seq.append(expected)
+    # Answer ends with the same <|end_message|>: steering must stop.
+    seq.extend([id_of["Paris"], end_id])
+    out_after = proc(mx.array([seq], dtype=mx.int32), base)
+    assert proc.tracker._last_closed_count == -1
+    assert int(mx.argmax(out_after[0]).item()) == id_of["other"]
+
+
+def test_dry_scans_prompt_ids_on_empty_first_call_and_spoken_passes_prompt(
+    tmp_path, monkeypatch
+):
+    """DRYPenalty attaches prompt_ids when step 0 receives an empty token list
+    (speak.stream_speech), and speech_run passes encoded prompt_ids."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.commands import speech_run
+    from gmlx.gen.penalties import DRYPenalty
+    from gmlx.load import loadlog, vlm
+    from gmlx.models.lfm3 import speak
+    from gmlx.stream import expert_streaming
+
+    dry = DRYPenalty(multiplier=2.0, allowed_length=2, prompt_ids=[1, 2, 3, 4])
+    logits = mx.zeros((1, 10), dtype=mx.float32)
+    dry(mx.array([], dtype=mx.int32), logits)
+    out = dry(mx.array([1, 2, 3], dtype=mx.int32), logits)
+    assert float(out[0, 4].item()) < 0.0
+
+    # Verify speech_run forwards encoded prompt_ids into DRYPenalty.
+    tok = _FakeTokenizer({0: "<eos>", 1: "hi", 2: "there"})
+    seen_procs: list = []
+
+    class _FakeSpeechModel:
+        def speech_capabilities(self):
+            return {"sample_rate": 16000}
+
+    monkeypatch.setattr(loadlog, "load_ui", lambda *_a, **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(
+        vlm,
+        "load_vlm_model",
+        lambda *_a, **_kw: (_FakeSpeechModel(), {}, SimpleNamespace(tokenizer=tok)),
+    )
+    monkeypatch.setattr(cli_mod, "print_family_note", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_apply_placement", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "unfit_request", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "max_tokens_label", lambda *_a, **_kw: "4")
+    monkeypatch.setattr(cli_mod, "rope_override_from_args", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_media_inputs", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(expert_streaming, "_resolve_prefill_step", lambda *_a, **_kw: (16, True))
+    monkeypatch.setattr(speech_run, "_prompt", lambda *_a, **_kw: ("hi", "interleaved"))
+    monkeypatch.setattr(
+        speak,
+        "stream_speech",
+        lambda *_a, **kw: (
+            seen_procs.append(kw.get("logits_processors") or []),
+            iter([
+                SimpleNamespace(
+                    text="", audio=None, prompt_tokens=1, prompt_seconds=0.1,
+                    text_tokens=0, frames=0, generation_seconds=0.1,
+                    first_audio_seconds=0.0, peak_memory_gb=0.0,
+                    finish_reason="stop",
+                )
+            ]),
+        )[1],
+    )
+    import gmlx._vendor.mlx_lm.sample_utils as su
+
+    monkeypatch.setattr(su, "make_sampler", lambda **_kw: None)
+    monkeypatch.setattr(su, "make_logits_processors", lambda **_kw: [])
+    ns = SimpleNamespace(
+        gguf=str(tmp_path / "m.gguf"), mmproj=str(tmp_path / "p.gguf"),
+        hf_source=None, arch=None, no_zero_copy=False, verbose=False,
+        logit_bias=None, prefill_step_size=None, max_tokens=4,
+        repetition_penalty=0.0, repetition_context_size=20,
+        presence_penalty=0.0, frequency_penalty=0.0,
+        temp=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=None, tts=False,
+        max_kv_size=None, speech_out=str(tmp_path / "out.wav"),
+        bias_rules=None, text_bias=None, dry_multiplier=1.0,
+        dry_sequence_breakers=None, thinking_loop_damping=0.0,
+        thinking_soft_budget=None,
+    )
+    assert speech_run.run(ns) == 0
+    dry_p = next(p for p in seen_procs[0] if hasattr(p, "multiplier"))
+    assert dry_p._init_prompt_ids == (1,)
+
+
+def test_serve_steering_disables_answer_steer_for_tool_requests(monkeypatch):
+    """install_decode_steering disables Harmony answer-channel steering when
+    args._kq_has_tools is True."""
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx.serve.patches import sampling as sampling_mod
+
+    gen_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    orig_cls = gen_mod.ResponseGenerator
+    pieces = [
+        "<|channel|>", "analysis", "<|message|>", "<|end|>",
+        "<|start|>", "assistant", "final", "body",
+    ]
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)})
+
+    class _DummyRG:
+        tokenizer = tok
+
+        def _make_logits_processors(self, _args, input_ids=None):
+            return []
+
+    monkeypatch.setattr(gen_mod, "ResponseGenerator", _DummyRG)
+    monkeypatch.setattr(sampling_mod, "_install_gen_args_transform", lambda *_a, **_kw: None)
+    sampling_mod.install_decode_steering()
+    try:
+        rg = _DummyRG()
+        cfg = {
+            "bias_rules": [], "dry_multiplier": 0.0, "dry_base": 1.75,
+            "dry_allowed_length": 2, "dry_penalty_last_n": -1,
+            "dry_sequence_breakers": None, "thinking_loop_damping": 0.0,
+            "thinking_soft_budget": 4,
+        }
+        args_tools = SimpleNamespace(
+            _kq_decode_steering=cfg, _kq_has_tools=True,
+            thinking_start_token="<|channel|>analysis<|message|>",
+            thinking_end_token="<|end|>", thinking_budget=None,
+        )
+        args_plain = SimpleNamespace(
+            _kq_decode_steering=cfg, _kq_has_tools=False,
+            thinking_start_token="<|channel|>analysis<|message|>",
+            thinking_end_token="<|end|>", thinking_budget=None,
+        )
+        p_tools = rg._make_logits_processors(args_tools, input_ids=None)[0]
+        p_plain = rg._make_logits_processors(args_plain, input_ids=None)[0]
+        assert p_tools.answer_steer_seq == ()
+        assert p_plain.answer_steer_seq != ()
+    finally:
+        monkeypatch.setattr(gen_mod, "ResponseGenerator", orig_cls)
+
+
+def test_server_chat_status_and_scoped_all_clear_messages(capsys):
+    """Server-mode slash status reports when knobs are not set locally,
+    /bias-rule warns on replacing profile rules, and scoped zero-bias clearing
+    of an all-scope rule prints an explanation."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.tui import chat as chat_mod
+
+    st = chat_mod.ChatState()
+    st.assistant_brain = object()
+    st.assistant_extra = {}
+    chat_mod._handle_slash("/bias-rule", st)
+    chat_mod._handle_slash("/dry", st)
+    chat_mod._handle_slash("/thinking-loop-damping", st)
+    chat_mod._handle_slash("/thinking-soft-budget", st)
+    out = capsys.readouterr().out
+    assert out.count("not set locally (server profile applies)") == 4
+
+    chat_mod._handle_slash("/bias-rule add no_cjk", st)
+    assert "replaces server profile bias_rules" in capsys.readouterr().out
+
+    # Scoped clear on an all-scope rule prints a message in both chat and CLI.
+    st_local = chat_mod.ChatState()
+    chat_mod._handle_slash("/bias-rule no_emoji", st_local)
+    _ = capsys.readouterr()
+    chat_mod._handle_slash('/bias-rule {"preset":"no_emoji","scope":"thinking","bias":0}', st_local)
+    assert "scope 'all'" in capsys.readouterr().out
+
+    ns = SimpleNamespace(bias_rules=['{"preset":"no_emoji","scope":"thinking","bias":0}'])
+    cli_mod._apply_sampling_to_args(ns, {"bias_rules": ["no_emoji"]}, explicit={"bias_rules"})
+    assert "cannot clear scope 'thinking'" in capsys.readouterr().err
+
+    # In server mode, /dry after an override prints only the multiplier.
+    chat_mod._handle_slash("/dry 0.8", st)
+    _ = capsys.readouterr()
+    chat_mod._handle_slash("/dry", st)
+    dry_status = capsys.readouterr().out
+    assert "dry = 0.8" in dry_status
+    assert "base=" not in dry_status
+
+
+def test_chat_preserves_empty_dry_sequence_breakers(tmp_path, monkeypatch):
+    """Chat keeps dry_sequence_breakers: [] as 'no breakers' across turns and
+    /dry updates, and ChatState defaults to the real DRY default breakers."""
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.gen import generation as gen_mod
+    from gmlx.gen import thinking_budget as tb_mod
+    from gmlx.gen.penalties import DEFAULT_DRY_SEQUENCE_BREAKERS, DRYPenalty
+    from gmlx.tui import chat as chat_mod
+
+    assert chat_mod.ChatState().dry_breakers == DEFAULT_DRY_SEQUENCE_BREAKERS
+
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    pieces = ["<eos>", "hi", "\n", ":", '"', "*", " "]
+    tok = _FakeTokenizer({i: p for i, p in enumerate(pieces)}, eos_token_ids={0})
+    id_of = {p: i for i, p in enumerate(pieces)}
+    tok.encode = lambda text, add_special_tokens=False: [
+        id_of[p] for p in text.split() if p in id_of
+    ]
+
+    seen_breakers: list[tuple[tuple[str, ...] | None, frozenset[int]]] = []
+    orig_build = gen_mod.build_steering_processors
+
+    def _spy_build(*args, **kwargs):
+        procs = orig_build(*args, **kwargs)
+        dry_p = next(p for p in procs if isinstance(p, DRYPenalty))
+        seen_breakers.append((kwargs.get("dry_sequence_breakers"), dry_p.breaker_ids))
+        return procs
+
+    def _fake_apply_defaults(args, *_a, **_kw):
+        args.dry_multiplier = 1.0
+        args.dry_sequence_breakers = []
+
+    lm_gen = importlib.import_module("gmlx._vendor.mlx_lm.generate")
+
+    def _fake_stream(_model, _tok, _prompt, **kwargs):
+        pc = kwargs.get("prompt_cache")
+        if isinstance(pc, list):
+            pc.extend([1, 2])
+        yield SimpleNamespace(
+            text="hi", prompt_tokens=1, prompt_tps=10.0,
+            generation_tokens=1, generation_tps=10.0, finish_reason="stop",
+        )
+
+    class _FakeBackend:
+        model = object()
+        config = {}
+        processor = None
+        drafter = None
+        model_type = ""
+        load_pending = False
+
+        def __init__(self):
+            self.tok = tok
+
+        def new_text_cache(self):
+            return []
+
+        def join(self):
+            return False
+
+    monkeypatch.setattr(gen_mod, "build_steering_processors", _spy_build)
+    monkeypatch.setattr(lm_gen, "stream_generate", _fake_stream)
+    monkeypatch.setattr(cli_mod, "pair_speech_encoder", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_decide_table_cap", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "preload_wire_check", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "_ensure_stream_cb_caps", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "apply_family_defaults", _fake_apply_defaults)
+    monkeypatch.setattr(cli_mod, "print_family_note", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tb_mod, "install_finish_thinking_key", lambda: None)
+    monkeypatch.setattr(chat_mod, "_build_model_info", lambda *_a, **_kw: {})
+    monkeypatch.setattr(chat_mod, "_load_chat_backend", lambda *_a, **_kw: _FakeBackend())
+    monkeypatch.setattr(chat_mod, "_cache_tokens", lambda c: len(c) if isinstance(c, list) else 0)
+    inputs = iter(["hi", "/dry 1.5", "hi", "/quit"])
+    monkeypatch.setattr(chat_mod, "_read_input", lambda *_a, **_kw: next(inputs))
+
+    rc = chat_mod.cmd_chat([str(gguf), "--no-chat-template"])
+    assert rc == 0
+    assert seen_breakers == [
+        ((), frozenset({0})),
+        ((), frozenset({0})),
+    ]
+
+
+def test_apply_sampling_clears_profile_text_bias_and_blocked_match(capsys):
+    """--bias-rule zero-bias clears matching profile text_bias entries without
+    double-counting them, and blocked_scoped_clears respects match mode."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli as cli_mod
+    from gmlx.gen.bias_rules import blocked_scoped_clears
+    from gmlx.tui import chat as chat_mod
+
+    # Clearing one text_bias entry keeps remaining bias_rules and text_bias once.
+    ns = SimpleNamespace(bias_rules=['{"text":"Wait","bias":0}'], text_bias=None)
+    applied = cli_mod._apply_sampling_to_args(
+        ns,
+        {"bias_rules": ["no_emoji"], "text_bias": {"Wait": -1.5, "Hmm": -2.0}},
+        explicit={"bias_rules"},
+    )
+    assert "bias_rules" in applied
+    assert ns.bias_rules == [
+        {"preset": "no_emoji"},
+        {"text": "Hmm", "bias": -2.0},
+    ]
+    assert ns.text_bias is None
+
+    # Profile with text_bias only still clears cleanly and skips text_bias copy.
+    ns_only = SimpleNamespace(bias_rules=['{"text":"Wait","bias":0}'], text_bias=None)
+    applied_only = cli_mod._apply_sampling_to_args(
+        ns_only,
+        {"text_bias": {"Wait": -1.5}},
+        explicit={"bias_rules"},
+    )
+    assert "bias_rules" in applied_only
+    assert ns_only.bias_rules == []
+    assert ns_only.text_bias is None
+
+    # Clearing a preset while profile also defines text_bias keeps Wait once.
+    ns_preset = SimpleNamespace(
+        bias_rules=['{"preset":"no_emoji","bias":0}'], text_bias=None
+    )
+    cli_mod._apply_sampling_to_args(
+        ns_preset,
+        {"bias_rules": ["no_emoji"], "text_bias": {"Wait": -1.5}},
+        explicit={"bias_rules"},
+    )
+    assert ns_preset.bias_rules == [{"text": "Wait", "bias": -1.5}]
+    assert ns_preset.text_bias is None
+
+    # blocked_scoped_clears matches both text and match mode.
+    assert blocked_scoped_clears(
+        [{"text": "Wait", "bias": -1.5, "match": "auto"}],
+        ['{"text":"Wait","scope":"thinking","match":"exact","bias":0}'],
+    ) == []
+    assert blocked_scoped_clears(
+        [{"text": "Wait", "bias": -1.5, "match": "auto"}],
+        ['{"text":"Wait","scope":"thinking","match":"auto","bias":0}'],
+    ) == [("'Wait'", "thinking")]
+
+    st = chat_mod.ChatState()
+    chat_mod._handle_slash('/bias-rule {"text":"Wait","bias":-1.5}', st)
+    _ = capsys.readouterr()
+    chat_mod._handle_slash(
+        '/bias-rule {"text":"Wait","scope":"thinking","match":"exact","bias":0}', st
+    )
+    assert "had no effect" not in capsys.readouterr().out
+
+    # Clearing a redundant scoped rule while scope 'all' exists removes the
+    # scoped entry and reports that scope 'all' remains active.
+    st_dup = chat_mod.ChatState()
+    chat_mod._handle_slash('/bias-rule {"text":"Wait","bias":-1.5}', st_dup)
+    chat_mod._handle_slash(
+        '/bias-rule {"text":"Wait","scope":"thinking","bias":-3.0}', st_dup
+    )
+    _ = capsys.readouterr()
+    chat_mod._handle_slash(
+        '/bias-rule {"text":"Wait","scope":"thinking","bias":0}', st_dup
+    )
+    dup_out = capsys.readouterr().out
+    assert "removed scope 'thinking'" in dup_out
+    assert "remains active" in dup_out
+    assert [r.to_dict() for r in st_dup.bias_rules] == [
+        {"text": "Wait", "bias": -1.5}
+    ]
+
+    # Explicit --text-bias, missing text_bias attr, and empty text_bias do not
+    # fold profile text_bias into args.bias_rules.
+    ns_exp = SimpleNamespace(
+        bias_rules=['{"preset":"no_emoji","bias":0}'],
+        text_bias='{"Hmm": -2.0}',
+    )
+    cli_mod._apply_sampling_to_args(
+        ns_exp,
+        {"bias_rules": ["no_emoji"], "text_bias": {"Wait": -1.5}},
+        explicit={"bias_rules", "text_bias"},
+    )
+    assert ns_exp.bias_rules == []
+    assert ns_exp.text_bias == '{"Hmm": -2.0}'
+
+    ns_no_attr = SimpleNamespace(bias_rules=['{"text":"Wait","bias":0}'])
+    cli_mod._apply_sampling_to_args(
+        ns_no_attr,
+        {"bias_rules": ["no_emoji"], "text_bias": {"Wait": -1.5}},
+        explicit={"bias_rules"},
+    )
+    assert ns_no_attr.bias_rules == [{"preset": "no_emoji"}]
+
+    ns_empty_tb = SimpleNamespace(
+        bias_rules=['{"text":"Wait","bias":0}'], text_bias=None
+    )
+    cli_mod._apply_sampling_to_args(
+        ns_empty_tb, {"text_bias": {}}, explicit={"bias_rules"}
+    )
+    assert ns_empty_tb.bias_rules == ['{"text":"Wait","bias":0}']
+    assert ns_empty_tb.text_bias == {}
+
+    # No-op clear with profile text_bias still reports text_bias in applied.
+    ns_noop = SimpleNamespace(
+        bias_rules=['{"text":"Other","bias":0}'], text_bias=None
+    )
+    applied_noop = cli_mod._apply_sampling_to_args(
+        ns_noop, {"text_bias": {"Wait": -1.5}}, explicit={"bias_rules"}
+    )
+    assert "text_bias" in applied_noop
+    assert ns_noop.bias_rules == [{"text": "Wait", "bias": -1.5}]
+    assert ns_noop.text_bias is None
+
+    # Mixed valid-clear + invalid JSON behaves identically in either order.
+    for items in (
+        ['{"text":"Wait","bias":0}', "{bad"],
+        ["{bad", '{"text":"Wait","bias":0}'],
+    ):
+        ns_bad = SimpleNamespace(bias_rules=list(items), text_bias=None)
+        cli_mod._apply_sampling_to_args(
+            ns_bad, {"text_bias": {"Wait": -1.5}}, explicit={"bias_rules"}
+        )
+        assert ns_bad.bias_rules == list(items)
+
+
+def test_negative_text_bias_byte_suffix_splits_boundaries_and_mtp(capsys):
+    """Negative text rules block any split at the completing token, enforce
+    word boundaries in both auto and exact modes (skipping case variants and
+    whitespace stripping in exact mode), reset across special tokens, count
+    overlaps once, preserve positive biases and loop damping tables, match MTP
+    rollback, and report completion guards in preview."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import tokenize as tok_mod
+    from gmlx.gen.bias_rules import (
+        ByteSuffixBiasProcessor,
+        _byte_prefix_upper_bound,
+        compile_text_rule,
+        preview_bias_rule,
+    )
+    from gmlx.gen.thinking_budget import _compile_thinking_steering_tables
+
+    assert _byte_prefix_upper_bound(b"\xff") is None
+    assert _byte_prefix_upper_bound(b"\x01\xff") == b"\x02"
+
+    vocab = {
+        0: "<eos>",
+        1: "\u2581Jupiter",
+        2: "\u2581J",
+        3: "J",
+        4: "upiter",
+        5: "up",
+        6: "iter",
+        7: "iter.",
+        8: "iterate",
+        9: "**",
+        10: "**Jupiter**",
+        11: "jupiter",
+        12: "p",
+        13: "art",
+        14: "\u2581art",
+        15: "a",
+        16: "rt",
+        17: "part",
+        18: "par",
+        19: "t",
+        20: "icle",
+        21: "my",
+        22: "iter\u2581Jupiter",
+        23: "\u2014",
+        24: "\u00e9",
+        25: "x\u2581Jupiter",
+        26: "x",
+        27: "Jupiter",
+        28: "Wait",
+        29: "Hmm",
+        30: "\u2581Wait",
+        31: "aa",
+        32: "foo",
+        33: "foo Jupiter",
+        34: "article",
+        35: "part art",
+    }
+    tok = _FakeTokenizer(vocab, special_ids={0}, eos_token_ids={0})
+    t = {v: k for k, v in vocab.items()}
+    V = len(vocab)
+
+    def _run_logits(procs, seq, *, dtype=mx.float32, vocab_w=V):
+        out = mx.zeros((1, vocab_w), dtype=dtype)
+        arr = mx.array(seq, dtype=mx.int32)
+        for p in procs:
+            out = p(arr, out)
+        return out[0]
+
+    # Jupiter splits: " J" + "upiter", "J" + "upiter", "J" + "up" + "iter",
+    # "**Jupiter**", "**" + "J" + "up" + "iter", em-dash + "J" + "upiter".
+    jup_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": -100.0})
+    assert len(jup_procs) == 1 and isinstance(jup_procs[0], ByteSuffixBiasProcessor)
+
+    v_start = _run_logits(jup_procs, [0])
+    assert v_start[t["\u2581Jupiter"]].item() == pytest.approx(-100.0)
+    assert v_start[t["**Jupiter**"]].item() == pytest.approx(-100.0)
+    assert v_start[t["x\u2581Jupiter"]].item() == pytest.approx(-100.0)
+    assert v_start[t["foo Jupiter"]].item() == pytest.approx(-100.0)
+    assert v_start[t["Jupiter"]].item() == pytest.approx(-100.0)
+    assert v_start[t["jupiter"]].item() == pytest.approx(-100.0)
+    # "my" + "Jupiter" is not a word boundary in auto mode.
+    assert _run_logits(jup_procs, [0, t["my"]])[t["Jupiter"]].item() == 0.0
+    # " J" + "upiter" and "J" + "upiter" are both blocked.
+    assert _run_logits(jup_procs, [0, t["\u2581J"]])[t["upiter"]].item() == pytest.approx(-100.0)
+    assert _run_logits(jup_procs, [0, t["J"]])[t["upiter"]].item() == pytest.approx(-100.0)
+    # "J" + "up" + "iter" (and "iter."), while "up" and "iterate" stay allowed.
+    v_j = _run_logits(jup_procs, [0, t["J"]])
+    assert v_j[t["up"]].item() == 0.0
+    v_jup = _run_logits(jup_procs, [0, t["J"], t["up"]])
+    assert v_jup[t["iter"]].item() == pytest.approx(-100.0)
+    assert v_jup[t["iter."]].item() == pytest.approx(-100.0)
+    assert v_jup[t["iterate"]].item() == 0.0
+    # "**" + "J" + "up" + "iter" and em-dash + "J" + "upiter" are blocked.
+    v_bold = _run_logits(jup_procs, [0, t["**"], t["J"], t["up"]])
+    assert v_bold[t["iter"]].item() == pytest.approx(-100.0)
+    v_dash = _run_logits(jup_procs, [0, t["\u2014"], t["J"]])
+    assert v_dash[t["upiter"]].item() == pytest.approx(-100.0)
+    # Overlap between static_ids ("iter Jupiter") and completion ("iter...") counts once.
+    assert v_jup[t["iter\u2581Jupiter"]].item() == pytest.approx(-100.0)
+    # Special token in the middle resets the match.
+    assert _run_logits(jup_procs, [t["J"], t["up"], 0])[t["iter"]].item() == 0.0
+    assert _run_logits(jup_procs, [t["J"], 0])[t["upiter"]].item() == 0.0
+    # Narrow vocab and float16 remain safe (including BAN_BIAS clipping).
+    v_narrow = _run_logits(jup_procs, [0, t["J"]], vocab_w=5)
+    assert v_narrow[t["upiter"]].item() == pytest.approx(-100.0)
+    ban_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": BAN_BIAS})
+    v_f16 = _run_logits(ban_procs, [0, t["J"]], dtype=mx.float16)
+    assert v_f16.dtype == mx.float16
+    assert mx.isfinite(v_f16[t["upiter"]]).item()
+    assert v_f16[t["upiter"]].item() < -1000.0
+    # clone() gets an independent cache dict.
+    clone_p = jup_procs[0].clone()
+    assert clone_p._cache == {} and clone_p._cache is not jup_procs[0]._cache
+
+    # "part" and "article" survive a ban on "art", while " art", "art", and
+    # "part art" (second match passes boundary) hit.
+    art_procs = make_bias_rule_processors(tok, text_bias={"art": -50.0})
+    v_art0 = _run_logits(art_procs, [0])
+    assert v_art0[t["\u2581art"]].item() == pytest.approx(-50.0)
+    assert v_art0[t["art"]].item() == pytest.approx(-50.0)
+    assert v_art0[t["part"]].item() == 0.0
+    assert v_art0[t["article"]].item() == 0.0
+    assert v_art0[t["part art"]].item() == pytest.approx(-50.0)
+    assert _run_logits(art_procs, [0, t["p"]])[t["art"]].item() == 0.0
+    assert _run_logits(art_procs, [0, t["par"]])[t["t"]].item() == 0.0
+    assert _run_logits(art_procs, [0, t["p"], t["a"]])[t["rt"]].item() == 0.0
+    # Accented letter before "art" is a word character, not a boundary.
+    assert _run_logits(art_procs, [0, t["\u00e9"]])[t["art"]].item() == 0.0
+    # Self-overlapping non-word exact pattern "--" after "--" matches both
+    # k=0 and k=1 prefixes on token "--" and must count once per token.
+    vocab_sym = {0: "<eos>", 1: "--", 2: "-"}
+    tok_sym = _FakeTokenizer(vocab_sym, special_ids={0}, eos_token_ids={0})
+    sym_procs = make_bias_rule_processors(
+        tok_sym, bias_rules=[{"text": "--", "bias": -10.0, "match": "exact"}]
+    )
+    assert sym_procs[0](mx.array([0, 1]), mx.zeros((1, 3)))[0, 1].item() == pytest.approx(-10.0)
+
+    # exact mode skips case variants and keeps word boundaries.
+    exact_procs = make_bias_rule_processors(
+        tok,
+        bias_rules=[{"text": "Jupiter", "bias": -40.0, "match": "exact"}],
+    )
+    v_ex_mid = _run_logits(exact_procs, [0, t["my"]])
+    assert v_ex_mid[t["Jupiter"]].item() == 0.0
+    v_ex = _run_logits(exact_procs, [0, t["**"]])
+    assert v_ex[t["Jupiter"]].item() == pytest.approx(-40.0)
+    assert v_ex[t["jupiter"]].item() == 0.0
+    assert _run_logits(exact_procs, [0, t["J"], t["up"]])[t["iter"]].item() == pytest.approx(-40.0)
+    assert _run_logits(exact_procs, [0, t["J"], t["up"]])[t["iterate"]].item() == 0.0
+
+    # Unspaced scripts and Hangul act as word boundaries, fullwidth Latin stays
+    # a word char, and Latin words survive "art" bans.
+    cjk_vocab = {
+        0: "<eos>",
+        1: "\u4f5c\u4e3a",            # "as"
+        2: "\u4eba\u5de5",            # "artificial"
+        3: "\u667a\u80fd",            # "intelligence"
+        4: "\uff21art",               # fullwidth A + "art"
+        5: "AI",
+        6: "\u5df4\u9ece",            # "Paris"
+        7: "\u5728",                  # "in"
+        8: "\u0e17\u0e35\u0e48",      # Thai "at"
+        9: "\u0e1b\u0e32\u0e23\u0e35\u0e2a",  # Thai "Paris"
+        10: "cart",
+        11: "article",
+        12: "art",
+        13: "x\x00foo",               # token containing NUL separator
+        14: "foo",
+        15: "yfoo",
+        16: "z\x00a",
+        17: "\x00a",
+        18: "\u314b",                 # Hangul Compatibility Jamo
+    }
+    tok_cjk = _FakeTokenizer(cjk_vocab, special_ids={0}, eos_token_ids={0})
+    ct = {v: k for k, v in cjk_vocab.items()}
+    Vc = len(cjk_vocab)
+    # Chinese multi-token phrase caught after preceding CJK characters.
+    ai_zh = make_bias_rule_processors(
+        tok_cjk, text_bias={"\u4eba\u5de5\u667a\u80fd": -100.0}
+    )
+    assert ai_zh[0](mx.array([0, ct["\u4f5c\u4e3a"], ct["\u4eba\u5de5"]]), mx.zeros((1, Vc)))[0, ct["\u667a\u80fd"]].item() == pytest.approx(-100.0)
+    # "AI" caught between CJK tokens.
+    ai_en = make_bias_rule_processors(tok_cjk, text_bias={"AI": -100.0})
+    assert ai_en[0](mx.array([0, ct["\u4eba\u5de5"], ct["\u667a\u80fd"]]), mx.zeros((1, Vc)))[0, ct["AI"]].item() == pytest.approx(-100.0)
+    # Chinese and Thai "Paris" caught mid-sentence.
+    paris_zh = make_bias_rule_processors(tok_cjk, text_bias={"\u5df4\u9ece": -100.0})
+    assert paris_zh[0](mx.array([0, ct["\u5728"]]), mx.zeros((1, Vc)))[0, ct["\u5df4\u9ece"]].item() == pytest.approx(-100.0)
+    paris_th = make_bias_rule_processors(
+        tok_cjk, text_bias={"\u0e1b\u0e32\u0e23\u0e35\u0e2a": -100.0}
+    )
+    assert paris_th[0](mx.array([0, ct["\u0e17\u0e35\u0e48"]]), mx.zeros((1, Vc)))[0, ct["\u0e1b\u0e32\u0e23\u0e35\u0e2a"]].item() == pytest.approx(-100.0)
+    # "cart", "article", and fullwidth "Aart" survive "art" ban. Hangul
+    # Compatibility Jamo is a boundary.
+    art_c = make_bias_rule_processors(tok_cjk, text_bias={"art": -50.0})
+    zc = art_c[0](mx.array([0]), mx.zeros((1, Vc)))[0]
+    assert zc[ct["art"]].item() == pytest.approx(-50.0)
+    assert zc[ct["cart"]].item() == 0.0
+    assert zc[ct["article"]].item() == 0.0
+    assert zc[ct["\uff21art"]].item() == 0.0
+    assert art_c[0](mx.array([0, ct["\u314b"]]), mx.zeros((1, Vc)))[0, ct["art"]].item() == pytest.approx(-50.0)
+    # Haystack handles NUL bytes in tokens and rules (exact mode).
+    nul_tok_p = make_bias_rule_processors(
+        tok_cjk, bias_rules=[{"text": "foo", "bias": -20.0, "match": "exact"}]
+    )
+    zn = nul_tok_p[0](mx.array([0]), mx.zeros((1, Vc)))[0]
+    assert zn[ct["x\x00foo"]].item() == pytest.approx(-20.0)
+    assert zn[ct["yfoo"]].item() == 0.0
+    nul_rule_p = make_bias_rule_processors(
+        tok_cjk, bias_rules=[{"text": "\x00a", "bias": -20.0, "match": "exact"}]
+    )
+    zr = nul_rule_p[0](mx.array([0]), mx.zeros((1, Vc)))[0]
+    assert zr[ct["z\x00a"]].item() == pytest.approx(-20.0)
+    assert zr[ct["\x00a"]].item() == pytest.approx(-20.0)
+
+    # Rule cache holds more than 512 entries without thrashing.
+    from gmlx.gen.bias_rules import _compile_byte_suffix_rule, vocab_table
+
+    tbl_cjk = vocab_table(tok_cjk)
+    for i in range(600):
+        _compile_byte_suffix_rule(tok_cjk, f"w{i}", match="exact", table=tbl_cjk)
+    assert len(tbl_cjk._byte_rule_cache) >= 600
+
+    # Positive bias stays canonical and does not boost "iter" or "iterate".
+    pos_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": 5.0})
+    assert not any(isinstance(p, ByteSuffixBiasProcessor) for p in pos_procs)
+    v_pos = _run_logits(pos_procs, [0, t["J"], t["up"]])
+    assert v_pos[t["iter"]].item() == 0.0
+    assert v_pos[t["iterate"]].item() == 0.0
+
+    # Loop-damping tables still come from compile_text_rule and are unchanged.
+    _b, _sb, _sep, _de, _ws, pivot_ids, _pp = _compile_thinking_steering_tables(
+        tok, None
+    )
+    wait_static, _wait_phrases = compile_text_rule(tok, "Wait", -1.0)
+    assert set(wait_static.keys()).issubset(set(pivot_ids))
+
+    # Plain decode and MTP SpecRowProcessors rollback agree.
+    prompt = [0, t["J"]]
+    mtp_procs = make_bias_rule_processors(tok, text_bias={"Jupiter": -100.0})
+    rows = SpecRowProcessors.from_processors(mtp_procs, prompt)
+    assert rows is not None
+    plan = rows.plan([t["up"]])
+    assert plan is not None
+    ver = rows.apply(mx.zeros((2, V)), plan)
+    assert ver[0, t["upiter"]].item() == pytest.approx(-100.0)
+    assert ver[0, t["iter"]].item() == 0.0
+    assert ver[1, t["iter"]].item() == pytest.approx(-100.0)
+    assert ver[1, t["iterate"]].item() == 0.0
+    # Roll back rejected draft and commit "x" instead: "upiter" must clear.
+    rows.commit([t["x"]])
+    plan2 = rows.plan([])
+    assert plan2 is not None
+    ver2 = rows.apply(mx.zeros((1, V)), plan2)
+    assert ver2[0, t["upiter"]].item() == 0.0
+
+    # preview_bias_rule and gmlx tokenize report the completion guard.
+    pv = preview_bias_rule(tok, {"text": "Jupiter", "bias": -100.0})
+    assert pv.has_completion_guard is True
+    assert pv.completion_prefixes > 0
+    assert pv.phrase_sequences == ()
+    assert any(tid == t["\u2581Jupiter"] for tid, _tx, _b in pv.static_tokens)
+    ns_prev = SimpleNamespace(
+        preview_rule=['{"text":"Jupiter","bias":-100}'],
+        text_bias=None,
+        limit=10,
+        export_logit_bias=False,
+        json=False,
+    )
+    assert tok_mod._cmd_preview(ns_prev, tok) == 0
+    assert "completion_guard=" in capsys.readouterr().out
+    ns_exp = SimpleNamespace(
+        preview_rule=['{"text":"Jupiter","bias":-100}'],
+        text_bias=None,
+        limit=10,
+        export_logit_bias=True,
+        json=False,
+    )
+    assert tok_mod._cmd_preview(ns_exp, tok) == 0
+    captured = capsys.readouterr()
+    assert "multi-token phrase and split-completion guard omitted" in captured.err
+    assert str(t["\u2581Jupiter"]) in captured.out
+
+    # 1-byte auto rule reports boundary-only guard. JSON exposes guard fields.
+    ns_one = SimpleNamespace(
+        preview_rule=['{"text":"J","bias":-10}'],
+        text_bias=None,
+        limit=10,
+        export_logit_bias=False,
+        json=False,
+    )
+    assert tok_mod._cmd_preview(ns_one, tok) == 0
+    assert "completion_guard=boundary-only" in capsys.readouterr().out
+    ns_json = SimpleNamespace(
+        preview_rule=['{"text":"Jupiter","bias":-100}'],
+        text_bias=None,
+        limit=10,
+        export_logit_bias=False,
+        json=True,
+    )
+    assert tok_mod._cmd_preview(ns_json, tok) == 0
+    import json as _json
+
+    payload = _json.loads(capsys.readouterr().out)
+    assert payload[0]["has_completion_guard"] is True
+    assert payload[0]["completion_prefixes"] > 0
 

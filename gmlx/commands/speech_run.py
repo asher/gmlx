@@ -127,6 +127,29 @@ def run(args) -> int:
     from gmlx.tui.chat import parse_logit_bias
 
     logit_bias = parse_logit_bias(args.logit_bias)
+    from gmlx.gen.bias_rules import normalize_bias_rules
+    from gmlx.gen.penalties import validate_dry_params
+    from gmlx.gen.thinking_budget import validate_thinking_steering
+
+    try:
+        normalize_bias_rules(
+            getattr(args, "bias_rules", None),
+            getattr(args, "text_bias", None),
+        )
+        validate_dry_params(
+            dry_multiplier=getattr(args, "dry_multiplier", 0.0) or 0.0,
+            dry_base=getattr(args, "dry_base", 1.75),
+            dry_allowed_length=getattr(args, "dry_allowed_length", 2),
+            dry_penalty_last_n=getattr(args, "dry_penalty_last_n", -1),
+            dry_sequence_breakers=getattr(args, "dry_sequence_breakers", None),
+        )
+        validate_thinking_steering(
+            thinking_loop_damping=getattr(args, "thinking_loop_damping", 0.0) or 0.0,
+            thinking_soft_budget=getattr(args, "thinking_soft_budget", None),
+        )
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     images, audios = cli._media_inputs(args)
     with loadlog.load_ui(args.verbose, args.gguf):
         model, config, processor, *_ = load_vlm_model(
@@ -161,32 +184,6 @@ def run(args) -> int:
                             step)
     if why:
         print(f"warning: {why}.", file=sys.stderr)
-    raw_rules = getattr(args, "bias_rules", None)
-    raw_text = getattr(args, "text_bias", None)
-    has_active_bias = False
-    if raw_rules or raw_text:
-        from gmlx.gen.bias_rules import normalize_bias_rules
-
-        try:
-            has_active_bias = any(
-                r.bias != 0.0 for r in normalize_bias_rules(raw_rules, raw_text)
-            )
-        except ValueError:
-            has_active_bias = True
-    if (
-        has_active_bias
-        or (getattr(args, "dry_multiplier", 0.0) or 0.0) > 0.0
-        or (getattr(args, "thinking_loop_damping", 0.0) or 0.0) > 0.0
-        or (
-            getattr(args, "thinking_soft_budget", None) is not None
-            and args.thinking_soft_budget >= 0
-        )
-    ):
-        print(
-            "warning: --speech-out ignores --bias-rule, --text-bias, "
-            "--dry-*, --thinking-loop-damping, and --thinking-soft-budget",
-            file=sys.stderr,
-        )
     rep = args.repetition_penalty
     sampler = make_sampler(temp=args.temp, top_p=args.top_p,
                            top_k=args.top_k, min_p=args.min_p)
@@ -197,6 +194,43 @@ def run(args) -> int:
         presence_penalty=args.presence_penalty or None,
         frequency_penalty=args.frequency_penalty or None,
     )
+    from gmlx.gen.generation import build_steering_processors, encode_prompt
+    from gmlx.gen.thinking_budget import prompt_opens_thinking
+
+    steering_start_in = prompt_opens_thinking(
+        prompt,
+        getattr(args, "thinking_start_token", None),
+        getattr(args, "thinking_end_token", None),
+        tokenizer=tokenizer,
+    )
+    sp_prompt_ids = None
+    if isinstance(prompt, str):
+        try:
+            sp_prompt_ids = encode_prompt(tokenizer, prompt)
+        except Exception:  # noqa: BLE001 - best-effort prompt encoding
+            sp_prompt_ids = None
+    # speak.stream_speech applies logits_processors only on text slots, never
+    # on interleaved audio frames.
+    steering_procs = build_steering_processors(
+        tokenizer,
+        bias_rules=getattr(args, "bias_rules", None),
+        text_bias=getattr(args, "text_bias", None),
+        dry_multiplier=getattr(args, "dry_multiplier", 0.0) or 0.0,
+        dry_base=getattr(args, "dry_base", 1.75),
+        dry_allowed_length=getattr(args, "dry_allowed_length", 2),
+        dry_penalty_last_n=getattr(args, "dry_penalty_last_n", -1),
+        dry_sequence_breakers=getattr(args, "dry_sequence_breakers", None),
+        thinking_loop_damping=getattr(args, "thinking_loop_damping", 0.0) or 0.0,
+        thinking_soft_budget=getattr(args, "thinking_soft_budget", None),
+        thinking_budget=getattr(args, "thinking_budget", None),
+        start_in_thinking=steering_start_in,
+        thinking_start_token=getattr(args, "thinking_start_token", None),
+        thinking_end_token=getattr(args, "thinking_end_token", None),
+        prompt=prompt,
+        prompt_ids=sp_prompt_ids,
+    )
+    if steering_procs:
+        processors = list(processors) + steering_procs
     key = None if args.seed is None else mx.random.key(args.seed)
     if args.seed is not None:
         mx.random.seed(args.seed)

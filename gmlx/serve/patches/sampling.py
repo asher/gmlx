@@ -621,6 +621,7 @@ def install_decode_steering() -> None:
                 thinking_start_token=start_tok,
                 thinking_end_token=end_tok,
                 prompt_ids=input_ids,
+                steer_answer=not bool(getattr(args, "_kq_has_tools", False)),
             )
         if extra:
             procs = list(processors)

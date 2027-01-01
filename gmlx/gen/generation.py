@@ -1031,6 +1031,7 @@ def build_steering_processors(
     prompt: str | None = None,
     prompt_ids=None,
     dry_prompt_ids=None,
+    steer_answer: bool = True,
 ) -> list:
     """Build the symbolic bias, DRY repetition, and thinking-steering logits
     processors shared across ``generate``, ``chat``, MTP speculative rounds,
@@ -1091,6 +1092,7 @@ def build_steering_processors(
             end_token=thinking_end_token,
             prompt=prompt,
             prompt_ids=prompt_ids,
+            steer_answer=steer_answer,
         )
         if tsp is not None:
             out.append(tsp)

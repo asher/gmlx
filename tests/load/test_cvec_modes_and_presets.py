@@ -455,7 +455,7 @@ def test_offline_gmlx_tokenize_encode_decode_and_preview_rule(tmp_path: Path, ca
     emoji_id = str(1 + 256 + 10)  # full emoji token id
     assert emoji_id in exported and exported[emoji_id] < -1e6
 
-    # Preview text_bias (single word + multi-token phrase)
+    # Preview text_bias (single word + negative byte-suffix phrase + positive phrase)
     rc = tokenize_cmd.cmd_tokenize([
         str(gguf),
         "--text-bias",
@@ -468,7 +468,19 @@ def test_offline_gmlx_tokenize_encode_decode_and_preview_rule(tmp_path: Path, ca
     wait_pv = next(p for p in tb_pvs if p["rule"]["text"] == "Wait")
     phrase_pv = next(p for p in tb_pvs if p["rule"]["text"] == "As an AI")
     assert wait_pv["static_count"] >= 1
-    assert phrase_pv["phrase_count"] >= 1
+    assert phrase_pv["phrase_count"] == 0
+    assert phrase_pv["has_completion_guard"] is True
+    assert phrase_pv["completion_prefixes"] >= 1
+
+    rc = tokenize_cmd.cmd_tokenize([
+        str(gguf),
+        "--text-bias",
+        json.dumps({"As an AI": 5}),
+        "--json",
+    ])
+    assert rc == 0
+    pos_pvs = json.loads(capsys.readouterr().out)
+    assert pos_pvs[0]["phrase_count"] >= 1
 
     # Chat template rendering mode
     rc = tokenize_cmd.cmd_tokenize([str(gguf), "--chat", "Hello", "--json"])

@@ -1569,6 +1569,16 @@ def validate_thinking_steering(
     return damping, soft
 
 
+_BOUNDARY_WRAP_CHARS = " \t\"')]}*\u300d\u300f\u3011\uff09\u201d\u2019"
+_LOOSE_BOUNDARY_END = (".", "!", "?", ":", "\u3002", "\uff01", "\uff1f", "\uff1a")
+_STRICT_ALWAYS_END = ("?", "\u3002", "\uff1f")
+_DIGIT_SENSITIVE_END = (".", ":", "\uff1a")
+
+
+def _is_digit_char(ch: str) -> bool:
+    return (ch.isascii() and ch.isdigit()) or ("\uff10" <= ch <= "\uff19")
+
+
 def _is_boundary_piece(text: str) -> bool:
     """True when a decoded token ends a sentence or paragraph boundary
     (loose rule used for backtrack pivot counting and penalties)."""
@@ -1576,45 +1586,41 @@ def _is_boundary_piece(text: str) -> bool:
         return False
     if "\n" in text:
         return True
-    stripped = text.rstrip(" \t\"')]}*")
-    return bool(stripped) and stripped[-1] in (".", "!", "?", ":")
+    stripped = text.rstrip(_BOUNDARY_WRAP_CHARS)
+    return bool(stripped) and stripped[-1] in _LOOSE_BOUNDARY_END
 
 
 def _is_strict_boundary_piece(text: str) -> bool:
     """True when a decoded token ends a sentence or paragraph boundary for
-    closing thinking: newline, ``?``, and ``.`` or ``:`` unless directly
-    following an ASCII digit. Never ``!`` (factorials such as ``8!``, ``n!``,
-    or ``(n-k)!``)."""
+    closing thinking: newline, ``?``, CJK full stop, fullwidth ``?``, and
+    ``.``, ``:``, or fullwidth ``:`` unless directly following an ASCII or
+    fullwidth digit. Never ``!`` or fullwidth ``!``."""
     if not text:
         return False
     if "\n" in text:
         return True
-    stripped = text.rstrip(" \t\"')]}*")
+    stripped = text.rstrip(_BOUNDARY_WRAP_CHARS)
     if not stripped:
         return False
-    if stripped[-1] == "?":
+    if stripped[-1] in _STRICT_ALWAYS_END:
         return True
-    if stripped[-1] in (".", ":"):
-        return not (
-            len(stripped) >= 2
-            and stripped[-2].isascii()
-            and stripped[-2].isdigit()
-        )
+    if stripped[-1] in _DIGIT_SENSITIVE_END:
+        return not (len(stripped) >= 2 and _is_digit_char(stripped[-2]))
     return False
 
 
 def _is_digit_sep_boundary_piece(text: str) -> bool:
-    """True when a decoded token begins with a period or colon that needs the
-    preceding token checked so split decimals, times, and ratios (such as
-    ``37`` + ``.`` + ``6`` or ``6`` + ``:`` + ``45``) are skipped."""
-    if not text or "\n" in text or text[0] not in (".", ":"):
+    """True when a decoded token begins with a period, colon, or fullwidth
+    colon that needs the preceding token checked so split decimals, times, and
+    ratios (such as ``37`` + ``.`` + ``6`` or ``6`` + ``:`` + ``45``) are skipped."""
+    if not text or "\n" in text or text[0] not in _DIGIT_SENSITIVE_END:
         return False
-    stripped = text.rstrip(" \t\"')]}*")
-    return len(stripped) == 1 and stripped in (".", ":")
+    stripped = text.rstrip(_BOUNDARY_WRAP_CHARS)
+    return len(stripped) == 1 and stripped in _DIGIT_SENSITIVE_END
 
 
-def _ends_with_ascii_digit(text: str) -> bool:
-    return bool(text) and text[-1].isascii() and text[-1].isdigit()
+def _ends_with_digit(text: str) -> bool:
+    return bool(text) and _is_digit_char(text[-1])
 
 
 def _compile_thinking_steering_tables(
@@ -1653,7 +1659,7 @@ def _compile_thinking_steering_tables(
     for tid, piece in tbl.texts.items():
         if tid in exclude or not piece:
             continue
-        if _ends_with_ascii_digit(piece):
+        if _ends_with_digit(piece):
             digit_ends.add(tid)
         if _is_boundary_piece(piece):
             boundaries.add(tid)
@@ -1707,11 +1713,12 @@ def _compile_thinking_steering_tables(
 class ThinkingSteeringProcessor:
     """Thinking-scoped loop damping and soft thinking-budget wrap-up ramp.
 
-    Runs only while inside an open thinking block (via
+    Runs inside an open thinking block (via
     :class:`gmlx.gen.bias_rules.ThinkingStateTracker`). Outside thinking it is
-    a no-op so final answers are never perturbed. Purely history-based over
-    ``tokens``, so it works identically on plain decode, batched serve, and MTP
-    speculative verify rounds.
+    a no-op except when completing ``answer_steer_seq`` after a block closed
+    at or past ``soft_budget``. Purely history-based over ``tokens``, so it
+    works identically on plain decode, batched serve, and MTP speculative
+    verify rounds.
     """
 
     def __init__(
@@ -1730,9 +1737,11 @@ class ThinkingSteeringProcessor:
         grace: int = _DEFAULT_LOOP_GRACE,
         soft_budget: int | None = None,
         hard_budget: int | None = None,
+        answer_steer_seq: tuple[int, ...] = (),
     ):
         self.tracker = tracker
         self.end_seq = tuple(int(t) for t in end_seq)
+        self.answer_steer_seq = tuple(int(t) for t in answer_steer_seq)
         self.boundary_ids = boundary_ids
         self.strict_boundary_ids = (
             boundary_ids - sep_boundary_ids
@@ -1791,6 +1800,7 @@ class ThinkingSteeringProcessor:
             grace=self.grace,
             soft_budget=self.soft_budget,
             hard_budget=self.hard_budget,
+            answer_steer_seq=self.answer_steer_seq,
         )
 
     def _is_strict_boundary_at(
@@ -1958,6 +1968,32 @@ class ThinkingSteeringProcessor:
                 return m, self.end_seq[m]
         return None
 
+    def _answer_steer_next(self, gen: list[int]) -> int | None:
+        """If ``gen`` just closed thinking at or past ``soft_budget`` with
+        ``end_seq`` and still has tokens of ``answer_steer_seq`` left to emit,
+        return the next answer-header token id."""
+        if (
+            self.soft_budget is None
+            or not self.answer_steer_seq
+            or not self.end_seq
+            or not gen
+        ):
+            return None
+        if getattr(self.tracker, "_last_closed_count", -1) < self.soft_budget:
+            return None
+        end = self.end_seq
+        steer = self.answer_steer_seq
+        k = len(end)
+        for m in range(len(steer) - 1, -1, -1):
+            if len(gen) >= k + m:
+                start = len(gen) - k - m
+                if (
+                    tuple(gen[start : start + k]) == end
+                    and tuple(gen[start + k :]) == steer[:m]
+                ):
+                    return steer[m]
+        return None
+
     def __call__(self, tokens, logits: mx.array) -> mx.array:
         import bisect
 
@@ -1971,6 +2007,21 @@ class ThinkingSteeringProcessor:
             self._hits_valid_gen, getattr(self.tracker, "_last_common_gen", 0)
         )
         if not in_thinking:
+            next_steer = self._answer_steer_next(gen)
+            if next_steer is not None and 0 <= next_steer < logits.shape[-1]:
+                top_f32 = mx.max(logits.astype(mx.float32), axis=-1)
+                cur_f32 = logits[..., next_steer].astype(mx.float32)
+                raw_gap = mx.maximum(0.0, top_f32 - cur_f32)
+                gap = mx.where(
+                    mx.isfinite(raw_gap), raw_gap, mx.zeros_like(raw_gap)
+                )
+                cap = 1e4 if logits.dtype == mx.float16 else 1e6
+                raw_boost = mx.maximum(
+                    mx.array(_SOFT_CLOSE_MAX_BOOST, dtype=mx.float32),
+                    gap + 2.0,
+                )
+                boost = mx.clip(raw_boost, 0.0, cap).astype(logits.dtype)
+                logits = logits.at[..., next_steer].add(boost)
             return logits
 
         recent = gen if gen else prompt_tail
@@ -2119,6 +2170,7 @@ def make_thinking_steering_processor(
     prompt: str | None = None,
     prompt_ids=None,
     grace: int = _DEFAULT_LOOP_GRACE,
+    steer_answer: bool = True,
 ) -> ThinkingSteeringProcessor | None:
     """Build a :class:`ThinkingSteeringProcessor`, or ``None`` when both loop
     damping and soft budget are off or the model has no thinking markers."""
@@ -2167,6 +2219,11 @@ def make_thinking_steering_processor(
         pivot_phrases,
     ) = _compile_thinking_steering_tables(tokenizer, start_seq)
     hard = None if (thinking_budget is None or thinking_budget < 0) else int(thinking_budget)
+    steer_seq = (
+        tuple(int(t) for t in answer_steer_ids(tokenizer, start_seq))
+        if (steer_answer and soft is not None)
+        else ()
+    )
     return ThinkingSteeringProcessor(
         tracker=tracker,
         end_seq=tuple(end_seq),
@@ -2181,6 +2238,7 @@ def make_thinking_steering_processor(
         grace=grace,
         soft_budget=soft,
         hard_budget=hard,
+        answer_steer_seq=steer_seq,
     )
 
 

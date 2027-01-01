@@ -434,20 +434,41 @@ def test_parallel_plan_overlaps_gpu_and_logic_only_when_safe():
     assert lanes == [["docs"]] and gpu_w == 2
 
 
-def test_clean_env_strips_device_and_uv_overrides(monkeypatch):
-    for key in ("KQUANT_FORCE_CPU", "KQUANT_TEST_GGUF_DIR", "KQ_CPU_NEON",
-                "KQ_DISABLE_NAX", "MLX_ENABLE_TF32", "PYTHONPATH", "VIRTUAL_ENV",
-                "GMLX_PYRIGHT_VENV", "UV_FIND_LINKS", "UV_INDEX_URL",
-                "UV_EXTRA_INDEX_URL", "UV_OVERRIDE", "UV_CONSTRAINT"):
-        monkeypatch.setenv(key, "1")
-    monkeypatch.setenv("KEEP_ME", "yes")
-    env = gate._clean_env()
-    assert env["KEEP_ME"] == "yes"
-    for key in ("KQUANT_FORCE_CPU", "KQUANT_TEST_GGUF_DIR", "KQ_CPU_NEON",
-                "KQ_DISABLE_NAX", "MLX_ENABLE_TF32", "PYTHONPATH", "VIRTUAL_ENV",
-                "GMLX_PYRIGHT_VENV", "UV_FIND_LINKS", "UV_INDEX_URL",
-                "UV_EXTRA_INDEX_URL", "UV_OVERRIDE", "UV_CONSTRAINT"):
-        assert key not in env
+def test_clean_env_strips_device_and_uv_overrides():
+    # Run in a child process so KQ_* env vars never leak into a worker where
+    # mlx_kquant may read them once per process.
+    import os
+    import subprocess
+    import sys
+
+    drop = (
+        "KQUANT_FORCE_CPU", "KQUANT_TEST_GGUF_DIR", "KQ_CPU_NEON",
+        "KQ_DISABLE_NAX", "MLX_ENABLE_TF32", "PYTHONPATH", "VIRTUAL_ENV",
+        "GMLX_PYRIGHT_VENV", "UV_FIND_LINKS", "UV_INDEX_URL",
+        "UV_EXTRA_INDEX_URL", "UV_OVERRIDE", "UV_CONSTRAINT",
+    )
+    child_env = {k: v for k, v in os.environ.items() if k not in drop}
+    for key in drop:
+        child_env[key] = "1"
+    child_env["KEEP_ME"] = "yes"
+    code = (
+        "import importlib.util, pathlib\n"
+        f"p = pathlib.Path({str(gate.__file__)!r})\n"
+        "spec = importlib.util.spec_from_file_location('gate_mod', p)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "env = mod._clean_env()\n"
+        "assert env['KEEP_ME'] == 'yes'\n"
+        f"for k in {drop!r}: assert k not in env, k\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_sanitize_home_respects_path_boundaries(monkeypatch):

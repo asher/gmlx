@@ -398,11 +398,15 @@ These flags control generation:
 | `-v`, `--verbose` | Off | Print full load diagnostics instead of the spinner. |
 
 In `--bias-rule` and `--text-bias`, `scope` is `all`, `thinking` or `answer`,
-and `match` on text rules is `auto` or `exact`. Pass an inline JSON object to
-set a custom bias or replace a profile's `bias_rules`, such as
-`--bias-rule '{"preset":"no_emoji","bias":0}'` to replace the list with a
-no-op or
+and `match` on text rules is `auto` or `exact`. On local `gmlx run` and
+`gmlx chat`, pass an inline JSON object to set a custom bias or clear a rule
+from a profile's `bias_rules`, such as
+`--bias-rule '{"preset":"no_emoji","bias":0}'` (which drops `no_emoji` while
+keeping other profile rules such as `no_cjk`), or
 `--bias-rule '{"text":"As an AI","bias":-100,"scope":"answer","match":"exact"}'`.
+Passing only non-zero `--bias-rule` flags replaces the profile list. With
+`gmlx chat --server` or `--assistant`, `--bias-rule` always replaces the
+server profile's `bias_rules` (including zero-bias entries).
 `--text-bias` accepts numbers or rule objects per key, such as
 `'{"Wait": {"bias": -1.5, "scope": "thinking"}, "As an AI": -100}'`.
 
@@ -1530,7 +1534,7 @@ gmlx tokenize model.gguf --text-bias '{"Wait": {"bias": -1.5, "scope": "thinking
 | `--preview-rule RULE` | None | Preview a preset (`no_emoji`, `ascii_only`, `no_cjk`, `PRESET:SCOPE`) or JSON rule (`{preset, bias, scope}` or `{text, bias, scope, match}`). Repeatable. |
 | `--text-bias JSON` | None | Preview single-token and multi-token phrase matches for a `{text: bias}` or `{text: {bias, scope, match}}` JSON map. |
 | `--limit N` | `25` | Maximum matched static tokens printed per previewed rule (`0` shows all). |
-| `--export-logit-bias` | Off | Print the compiled static `{token_id: bias}` JSON map for `--logit-bias` (omits phrases, scopes, and byte guards). |
+| `--export-logit-bias` | Off | Print the compiled static `{token_id: bias}` JSON map for `--logit-bias` (omits phrases, scopes, and runtime byte or completion guards). |
 | `--config FILE` | First default location | Resolve a configured model id when MODEL is not a file path. |
 | `--json` | Off | Print structured JSON output instead of text tables. |
 
