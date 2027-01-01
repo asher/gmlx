@@ -2738,3 +2738,55 @@ def test_row_cache_dequant_apc_markers_and_kvarn_qsa_whole_guards(
             assert kp.pool_unclosed_leases == 0
         finally:
             kp.close()
+
+    # 6. PagedHyV4FlashKVCache.merge defers mx.async_eval until AFTER
+    # attaching parent batch deps when falling back to dense BatchKVCache.
+    import gmlx.cache.paged_latent as _plat
+
+    hp = _make_pool_for("hy_v4_flash", num_layers=1)
+    try:
+        hf0 = PagedHyV4FlashKVCache.create(hp, hp.create_lease(), 0)
+        _append_single("hy_v4_flash", hf0, 8, seed=923)
+        mx.eval(*hf0.pool_eval_arrays())
+        pb_hf = PagedBatchKVCache(hp, 0, [hf0])
+        dep_hf = mx.ones((1,), dtype=mx.float16)
+        object.__setattr__(pb_hf, "_batch_deps", [dep_hf])
+
+        dense_hf = BatchKVCache([0])
+        k_d = mx.ones((1, 1, 8, 32), dtype=mx.float16)
+        v_d = mx.zeros((1, 1, 8, 0), dtype=mx.float16)
+        dense_hf.update_and_fetch(k_d, v_d)
+
+        lat_calls: list[int] = []
+        kv_calls: list[int] = []
+        orig_lat_mx = _plat.mx
+        orig_kv_mx = _pkv.mx
+
+        class _SpyLatMx:
+            def __getattr__(self, name):
+                return getattr(orig_lat_mx, name)
+
+            def async_eval(self, *args):
+                lat_calls.append(len(args))
+                return orig_lat_mx.async_eval(*args)
+
+        class _SpyKvMx2:
+            def __getattr__(self, name):
+                return getattr(orig_kv_mx, name)
+
+            def async_eval(self, *args):
+                kv_calls.append(len(args))
+                return orig_kv_mx.async_eval(*args)
+
+        monkeypatch.setattr(_plat, "mx", _SpyLatMx())
+        monkeypatch.setattr(_pkv, "mx", _SpyKvMx2())
+        merged_hf = PagedHyV4FlashKVCache.merge([pb_hf, dense_hf])
+        monkeypatch.setattr(_plat, "mx", orig_lat_mx)
+        monkeypatch.setattr(_pkv, "mx", orig_kv_mx)
+        assert type(merged_hf) is BatchKVCache
+        assert len(kv_calls) == 0
+        assert len(lat_calls) == 1
+        release_prompt_cache([pb_hf])
+        hp.drain()
+    finally:
+        hp.close()

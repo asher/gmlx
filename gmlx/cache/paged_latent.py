@@ -249,19 +249,28 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
             if isinstance(c, PagedBatchKVCache):
                 for r in c.rows:
                     row_extra_deps.extend(r._pending_dense_deps())
-                dense_list.extend(c.extract(i) for i in range(c.batch_size))
+                dense_list.extend(
+                    c._finalize_dense_batch(
+                        r._detached_dense_copy(eval_now=False)
+                    )
+                    for r in c.rows
+                )
             elif isinstance(c, BatchKVCache):
                 dense_list.extend(c.extract(i) for i in range(c.batch_size))
             elif isinstance(c, PagedKVCache):
                 row_extra_deps.extend(c._pending_dense_deps())
-                dense_list.append(c._detached_dense_copy())
+                dense_list.append(c._detached_dense_copy(eval_now=False))
             else:
                 dense_list.append(c)
         out_b = BatchKVCache.merge(dense_list)
-        if merged_batch_deps or merged_extra_deps or row_extra_deps:
-            attach_or_eval_deps(
-                out_b, [*merged_batch_deps, *merged_extra_deps, *row_extra_deps]
-            )
+        all_deps = [*merged_batch_deps, *merged_extra_deps, *row_extra_deps]
+        if all_deps:
+            attach_or_eval_deps(out_b, all_deps, eval_now=False)
+        if out_b.keys is not None:
+            if out_b.values is not None and int(out_b.values.shape[-1]) > 0:
+                mx.async_eval(out_b.keys, out_b.values)
+            else:
+                mx.async_eval(out_b.keys)
         merge_template_flags(out_b, *caches)
         return out_b
 

@@ -815,7 +815,7 @@ class PagedKVCache(PagedCacheBase, KVCache):
         for r in rows:
             if isinstance(r, PagedKVCache):
                 extra_deps.extend(r._pending_dense_deps())
-                dense_rows.append(r._detached_dense_copy())
+                dense_rows.append(r._detached_dense_copy(eval_now=False))
             else:
                 view = KVCache()
                 view.keys = r.keys
@@ -2874,7 +2874,7 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         for r in rows:
             if isinstance(r, PagedWindowKVCache):
                 extra_deps.extend(r._pending_dense_deps())
-                dense_rows.append(r._detached_dense_copy())
+                dense_rows.append(r._detached_dense_copy(eval_now=False))
             elif isinstance(r, BufferedRotatingKVCache):
                 view_b = BufferedRotatingKVCache(
                     max_size=int(r.max_size),
@@ -2927,7 +2927,10 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         if extra_deps:
             attach_or_eval_deps(merged, extra_deps, eval_now=False)
         if merged.keys is not None and merged.values is not None:
-            mx.async_eval(merged.keys, merged.values)
+            if int(merged.values.shape[-1]) > 0:
+                mx.async_eval(merged.keys, merged.values)
+            else:
+                mx.async_eval(merged.keys)
         return merged
 
 
@@ -4144,13 +4147,14 @@ def restore_disk_window_layers_to_paged(
     pool.ensure_num_layers(n_layers)
     max_w = max((int(w) for w in max_sizes), default=0)
     lease = pool.create_lease(window_size=max_w)
-    out = [
-        PagedWindowKVCache.create(pool, lease, i, max_size=int(max_sizes[i]))
-        for i in range(n_layers)
-    ]
+    out: list[PagedWindowKVCache] = []
     from gmlx.eval_guard import guard
 
     try:
+        out = [
+            PagedWindowKVCache.create(pool, lease, i, max_size=int(max_sizes[i]))
+            for i in range(n_layers)
+        ]
         outs: list[mx.array] = []
         for li in range(n_layers):
             out[li].restore_dense_kv(layer_keys[li], layer_values[li], int(offset))
@@ -4162,6 +4166,7 @@ def restore_disk_window_layers_to_paged(
         from gmlx.cache.kv_cache import release_prompt_cache
 
         release_prompt_cache(out)
+        lease.release()
         raise
     return out
 
