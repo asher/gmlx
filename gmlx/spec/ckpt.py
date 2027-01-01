@@ -133,7 +133,13 @@ def _maybe_detach_force_dense_warm(batch, manager, warm):
         from gmlx.cache.kv_cache import release_prompt_cache
 
         old_warm = warm
-        dense_warm = [_ar_mod._detach_paged_cache_entry(c) for c in old_warm]
+        try:
+            dense_warm = [
+                _ar_mod._detach_paged_cache_entry(c) for c in old_warm
+            ]
+        except BaseException:
+            release_prompt_cache(old_warm)
+            raise
         release_prompt_cache(old_warm, exclude=dense_warm)
         warm = dense_warm
     _ar_mod._mark_force_dense(warm)
@@ -1410,15 +1416,23 @@ def _plain_ckpt_init(batch) -> None:
         and 0 < cp < len(ids_list)
         and view._apc_suffix_is_text_only(ids_list, cp)
     ):
-        warm = _maybe_detach_force_dense_warm(batch, manager, warm)
-        setter = getattr(batch, "set_prompt_cache", None)
-        if callable(setter):
-            setter(warm)
-        else:
-            from gmlx.cache.kv_cache import release_prompt_cache
+        try:
+            warm = _maybe_detach_force_dense_warm(batch, manager, warm)
+            setter = getattr(batch, "set_prompt_cache", None)
+            if callable(setter):
+                setter(warm)
+            else:
+                from gmlx.cache.kv_cache import release_prompt_cache
 
-            release_prompt_cache(batch.prompt_cache, exclude=warm)
-            batch.prompt_cache = warm
+                release_prompt_cache(batch.prompt_cache, exclude=warm)
+                batch.prompt_cache = warm
+            warm = None
+        except BaseException:
+            if warm is not None:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(warm)
+            raise
         _trim_prompt_columns(batch, cp)
         batch._processed_prompt_columns = cp
         restored = cp

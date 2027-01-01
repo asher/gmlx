@@ -3507,7 +3507,13 @@ class PromptProcessingBatch:
         if getattr(self, "_kq_force_dense", False) and new_caches:
             if _has_paged_cache_entry(new_caches):
                 old_new = new_caches
-                new_caches = [_detach_paged_cache_entry(c) for c in old_new]
+                try:
+                    new_caches = [
+                        _detach_paged_cache_entry(c) for c in old_new
+                    ]
+                except BaseException:
+                    cache.release_prompt_cache(old_new)
+                    raise
                 cache.release_prompt_cache(old_new, exclude=new_caches)
             _mark_force_dense(new_caches)
         old = getattr(self, "prompt_cache", None)

@@ -40,6 +40,8 @@ def dequantize_lift_cache(c):
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
+    if getattr(c, "_kq_force_dense", False):
+        setattr(lifted, "_kq_force_dense", True)
     return lifted
 
 
@@ -200,6 +202,8 @@ def kvarn_lift_cache(c):
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
+    if getattr(c, "_kq_force_dense", False):
+        setattr(lifted, "_kq_force_dense", True)
     return lifted
 
 
@@ -252,11 +256,15 @@ def lift_single_cache(c):
         stamp = getattr(c, "_gmlx_cascade", None)
         if stamp is not None:
             setattr(lifted, "_gmlx_cascade", stamp)
+        if getattr(c, "_kq_force_dense", False):
+            setattr(lifted, "_kq_force_dense", True)
         return lifted
     lifted = type(c).merge([c])
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
+    if getattr(c, "_kq_force_dense", False):
+        setattr(lifted, "_kq_force_dense", True)
     return lifted
 
 

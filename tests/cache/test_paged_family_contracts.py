@@ -3844,7 +3844,7 @@ def test_overlength_force_dense_row_batch_detach_tick_guard_and_fences(
         assert st_rep.rebuilt == set()
         assert [q[0] for q in gen_rep._unprocessed_sequences] == [102]
 
-        # (c) Multi-culprit unmarked ctx_limit where culprit #2 returns _STAYS
+        # (d) Multi-culprit unmarked ctx_limit where culprit #2 returns _STAYS
         # requeues BOTH culprit #1 (already removed) and culprit #2 + sibling.
         gen_stays = _make_gen([101, 102, 103], stays_uids=(103,))
         st_stays = _tg._state(gen_stays)
@@ -3860,7 +3860,7 @@ def test_overlength_force_dense_row_batch_detach_tick_guard_and_fences(
         ]
         assert st_stays.rebuilt == set()
 
-        # (d) Budget-completed rows clear _kq_dense_only_uids in _requeue and
+        # (e) Budget-completed rows clear _kq_dense_only_uids in _requeue and
         # _build_pause_entry.
         gen_done = _make_gen([])
         st_done = _tg._state(gen_done)
@@ -4052,6 +4052,44 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
         )
         assert type(det_w[0]) is KVCache and det_w[0].offset == 4
         assert getattr(det_w[0], "_kq_force_dense", False) is True
+
+        # Mid-detach failure in _maybe_detach_force_dense_warm and
+        # PromptProcessingBatch.set_prompt_cache releases all source leases.
+        from gmlx._vendor.mlx_vlm.generate import ar as _ar_mod
+
+        p_fail1 = PagedKVCache.create(dp, dp.create_lease(), 0)
+        _append_single("kv", p_fail1, 4, seed=974)
+        mx.eval(*p_fail1.pool_eval_arrays())
+        orig_det = _ar_mod._detach_paged_cache_entry
+
+        def _boom_det(_c):
+            raise RuntimeError("injected detach OOM")
+
+        monkeypatch.setattr(_ar_mod, "_detach_paged_cache_entry", _boom_det)
+        try:
+            with pytest.raises(RuntimeError, match="injected detach OOM"):
+                _ckpt._maybe_detach_force_dense_warm(
+                    fake_batch, fake_mgr, [p_fail1]
+                )
+            p_fail2 = PagedKVCache.create(dp, dp.create_lease(), 0)
+            _append_single("kv", p_fail2, 4, seed=975)
+            mx.eval(*p_fail2.pool_eval_arrays())
+            ppb_fail = _ar_mod.PromptProcessingBatch(
+                model=types.SimpleNamespace(
+                    layers=[object()], make_cache=lambda: [KVCache()]
+                ),
+                uids=[99],
+                input_ids=[[1] * 260],
+                max_tokens=[16],
+                inputs_embeds=None,
+                prompt_kwargs={},
+                kv_pool=dp,
+            )
+            with pytest.raises(RuntimeError, match="injected detach OOM"):
+                ppb_fail.set_prompt_cache([p_fail2])
+        finally:
+            monkeypatch.setattr(_ar_mod, "_detach_paged_cache_entry", orig_det)
+
         release_prompt_cache([pb])
         dp.drain()
         assert dp.live_page_count() == 0
@@ -4450,3 +4488,15 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
     cl_fd_s = CacheList(kv_fd)
     cl_fd_s._kq_force_dense = True
     assert getattr(promote_single_to_batch(cl_fd_s), "_kq_force_dense", False) is True
+
+    from gmlx.spec.kv_quant import (
+        dequantize_lift_cache,
+        kvarn_lift_cache,
+        lift_single_cache,
+    )
+
+    assert getattr(dequantize_lift_cache(q_fd), "_kq_force_dense", False) is True
+    assert getattr(lift_single_cache(kv_fd), "_kq_force_dense", False) is True
+    kvn_fd = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+    kvn_fd._kq_force_dense = True
+    assert getattr(kvarn_lift_cache(kvn_fd), "_kq_force_dense", False) is True
