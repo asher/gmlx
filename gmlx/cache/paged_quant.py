@@ -1043,7 +1043,8 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         ):
             r0 = self.rows[0]
             k_a = mx.depends(keys, all_pending) if all_pending else keys
-            out_k, out_v = r0.update_and_fetch(k_a, values)
+            v_a = mx.depends(values, all_pending) if all_pending else values
+            out_k, out_v = r0.update_and_fetch(k_a, v_a)
             if extra_deps:
                 del ed[: len(extra_deps)]
             if batch_deps:
@@ -1164,7 +1165,11 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                 k_sl = keys[b : b + 1, :, skip : skip + take, :]
                 v_sl = values[b : b + 1, :, skip : skip + take, :]
                 if _quant_shape_refusal(k_sl, v_sl, self.group_size, self.bits):
-                    if self.pool.layer_streams(self.layer_idx) is None:
+                    if (
+                        k_sl.ndim == 4
+                        and v_sl.ndim == 4
+                        and self.pool.layer_streams(self.layer_idx) is None
+                    ):
                         self.pool.refuse_layer(self.layer_idx)
                     raise ValueError(
                         f"PagedQuantizedKVCache layer {self.layer_idx} incompatible with "
@@ -1185,13 +1190,14 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                 else:
                     row_c._prepare_admit_and_grow(take, cur_stream=cur_stream)
         keys_dep = mx.depends(keys, all_pending) if all_pending else keys
+        values_dep = mx.depends(values, all_pending) if all_pending else values
         wrote_any = False
         for b, row_c, skip, take, _ in plan:
             if take > 0:
                 wrote_any = True
                 row_c.update_and_fetch(
                     keys_dep[b : b + 1, :, skip : skip + take, :],
-                    values[b : b + 1, :, skip : skip + take, :],
+                    values_dep[b : b + 1, :, skip : skip + take, :],
                 )
         if wrote_any:
             if all_pending:

@@ -1921,10 +1921,11 @@ class PagePool:
 
     def refuse_layer(self, layer_idx: int) -> None:
         li = int(layer_idx)
-        if li not in self._refused_layers:
-            self._refused_layers.add(li)
-            self.pool_bind_refusals += 1
-        self._refresh_bound_flag()
+        with self._lock:
+            if li not in self._refused_layers:
+                self._refused_layers.add(li)
+                self.pool_bind_refusals += 1
+            self._refresh_bound_flag()
 
     def _refresh_bound_flag(self) -> None:
         if self.num_layers == 0:
@@ -4306,6 +4307,18 @@ class PagePool:
             return
         if lease.released:
             raise RuntimeError("cannot admit a released RowLease")
+        p = self.page_size
+        need_local_admit = max(0, int(need_rows) - lease.start_pos)
+        need_pages_admit = max(1, math.ceil(max(1, need_local_admit) / p))
+        if need_pages_admit > self.max_pages_per_row:
+            msg = (
+                f"row needs {need_pages_admit} pages ({need_local_admit} local tokens), "
+                f"exceeds PagePool context_length={self.context_length} "
+                f"({self.max_pages_per_row} pages)"
+            )
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(f"paged_no_grow violation: {msg}")
+            raise PagePoolContextLimitError(msg)
         if lease.no_grow > 0:
             raise RuntimeError(
                 "paged_no_grow violation: cannot admit RowLease inside droppable graph build"
@@ -4314,7 +4327,6 @@ class PagePool:
         cur_stream = (
             stream if stream is not None else mx.default_stream(mx.default_device())
         )
-        p = self.page_size
 
         # Pending warm hit path (span or block handles): keep pending_span /
         # pending_blocks attached until admission succeeds so dense fallback on
@@ -5268,19 +5280,22 @@ class PagePool:
             need_local = max(need_local, lease.local_len, sib_local)
         if not must_move and need_local <= lease.capacity_rows:
             return
-        if lease.no_grow > 0:
-            raise RuntimeError(
-                f"paged_no_grow violation: row growth ({lease.capacity_rows} -> "
-                f"{need_local}) attempted inside guarded droppable build"
-            )
         p = self.page_size
         cur_pages = len(lease.pages)
         need_pages = max(1, math.ceil(max(1, need_local) / p))
         if need_pages > self.max_pages_per_row:
-            raise PagePoolContextLimitError(
+            msg = (
                 f"row needs {need_pages} pages ({need_local} local tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
+            )
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(f"paged_no_grow violation: {msg}")
+            raise PagePoolContextLimitError(msg)
+        if lease.no_grow > 0:
+            raise RuntimeError(
+                f"paged_no_grow violation: row growth ({lease.capacity_rows} -> "
+                f"{need_local}) attempted inside guarded droppable build"
             )
         if must_move:
             target_pages = max(cur_pages, need_pages)

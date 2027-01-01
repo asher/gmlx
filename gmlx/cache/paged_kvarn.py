@@ -406,6 +406,8 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
                 and values.ndim == 4
                 and int(keys.shape[0]) == 1
                 and int(values.shape[0]) == 1
+                and keys.shape == values.shape
+                and keys.dtype == values.dtype
                 and self._pool.layer_streams(self.layer_idx) is None
             ):
                 self._pool.refuse_layer(self.layer_idx)
@@ -432,10 +434,15 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             self._alloc_side_buffers(h, d)
             sdeps = object.__getattribute__(self, "_split_deps")
             if sdeps:
-                self.stage_k = mx.depends(self.stage_k, list(sdeps))
+                sd_list = list(sdeps)
+                self.stage_k = mx.depends(self.stage_k, sd_list)
+                self.stage_v = mx.depends(self.stage_v, sd_list)
                 sdeps.clear()
         if t > 0:
-            keys = self._drain_extra_deps(keys)
+            extra = self._pop_extra_deps()
+            if extra:
+                keys = mx.depends(keys, extra)
+                values = mx.depends(values, extra)
 
         views = self._ingest(keys, values)
         self.offset += t
@@ -879,10 +886,10 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
                 self.stage_k, self.stage_v = sk, sv
                 self.horizon_k, self.horizon_v = hk, hv
                 self.tail_k, self.tail_v = tk, tv
-                extra = object.__getattribute__(self, "_extra_deps")
+                extra = self._pop_extra_deps()
                 if extra:
-                    self.stage_k = mx.depends(self.stage_k, list(extra))
-                    extra.clear()
+                    self.stage_k = mx.depends(self.stage_k, extra)
+                    self.stage_v = mx.depends(self.stage_v, extra)
             else:
                 for f in _SIDE_FIELDS:
                     setattr(self, f, None)
@@ -1025,10 +1032,14 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
         self.horizon_v = owned_copy(dense.horizon_v)
         self.tail_k = owned_copy(dense.tail_k)
         self.tail_v = owned_copy(dense.tail_v)
-        extra = object.__getattribute__(self, "_extra_deps")
+        extra = self._pop_extra_deps()
         if extra:
-            self.stage_k = mx.depends(self.stage_k, list(extra))
-            extra.clear()
+            self.stage_k = mx.depends(self.stage_k, extra)
+            self.stage_v = mx.depends(self.stage_v, extra)
+            self.horizon_k = mx.depends(self.horizon_k, extra)
+            self.horizon_v = mx.depends(self.horizon_v, extra)
+            self.tail_k = mx.depends(self.tail_k, extra)
+            self.tail_v = mx.depends(self.tail_v, extra)
         mx.async_eval(
             self.stage_k,
             self.stage_v,
@@ -1049,6 +1060,11 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
         cv = dense.codes_v[:, :, :g]
         av = _flatten_axes(dense.axes_v[:, :, :g])
         xs = [ck, ak, cv, av]
+        if extra:
+            if lease.single_run:
+                xs = [mx.depends(x, extra) for x in xs]
+            else:
+                xs[0] = mx.depends(xs[0], extra)
         if lease.single_run:
             views = self._ensure_run_views()
             sdeps = object.__getattribute__(self, "_split_deps")
@@ -1483,6 +1499,8 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 keys.ndim == 4
                 and values.ndim == 4
                 and int(keys.shape[0]) == len(self.ends)
+                and keys.shape == values.shape
+                and keys.dtype == values.dtype
                 and self.pool.layer_streams(self.layer_idx) is None
             ):
                 self.pool.refuse_layer(self.layer_idx)
@@ -1538,8 +1556,10 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             if deps:
                 if newly_alloc:
                     self.stage_k = mx.depends(self.stage_k, deps)
+                    self.stage_v = mx.depends(self.stage_v, deps)
                 if t > 0:
                     keys = mx.depends(keys, deps)
+                    values = mx.depends(values, deps)
         views = self._ingest(keys, values)
         self.ends = [e + t for e in self.ends]
         self._idx += t

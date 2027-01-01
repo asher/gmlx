@@ -4989,6 +4989,7 @@ class Attention(nn.Module):
             k_in = k
             v_in = v
             ik_in = ik
+            pos_in = positions
             if is_pqsa and writing_rows and ik is not None:
                 ed_list = getattr(cache, "_extra_deps", None) or []
                 bd_list = getattr(cache, "_batch_deps", None) or []
@@ -4999,6 +5000,8 @@ class Attention(nn.Module):
                     k_in = mx.depends(k, prev_deps)
                     v_in = mx.depends(v, prev_deps)
                     ik_in = mx.depends(ik, prev_deps)
+                    if positions is not None:
+                        pos_in = mx.depends(positions, prev_deps)
             H, D = self.num_attention_heads, self.head_dim
             new_lpad = [p - min(p, L) for p in lpad]
             outs = []
@@ -5016,7 +5019,7 @@ class Attention(nn.Module):
                     xi, q[s_i, :, t_s], k_in[s_i, :, t_s], v_in[s_i, :, t_s],
                     None if ik_in is None else ik_in[s_i, t_s],
                     create_attention_mask(xi, row), row,
-                    None if positions is None else positions[:, s_i, t_s],
+                    None if pos_in is None else pos_in[:, s_i, t_s],
                     roped=False, iq=None)
                 if drop > 0:
                     pad_z = mx.zeros((1, H, drop, D), dtype=out_i.dtype)
@@ -5089,7 +5092,10 @@ class Attention(nn.Module):
         n_ed_tail = 0
         n_bd_tail = 0
         k_tail = k
-        if is_pqsa_tail:
+        v_tail = v
+        ik_tail = ik
+        pos_tail = positions
+        if is_pqsa_tail and ik is not None:
             ed_list = getattr(cache, "_extra_deps", None) or []
             bd_list = getattr(cache, "_batch_deps", None) or []
             n_ed_tail = len(ed_list)
@@ -5097,16 +5103,21 @@ class Attention(nn.Module):
             prev_deps = [*ed_list, *bd_list]
             if prev_deps:
                 k_tail = mx.depends(k, prev_deps)
+                v_tail = mx.depends(v, prev_deps)
+                ik_tail = mx.depends(ik, prev_deps)
+                if positions is not None:
+                    pos_tail = mx.depends(positions, prev_deps)
         outs = []
         for i, row in enumerate(rows):
             s = slice(i, i + 1)
             xi = x[s]
             outs.append(self._attend(
-                xi, q[s], k_tail[s], v[s], None if ik is None else ik[s],
+                xi, q[s], k_tail[s], v_tail[s],
+                None if ik_tail is None else ik_tail[s],
                 create_attention_mask(xi, row), row,
-                None if positions is None else positions[:, s],
+                None if pos_tail is None else pos_tail[:, s],
                 roped=roped, iq=None if iq is None else iq[s]))
-        if is_pqsa_tail:
+        if is_pqsa_tail and ik is not None:
             if n_ed_tail:
                 del cache._extra_deps[:n_ed_tail]
             if n_bd_tail:

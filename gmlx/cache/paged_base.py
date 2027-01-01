@@ -186,20 +186,143 @@ def _attached_dep_targets(node: Any) -> list[mx.array]:
         for r in getattr(node, "rows", ()) or ():
             out.extend(_attached_dep_targets(r))
         return out
-    if hasattr(node, "stage_k") and isinstance(node.stage_k, mx.array):
-        return [node.stage_k]
+    if hasattr(node, "stage_k"):
+        out = []
+        for attr in ("stage_k", "stage_v", "horizon_k", "horizon_v", "tail_k", "tail_v"):
+            a = getattr(node, attr, None)
+            if isinstance(a, mx.array):
+                out.append(a)
+        return out
     if hasattr(node, "_kb") and hasattr(node, "_kt"):
-        if getattr(node, "_tl", 0) > 0 and isinstance(node._kt, mx.array):
-            return [node._kt]
-        if isinstance(node._kb, mx.array):
-            return [node._kb]
-        return []
-    k_c = getattr(node, "keys", None)
-    if isinstance(k_c, tuple) and k_c and isinstance(k_c[0], mx.array):
-        return [k_c[0]]
-    if isinstance(k_c, mx.array):
-        return [k_c]
-    return []
+        out = []
+        if getattr(node, "_tl", 0) > 0:
+            for attr in ("_kt", "_vt", "_it"):
+                a = getattr(node, attr, None)
+                if isinstance(a, mx.array):
+                    out.append(a)
+        else:
+            for attr in ("_kb", "_vb", "_ib"):
+                a = getattr(node, attr, None)
+                if isinstance(a, mx.array):
+                    out.append(a)
+        p_arr = getattr(node, "pos", None)
+        if isinstance(p_arr, mx.array):
+            out.append(p_arr)
+        return out
+    out = []
+    for attr in ("keys", "values", "ik"):
+        cur = getattr(node, attr, None)
+        if isinstance(cur, tuple):
+            out.extend(a for a in cur if isinstance(a, mx.array))
+        elif isinstance(cur, mx.array):
+            out.append(cur)
+    return out
+
+
+def _attach_all_streams_deps(cache: Any, dep_list: list[mx.array]) -> bool:
+    """Attach ``dep_list`` across every materialized stream of a detached dense
+    cache (or delegate to ``note_extra_deps`` on paged caches). Returns True if
+    at least one array carried the fence."""
+    if cache is None or not dep_list:
+        return False
+    note = getattr(cache, "note_extra_deps", None)
+    if callable(note):
+        note(dep_list)
+        return True
+    subs = getattr(cache, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        attached = False
+        for s in subs:
+            if _attach_all_streams_deps(s, dep_list):
+                attached = True
+        return attached
+    if getattr(cache, "holds_row_caches", False):
+        attached = False
+        for r in getattr(cache, "rows", ()) or ():
+            if _attach_all_streams_deps(r, dep_list):
+                attached = True
+        return attached
+    if hasattr(cache, "stage_k"):
+        attached = False
+        for attr in ("stage_k", "stage_v", "horizon_k", "horizon_v", "tail_k", "tail_v"):
+            a = getattr(cache, attr, None)
+            if isinstance(a, mx.array):
+                setattr(cache, attr, mx.depends(a, dep_list))
+                attached = True
+        return attached
+    if hasattr(cache, "_kb") and hasattr(cache, "_kt"):
+        attached = False
+        if getattr(cache, "_tl", 0) > 0 and isinstance(cache._kt, mx.array):
+            if hasattr(cache, "_w_mark"):
+                cache._w_mark = None
+            new_kt = mx.depends(cache._kt, dep_list)
+            new_vt = (
+                mx.depends(cache._vt, dep_list)
+                if isinstance(getattr(cache, "_vt", None), mx.array)
+                else getattr(cache, "_vt", None)
+            )
+            new_it = (
+                mx.depends(cache._it, dep_list)
+                if isinstance(getattr(cache, "_it", None), mx.array)
+                else getattr(cache, "_it", None)
+            )
+            own_t = getattr(cache, "_tail_own", None)
+            if own_t is not None and own_t[1] is cache._kt:
+                cache._tail_own = (own_t[0], new_kt, new_vt, new_it)
+            cache._kt = new_kt
+            if new_vt is not None:
+                cache._vt = new_vt
+            if new_it is not None:
+                cache._it = new_it
+            attached = True
+        elif isinstance(cache._kb, mx.array):
+            if hasattr(cache, "_w_mark"):
+                cache._w_mark = None
+            cache._kb = mx.depends(cache._kb, dep_list)
+            if isinstance(getattr(cache, "_vb", None), mx.array):
+                cache._vb = mx.depends(cache._vb, dep_list)
+            if isinstance(getattr(cache, "_ib", None), mx.array):
+                cache._ib = mx.depends(cache._ib, dep_list)
+            attached = True
+        p_arr = getattr(cache, "pos", None)
+        if isinstance(p_arr, mx.array):
+            cache.pos = mx.depends(p_arr, dep_list)
+            attached = True
+        return attached
+    k_cur = getattr(cache, "keys", None)
+    v_cur = getattr(cache, "values", None)
+    attached = False
+    if isinstance(k_cur, tuple):
+        if any(isinstance(a, mx.array) for a in k_cur):
+            cache.keys = tuple(
+                mx.depends(a, dep_list) if isinstance(a, mx.array) else a
+                for a in k_cur
+            )
+            attached = True
+        if isinstance(v_cur, tuple) and any(isinstance(a, mx.array) for a in v_cur):
+            cache.values = tuple(
+                mx.depends(a, dep_list) if isinstance(a, mx.array) else a
+                for a in v_cur
+            )
+            attached = True
+        return attached
+    if isinstance(k_cur, mx.array):
+        own = getattr(cache, "_kv_own", None)
+        held = own is not None and own[1] is k_cur
+        new_k = mx.depends(k_cur, dep_list)
+        cache.keys = new_k
+        new_v = v_cur
+        if isinstance(v_cur, mx.array):
+            new_v = mx.depends(v_cur, dep_list)
+            cache.values = new_v
+        if held:
+            cache._kv_own = (own[0], new_k, new_v if new_v is not None else own[2])
+        attached = True
+    ik_cur = getattr(cache, "ik", None)
+    if isinstance(ik_cur, mx.array):
+        cache.ik = mx.depends(ik_cur, dep_list)
+        attached = True
+    return attached
 
 
 def attach_or_eval_deps(
@@ -211,10 +334,7 @@ def attach_or_eval_deps(
     dep_list = [a for a in deps if isinstance(a, mx.array)]
     if not dep_list:
         return
-    from gmlx.cache.kv_append import _can_attach_deps, depends_keys
-
-    if _can_attach_deps(cache):
-        depends_keys(cache, dep_list)
+    if _attach_all_streams_deps(cache, dep_list):
         if eval_now:
             targets = _attached_dep_targets(cache)
             if targets:

@@ -1080,7 +1080,8 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
         ):
             r0 = self.rows[0]
             k_a = mx.depends(keys, all_pending) if all_pending else keys
-            out_k, out_v = r0.update_and_fetch(k_a, values)
+            v_a = mx.depends(values, all_pending) if all_pending else values
+            out_k, out_v = r0.update_and_fetch(k_a, v_a)
             if extra_deps:
                 del ed[: len(extra_deps)]
             if batch_deps:
@@ -1192,13 +1193,14 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
                     cur_stream,
                 )
         keys_dep = mx.depends(keys, all_pending) if all_pending else keys
+        values_dep = mx.depends(values, all_pending) if all_pending else values
         wrote_any = False
         for b, row_c, skip, take, _ in plan:
             if take > 0:
                 wrote_any = True
                 row_c.update_and_fetch(
                     keys_dep[b : b + 1, :, skip : skip + take, :],
-                    values[b : b + 1, :, skip : skip + take, :],
+                    values_dep[b : b + 1, :, skip : skip + take, :],
                 )
         if wrote_any:
             if all_pending:
@@ -3117,7 +3119,8 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         ):
             r0 = self.rows[0]
             k_a = mx.depends(keys, all_pending) if all_pending else keys
-            out_k, out_v = r0.update_and_fetch(k_a, values)
+            v_a = mx.depends(values, all_pending) if all_pending else values
+            out_k, out_v = r0.update_and_fetch(k_a, v_a)
             if extra_deps:
                 del ed[: len(extra_deps)]
             if batch_deps:
@@ -3257,6 +3260,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     max_auto_commit=max_ac,
                 )
         keys_dep = mx.depends(keys, all_pending) if all_pending else keys
+        values_dep = mx.depends(values, all_pending) if all_pending else values
         wrote_any = False
         want_dense_step = not self.pool.supports_paged_view
         for b, row_c, skip, take, _, cap_c, cum_rpad in plan:
@@ -3264,7 +3268,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                 wrote_any = True
                 rk, rv = row_c.update_and_fetch(
                     keys_dep[b : b + 1, :, skip : skip + take, :],
-                    values[b : b + 1, :, skip : skip + take, :],
+                    values_dep[b : b + 1, :, skip : skip + take, :],
                     _max_auto_commit=(
                         0 if (cap_c is None and has_unbounded_rpad) else cap_c
                     ),
@@ -4543,6 +4547,8 @@ def ingest_dense_stack_for_paged_batch(
 
     if not paged_stack or not dense_stack or len(paged_stack) != len(dense_stack):
         return None
+    if _entry_has_force_dense(dense_stack):
+        return None
     # Group layers to ingest by pool id so dense, window, kvarn, and qsa pools
     # each get one shared RowLease per incoming row.
     pool_groups: dict[
@@ -5163,6 +5169,25 @@ def ingest_dense_stack_for_paged_batch(
         for lease in all_leases:
             lease.release()
         raise
+
+
+def _entry_has_force_dense(entry: Any) -> bool:
+    """True when ``entry`` (or any nested list/CacheList/row child) is stamped
+    dense-only (for example over-length or replay rows)."""
+    if entry is None:
+        return False
+    if isinstance(entry, (list, tuple)):
+        return any(_entry_has_force_dense(sub) for sub in entry)
+    if getattr(entry, "_kq_force_dense", False):
+        return True
+    subs = getattr(entry, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        return any(_entry_has_force_dense(s) for s in subs)
+    if getattr(entry, "holds_row_caches", False):
+        rows = getattr(entry, "rows", None)
+        if isinstance(rows, (list, tuple)):
+            return any(_entry_has_force_dense(r) for r in rows)
+    return False
 
 
 def _entry_has_active_paged(entry: Any) -> bool:

@@ -3202,13 +3202,30 @@ def test_prepare_paged_capacity_clamps_near_context_limit():
         # 6 tokens of room left; lookahead of 16 clamps cleanly to 256.
         prepare_paged_capacity([c], 16)
         assert c.lease.capacity_rows == 256
+        # Exceeding context_length inside paged_no_grow still raises
+        # PagePoolContextLimitError (classified as context-limit by tick_guard).
+        from gmlx.serve import tick_guard as _tg
+
         with paged_no_grow([c]):
+            with pytest.raises(
+                PagePoolContextLimitError, match="paged_no_grow"
+            ) as exc_info:
+                _append_single("kv", c, 7, seed=943)
+            assert _tg._is_paged_context_limit(exc_info.value) is True
             _append_single("kv", c, 6, seed=942)
         assert c.offset == 256
+        # Unadmitted over-length admit_lease inside paged_no_grow also raises
+        # PagePoolContextLimitError matching paged_no_grow.
+        c_unadm = PagedKVCache.create(dp, dp.create_lease(), 0)
+        with paged_no_grow([c_unadm]):
+            with pytest.raises(
+                PagePoolContextLimitError, match="paged_no_grow"
+            ):
+                dp.admit_lease(c_unadm.lease, 300)
         # At 256 (0 tokens left), prepare_paged_capacity raises PagePoolContextLimitError.
         with pytest.raises(PagePoolContextLimitError):
             prepare_paged_capacity([c], 4)
-        release_prompt_cache([c])
+        release_prompt_cache([c, c_unadm])
         dp.drain()
         assert dp.live_page_count() == 0
     finally:
@@ -3541,5 +3558,363 @@ def test_kvarn_sealing_deps_quant_single_run_deps_per_row_quant_and_qsa_extend(
             mx.eval(*pb_k.pool_eval_arrays())
             release_prompt_cache([pb_k])
             kp.drain()
+        finally:
+            kp.close()
+
+
+def test_overlength_force_dense_row_batch_detach_tick_guard_and_fences(
+    monkeypatch,
+):
+    """RowBatchCache detach handles holds_row_caches containers; over-length
+    PromptProcessingBatch stamps _kq_force_dense and blocks re-ingestion,
+    L1 paged installs, and kvarn re-wrapping; tick_guard isolates combined
+    prefill+decode, fails repeat culprits on strike 2 without burning sibling
+    rebuilt state, preserves removed culprits on _STAYS, and clears dense-only
+    on budget-done rows; detached dense copies and hy_v4._one_row_entry
+    preserve all-stream and batch fences."""
+    from gmlx._vendor.mlx_vlm.generate import ar as _ar
+    from gmlx.cache.kv_cache import CacheList
+    from gmlx.cache.page_pool import PagePoolContextLimitError
+    from gmlx.cache.paged_kv import ingest_dense_stack_for_paged_batch
+    from gmlx.cache.paged_latent import PagedHyV4KVCache, PagedMSAKVCache
+    from gmlx.models.hy_v4.model import (
+        BatchHyV4KVCache,
+        HyV4KVCache,
+        _one_row_entry,
+    )
+    from gmlx.models.minimax_m3 import BatchMSAKVCache, MSAKVCache
+    from gmlx.serve import tick_guard as _tg
+
+    # 1. _has_paged_cache_entry & _detach_paged_cache_entry handle
+    # holds_row_caches containers (BatchMSAKVCache, BatchHyV4KVCache).
+    mp = _make_pool_for("msa", num_layers=1)
+    try:
+        pm = PagedMSAKVCache.create(mp, mp.create_lease(), 0)
+        _append_single("msa", pm, 6, seed=961)
+        mx.eval(*pm.pool_eval_arrays())
+        bm = BatchMSAKVCache([pm])
+        bm.kv_policy_exempt = True
+        assert _ar._has_paged_cache_entry([bm]) is True
+        det_m = _ar._detach_paged_cache_entry(bm)
+        assert type(det_m) is BatchMSAKVCache
+        assert len(det_m.rows) == 1 and type(det_m.rows[0]) is MSAKVCache
+        assert det_m.rows[0].offset == 6
+        assert getattr(det_m, "kv_policy_exempt", False) is True
+        release_prompt_cache([bm], exclude=[det_m])
+        mp.drain()
+        assert mp.live_page_count() == 0
+    finally:
+        mp.close()
+
+    hp = _make_pool_for("hy_v4", num_layers=1)
+    try:
+        ph = PagedHyV4KVCache.create(hp, hp.create_lease(), 0)
+        _append_single("hy_v4", ph, 6, seed=962)
+        mx.eval(*ph.pool_eval_arrays())
+        bh = BatchHyV4KVCache([ph])
+        assert _ar._has_paged_cache_entry([bh]) is True
+        det_h = _ar._detach_paged_cache_entry(bh)
+        assert type(det_h) is BatchHyV4KVCache
+        assert len(det_h.rows) == 1 and type(det_h.rows[0]) is HyV4KVCache
+        assert det_h.rows[0].offset == 6
+        release_prompt_cache([bh], exclude=[det_h])
+        hp.drain()
+        assert hp.live_page_count() == 0
+    finally:
+        hp.close()
+
+    # 2. Over-length PromptProcessingBatch stores _kv_pool=None, sets
+    # _kq_force_dense=True, stamps prompt_cache, detaches paged caches passed
+    # to set_prompt_cache, and blocks ingest_dense_stack_for_paged_batch.
+    dp = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=256,
+        budget_bytes=4 << 20,
+        pool_kind="dense",
+    )
+    try:
+        class _TinyModel:
+            layers = [object()]
+
+            def make_cache(self):
+                return [KVCache()]
+
+        ppb = _ar.PromptProcessingBatch(
+            model=_TinyModel(),
+            uids=[1],
+            input_ids=[[1] * 260],
+            max_tokens=[16],
+            inputs_embeds=None,
+            prompt_kwargs={},
+            kv_pool=dp,
+        )
+        assert ppb._kv_pool is None
+        assert ppb._kq_force_dense is True
+        assert type(ppb.prompt_cache[0]) is KVCache
+        assert getattr(ppb.prompt_cache[0], "_kq_force_dense", False) is True
+
+        # set_prompt_cache on a forced-dense batch detaches paged caches and
+        # keeps _kq_force_dense stamped.
+        p_warm = PagedKVCache.create(dp, dp.create_lease(), 0)
+        _append_single("kv", p_warm, 8, seed=963)
+        mx.eval(*p_warm.pool_eval_arrays())
+        ppb.set_prompt_cache([p_warm])
+        assert type(ppb.prompt_cache[0]) is KVCache
+        assert ppb.prompt_cache[0].offset == 8
+        assert getattr(ppb.prompt_cache[0], "_kq_force_dense", False) is True
+        dp.drain()
+        assert dp.live_page_count() == 0
+
+        # ingest_dense_stack_for_paged_batch refuses _kq_force_dense stacks
+        # even when their offset fits inside the pool.
+        live_p = PagedKVCache.create(dp, dp.create_lease(), 0)
+        _append_single("kv", live_p, 8, seed=964)
+        mx.eval(*live_p.pool_eval_arrays())
+        assert (
+            ingest_dense_stack_for_paged_batch([live_p], ppb.prompt_cache)
+            is None
+        )
+        cl_fd = CacheList(ppb.prompt_cache[0])
+        assert (
+            ingest_dense_stack_for_paged_batch([CacheList(live_p)], [cl_fd])
+            is None
+        )
+
+        # _l1_lookup_and_arm_store detaches a paged L1 warm hit onto dense and
+        # keeps _kq_force_dense stamped when the batch is forced dense.
+        from gmlx.cache.apc_manager import GmlxAPCManager
+        from gmlx.spec import ckpt as _ckpt
+
+        mgr = GmlxAPCManager(num_blocks=32, block_size=16)
+        mgr.kv_pool = dp
+        src_l1 = PagedKVCache.create(dp, dp.create_lease(), 0)
+        _append_single("kv", src_l1, 32, seed=965)
+        mx.eval(*src_l1.pool_eval_arrays())
+        mgr.store_exact_cache([1] * 32, [src_l1], extra_hash=0)
+        release_prompt_cache([src_l1])
+        dp.drain()
+        pages_after_store = dp.live_page_count()
+
+        ppb_l1 = _ar.PromptProcessingBatch(
+            model=_TinyModel(),
+            uids=[2],
+            input_ids=[[1] * 260],
+            max_tokens=[16],
+            inputs_embeds=None,
+            prompt_kwargs={},
+            kv_pool=dp,
+        )
+        ppb_l1._mtp_full_input_ids = mx.array([[1] * 260], dtype=mx.int32)
+        ppb_l1._apc_meta = [{"full_input_ids": [1] * 260, "extra_hash": 0}]
+        _ckpt._bind_l1_view()
+        got_l1 = _ckpt._l1_lookup_and_arm_store(ppb_l1, mgr, "exact", 0)
+        assert got_l1 == 32
+        assert _ar._has_paged_cache_entry(ppb_l1.prompt_cache) is False
+        assert type(ppb_l1.prompt_cache[0]) is BatchKVCache
+        assert int(ppb_l1.prompt_cache[0].offset[0].item()) == 32
+        assert getattr(ppb_l1.prompt_cache[0], "_kq_force_dense", False) is True
+        dp.drain()
+        assert dp.live_page_count() == pages_after_store
+        mgr.clear()
+        dp.drain()
+
+        # 3. _detached_dense_copy fences BOTH keys and values when _extra_deps
+        # are queued.
+        dep_kv = mx.ones((1,), dtype=mx.float16)
+        live_p.note_extra_deps([dep_kv])
+        dep_targets: list[Any] = []
+        orig_dep = mx.depends
+
+        def _spy_dep(arr, deps):
+            if any(
+                d is dep_kv
+                for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+            ):
+                dep_targets.append(arr)
+            return orig_dep(arr, deps)
+
+        monkeypatch.setattr(mx, "depends", _spy_dep)
+        try:
+            det_kv = live_p._detached_dense_copy()
+        finally:
+            monkeypatch.setattr(mx, "depends", orig_dep)
+        assert det_kv.offset == 8
+        assert len(dep_targets) >= 2
+
+        # 4. hy_v4._one_row_entry transfers _batch_deps and _extra_deps onto
+        # an admitted 1-row PagedBatchKVCache child and clears the wrapper.
+        pb_one = PagedBatchKVCache(dp, 0, [live_p])
+        dep_b1 = mx.ones((1,), dtype=mx.float16)
+        dep_e1 = mx.ones((1,), dtype=mx.float16)
+        object.__setattr__(pb_one, "_batch_deps", [dep_b1])
+        object.__setattr__(pb_one, "_extra_deps", [dep_e1])
+        unwrapped = _one_row_entry(pb_one, KVCache())
+        assert unwrapped is live_p
+        assert pb_one._batch_deps == [] and pb_one._extra_deps == []
+        ev_arrs = unwrapped.pool_eval_arrays()
+        assert any(a is dep_b1 for a in ev_arrs)
+        assert any(a is dep_e1 for a in ev_arrs)
+        release_prompt_cache([live_p])
+        dp.drain()
+
+        # 5. tick_guard._contain:
+        # (a) combined _kq_prefill_broken + _kq_broken picks only the over-length
+        # uid (101), not the short prefill uid (102).
+        class _FakeGenBatch:
+            def __init__(self, uids):
+                self.uids = list(uids)
+                self._all_uids = list(uids)
+                self.prompt_cache = []
+
+            def __len__(self):
+                return len(self.uids)
+
+            def filter(self, keep):
+                self.uids = [self.uids[i] for i in keep]
+                self._all_uids = list(self.uids)
+
+        def _make_gen(uids, *, stays_uids=()):
+            gb = _FakeGenBatch(uids)
+
+            def _remove(uid):
+                if uid in stays_uids:
+                    raise PagePoolOutOfMemoryError("refused")
+                if uid not in gb.uids:
+                    return False
+                gb.filter([i for i, u in enumerate(gb.uids) if u != uid])
+                return True
+
+            return types.SimpleNamespace(
+                kv_pool=dp,
+                model=None,
+                apc_manager=None,
+                _generation_batch=gb,
+                _prompt_batch=None,
+                _unprocessed_sequences=[],
+                remove=_remove,
+                _kq_empty_generation_batch=lambda: gb.filter([]),
+            )
+
+        gen_comb = _make_gen([101])
+        st_comb = _tg._state(gen_comb)
+        st_comb.ledger[101] = _tg._Row([1] * 256, 32, None, None, None)
+        st_comb.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
+        err_comb = PagePoolContextLimitError("combined prefill + decode")
+        _tg.mark_broken(err_comb, [101])
+        err_comb._kq_prefill_broken = [102]
+        _tg._contain(gen_comb, st_comb, err_comb)
+        assert gen_comb._kq_dense_only_uids == {101}
+        assert st_comb.rebuilt == set()
+        assert sorted(q[0] for q in gen_comb._unprocessed_sequences) == [
+            101,
+            102,
+        ]
+
+        # (b) Strike 2 on _kq_broken fails the already dense-only culprit
+        # immediately without adding innocent sibling 102 to st.rebuilt.
+        gen_rep = _make_gen([101, 102])
+        st_rep = _tg._state(gen_rep)
+        st_rep.ledger[101] = _tg._Row([1] * 256, 32, None, None, None)
+        st_rep.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
+        _tg._mark_dense_only(gen_rep, [101])
+        failed_rep: list[int] = []
+        monkeypatch.setattr(
+            _tg, "_row_failed_callbacks", [lambda u, info: failed_rep.append(u)]
+        )
+        err_rep = PagePoolContextLimitError("repeat broken")
+        _tg.mark_broken(err_rep, [101, 102])
+        _tg._contain(gen_rep, st_rep, err_rep)
+        assert failed_rep == [101]
+        assert 101 not in st_rep.ledger
+        assert st_rep.rebuilt == set()
+        assert [q[0] for q in gen_rep._unprocessed_sequences] == [102]
+
+        # (c) Multi-culprit unmarked ctx_limit where culprit #2 returns _STAYS
+        # requeues BOTH culprit #1 (already removed) and culprit #2 + sibling.
+        gen_stays = _make_gen([101, 102, 103], stays_uids=(103,))
+        st_stays = _tg._state(gen_stays)
+        st_stays.ledger[101] = _tg._Row([1] * 256, 32, None, None, None)
+        st_stays.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
+        st_stays.ledger[103] = _tg._Row([3] * 260, 32, None, None, None)
+        _tg._contain(gen_stays, st_stays, PagePoolContextLimitError("unmarked"))
+        assert gen_stays._kq_dense_only_uids == {101, 103}
+        assert sorted(q[0] for q in gen_stays._unprocessed_sequences) == [
+            101,
+            102,
+            103,
+        ]
+        assert st_stays.rebuilt == set()
+
+        # (d) Budget-completed rows clear _kq_dense_only_uids in _requeue and
+        # _build_pause_entry.
+        gen_done = _make_gen([])
+        st_done = _tg._state(gen_done)
+        r_done_1 = _tg._Row([1] * 16, 2, None, None, None)
+        r_done_1.committed.extend([10, 11])
+        r_done_2 = _tg._Row([2] * 16, 2, None, None, None)
+        r_done_2.committed.extend([20, 21])
+        st_done.ledger[201] = r_done_1
+        st_done.ledger[202] = r_done_2
+        _tg._mark_dense_only(gen_done, [201, 202])
+        assert _tg._requeue(gen_done, st_done, [201]) == []
+        assert 201 not in gen_done._kq_dense_only_uids
+        assert _tg._build_pause_entry(gen_done, st_done, 202) is None
+        assert 202 not in gen_done._kq_dense_only_uids
+
+        dp.drain()
+        assert dp.live_page_count() == 0
+    finally:
+        dp.close()
+
+    # 6. kvarn_serve.ensure_ppb_kvarn respects _kv_pool=None / _kq_force_dense
+    # and preserves _kq_force_dense on converted dense KVarNKVCache entries.
+    if (
+        mx.metal.is_available()
+        and mx.default_device().type == mx.DeviceType.gpu
+        and kq_has_paged_kvarn_ops()
+    ):
+        from gmlx.cache import kvarn_serve as _ks
+
+        kp = _make_pool_for("kvarn", num_layers=1)
+        try:
+            class _FakeKVarNLayer:
+                num_key_value_heads = 2
+                head_dim = 128
+
+            class _FakeKVarNModel:
+                layers = [_FakeKVarNLayer()]
+                args = types.SimpleNamespace(
+                    num_key_value_heads=2, head_dim=128
+                )
+
+                def make_cache(self):
+                    return [KVCache()]
+
+            k_batch = _ar.PromptProcessingBatch(
+                model=_FakeKVarNModel(),
+                uids=[9],
+                input_ids=[[1] * 260],
+                max_tokens=[16],
+                inputs_embeds=None,
+                prompt_kwargs={},
+                kv_quant_scheme="kvarn",
+                kv_pool=kp,
+                force_dense=True,
+            )
+            assert k_batch._kv_pool is None and k_batch._kq_force_dense is True
+            converted = _ks.ensure_ppb_kvarn(
+                k_batch,
+                {"kv_quant_scheme": "kvarn", "kv_pool": kp},
+                ckpt_active=True,
+            )
+            if converted:
+                assert type(k_batch.prompt_cache[0]) is KVarNKVCache
+                assert (
+                    getattr(k_batch.prompt_cache[0], "_kq_force_dense", False)
+                    is True
+                )
+            kp.drain()
+            assert kp.live_page_count() == 0
         finally:
             kp.close()

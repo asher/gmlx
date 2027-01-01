@@ -338,6 +338,24 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
             from gmlx.cache.snapshot import ckpt_note_armed
             ckpt_note_armed(manager)
         if install_warm and warm is not None:
+            from gmlx._vendor.mlx_vlm.generate import ar as _ar_mod
+
+            batch_force_dense = bool(getattr(batch, "_kq_force_dense", False)) or (
+                getattr(batch, "_kv_pool", None) is None
+                and getattr(manager, "kv_pool", None) is not None
+                and not _ar_mod._has_paged_cache_entry(batch.prompt_cache)
+            )
+            if batch_force_dense:
+                if _ar_mod._has_paged_cache_entry(warm):
+                    from gmlx.cache.kv_cache import release_prompt_cache
+
+                    old_warm = warm
+                    dense_warm = [
+                        _ar_mod._detach_paged_cache_entry(c) for c in old_warm
+                    ]
+                    release_prompt_cache(old_warm, exclude=dense_warm)
+                    warm = dense_warm
+                _ar_mod._mark_force_dense(warm)
             # The formation stamp sits on the caches this restore replaces;
             # a plain batch restores before it is stamped, this one after.
             from gmlx.upstream.cascade_sdpa import stamp_restored

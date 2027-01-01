@@ -349,7 +349,20 @@ def _one_row_entry(entry, template):
         if len(entry.rows) != 1:
             raise ValueError(f"hy_v4: a batch of {len(entry.rows)} rows, "
                              "not one")
-        return entry.row_cache(0)
+        pending: list = []
+        seen_ids: set[int] = set()
+        for attr in ("_extra_deps", "_batch_deps"):
+            dep_list = getattr(entry, attr, None)
+            if dep_list:
+                for a in dep_list:
+                    if isinstance(a, mx.array) and id(a) not in seen_ids:
+                        seen_ids.add(id(a))
+                        pending.append(a)
+                dep_list.clear()
+        rc = entry.row_cache(0)
+        if pending and callable(getattr(rc, "note_extra_deps", None)):
+            rc.note_extra_deps(pending)
+        return rc
     if getattr(entry, "is_paged", False):
         return entry
     inner = getattr(entry, "caches", None)

@@ -542,6 +542,12 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                     stream=cur_stream,
                     force_move=True,
                 )
+            except PagePoolContextLimitError as exc:
+                if lease.no_grow > 0:
+                    raise PagePoolContextLimitError(
+                        f"paged_no_grow violation: {exc}"
+                    ) from None
+                raise
             except (PagePoolOutOfMemoryError, ValueError):
                 if lease.no_grow > 0:
                     raise RuntimeError(
@@ -638,6 +644,12 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         off = int(object.__getattribute__(self, "_offset"))
         try:
             self._pool.admit_lease(lease, max(off, lease.pending_len))
+        except PagePoolContextLimitError as exc:
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(
+                    f"paged_no_grow violation: {exc}"
+                ) from None
+            raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:
                 raise RuntimeError(

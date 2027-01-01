@@ -943,6 +943,7 @@ def _build_pause_entry(gen, st: _TickState, uid):
             st.ledger.pop(uid, None)
             st.prefill_step_caps.pop(uid, None)
             _set_model_step_cap(gen, uid, None)
+            _clear_dense_only(gen, uid)
             return None
     kwargs = _replay_kwargs(gen, uid, row)
     rewind = getattr(row.tc, "rewind", None)
@@ -1163,6 +1164,7 @@ def _requeue(gen, st: _TickState, uids, *, mark_rebuilt: bool = True) -> list:
                 st.ledger.pop(uid, None)
                 st.prefill_step_caps.pop(uid, None)
                 _set_model_step_cap(gen, uid, None)
+                _clear_dense_only(gen, uid)
                 continue
         try:
             if speaks(gen, uid):
@@ -1325,11 +1327,17 @@ def _drop_prompt_batch(gen, e: BaseException) -> None:
 
 
 def _rebuild_broken(
-    gen, st: _TickState, e: BaseException, *, mark_rebuilt: bool = True
+    gen,
+    st: _TickState,
+    e: BaseException,
+    *,
+    mark_rebuilt: bool = True,
+    fail_victim=None,
 ) -> bool:
     """Rebuild the rows the failed tick marked broken: decode rows whose
     state a retry would reuse wrongly, and the rows of the prefill arm.
-    Returns True when the tick marked any."""
+    When ``fail_victim`` is set, fail that row permanently instead of
+    requeueing it. Returns True when the tick marked any."""
     decode = list(getattr(e, "_kq_broken", ()))
     prefill = getattr(e, "_kq_prefill_broken", None)
     if not decode and prefill is None:
@@ -1342,10 +1350,29 @@ def _rebuild_broken(
         # marked; drop it whole.
         gen._kq_empty_generation_batch()
     else:
-        for i, uid in enumerate(decode):
-            removed, out = _take_out_or_drop(gen, st, uid, keep_out=False,
-                                             carry=e, also=decode[:i])
+        from gmlx.cache.snapshot import retirement_blocked
+
+        decode_order = list(decode)
+        if fail_victim is not None and fail_victim in decode_order:
+            decode_order.remove(fail_victim)
+            decode_order.insert(0, fail_victim)
+        for i, uid in enumerate(decode_order):
+            is_victim = fail_victim is not None and uid == fail_victim
+            prior = [u for u in decode_order[:i] if u != fail_victim]
+            if is_victim:
+                with retirement_blocked():
+                    removed, out = _take_out_or_drop(
+                        gen, st, uid, keep_out=True, carry=e, also=prior
+                    )
+            else:
+                removed, out = _take_out_or_drop(
+                    gen, st, uid, keep_out=False, carry=e, also=prior
+                )
             if removed is _DROPPED:
+                if fail_victim is not None and fail_victim in decode_order[: i + 1]:
+                    _fail_row_permanently(
+                        gen, st, fail_victim, str(e), remove=False
+                    )
                 return True  # every row requeued with the engine
             if removed is _STAYS:
                 # Refused through every retry: the row and every marked
@@ -1354,7 +1381,7 @@ def _rebuild_broken(
             if out:
                 # The batch went whole; the marked rows still in it are
                 # rebuilt with the group, the rest requeue as themselves.
-                swept = [u for u in out if u not in decode]
+                swept = [u for u in out if u not in decode_order]
                 break
     if prefill is not None:
         # Explicit prefill-guard failure (already at min step with no real
@@ -1558,8 +1585,12 @@ def _rebuild_broken(
                          len(done), next_step)
             return True
         _drop_prompt_batch(gen, e)
+    group = list(dict.fromkeys(decode + list(prefill or ())))
+    if fail_victim is not None and fail_victim in group:
+        group.remove(fail_victim)
+        _fail_row_permanently(gen, st, fail_victim, str(e), remove=False)
     done = _rebuild_group(
-        gen, st, decode + list(prefill or ()), str(e), mark_rebuilt=mark_rebuilt
+        gen, st, group, str(e), mark_rebuilt=mark_rebuilt
     )
     _requeue_rows(gen, st, swept)
     _log.warning("[tick-guard] rebuilt %d row(s) whose engine state cannot "
@@ -1706,7 +1737,7 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
     if ctx_limit:
         decode_b = list(getattr(e, "_kq_broken", ()) or ())
         prefill_b = list(getattr(e, "_kq_prefill_broken", ()) or ())
-        cands = prefill_b if prefill_b else decode_b
+        cands = list(dict.fromkeys([*prefill_b, *decode_b]))
         if cands:
             culprits = _pick_context_limit_uids(gen, st, cands)
             newly_dense = _mark_dense_only(gen, culprits)
@@ -1719,7 +1750,11 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
                 )
                 _rebuild_broken(gen, st, e, mark_rebuilt=False)
                 return
-            _rebuild_broken(gen, st, e)
+            victim = _largest(st, culprits)
+            st.last_victim = victim
+            _rebuild_broken(
+                gen, st, e, mark_rebuilt=False, fail_victim=victim
+            )
             return
         live_uids = [u for u, _nt in _live_decode_rows(gen)]
         culprits = _pick_context_limit_uids(gen, st, live_uids)
@@ -1744,12 +1779,27 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
         swept_all: list = []
         removed_uids: list = []
         for uid in culprits:
-            removed, swept = _take_out_or_drop(gen, st, uid, keep_out=False)
+            if uid in swept_all:
+                continue
+            removed, swept = _take_out_or_drop(
+                gen,
+                st,
+                uid,
+                keep_out=False,
+                also=removed_uids + swept_all,
+            )
             if removed is _DROPPED:
                 return
             if removed is _STAYS:
                 rest = [u for u in _drop_decode_batch(gen) if u != uid]
-                _requeue(gen, st, [uid] + rest, mark_rebuilt=False)
+                _requeue(
+                    gen,
+                    st,
+                    list(
+                        dict.fromkeys([*removed_uids, *swept_all, uid, *rest])
+                    ),
+                    mark_rebuilt=False,
+                )
                 return
             removed_uids.append(uid)
             swept_all.extend(swept)
