@@ -4772,7 +4772,8 @@ def test_structural_capacity_limit_vs_metal_oom_containment(monkeypatch):
         )
 
     # 5a. Prefill + decode broken on capacity limit -> marks prefill uid (202)
-    # dense-only rather than decode uid (201), runs on_oom once, keeps st.rebuilt empty.
+    # dense-only rather than decode uid (201), skips global on_oom (pool
+    # already evicted its own idle pages), and keeps st.rebuilt empty.
     gen_pd = _make_gen([201], prefill_uids=[202])
     st_pd = _tg._state(gen_pd)
     st_pd.ledger[201] = _tg._Row([1] * 120, 32, None, None, None)
@@ -4782,7 +4783,7 @@ def test_structural_capacity_limit_vs_metal_oom_containment(monkeypatch):
     _tg.mark_prefill_broken(err_pd, [202])
     on_oom_calls.clear()
     _tg._contain(gen_pd, st_pd, err_pd)
-    assert len(on_oom_calls) == 1
+    assert len(on_oom_calls) == 0
     assert gen_pd._kq_dense_only_uids == {202}
     assert st_pd.rebuilt == set()
     assert st_pd.fail_streak == 0
@@ -4811,14 +4812,16 @@ def test_structural_capacity_limit_vs_metal_oom_containment(monkeypatch):
     assert failed_cap == [101]
     assert 101 not in gen_dec._kq_dense_only_uids
 
-    # 5c. Plain PagePoolOutOfMemoryError (real Metal OOM) never marks
-    # _kq_dense_only_uids; strike 1 keeps batch for retry and strike 2 rebuilds
-    # victim 101 on st.rebuilt.
+    # 5c. Plain PagePoolOutOfMemoryError (real Metal OOM) runs on_oom and never
+    # marks _kq_dense_only_uids; strike 1 keeps batch for retry and strike 2
+    # rebuilds victim 101 on st.rebuilt.
     gen_real = _make_gen([101, 102])
     st_real = _tg._state(gen_real)
     st_real.ledger[101] = _tg._Row([1] * 120, 32, None, None, None)
     st_real.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
+    on_oom_calls.clear()
     _tg._contain(gen_real, st_real, PagePoolOutOfMemoryError("metal OOM"))
+    assert len(on_oom_calls) == 1
     assert not getattr(gen_real, "_kq_dense_only_uids", None)
     assert st_real.fail_streak == 1
     assert gen_real._generation_batch.uids == [101, 102]

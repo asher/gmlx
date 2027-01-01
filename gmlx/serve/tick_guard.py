@@ -1748,7 +1748,7 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
     ctx_limit = _is_paged_context_limit(e)
     cap_limit = _is_paged_capacity_limit(e)
     if (
-        not ctx_limit
+        not cap_limit
         and not getattr(e, "_kq_prefill_fail", False)
         and not _is_prefill_no_room(e)
     ):
@@ -1780,7 +1780,9 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
                 pick_pool = (
                     prefill_eff
                     if prefill_eff
-                    else [u for u in cands if u not in dense_only] or cands
+                    else [u for u in cands if u not in dense_only]
+                    or list(dict.fromkeys(prefill_b))
+                    or cands
                 )
                 culprits = [_largest(st, pick_pool)]
             newly_dense = _mark_dense_only(gen, culprits)
