@@ -21,10 +21,27 @@ from gmlx.cache.kv_cache import _POLICY_FLAG_ATTRS as TEMPLATE_POLICY_FLAGS
 from gmlx.cache.page_pool import (
     LayerPageSpan,
     PagePool,
+    PagePoolContextLimitError,
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
 )
+
+
+def effective_row_offset(row_c: Any, layer_idx: int) -> int:
+    """Resolve a row's effective token offset, including unattached pending hits."""
+    off_r = int(row_c.offset)
+    ls = getattr(row_c, "lease", None)
+    if (
+        off_r == 0
+        and isinstance(ls, RowLease)
+        and not ls.admitted
+        and int(ls.pending_len) > 0
+        and layer_idx not in ls._pending_attached_layers
+        and layer_idx not in ls._touched_layers
+    ):
+        return int(ls.pending_len)
+    return off_r
 
 
 class _SpanPolicyKwargs(TypedDict):
@@ -127,12 +144,15 @@ class LayerCacheMeta:
             object.__setattr__(dst, "kv_policy_exempt", True)
         if self.kvarn_refused and not getattr(dst_cls, "_kvarn_refused", False):
             object.__setattr__(dst, "_kvarn_refused", True)
-        if self.preserve_auxiliary_kv_state and not getattr(
-            dst_cls, "preserve_auxiliary_kv_state", False
-        ):
-            object.__setattr__(dst, "preserve_auxiliary_kv_state", True)
-        if self.dense_lift and not getattr(dst_cls, "dense_lift", False):
-            object.__setattr__(dst, "dense_lift", True)
+        from gmlx.cache.kv_cache import _is_plain_kv_or_quant_target
+
+        if not _is_plain_kv_or_quant_target(dst):
+            if self.preserve_auxiliary_kv_state and not getattr(
+                dst_cls, "preserve_auxiliary_kv_state", False
+            ):
+                object.__setattr__(dst, "preserve_auxiliary_kv_state", True)
+            if self.dense_lift and not getattr(dst_cls, "dense_lift", False):
+                object.__setattr__(dst, "dense_lift", True)
         if self.v_dtype is not None and hasattr(dst, "_v_dtype"):
             object.__setattr__(dst, "_v_dtype", self.v_dtype)
         if self.v_heads is not None and hasattr(dst, "_v_heads"):
@@ -420,11 +440,18 @@ class PagedCacheBase:
 
     # ---- Write fences & evaluation ---------------------------------------
 
-    def _drain_extra_deps(self, arr: mx.array) -> mx.array:
+    def _pop_extra_deps(self) -> list[mx.array]:
         extra: list[mx.array] = object.__getattribute__(self, "_extra_deps")
+        if not extra:
+            return []
+        out = list(extra)
+        extra.clear()
+        return out
+
+    def _drain_extra_deps(self, arr: mx.array) -> mx.array:
+        extra = self._pop_extra_deps()
         if extra:
-            arr = mx.depends(arr, list(extra))
-            extra.clear()
+            arr = mx.depends(arr, extra)
         return arr
 
     def note_extra_deps(self, deps: Sequence[Any]) -> None:
@@ -910,6 +937,12 @@ class PagedCacheBase:
                 )
             elif new_off - int(lease.start_pos) > lease.capacity_rows:
                 pool.ensure_capacity(lease, new_off, stream=cur_stream)
+        except PagePoolContextLimitError as exc:
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(
+                    f"paged_no_grow violation: {exc}"
+                ) from None
+            raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:
                 raise RuntimeError(
@@ -1009,23 +1042,17 @@ class PagedRowBatchBase(PagedBatchBase):
 
     def row_cache(self, idx: int) -> Any:
         rc = self.rows[int(idx)]
-        copy_template_flags(rc, self)
-        pending = [
-            a
-            for a in (
-                *object.__getattribute__(self, "_extra_deps"),
-                *object.__getattribute__(self, "_batch_deps"),
-            )
-            if isinstance(a, mx.array)
-        ]
-        if pending and callable(getattr(rc, "note_extra_deps", None)):
-            existing_fn = getattr(rc, "_pending_dense_deps", None)
-            existing_ids = (
-                {id(a) for a in existing_fn()} if callable(existing_fn) else set()
-            )
-            missing = [a for a in pending if id(a) not in existing_ids]
-            if missing:
-                rc.note_extra_deps(missing)
+        # Forward only unadmitted batch _extra_deps directly into rc._extra_deps
+        # without acquiring pool._lock, mutating _slab_write_log, clearing
+        # single_run views, or stamping sibling policy flags onto rc.
+        ed = object.__getattribute__(self, "_extra_deps")
+        if ed and not rc.lease.admitted:
+            row_ed = object.__getattribute__(rc, "_extra_deps")
+            existing_ids = {id(a) for a in row_ed}
+            for a in ed:
+                if isinstance(a, mx.array) and id(a) not in existing_ids:
+                    row_ed.append(a)
+                    existing_ids.add(id(a))
         return rc
 
     def commit(self, *, stream: Any = None) -> None:

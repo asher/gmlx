@@ -506,10 +506,20 @@ _KV_POLICY_FLAGS = (
 
 
 def _copy_kv_markers(src, dst):
-    # gmlx: preserve kv policy markers across recursive CacheList / tuple / row clones.
+    # gmlx: preserve kv policy markers across recursive CacheList / tuple / row clones,
+    # keeping aux-only flags off plain/rotating/quantized KV targets.
     if dst is not None and not isinstance(dst, tuple):
+        from gmlx.cache.kv_cache import (
+            _AUX_ONLY_POLICY_FLAGS,
+            _is_plain_kv_or_quant_target,
+        )
+
+        skip_aux = _is_plain_kv_or_quant_target(dst)
+        dst_cls = type(dst)
         for _flag in _KV_POLICY_FLAGS:
-            if getattr(src, _flag, False):
+            if skip_aux and _flag in _AUX_ONLY_POLICY_FLAGS:
+                continue
+            if getattr(src, _flag, False) and not getattr(dst_cls, _flag, False):
                 setattr(dst, _flag, True)
     return dst
 
@@ -522,9 +532,21 @@ def _save_kv_markers(src, metadata, prefix):
 
 
 def _load_kv_markers(dst, metadata, prefix):
-    # gmlx: restore kv policy markers from exact-shard metadata.
+    # gmlx: restore kv policy markers from exact-shard metadata,
+    # keeping aux-only flags off plain/rotating/quantized KV targets.
+    from gmlx.cache.kv_cache import (
+        _AUX_ONLY_POLICY_FLAGS,
+        _is_plain_kv_or_quant_target,
+    )
+
+    skip_aux = _is_plain_kv_or_quant_target(dst)
+    dst_cls = type(dst)
     for _flag in _KV_POLICY_FLAGS:
-        if metadata.get(f"{prefix}_{_flag}") == "1":
+        if skip_aux and _flag in _AUX_ONLY_POLICY_FLAGS:
+            continue
+        if metadata.get(f"{prefix}_{_flag}") == "1" and not getattr(
+            dst_cls, _flag, False
+        ):
             setattr(dst, _flag, True)
 
 

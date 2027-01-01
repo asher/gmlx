@@ -1500,6 +1500,25 @@ class TestM4ModelFamiliesAndSpec:
                 )
             out_ref = mx.concatenate(out_refs, axis=0)
             assert _max_abs_diff(out_p, out_ref) < 2e-3
+
+            # Pool OOM during rollback CoW propagates PagePoolOutOfMemoryError cleanly
+            # without mutating batch cursors or leaking pages.
+            assert batch.trim(1) == 1
+            orig_ensure = pool.ensure_capacity
+
+            def _oom_ensure(*_a, **_kw):
+                raise PagePoolOutOfMemoryError("injected window batch oom")
+
+            pool.ensure_capacity = _oom_ensure  # type: ignore[method-assign]
+            try:
+                idx_before = int(batch._idx)
+                k_step, v_step = _rand_kv(2, 2, 1, 64, seed=404)
+                with pytest.raises(PagePoolOutOfMemoryError, match="injected window batch oom"):
+                    batch.update_and_fetch(k_step, v_step)
+                assert int(batch._idx) == idx_before
+            finally:
+                pool.ensure_capacity = orig_ensure  # type: ignore[method-assign]
+
             release_prompt_cache([batch])
             pool.drain()
             assert pool.live_page_count() == 0
@@ -4747,10 +4766,8 @@ class TestPagedWindowServeAndCheckpointRegressions:
             assert out_cold.shared_kv_states == {}
             release_prompt_cache(cold_bc)
 
-            # Mid-verify OOM fallback on B=1 paged cache crossing W=16:
-            # verify runs with need_shared_kv=False, cache flips to dense during
-            # verify: round 2 drafter receives finite valid KV on active paged
-            # caches, and injected OOM propagates cleanly without leaking pages.
+            # Active paged B=1 round crossing W=16 keeps finite sliding shared KV,
+            # and injected pool OOM propagates cleanly without leaking pages.
             prompt_18 = mx.array([list(range(1, 19))], dtype=mx.int32)
             c_oom = make_prompt_cache(lm, kv_pool=pool_e8)
             bc_oom = [
@@ -4803,6 +4820,26 @@ class TestPagedWindowServeAndCheckpointRegressions:
             last_slid_k, _ = seen_oom[-1]["sliding_attention"]
             assert int(last_full_k.shape[2]) >= 18
             assert 1 <= int(last_slid_k.shape[2]) <= 18
+
+            # Injecting pool OOM on rollback CoW propagates PagePoolOutOfMemoryError cleanly.
+            c_oom2 = make_prompt_cache(lm, kv_pool=pool_e8)
+            bc_oom2 = [type(c).merge([c]) for c in c_oom2]
+            lm(prompt_18, cache=bc_oom2)
+            for c_l in bc_oom2:
+                assert c_l.trim(1) == 1
+            orig_w_ensure = pool_e8.window_pool.ensure_capacity
+
+            def _oom_w(*_a, **_kw):
+                raise PagePoolOutOfMemoryError("injected spec window oom")
+
+            pool_e8.window_pool.ensure_capacity = _oom_w  # type: ignore[method-assign]
+            try:
+                tok1 = mx.array([[1]], dtype=mx.int32)
+                with pytest.raises(PagePoolOutOfMemoryError, match="injected spec window oom"):
+                    lm(tok1, cache=bc_oom2)
+            finally:
+                pool_e8.window_pool.ensure_capacity = orig_w_ensure  # type: ignore[method-assign]
+                release_prompt_cache(bc_oom2)
             release_prompt_cache(bc_oom)
             for p in (pool_e8, pool_e8.window_pool):
                 p.drain()
@@ -5049,11 +5086,16 @@ class TestPagedWindowEdgeContractsAndAccounting:
             assert not ld2.admitted
             prepare_paged_capacity([cd2], 16)
             assert ld2.admitted is True and cd2.offset == 64
-            # Overflow context_length=256 via prepare_paged_capacity raises ValueError
-            # cleanly while keeping cd2 intact at offset 64.
+            # Lookahead past context_length=256 clamps cleanly while room remains,
+            # and raises PagePoolContextLimitError (ValueError) once at ceiling.
+            prepare_paged_capacity([cd2], 256)
+            assert ld2.capacity_rows == 256 and cd2.offset == 64
+            k192, v192 = _rand_kv(1, 2, 192, 64, seed=2209)
+            cd2.update_and_fetch(k192, v192)
+            assert cd2.offset == 256
             with pytest.raises(ValueError, match="exceeds PagePool context_length"):
-                prepare_paged_capacity([cd2], 256)
-            assert cd2.is_active_paged is True and cd2.offset == 64
+                prepare_paged_capacity([cd2], 4)
+            assert cd2.is_active_paged is True and cd2.offset == 256
             sp.release()
             release_prompt_cache([cd2])
 

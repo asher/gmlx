@@ -2357,14 +2357,21 @@ class TestReviewRegressionFixes:
             assert prep_c[0].is_active_paged is True
             assert prep_c[0].offset == 64
 
-            # Pending-span read under full pool also propagates PagePoolOutOfMemoryError.
+            # Pending-span read under full pool succeeds zero-alloc without admitting,
+            # while appending still propagates PagePoolOutOfMemoryError.
             sp_warm = pool2.capture_span(held[2][0].lease, 64, retire=False)
             assert sp_warm is not None
             warm_read = _wrap_stack(pool2, 2)
             for li in range(2):
                 warm_read[li].set_pending_span(sp_warm, 64)
+            wk0 = warm_read[0].keys
+            assert wk0 is not None and int(wk0.shape[2]) == 64
+            assert warm_read[0].lease.admitted is False
+            det0 = warm_read[0]._detached_dense_copy()
+            assert det0.offset == 64 and warm_read[0].lease.admitted is False
+            k1_w, v1_w = _rand_kv(1, seed=4509)
             with pytest.raises(PagePoolOutOfMemoryError):
-                _ = warm_read[0].keys
+                warm_read[0].update_and_fetch(k1_w, v1_w)
             assert warm_read[0].is_active_paged is True
             release_prompt_cache(warm_read)
             sp_warm.release()

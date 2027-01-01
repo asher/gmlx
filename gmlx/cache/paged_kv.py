@@ -34,6 +34,7 @@ from gmlx.cache.page_pool import (
     KVarNPageSpan as KVarNPageSpan,
     LayerPageSpan,
     PagePool,
+    PagePoolContextLimitError,
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
@@ -53,6 +54,7 @@ from gmlx.cache.paged_base import (
     PagedRowBatchBase,
     attach_or_eval_deps,
     copy_template_flags as _copy_template_flags,
+    effective_row_offset as _effective_row_offset,
     merge_template_flags,
     walk_paged_leases,
 )
@@ -287,6 +289,13 @@ class PagedKVCache(PagedCacheBase, KVCache):
                 "droppable graph build"
             )
         if _is_mla_refusal(keys, values, allow_latent=allow_lat):
+            if (
+                keys.ndim == 4
+                and values.ndim == 4
+                and int(keys.shape[0]) == 1
+                and int(values.shape[0]) == 1
+            ):
+                pool.refuse_layer(self.layer_idx)
             raise ValueError(
                 f"PagedKVCache layer {self.layer_idx} incompatible with K "
                 f"{tuple(keys.shape)} / V {tuple(values.shape)} "
@@ -303,7 +312,12 @@ class PagedKVCache(PagedCacheBase, KVCache):
                 int(values.shape[1]), int(values.shape[3]), 1, values.dtype
             )
             bind_specs = [s_k, s_v]
-        pool.bind_layer(self.layer_idx, bind_specs)
+        try:
+            pool.bind_layer(self.layer_idx, bind_specs)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            raise
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
@@ -320,9 +334,10 @@ class PagedKVCache(PagedCacheBase, KVCache):
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None
         is_single = len(streams) == 1
+        extra = self._pop_extra_deps() if n > 0 else []
         k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
-        if n > 0:
-            k_in = self._drain_extra_deps(k_in)
+        if extra:
+            k_in = mx.depends(k_in, extra)
         v_in = (
             None
             if is_single
@@ -332,6 +347,8 @@ class PagedKVCache(PagedCacheBase, KVCache):
                 else values.astype(streams[1].dtype)
             )
         )
+        if extra and v_in is not None and lease.single_run:
+            v_in = mx.depends(v_in, extra)
 
         if lease.single_run:
             rk, rv = self._ensure_run_views()
@@ -440,28 +457,30 @@ class PagedKVCache(PagedCacheBase, KVCache):
 
     def _read_kv_pair(self) -> tuple[mx.array | None, mx.array | None]:
         off = int(object.__getattribute__(self, "_offset"))
-        lease: RowLease = self._lease
-        if off <= 0 and lease.pending_span is None and lease.pending_blocks is None:
-            return None, None
-        if not lease.admitted:
-            if lease.pending_span is None and lease.pending_blocks is None:
-                return None, None
-            try:
-                self._pool.admit_lease(lease, max(off, lease.pending_len))
-            except (PagePoolOutOfMemoryError, ValueError):
-                if lease.no_grow > 0:
-                    raise RuntimeError(
-                        "paged_no_grow violation: cannot admit inside "
-                        "droppable graph build"
-                    ) from None
-                raise
-            off = int(object.__getattribute__(self, "_offset"))
         if off <= 0:
             return None, None
         streams = self._pool.layer_streams(self.layer_idx)
         if streams is None:
             return None, None
         is_single = len(streams) == 1
+        lease: RowLease = self._lease
+        if not lease.admitted:
+            take = min(off, int(lease.pending_len))
+            if take <= 0:
+                return None, None
+            if lease.pending_span is not None:
+                gathered = self._pool.gather_pages_layer(
+                    self.layer_idx, lease.pending_span.pages, 0, take
+                )
+            elif lease.pending_blocks is not None:
+                gathered = self._pool.gather_blocks_layer(
+                    self.layer_idx, lease.pending_blocks, take
+                )
+            else:
+                return None, None
+            if is_single or len(gathered) == 1:
+                return gathered[0], self._empty_v_for(gathered[0])
+            return gathered[0], gathered[1]
         if lease.single_run:
             rk, rv = self._ensure_run_views()
             k_out = rk[..., :off, :]
@@ -614,8 +633,10 @@ class PagedKVCache(PagedCacheBase, KVCache):
             streams = pool.layer_streams(self.layer_idx)
             assert streams is not None and len(streams) in (1, 2)
             is_single = len(streams) == 1
+            extra = self._pop_extra_deps()
             k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
-            k_in = self._drain_extra_deps(k_in)
+            if extra:
+                k_in = mx.depends(k_in, extra)
             if is_single:
                 if lease.single_run:
                     rk, _ = self._ensure_run_views()
@@ -642,6 +663,8 @@ class PagedKVCache(PagedCacheBase, KVCache):
                     else v_in.astype(streams[1].dtype)
                 )
                 if lease.single_run:
+                    if extra:
+                        v_in = mx.depends(v_in, extra)
                     rk, rv = self._ensure_run_views()
                     assert rv is not None
                     kq = pool._kq
@@ -1041,7 +1064,7 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
         has_qpad = any(qp > 0 for qp in self._query_left_pad)
         valid_ends = object.__getattribute__(self, "_valid_ends")
         has_rpad_cap = valid_ends is not None and any(
-            int(r.offset) + n > int(ve)
+            _effective_row_offset(r, self.layer_idx) + n > int(ve)
             for r, ve in zip(self.rows, valid_ends)
         )
 
@@ -1136,7 +1159,8 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
 
         # Per-row path: cold left-padded prefill chunk or right-padded warm rows
         # capped by _valid_ends. Pre-prepare every writing row before mutating
-        # cursors or appending so mid-batch OOM leaves state transactional.
+        # batch cursors or appending so mid-batch OOM skips all row appends
+        # (earlier prepared rows may retain their admission or CoW moves).
         step_pads = [min(n, qp) for qp in self._query_left_pad]
         step_rpads = [0] * len(self.rows)
         plan: list[tuple[int, PagedKVCache, int, int, int]] = []
@@ -1153,7 +1177,8 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
                 )
                 take = rem_n
                 if cap_c is not None:
-                    take = min(rem_n, max(0, int(cap_c) - int(row_c.offset)))
+                    eff_off = _effective_row_offset(row_c, self.layer_idx)
+                    take = min(rem_n, max(0, int(cap_c) - eff_off))
                     rpad_b = rem_n - take
                     step_rpads[b] = rpad_b
             plan.append((b, row_c, skip, take, rpad_b))
@@ -2059,6 +2084,13 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
                 "droppable graph build"
             )
         if _is_mla_refusal(keys, values, allow_latent=allow_lat):
+            if (
+                keys.ndim == 4
+                and values.ndim == 4
+                and int(keys.shape[0]) == 1
+                and int(values.shape[0]) == 1
+            ):
+                pool.refuse_layer(self.layer_idx)
             raise ValueError(
                 f"PagedWindowKVCache layer {self.layer_idx} incompatible with K "
                 f"{tuple(keys.shape)} / V {tuple(values.shape)} "
@@ -2075,7 +2107,12 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
                 int(values.shape[1]), int(values.shape[3]), 1, values.dtype
             )
             bind_specs = [s_k, s_v]
-        pool.bind_layer(self.layer_idx, bind_specs)
+        try:
+            pool.bind_layer(self.layer_idx, bind_specs)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            raise
 
     def _prepare_window_admit_and_grow(
         self,
@@ -2092,7 +2129,7 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         try:
             if not lease.admitted:
                 if (new_off - lease.start_pos) > max_win_rows:
-                    raise PagePoolOutOfMemoryError(
+                    raise PagePoolContextLimitError(
                         f"window step needs {new_off - lease.start_pos} local rows, "
                         f"exceeds window PagePool table limit {max_win_rows}"
                     )
@@ -2119,7 +2156,7 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
                         lease, target_committed=cap_comm, stream=cur_stream
                     )
             if (new_off - lease.start_pos) > max_win_rows:
-                raise PagePoolOutOfMemoryError(
+                raise PagePoolContextLimitError(
                     f"window step needs {new_off - lease.start_pos} local rows, "
                     f"exceeds window PagePool table limit {max_win_rows}"
                 )
@@ -2135,6 +2172,12 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
                 )
             if new_off - lease.start_pos > lease.capacity_rows:
                 pool.ensure_capacity(lease, new_off, stream=cur_stream)
+        except PagePoolContextLimitError as exc:
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(
+                    f"paged_no_grow violation: {exc}"
+                ) from None
+            raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:
                 raise RuntimeError(
@@ -2170,12 +2213,14 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None
         is_single = len(streams) == 1
+        extra = self._pop_extra_deps()
         k_in = (
             keys
             if keys.dtype == streams[0].dtype
             else keys.astype(streams[0].dtype)
         )
-        k_in = self._drain_extra_deps(k_in)
+        if extra:
+            k_in = mx.depends(k_in, extra)
         v_in = (
             None
             if is_single
@@ -2185,6 +2230,8 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
                 else values.astype(streams[1].dtype)
             )
         )
+        if extra and v_in is not None and lease.single_run:
+            v_in = mx.depends(v_in, extra)
 
         sp = lease.start_pos
         prev_local = prev - sp
@@ -2309,16 +2356,34 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
     ) -> tuple[mx.array | None, mx.array | None]:
         extra = max(0, int(extra_tail))
         off = int(object.__getattribute__(self, "_offset"))
-        lease: RowLease = self._lease
-        if off <= 0 and lease.pending_span is None:
-            return None, None
-        if not lease.admitted:
-            if lease.pending_span is None:
-                return None, None
-            self._pool.admit_lease(lease, max(off, lease.pending_len))
-            off = int(object.__getattribute__(self, "_offset"))
         if off <= 0:
             return None, None
+        streams = self._pool.layer_streams(self.layer_idx)
+        if streams is None:
+            return None, None
+        is_single = len(streams) == 1
+        lease: RowLease = self._lease
+        if not lease.admitted:
+            span = lease.pending_span
+            if span is None:
+                return None, None
+            sp_start = int(span.window_start_pos)
+            eff_off = min(off, int(lease.pending_len), sp_start + int(span.length))
+            loc = max(0, eff_off - sp_start)
+            valid_local = max(0, self.valid_start_pos - sp_start)
+            win_len = min(loc, self.max_size + extra)
+            if win_len <= 0:
+                return None, None
+            win_start = max(valid_local, loc - win_len)
+            take = max(0, loc - win_start)
+            if take <= 0:
+                return None, None
+            gathered = self._pool.gather_pages_layer(
+                self.layer_idx, span.pages, win_start, take
+            )
+            if is_single or len(gathered) == 1:
+                return gathered[0], self._empty_v_for(gathered[0])
+            return gathered[0], gathered[1]
         loc = max(0, off - lease.start_pos)
         valid_local = max(0, self.valid_start_pos - lease.start_pos)
         win_len = min(loc, self.max_size + extra)
@@ -2328,10 +2393,6 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         take = max(0, loc - win_start)
         if take <= 0:
             return None, None
-        streams = self._pool.layer_streams(self.layer_idx)
-        if streams is None:
-            return None, None
-        is_single = len(streams) == 1
         if lease.single_run:
             rk, rv = self._ensure_run_views()
             k_out = rk[..., win_start:loc, :]
@@ -2615,8 +2676,10 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None
         is_single = len(streams) == 1
+        extra = self._pop_extra_deps()
         k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
-        k_in = self._drain_extra_deps(k_in)
+        if extra:
+            k_in = mx.depends(k_in, extra)
         if is_single:
             if lease.single_run:
                 rk, _ = self._ensure_run_views()
@@ -2641,6 +2704,8 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
                 else v_in.astype(streams[1].dtype)
             )
             if lease.single_run:
+                if extra:
+                    v_in = mx.depends(v_in, extra)
                 rk, rv = self._ensure_run_views()
                 assert rv is not None
                 rk = pool._kq.kv_append_strided(rk, k_in, 0)
@@ -3033,7 +3098,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             self._right_padding is not None and valid_ends is None
         )
         has_rpad_cap = valid_ends is not None and any(
-            int(r.offset) + n > int(ve)
+            _effective_row_offset(r, self.layer_idx) + n > int(ve)
             for r, ve in zip(self.rows, valid_ends)
         )
 
@@ -3149,7 +3214,8 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
 
         # Per-row path: cold left-padded prefill chunk or right-padded warm rows
         # capped by _valid_ends. Pre-prepare every writing row before mutating
-        # cursors or appending so mid-batch OOM leaves state transactional.
+        # batch cursors or appending so mid-batch OOM skips all row appends
+        # (earlier prepared rows may retain their admission or CoW moves).
         step_pads = [min(n, qp) for qp in self._query_left_pad]
         step_rpads = [0] * len(self.rows)
         skipped_rp_cur = object.__getattribute__(self, "_skipped_right_pad")
@@ -3168,7 +3234,8 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                 )
                 take = rem_n
                 if cap_c is not None:
-                    take = min(rem_n, max(0, int(cap_c) - int(row_c.offset)))
+                    eff_off = _effective_row_offset(row_c, self.layer_idx)
+                    take = min(rem_n, max(0, int(cap_c) - eff_off))
                     rpad_b = rem_n - take
                     step_rpads[b] = rpad_b
             prior_rpad = (
@@ -3823,11 +3890,17 @@ def prepare_paged_capacity(
     for lease in _walk_paged_leases(caches):
         if lease.released:
             continue
+        max_table_rows = int(lease.pool.max_pages_per_row) * int(
+            lease.pool.page_size
+        )
         is_kvarn = getattr(lease.pool, "pool_kind", "dense") == "kvarn"
         if is_kvarn:
             target_rec = kvarn_targets.get(id(lease), 0)
             if target_rec <= 0 and not lease.admitted:
                 continue
+            cur_rec = int(lease.offset) if lease.admitted else int(lease.pending_len)
+            if max_table_rows > 0 and cur_rec < max_table_rows:
+                target_rec = min(target_rec, max_table_rows)
             if not lease.admitted and target_rec > 0:
                 # Bind allocated KVarN layers before admitting so the new
                 # extent allocates its slabs outside paged_no_grow.
@@ -3863,10 +3936,13 @@ def prepare_paged_capacity(
                     lease.trimmed and 0 < int(lease.max_written)
                 )
                 is_shared_cow = any(
-                    lease.pool.would_overwrite_shared(lease, s_b, e_b)
+                    lease.pool.would_overwrite_shared(
+                        lease, s_b, min(e_b, target_rec)
+                    )
                     for s_b, e_b in kvarn_write_ranges.get(
                         id(lease), ((lease.offset, target_rec),)
                     )
+                    if min(e_b, target_rec) > s_b
                 )
                 if is_rollback or is_shared_cow:
                     lease.pool.ensure_capacity(
@@ -3879,16 +3955,35 @@ def prepare_paged_capacity(
                 elif target_rec > lease.capacity_rows:
                     lease.pool.ensure_capacity(lease, target_rec, stream=stream)
             continue
+        if (
+            lease.admitted
+            and lease.window_size > 0
+            and not lease.trimmed
+            and int(lease.committed) >= int(lease.window_size)
+        ):
+            lease.pool.pop_window_front_pages(lease, stream=stream)
+        max_abs = int(lease.start_pos) + max_table_rows
         if not lease.admitted:
-            target_off = max(int(lease.pending_len), int(lease.offset)) + extra
+            base_off = max(int(lease.pending_len), int(lease.offset))
+            target_off = base_off + extra
+            if max_table_rows > 0 and base_off < max_abs:
+                target_off = min(target_off, max_abs)
             lease.pool.admit_lease(lease, target_off, stream=stream)
         if lease.admitted:
-            target_off = int(lease.offset) + extra
+            if (
+                lease.window_size > 0
+                and not lease.trimmed
+                and int(lease.committed) >= int(lease.window_size)
+            ):
+                lease.pool.pop_window_front_pages(lease, stream=stream)
+            max_abs = int(lease.start_pos) + max_table_rows
+            cur_off = int(lease.offset)
+            target_off = cur_off + extra
+            if max_table_rows > 0 and cur_off < max_abs:
+                target_off = min(target_off, max_abs)
             min_sib = lease.min_live_sibling_offset()
             cow_start = (
-                min(int(lease.offset), min_sib)
-                if min_sib is not None
-                else int(lease.offset)
+                min(cur_off, min_sib) if min_sib is not None else cur_off
             )
             is_rollback = bool(
                 lease.trimmed
@@ -3923,7 +4018,7 @@ def prepare_paged_capacity(
                     for_rollback=is_rollback,
                     force_move=True,
                 )
-            elif lease.local_len + extra > lease.capacity_rows:
+            elif (target_off - int(lease.start_pos)) > lease.capacity_rows:
                 lease.pool.ensure_capacity(lease, target_off, stream=stream)
 
 

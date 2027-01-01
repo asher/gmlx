@@ -4444,8 +4444,13 @@ class TestPagedM6LifecycleAndMergeRegressions:
             )
             assert not l_dst.admitted
             with paged_no_grow([dst]):
+                # Read-only pending-span kv_full() succeeds zero-alloc without admitting.
+                dk_p, dv_p = dst.kv_full()
+                assert int(dk_p.shape[2]) == 8 and int(dv_p.shape[2]) == 8
+                assert not l_dst.admitted
+                # Finishing blocks (a write) inside paged_no_grow still raises RuntimeError.
                 with pytest.raises(RuntimeError, match="paged_no_grow"):
-                    dst.kv_full()
+                    dst.block_segments(2, lambda x: x)
             assert dst.is_active_paged is True
 
             # Dense-lift merge where dense_lift=True lives ONLY nested inside a

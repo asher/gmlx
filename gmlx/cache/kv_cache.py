@@ -154,22 +154,47 @@ def is_truncatable_kv_layer(c: Any) -> bool:
     )
 
 
-_POLICY_FLAG_ATTRS = (
+_PLAIN_KV_POLICY_FLAGS = (
     "kv_quant_unsupported",
     "kv_policy_exempt",
     "_kvarn_refused",
+)
+
+_AUX_ONLY_POLICY_FLAGS = (
     "preserve_auxiliary_kv_state",
     "dense_lift",
 )
 
+_POLICY_FLAG_ATTRS = _PLAIN_KV_POLICY_FLAGS + _AUX_ONLY_POLICY_FLAGS
+
+
+def _is_plain_kv_or_quant_target(dst: Any) -> bool:
+    """True for stock plain/rotating/quantized KV classes that do not hold
+    auxiliary streams and must never receive ``dense_lift`` or
+    ``preserve_auxiliary_kv_state`` (which ``KVCache.merge`` refuses)."""
+    return type(dst) in (
+        KVCache,
+        BatchKVCache,
+        RotatingKVCache,
+        BatchRotatingKVCache,
+        BufferedRotatingKVCache,
+        QuantizedKVCache,
+        BatchQuantizedKVCache,
+    )
+
 
 def _copy_policy_flags(dst: Any, src: Any) -> Any:
     """Copy truthy per-layer policy flags without polluting vars(dst) with
-    default-False entries."""
+    default-False entries or stamping auxiliary-only flags onto plain KV rows."""
     if dst is None or src is None:
         return dst
     dst_cls = type(dst)
-    for attr in _POLICY_FLAG_ATTRS:
+    flags = (
+        _PLAIN_KV_POLICY_FLAGS
+        if _is_plain_kv_or_quant_target(dst)
+        else _POLICY_FLAG_ATTRS
+    )
+    for attr in flags:
         if getattr(src, attr, False) and not getattr(dst_cls, attr, False):
             object.__setattr__(dst, attr, True)
     return dst
@@ -875,12 +900,13 @@ class QuantizedKVCache(_BaseCache):
                     fn = getattr(row, "_pending_dense_deps", None)
                     if callable(fn):
                         paged_deps.extend(fn())
-                    dc = row._detached_dense_copy()
-                    if dc.keys is not None and dc.offset > 0:
-                        batch.keys = dc.keys
-                        batch.values = dc.values
-                        batch._idx = int(dc.offset)
-                        batch.offset = mx.array([dc.offset])
+                    if int(getattr(row, "offset", 0) or 0) > 0:
+                        dc = row._detached_dense_copy(eval_now=False)
+                        if dc.keys is not None and dc.offset > 0:
+                            batch.keys = dc.keys
+                            batch.values = dc.values
+                            batch._idx = int(dc.offset)
+                            batch.offset = mx.array([dc.offset])
                 elif row.keys is not None:
                     batch.keys = row.keys
                     batch.values = row.values

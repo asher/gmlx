@@ -28,6 +28,7 @@ from gmlx.cache import refusals
 from gmlx.cache.page_pool import (
     LayerPageSpan,
     PagePool,
+    PagePoolContextLimitError,
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
@@ -284,6 +285,13 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             or int(keys.shape[2]) != int(values.shape[2])
             or int(keys.shape[2]) != int(ik.shape[-2])
         ):
+            if (
+                keys.ndim == 4
+                and values.ndim == 4
+                and int(keys.shape[0]) == 1
+                and int(values.shape[0]) == 1
+            ):
+                pool.refuse_layer(self.layer_idx)
             raise ValueError(
                 f"PagedQSAKVCache layer {self.layer_idx} incompatible shapes "
                 f"K={tuple(keys.shape)}, V={tuple(values.shape)}, "
@@ -298,7 +306,12 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             kq.KVStream(1, ik_dim, self.ratio, ik.dtype),
             kq.KVStream(3, 1, 1, mx.int32),
         ]
-        pool.bind_layer(self.layer_idx, specs)
+        try:
+            pool.bind_layer(self.layer_idx, specs)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            raise
 
     def _prepare_row_for_append(
         self,
@@ -414,6 +427,12 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                             pool.ensure_capacity(
                                 lease, new_off, stream=cur_stream, force_move=True
                             )
+                        except PagePoolContextLimitError as exc:
+                            if lease.no_grow > 0:
+                                raise PagePoolContextLimitError(
+                                    f"paged_no_grow violation: {exc}"
+                                ) from None
+                            raise
                         except (PagePoolOutOfMemoryError, ValueError):
                             if lease.no_grow > 0:
                                 raise RuntimeError(
@@ -431,11 +450,17 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 else _identity_pos_slab(prev, n)
             )
 
-        k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
-        if n > 0:
-            k_in = self._drain_extra_deps(k_in)
-        v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
+        extra = self._pop_extra_deps() if n > 0 else []
         ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
+        if extra:
+            keys = mx.depends(keys, extra)
+            if lease.single_run:
+                values = mx.depends(values, extra)
+                ik_4d = mx.depends(ik_4d, extra)
+                if pos_in is not None:
+                    pos_in = mx.depends(pos_in, extra)
+        k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
+        v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
         ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
 
         if lease.single_run:
@@ -623,30 +648,46 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         return True
 
     def kv_full(self) -> tuple[mx.array, mx.array]:
-        if not self._ensure_admitted_for_read():
-            raise RuntimeError("PagedQSAKVCache.kv_full on empty cache")
         off = int(object.__getattribute__(self, "_offset"))
-        if off <= 0:
+        lease: RowLease = self._lease
+        if off <= 0 or self._pool.layer_streams(self.layer_idx) is None:
             raise RuntimeError("PagedQSAKVCache.kv_full on empty cache")
-        if self._lease.single_run:
+        if not lease.admitted:
+            span = lease.pending_span
+            take = min(off, int(lease.pending_len))
+            if span is None or take <= 0:
+                raise RuntimeError("PagedQSAKVCache.kv_full on empty cache")
+            gk, gv = self._pool.gather_pages_layer(
+                self.layer_idx, span.pages, 0, take, stream_indices=(0, 1)
+            )
+            return gk, gv
+        if lease.single_run:
             rk, rv, _, _, _ = self._ensure_run_views()
             return rk[..., :off, :], rv[..., :off, :]
         gk, gv = self._pool.gather_lease_layer(
-            self._lease, self.layer_idx, 0, off, stream_indices=(0, 1)
+            lease, self.layer_idx, 0, off, stream_indices=(0, 1)
         )
         return gk, gv
 
     def ik_full(self) -> mx.array:
-        if not self._ensure_admitted_for_read():
-            raise RuntimeError("PagedQSAKVCache.ik_full on empty cache")
         off = int(object.__getattribute__(self, "_offset"))
-        if off <= 0:
+        lease: RowLease = self._lease
+        if off <= 0 or self._pool.layer_streams(self.layer_idx) is None:
             raise RuntimeError("PagedQSAKVCache.ik_full on empty cache")
-        if self._lease.single_run:
+        if not lease.admitted:
+            span = lease.pending_span
+            take = min(off, int(lease.pending_len))
+            if span is None or take <= 0:
+                raise RuntimeError("PagedQSAKVCache.ik_full on empty cache")
+            (gik,) = self._pool.gather_pages_layer(
+                self.layer_idx, span.pages, 0, take, stream_indices=(2,)
+            )
+            return gik.reshape(1, take, -1)
+        if lease.single_run:
             _, _, rik, _, _ = self._ensure_run_views()
             return rik[..., :off, :].reshape(1, off, -1)
         (gik,) = self._pool.gather_lease_layer(
-            self._lease, self.layer_idx, 0, off, stream_indices=(2,)
+            lease, self.layer_idx, 0, off, stream_indices=(2,)
         )
         return gik.reshape(1, off, -1)
 
@@ -714,16 +755,31 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
 
     @property
     def pos(self) -> mx.array | None:
-        if not object.__getattribute__(self, "_has_pos") or self.offset <= 0:
-            return None
-        if not self._ensure_admitted_for_read():
-            return None
+        lease: RowLease = self._lease
+        has_pos = bool(
+            object.__getattribute__(self, "_has_pos")
+            or (
+                not lease.admitted
+                and getattr(lease, "_pending_qsa_has_pos", False)
+            )
+        )
         off = int(object.__getattribute__(self, "_offset"))
-        if self._lease.single_run:
+        if not has_pos or off <= 0 or self._pool.layer_streams(self.layer_idx) is None:
+            return None
+        if not lease.admitted:
+            span = lease.pending_span
+            take = min(off, int(lease.pending_len))
+            if span is None or take <= 0:
+                return None
+            (gpos,) = self._pool.gather_pages_layer(
+                self.layer_idx, span.pages, 0, take, stream_indices=(4,)
+            )
+            return _pos_from_slab(gpos, take)
+        if lease.single_run:
             _, _, _, _, rpos = self._ensure_run_views()
             return _pos_from_slab(rpos, off)
         (gpos,) = self._pool.gather_lease_layer(
-            self._lease, self.layer_idx, 0, off, stream_indices=(4,)
+            lease, self.layer_idx, 0, off, stream_indices=(4,)
         )
         return _pos_from_slab(gpos, off)
 
@@ -925,12 +981,19 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 pool.ensure_capacity(lease, need_rows, stream=cur_stream)
             streams = pool.layer_streams(self.layer_idx)
             assert streams is not None and len(streams) == 5
-            k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
-            k_in = self._drain_extra_deps(k_in)
-            v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
+            extra = self._pop_extra_deps()
             ik_4d = ik_3d[:, None, :, :]
-            ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
             pos_slab = _pos_to_slab(pos_in) if pos_in is not None else None
+            if extra:
+                k_in = mx.depends(k_in, extra)
+                if lease.single_run:
+                    v_in = mx.depends(v_in, extra)
+                    ik_4d = mx.depends(ik_4d, extra)
+                    if pos_slab is not None:
+                        pos_slab = mx.depends(pos_slab, extra)
+            k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
+            v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
+            ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
             if lease.single_run:
                 rk, rv, rik, rblk, rpos = self._ensure_run_views()
                 object.__getattribute__(self, "_split_deps").clear()
@@ -1399,13 +1462,18 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
                 "layer_idx, and ratio"
             )
         other_rows = other.rows if isinstance(other, BatchQSAKVCache) else [other]
-        if not self.all_rows_compatible() or any(
-            not isinstance(r, PagedQSAKVCache)
-            or r.pool is not self.pool
-            or r.layer_idx != self.layer_idx
-            or int(r.ratio) != self.ratio
-            or bool(r.dense_lift)
-            for r in other_rows
+        if (
+            bool(getattr(self, "dense_lift", False))
+            or bool(getattr(other, "dense_lift", False))
+            or not self.all_rows_compatible()
+            or any(
+                not isinstance(r, PagedQSAKVCache)
+                or r.pool is not self.pool
+                or r.layer_idx != self.layer_idx
+                or int(r.ratio) != self.ratio
+                or bool(r.dense_lift)
+                for r in other_rows
+            )
         ):
             raise ValueError(
                 "PagedBatchQSAKVCache.extend requires compatible paged "

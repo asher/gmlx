@@ -29,6 +29,7 @@ from gmlx.cache.kvarn_cache import (
 from gmlx.cache.page_pool import (
     KVarNPageSpan,
     PagePool,
+    PagePoolContextLimitError,
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
@@ -286,7 +287,12 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             kq_m.KVStream(h, v_words, GROUP, mx.uint32),
             kq_m.KVStream(h, ax_w, GROUP, mx.float16),
         ]
-        pool.bind_layer(self.layer_idx, streams)
+        try:
+            pool.bind_layer(self.layer_idx, streams)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            raise
 
     def _ensure_run_views(self) -> tuple[mx.array, ...]:
         lease = self._lease
@@ -392,7 +398,18 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             raise
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
-        self._check_kv(keys, values)
+        try:
+            self._check_kv(keys, values)
+        except ValueError:
+            if (
+                keys.ndim == 4
+                and values.ndim == 4
+                and int(keys.shape[0]) == 1
+                and int(values.shape[0]) == 1
+                and self._pool.layer_streams(self.layer_idx) is None
+            ):
+                self._pool.refuse_layer(self.layer_idx)
+            raise
         if int(keys.shape[0]) != 1:
             raise ValueError(
                 f"[kvarn] PagedKVarNKVCache is single-stream (B=1), got B={keys.shape[0]}."
@@ -446,6 +463,12 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
                 )
             if new_tok > lease.capacity_rows:
                 pool.ensure_capacity(lease, new_tok, stream=cur_stream)
+        except PagePoolContextLimitError as exc:
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(
+                    f"paged_no_grow violation: {exc}"
+                ) from None
+            raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:
                 raise RuntimeError(
@@ -481,8 +504,10 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             views = self._ensure_run_views()
             sdeps = object.__getattribute__(self, "_split_deps")
             if sdeps:
+                deps = list(sdeps)
+                xs = [mx.depends(x, deps) for x in xs]
                 if self.stage_k is not None:
-                    self.stage_k = mx.depends(self.stage_k, list(sdeps))
+                    self.stage_k = mx.depends(self.stage_k, deps)
                 sdeps.clear()
             kq_m = pool._kq
             new_views = tuple(
@@ -1028,8 +1053,10 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
             views = self._ensure_run_views()
             sdeps = object.__getattribute__(self, "_split_deps")
             if sdeps:
+                deps = list(sdeps)
+                xs = [mx.depends(x, deps) for x in xs]
                 if self.stage_k is not None:
-                    self.stage_k = mx.depends(self.stage_k, list(sdeps))
+                    self.stage_k = mx.depends(self.stage_k, deps)
                 sdeps.clear()
             kq_m = pool._kq
             new_views = tuple(
@@ -1327,7 +1354,12 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             kq_m.KVStream(h, v_words, GROUP, mx.uint32),
             kq_m.KVStream(h, ax_w, GROUP, mx.float16),
         ]
-        pool.bind_layer(self.layer_idx, streams)
+        try:
+            pool.bind_layer(self.layer_idx, streams)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            raise
 
     def _ensure_single_run_views(self) -> tuple[mx.array, ...]:
         lease = self.leases[0]
@@ -1444,7 +1476,17 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
         return deps
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
-        self._check_kv(keys, values)
+        try:
+            self._check_kv(keys, values)
+        except ValueError:
+            if (
+                keys.ndim == 4
+                and values.ndim == 4
+                and int(keys.shape[0]) == len(self.ends)
+                and self.pool.layer_streams(self.layer_idx) is None
+            ):
+                self.pool.refuse_layer(self.layer_idx)
+            raise
         if int(keys.shape[0]) != len(self.ends):
             raise ValueError(
                 f"[kvarn] batch size {keys.shape[0]} does not match "
@@ -1475,6 +1517,12 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 for b, og, ng in pre_seals:
                     if ng > og:
                         self._ensure_lease_capacity(b, og, ng, cur_stream)
+            except PagePoolContextLimitError as exc:
+                if any(ls.no_grow > 0 for ls in self.leases):
+                    raise PagePoolContextLimitError(
+                        f"paged_no_grow violation: {exc}"
+                    ) from None
+                raise
             except (PagePoolOutOfMemoryError, ValueError):
                 if any(ls.no_grow > 0 for ls in self.leases):
                     raise RuntimeError(
@@ -1482,15 +1530,16 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                         "inside droppable graph build"
                     ) from None
                 raise
-        if not self._allocated() or int(self.stage_k.shape[1]) != h:
+        newly_alloc = not self._allocated() or int(self.stage_k.shape[1]) != h
+        if newly_alloc:
             self._alloc(int(keys.shape[0]), h, d)
+        if newly_alloc or t > 0:
             deps = self._drain_pending_batch_deps()
             if deps:
-                self.stage_k = mx.depends(self.stage_k, deps)
-        if t > 0:
-            deps = self._drain_pending_batch_deps()
-            if deps:
-                keys = mx.depends(keys, deps)
+                if newly_alloc:
+                    self.stage_k = mx.depends(self.stage_k, deps)
+                if t > 0:
+                    keys = mx.depends(keys, deps)
         views = self._ingest(keys, values)
         self.ends = [e + t for e in self.ends]
         self._idx += t
@@ -1513,6 +1562,12 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
         try:
             for b in range(b_size):
                 self._ensure_lease_capacity(b, g, g + m, cur_stream)
+        except PagePoolContextLimitError as exc:
+            if any(ls.no_grow > 0 for ls in self.leases):
+                raise PagePoolContextLimitError(
+                    f"paged_no_grow violation: {exc}"
+                ) from None
+            raise
         except (PagePoolOutOfMemoryError, ValueError):
             if any(ls.no_grow > 0 for ls in self.leases):
                 raise RuntimeError(
@@ -1526,7 +1581,7 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             views = self._ensure_single_run_views()
             deps = self._drain_pending_batch_deps()
             if deps:
-                xs[0] = mx.depends(xs[0], deps)
+                xs = [mx.depends(x, deps) for x in xs]
                 if self.stage_k is not None:
                     self.stage_k = mx.depends(self.stage_k, deps)
             kq_m = self.pool._kq
@@ -1586,6 +1641,12 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
         try:
             for b, g_b in zip(rows, groups):
                 self._ensure_lease_capacity(b, g_b, g_b + 1, cur_stream)
+        except PagePoolContextLimitError as exc:
+            if any(ls.no_grow > 0 for ls in self.leases):
+                raise PagePoolContextLimitError(
+                    f"paged_no_grow violation: {exc}"
+                ) from None
+            raise
         except (PagePoolOutOfMemoryError, ValueError):
             if any(ls.no_grow > 0 for ls in self.leases):
                 raise RuntimeError(

@@ -4987,7 +4987,9 @@ class Attention(nn.Module):
             n_bd = 0
             prev_deps = []
             k_in = k
-            if is_pqsa and writing_rows:
+            v_in = v
+            ik_in = ik
+            if is_pqsa and writing_rows and ik is not None:
                 ed_list = getattr(cache, "_extra_deps", None) or []
                 bd_list = getattr(cache, "_batch_deps", None) or []
                 n_ed = len(ed_list)
@@ -4995,6 +4997,8 @@ class Attention(nn.Module):
                 prev_deps = [*ed_list, *bd_list]
                 if prev_deps:
                     k_in = mx.depends(k, prev_deps)
+                    v_in = mx.depends(v, prev_deps)
+                    ik_in = mx.depends(ik, prev_deps)
             H, D = self.num_attention_heads, self.head_dim
             new_lpad = [p - min(p, L) for p in lpad]
             outs = []
@@ -5009,8 +5013,8 @@ class Attention(nn.Module):
                 t_s = slice(drop, L)
                 xi = x[s_i, t_s]
                 out_i = self._attend(
-                    xi, q[s_i, :, t_s], k_in[s_i, :, t_s], v[s_i, :, t_s],
-                    None if ik is None else ik[s_i, t_s],
+                    xi, q[s_i, :, t_s], k_in[s_i, :, t_s], v_in[s_i, :, t_s],
+                    None if ik_in is None else ik_in[s_i, t_s],
                     create_attention_mask(xi, row), row,
                     None if positions is None else positions[:, s_i, t_s],
                     roped=False, iq=None)
@@ -5019,7 +5023,7 @@ class Attention(nn.Module):
                     out_i = mx.concatenate([pad_z, out_i], axis=2)
                 outs.append(out_i)
             lpad[:] = new_lpad
-            if is_pqsa and writing_rows:
+            if is_pqsa and writing_rows and ik is not None:
                 if prev_deps:
                     for row in skipped_rows:
                         if callable(getattr(row, "note_extra_deps", None)):

@@ -3051,6 +3051,70 @@ def _keeps_last_logits(model) -> bool:
     return bool(getattr(language_model, "supports_logits_to_keep", False))
 
 
+def _pool_allows_prompt_lens(
+    kv_pool, prompt_lens, max_tokens_list=None
+) -> bool:
+    # gmlx: route prompts that exceed a non-window PagePool's static table
+    # limit (including the first decode step when generating > 1 token) onto
+    # dense caches up front.
+    if kv_pool is None or not prompt_lens:
+        return True
+    from gmlx.cache.page_pool import iter_pools
+
+    for p in iter_pools(kv_pool):
+        if getattr(p, "pool_kind", "dense") == "window":
+            continue
+        max_rows = int(getattr(p, "max_pages_per_row", 0) or 0) * int(
+            getattr(p, "page_size", 0) or 0
+        )
+        if max_rows <= 0:
+            continue
+        for i, ln in enumerate(prompt_lens):
+            mt = (
+                max_tokens_list[i]
+                if max_tokens_list is not None and i < len(max_tokens_list)
+                else None
+            )
+            need = int(ln) + (1 if (mt is None or int(mt) > 1) else 0)
+            if need > max_rows:
+                return False
+    return True
+
+
+def _has_paged_cache_entry(caches) -> bool:
+    # gmlx: recursive check for paged caches inside lists and CacheList wrappers.
+    if caches is None:
+        return False
+    if isinstance(caches, (list, tuple)):
+        return any(_has_paged_cache_entry(c) for c in caches)
+    if getattr(caches, "is_paged", False):
+        return True
+    subs = getattr(caches, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        return any(_has_paged_cache_entry(s) for s in subs)
+    return False
+
+
+def _detach_paged_cache_entry(c):
+    # gmlx: recursively detach paged caches (single-row, batch, or nested
+    # CacheList) into real dense caches.
+    if getattr(c, "is_paged_batch", False):
+        return c.to_dense_batch()
+    if getattr(c, "is_paged", False):
+        return c._detached_dense_copy()
+    subs = getattr(c, "caches", None)
+    if isinstance(subs, (list, tuple)) and _has_paged_cache_entry(subs):
+        from gmlx.cache.kv_cache import _copy_policy_flags
+
+        out = cache.CacheList(*(_detach_paged_cache_entry(s) for s in subs))
+        _copy_policy_flags(out, c)
+        stamp = getattr(c, "_gmlx_cascade", None)
+        if stamp is not None:
+            out._gmlx_cascade = stamp
+        return out
+    return c
+
+
 class PromptProcessingBatch:
     """
     Handles VLM prompt processing with inputs_embeds and chunked prefill.
@@ -3187,6 +3251,9 @@ class PromptProcessingBatch:
         active_kv_pool = (
             kv_pool
             if kv_pool is not None
+            and _pool_allows_prompt_lens(
+                kv_pool, self._prompt_tokens_per_row, max_tokens
+            )
             and not use_turbo_ppb
             and kv_key_bits is None
             and kv_value_bits is None
@@ -4752,22 +4819,28 @@ class BatchGenerator:
                         if pw is not None and pw is not warm_cache:
                             cache.release_prompt_cache(pw, exclude=warm_cache)
                 picks_warm_released = True
-            # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not commit
-            # paged leases, so detach any paged warm layers to dense caches.
-            if (
+            # gmlx: detach paged warm caches to real dense caches when using a
+            # non-MTP speculative drafter, a dense-only replayed uid, or a
+            # prompt exceeding the pool's static row table limit.
+            _dense_only_w = getattr(self, "_kq_dense_only_uids", None)
+            _warm_force_dense = bool(
+                _dense_only_w and any(u in _dense_only_w for u in uids)
+            ) or not _pool_allows_prompt_lens(
+                getattr(self, "kv_pool", None),
+                [len(ids) for ids in full_ids],
+                max_tokens_list,
+            )
+            _non_mtp_spec = (
                 getattr(self, "draft_model", None) is not None
                 and getattr(self, "draft_kind", None) not in (None, "mtp")
-                and any(getattr(c, "is_paged", False) for c in warm_cache)
+            )
+            if (_warm_force_dense or _non_mtp_spec) and _has_paged_cache_entry(
+                warm_cache
             ):
                 old_warm = warm_cache
-                dense_warm: List[Any] = []
-                for c in old_warm:
-                    if getattr(c, "is_paged_batch", False):
-                        dense_warm.append(c.to_dense_batch())
-                    elif getattr(c, "is_paged", False):
-                        dense_warm.append(c._detached_dense_copy())
-                    else:
-                        dense_warm.append(c)
+                dense_warm: List[Any] = [
+                    _detach_paged_cache_entry(c) for c in old_warm
+                ]
                 cache.release_prompt_cache(old_warm, exclude=dense_warm)
                 warm_cache = dense_warm
 
@@ -4825,7 +4898,11 @@ class BatchGenerator:
                 draft_kind=getattr(self, "draft_kind", None),
                 draft_block_size=getattr(self, "draft_block_size", None),
                 greedy_sampling=getattr(self, "greedy_sampling", False),
-                kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
+                kv_pool=(
+                    None
+                    if _warm_force_dense
+                    else getattr(self, "kv_pool", None)
+                ),  # gmlx: explicit pool seam
             )
             batch_built = True
             return pb_out
@@ -5384,6 +5461,14 @@ class BatchGenerator:
             prompt_batch_cls = _generate_module_override(
                 "PromptProcessingBatch", PromptProcessingBatch
             )
+            _dense_only_c = getattr(self, "_kq_dense_only_uids", None)
+            _cold_force_dense = bool(
+                _dense_only_c and any(u in _dense_only_c for u in uids)
+            ) or not _pool_allows_prompt_lens(
+                getattr(self, "kv_pool", None),
+                [len(ids) for ids in input_ids],
+                max_tokens_list,
+            )
             self._prompt_batch = prompt_batch_cls(
                 model=self.model,
                 uids=uids,
@@ -5412,7 +5497,11 @@ class BatchGenerator:
                 draft_kind=getattr(self, "draft_kind", None),
                 draft_block_size=getattr(self, "draft_block_size", None),
                 greedy_sampling=getattr(self, "greedy_sampling", False),
-                kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
+                kv_pool=(
+                    None
+                    if _cold_force_dense
+                    else getattr(self, "kv_pool", None)
+                ),  # gmlx: explicit pool seam
             )
             # gmlx: tag concurrent or joining prefill rows (including ckpt/L1
             # restores installed inside PromptProcessingBatch.__init__) for

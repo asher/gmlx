@@ -102,6 +102,13 @@ class PagePoolOutOfMemoryError(RuntimeError):
     is_allocator_refusal for clean request containment and rebuild."""
 
 
+class PagePoolContextLimitError(PagePoolOutOfMemoryError, ValueError):
+    """Raised when a row exceeds a PagePool's fixed page-table width
+    (``max_pages_per_row * page_size``). Subclasses both
+    ``PagePoolOutOfMemoryError`` (so ``tick_guard`` isolates and requeues the
+    row dense without crashing sibling requests) and ``ValueError``."""
+
+
 def paged_kv_modes(env: dict[str, Any] | None = None) -> frozenset[str]:
     """Return the set of enabled GMLX_KV_PAGED modes (empty when off)."""
     raw = env_value("GMLX_KV_PAGED", env)
@@ -4402,7 +4409,7 @@ class PagePool:
             prompt_toks = max(int(need_rows), min(lease.prompt_tokens_hint, lease.window_size + p))
         prompt_pages = max(1, math.ceil(prompt_toks / p))
         if prompt_pages > self.max_pages_per_row:
-            raise ValueError(
+            raise PagePoolContextLimitError(
                 f"row needs {prompt_pages} pages ({prompt_toks} tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
@@ -4527,7 +4534,7 @@ class PagePool:
         need_local = max(match_local, total_need - sp_start)
         need_pages = max(1, math.ceil(max(1, need_local) / p))
         if need_pages > self.max_pages_per_row:
-            raise ValueError(
+            raise PagePoolContextLimitError(
                 f"row needs {need_pages} pages ({need_local} local tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
@@ -4827,7 +4834,7 @@ class PagePool:
         total_need = max(match_len, int(need_rows), lease.prompt_tokens_hint)
         need_pages = max(1, math.ceil(total_need / p))
         if need_pages > self.max_pages_per_row:
-            raise ValueError(
+            raise PagePoolContextLimitError(
                 f"row needs {need_pages} pages ({total_need} tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
@@ -5270,7 +5277,7 @@ class PagePool:
         cur_pages = len(lease.pages)
         need_pages = max(1, math.ceil(max(1, need_local) / p))
         if need_pages > self.max_pages_per_row:
-            raise ValueError(
+            raise PagePoolContextLimitError(
                 f"row needs {need_pages} pages ({need_local} local tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"

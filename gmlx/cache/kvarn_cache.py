@@ -2061,10 +2061,15 @@ def kvarn_batch_row(batch, cache, *, lease=None):
     parameters adopts its buffers/lease bit-exactly; an fp16 row or a kvarn row
     at other widths ingests its recovered K/V into a fresh row."""
     from gmlx.cache.page_pool import PagePoolOutOfMemoryError
+    from gmlx.cache.paged_kv import kq_has_paged_kvarn_ops
     from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
 
     if isinstance(batch, PagedBatchKVarNKVCache):
-        if isinstance(cache, PagedBatchKVarNKVCache) and cache.batch_size == 1:
+        can_paged_batch = bool(
+            batch.pool.supports_paged_view
+            and kq_has_paged_kvarn_ops(batch.pool._kq)
+        )
+        if can_paged_batch and isinstance(cache, PagedBatchKVarNKVCache) and cache.batch_size == 1:
             if (
                 cache.pool is batch.pool
                 and cache.layer_idx == batch.layer_idx
@@ -2073,7 +2078,8 @@ def kvarn_batch_row(batch, cache, *, lease=None):
             ):
                 return cache
         if (
-            isinstance(cache, PagedKVarNKVCache)
+            can_paged_batch
+            and isinstance(cache, PagedKVarNKVCache)
             and cache.pool is batch.pool
             and cache.layer_idx == batch.layer_idx
             and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
@@ -2083,7 +2089,7 @@ def kvarn_batch_row(batch, cache, *, lease=None):
         if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
             cache = cache.extract(0)
         params = (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
-        if lease is not None or batch.pool.num_layers <= 1:
+        if can_paged_batch and (lease is not None or batch.pool.num_layers <= 1):
             own_lease = lease is None
             row_lease = lease if lease is not None else batch.pool.create_lease()
             try:

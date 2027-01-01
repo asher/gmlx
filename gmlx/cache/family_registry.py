@@ -469,7 +469,11 @@ def is_block_harvest_eligible(c: Any) -> bool:
         (kc.KVCache, kc.BatchKVCache, kc.RotatingKVCache, kc.BatchRotatingKVCache),
     ):
         return False
-    if getattr(c, "max_size", None) is not None:
+    if (
+        getattr(c, "max_size", None) is not None
+        or getattr(c, "window_size", None) is not None
+        or getattr(c, "chunk_size", None) is not None
+    ):
         return False
     return hasattr(c, "keys") and hasattr(c, "values")
 
@@ -481,8 +485,8 @@ def is_exact_trimmable_span(
     spec = family_spec_for_span(item)
     if spec is None:
         return False
+    sp = getattr(item, "span", None)
     if spec.family == "window":
-        sp = getattr(item, "span", None)
         if sp is None:
             return False
         w_start = int(getattr(sp, "window_start_pos", 0) or 0)
@@ -495,6 +499,8 @@ def is_exact_trimmable_span(
             if entry_len is not None and int(entry_len) > ms:
                 return False
         return True
+    if sp is not None and int(getattr(sp, "window_size", 0) or 0) > 0:
+        return False
     return spec.exact_trimmable
 
 
@@ -1260,6 +1266,7 @@ register_family(
         leaf_kind="hy_v4",
         class_keys=(
             ("gmlx.models.", "HyV4KVCache"),
+            ("gmlx._vendor.", "HyV4KVCache"),
             ("gmlx.models.", "BatchHyV4KVCache"),
             ("gmlx.cache.paged_latent", "PagedHyV4KVCache"),
         ),

@@ -3507,7 +3507,7 @@ class TestPagedQuantAndKVarNRegressions:
             assert mk0 is not None and int(mk0.shape[2]) == 32
             sp0.release()
 
-            # Active bound layer 0 is not marked refused.
+            # Unbound unsupported shape marks layer refused while bound layer 0 stays active.
             assert q0.is_active_paged is True
             assert qp.is_layer_refused(0) is False
             release_prompt_cache([q0, f1, m0, m1])
@@ -3698,14 +3698,16 @@ class TestPagedQuantAndKVarNRegressions:
             release_prompt_cache([b0, b1, b2], exclude=deq)
             assert la.released is True and lb.released is True
 
-            # 3. _collect_cache_ids excludes only live paged siblings, not detached
-            # dense copies, so release_prompt_cache([c1], exclude=[dense_copy]) frees lc.
+            # 3. _collect_cache_ids excludes live paged siblings (keeping lc alive
+            # while c0 stays excluded) and does not exclude detached dense copies.
             lc = qp.create_lease()
             c0 = PagedQuantizedKVCache.create(qp, lc, 0, group_size=64, bits=8)
             c1 = PagedKVCache.create(qp, lc, 2)
             c0.update_and_fetch(k, v)
             c1.update_and_fetch(k, v)
             mx.eval(*c0.pool_eval_arrays(), *c1.pool_eval_arrays())
+            release_prompt_cache([c1], exclude=[c0])
+            assert lc.released is False
             c0_dense = c0._detached_dense_copy()
             release_prompt_cache([c0, c1], exclude=[c0_dense])
             assert lc.released is True
@@ -4117,6 +4119,9 @@ class TestPagedQuantAndKVarNRegressions:
             sp_w0.release()
             sp_w1.release()
 
+            # Releasing one sibling while the other stays excluded keeps shared lease alive.
+            release_prompt_cache([w0], exclude=[w1])
+            assert lw.released is False
             release_prompt_cache([w0, w1, wm0, wm1, wr0, wr1])
             assert lw.released is True
             wp.drain()
@@ -4167,6 +4172,9 @@ class TestPagedQuantAndKVarNRegressions:
             sp_q0.release()
             sp_f1.release()
 
+            # Releasing one sibling while the other stays excluded keeps shared lease alive.
+            release_prompt_cache([s0], exclude=[s1])
+            assert ls_src.released is False
             release_prompt_cache([s0, s1])
             assert ls_src.released is True
 
@@ -5915,6 +5923,18 @@ class TestPagedQuantAndKVarNRegressions:
                 with paged_no_grow([pb_ng]):
                     with pytest.raises(RuntimeError, match="paged_no_grow"):
                         pb_ng._bind_records_if_needed(2, 128)
+                # Non-pool MemoryError inside paged_no_grow propagates unchanged.
+                orig_bind = kp_ng.bind_layer
+
+                def _mem_err(*_a, **_kw):
+                    raise MemoryError("host oom")
+
+                kp_ng.bind_layer = _mem_err  # type: ignore[method-assign]
+                try:
+                    with pytest.raises(MemoryError, match="host oom"):
+                        pb_ng._bind_records_if_needed(2, 128)
+                finally:
+                    kp_ng.bind_layer = orig_bind  # type: ignore[method-assign]
                 release_prompt_cache([pb_ng])
                 kp_ng.drain()
             finally:
@@ -6184,6 +6204,8 @@ class TestPagedQuantAndKVarNRegressions:
             r1.restore_l0_span(sp2_l1)
             assert r0.offset == 24 and r1.offset == 24
             assert _max_abs_diff(r0.keys, k24_b) < 1e-5
+            assert ls_r.admitted is False
+            prepare_paged_capacity([r0, r1], 4)
             assert ls_r.admitted is True and ls_r._pending_attached_layers == set()
             assert ls_r._touched_layers == {0, 1}
             assert _max_abs_diff(r1.keys, k24_b) < 1e-5
@@ -6683,12 +6705,18 @@ class TestPagedQuantAndKVarNRegressions:
             st_empty = br_partial.state
             assert st_empty[0] is None and st_empty[1] is None
 
-            # Empty PagedWindowKVCache._detached_dense_copy() keeps offset == 0.
+            # Non-empty and empty PagedWindowKVCache._detached_dense_copy() preserve
+            # exact offset and values.
             ls_sw = wp.create_lease(window_size=64)
             ls_sw.explicit_commit = True
             rw_sw = PagedWindowKVCache.create(wp, ls_sw, 0, 64)
+            d_sw_empty = rw_sw._detached_dense_copy()
+            assert d_sw_empty.offset == 0
+            rw_sw.restore_dense_kv(k32, v32, 32)
+            mx.eval(*rw_sw.pool_eval_arrays())
             d_sw = rw_sw._detached_dense_copy()
-            assert d_sw.offset == 0
+            assert d_sw.offset == 32 and d_sw.keys is not None
+            assert _max_abs_diff(d_sw.keys[..., :32, :], k32) < 1e-5
             release_prompt_cache([rw_sw, pbw])
             wp.drain()
         finally:

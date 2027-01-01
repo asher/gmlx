@@ -600,23 +600,6 @@ def _is_batched_cache(c) -> bool:
     return hasattr(c, "left_padding")
 
 
-def _kvarn_batch_merge(c):
-    """The batch merge for a single-stream kvarn cache, or None.
-
-    Kvarn keeps merge on the batch class alone, so a scalar
-    KVarNKVCache -- which the ckpt tier installs into a B=1 batch --
-    answers no to the ``type(c).merge`` probe and reaches ``extend``
-    unlifted. A second concurrent request then kills every row in
-    flight with AttributeError. The rotating subclass is excluded by
-    exact type, as the merge itself is.
-    """
-    try:
-        from .kvarn_cache import BatchKVarNKVCache, KVarNKVCache
-    except Exception:
-        return None
-    return BatchKVarNKVCache.merge if type(c) is KVarNKVCache else None
-
-
 def install_batched_cachelist_admission() -> None:
     """Stop re-merging an already-batched CacheList on admission.
 

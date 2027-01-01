@@ -19,7 +19,6 @@ from gmlx.cache import refusals
 from gmlx.cache.page_pool import (
     LayerPageSpan,
     PagePool,
-    PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
     owned_copy,
@@ -389,6 +388,13 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
             or int(keys.shape[2]) != int(ik.shape[2])
             or not bool(pool.allow_latent)
         ):
+            if (
+                keys.ndim == 4
+                and values.ndim == 4
+                and int(keys.shape[0]) == 1
+                and int(values.shape[0]) == 1
+            ):
+                pool.refuse_layer(self.layer_idx)
             raise ValueError(
                 f"PagedMSAKVCache layer {self.layer_idx} incompatible shapes "
                 f"K={tuple(keys.shape)}, V={tuple(values.shape)}, "
@@ -400,7 +406,12 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
             kq.KVStream(int(values.shape[1]), int(values.shape[3]), 1, values.dtype),
             kq.KVStream(int(ik.shape[1]), int(ik.shape[3]), 1, ik.dtype),
         ]
-        pool.bind_layer(self.layer_idx, specs)
+        try:
+            pool.bind_layer(self.layer_idx, specs)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            raise
 
     def _append_msa_core(
         self, keys: mx.array, values: mx.array, ik: mx.array
@@ -416,9 +427,13 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
 
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 3
+        extra = self._pop_extra_deps() if n > 0 else []
+        if extra:
+            keys = mx.depends(keys, extra)
+            if lease.single_run:
+                values = mx.depends(values, extra)
+                ik = mx.depends(ik, extra)
         k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
-        if n > 0:
-            k_in = self._drain_extra_deps(k_in)
         v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
         ik_in = ik if ik.dtype == streams[2].dtype else ik.astype(streams[2].dtype)
 
@@ -520,24 +535,18 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
         self,
     ) -> tuple[mx.array | None, mx.array | None, mx.array | None]:
         off = int(object.__getattribute__(self, "_offset"))
+        if off <= 0 or self._pool.layer_streams(self.layer_idx) is None:
+            return None, None, None
         lease: RowLease = self._lease
-        if off <= 0 and lease.pending_span is None:
-            return None, None, None
         if not lease.admitted:
-            if lease.pending_span is None:
+            span = lease.pending_span
+            take = min(off, int(lease.pending_len))
+            if span is None or take <= 0:
                 return None, None, None
-            try:
-                self._pool.admit_lease(lease, max(off, lease.pending_len))
-            except (PagePoolOutOfMemoryError, ValueError):
-                if lease.no_grow > 0:
-                    raise RuntimeError(
-                        "paged_no_grow violation: cannot admit inside "
-                        "droppable graph build"
-                    ) from None
-                raise
-            off = int(object.__getattribute__(self, "_offset"))
-        if off <= 0:
-            return None, None, None
+            gk, gv, gik = self._pool.gather_pages_layer(
+                self.layer_idx, span.pages, 0, take
+            )
+            return gk, gv, gik
         if lease.single_run:
             rk, rv, rik = self._ensure_run_views()
             return rk[..., :off, :], rv[..., :off, :], rik[..., :off, :]
@@ -645,8 +654,13 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
                 pool.ensure_capacity(lease, need_rows, stream=cur_stream)
             streams = pool.layer_streams(self.layer_idx)
             assert streams is not None and len(streams) == 3
+            extra = self._pop_extra_deps()
+            if extra:
+                k_in = mx.depends(k_in, extra)
+                if lease.single_run:
+                    v_in = mx.depends(v_in, extra)
+                    ik_in = mx.depends(ik_in, extra)
             k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
-            k_in = self._drain_extra_deps(k_in)
             v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
             ik_in = ik_in if ik_in.dtype == streams[2].dtype else ik_in.astype(streams[2].dtype)
             if lease.single_run:
@@ -848,6 +862,13 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
             or int(keys.shape[2]) != int(ik.shape[-2])
             or not bool(pool.allow_latent)
         ):
+            if (
+                keys.ndim == 4
+                and values.ndim == 4
+                and int(keys.shape[0]) == 1
+                and int(values.shape[0]) == 1
+            ):
+                pool.refuse_layer(self.layer_idx)
             raise ValueError(
                 f"PagedNemochonkAttnCache layer {self.layer_idx} incompatible "
                 f"shapes K={tuple(keys.shape)}, V={tuple(values.shape)}, "
@@ -860,7 +881,12 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
             kq.KVStream(int(values.shape[1]), int(values.shape[3]), 1, values.dtype),
             kq.KVStream(1, ik_dim, 1, ik.dtype),
         ]
-        pool.bind_layer(self.layer_idx, specs)
+        try:
+            pool.bind_layer(self.layer_idx, specs)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            raise
 
     def _prepare_row_for_append(
         self,
@@ -883,11 +909,15 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
         new_off = prev + n
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 3
-        k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
-        if n > 0:
-            k_in = self._drain_extra_deps(k_in)
-        v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
+        extra = self._pop_extra_deps() if n > 0 else []
         ik_4d = ik if ik.ndim == 4 else ik[:, None, :, :]
+        if extra:
+            keys = mx.depends(keys, extra)
+            if lease.single_run:
+                values = mx.depends(values, extra)
+                ik_4d = mx.depends(ik_4d, extra)
+        k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
+        v_in = values if values.dtype == streams[1].dtype else values.astype(streams[1].dtype)
         ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
         if lease.single_run:
             rk, rv, rik = self._ensure_run_views()
@@ -972,49 +1002,47 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
             return None
         return self.ik_full()
 
-    def _ensure_admitted_for_read(self) -> bool:
-        lease: RowLease = self._lease
-        if lease.admitted:
-            return True
-        if lease.pending_span is None:
-            return False
-        off = int(object.__getattribute__(self, "_offset"))
-        try:
-            self._pool.admit_lease(lease, max(off, lease.pending_len))
-        except (PagePoolOutOfMemoryError, ValueError):
-            if lease.no_grow > 0:
-                raise RuntimeError(
-                    "paged_no_grow violation: cannot admit inside "
-                    "droppable graph build"
-                ) from None
-            raise
-        return True
-
     def kv_full(self) -> tuple[mx.array, mx.array]:
-        if not self._ensure_admitted_for_read():
-            raise RuntimeError("PagedNemochonkAttnCache.kv_full on empty cache")
         off = int(object.__getattribute__(self, "_offset"))
-        if off <= 0:
+        lease: RowLease = self._lease
+        if off <= 0 or self._pool.layer_streams(self.layer_idx) is None:
             raise RuntimeError("PagedNemochonkAttnCache.kv_full on empty cache")
-        if self._lease.single_run:
+        if not lease.admitted:
+            span = lease.pending_span
+            take = min(off, int(lease.pending_len))
+            if span is None or take <= 0:
+                raise RuntimeError("PagedNemochonkAttnCache.kv_full on empty cache")
+            gk, gv = self._pool.gather_pages_layer(
+                self.layer_idx, span.pages, 0, take, stream_indices=(0, 1)
+            )
+            return gk, gv
+        if lease.single_run:
             rk, rv, _ = self._ensure_run_views()
             return rk[..., :off, :], rv[..., :off, :]
         gk, gv = self._pool.gather_lease_layer(
-            self._lease, self.layer_idx, 0, off, stream_indices=(0, 1)
+            lease, self.layer_idx, 0, off, stream_indices=(0, 1)
         )
         return gk, gv
 
     def ik_full(self) -> mx.array:
-        if not self._ensure_admitted_for_read():
-            raise RuntimeError("PagedNemochonkAttnCache.ik_full on empty cache")
         off = int(object.__getattribute__(self, "_offset"))
-        if off <= 0:
+        lease: RowLease = self._lease
+        if off <= 0 or self._pool.layer_streams(self.layer_idx) is None:
             raise RuntimeError("PagedNemochonkAttnCache.ik_full on empty cache")
-        if self._lease.single_run:
+        if not lease.admitted:
+            span = lease.pending_span
+            take = min(off, int(lease.pending_len))
+            if span is None or take <= 0:
+                raise RuntimeError("PagedNemochonkAttnCache.ik_full on empty cache")
+            (gik,) = self._pool.gather_pages_layer(
+                self.layer_idx, span.pages, 0, take, stream_indices=(2,)
+            )
+            return gik.reshape(1, take, -1)
+        if lease.single_run:
             _, _, rik = self._ensure_run_views()
             return rik[..., :off, :].reshape(1, off, -1)
         (gik,) = self._pool.gather_lease_layer(
-            self._lease, self.layer_idx, 0, off, stream_indices=(2,)
+            lease, self.layer_idx, 0, off, stream_indices=(2,)
         )
         return gik.reshape(1, off, -1)
 
@@ -1142,10 +1170,15 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
                 pool.ensure_capacity(lease, need_rows, stream=cur_stream)
             streams = pool.layer_streams(self.layer_idx)
             assert streams is not None and len(streams) == 3
-            k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
-            k_in = self._drain_extra_deps(k_in)
-            v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
+            extra = self._pop_extra_deps()
             ik_4d = ik_3d[:, None, :, :]
+            if extra:
+                k_in = mx.depends(k_in, extra)
+                if lease.single_run:
+                    v_in = mx.depends(v_in, extra)
+                    ik_4d = mx.depends(ik_4d, extra)
+            k_in = k_in if k_in.dtype == streams[0].dtype else k_in.astype(streams[0].dtype)
+            v_in = v_in if v_in.dtype == streams[1].dtype else v_in.astype(streams[1].dtype)
             ik_in = ik_4d if ik_4d.dtype == streams[2].dtype else ik_4d.astype(streams[2].dtype)
             if lease.single_run:
                 rk, rv, rik = self._ensure_run_views()

@@ -600,7 +600,9 @@ def install_nemochonk_apc_support() -> None:
 
         out = NemochonkAttnCache()
         for _flag in TEMPLATE_POLICY_FLAGS:
-            if metadata.get(f"{prefix}_{_flag}") == "1":
+            if metadata.get(f"{prefix}_{_flag}") == "1" and not getattr(
+                type(out), _flag, False
+            ):
                 setattr(out, _flag, True)
         if metadata.get(f"{prefix}_empty") == "1":
             return out

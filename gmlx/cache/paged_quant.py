@@ -44,6 +44,7 @@ from gmlx.cache.paged_base import (
     PagedCacheBase,
     PagedRowBatchBase,
     attach_or_eval_deps,
+    effective_row_offset as _effective_row_offset,
     merge_template_flags,
 )
 
@@ -189,12 +190,25 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             kq.KVStream(int(a.shape[1]), int(a.shape[3]), 1, a.dtype)
             for a in xs
         ]
-        pool.bind_layer(self.layer_idx, streams)
+        try:
+            pool.bind_layer(self.layer_idx, streams)
+        except ValueError:
+            if pool.layer_streams(self.layer_idx) is None:
+                pool.refuse_layer(self.layer_idx)
+            raise
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[Any, Any]:
         if _quant_shape_refusal(keys, values, self.group_size, self.bits):
+            if (
+                keys.ndim == 4
+                and values.ndim == 4
+                and int(keys.shape[0]) == 1
+                and int(values.shape[0]) == 1
+                and self._pool.layer_streams(self.layer_idx) is None
+            ):
+                self._pool.refuse_layer(self.layer_idx)
             raise ValueError(
                 f"PagedQuantizedKVCache layer {self.layer_idx} incompatible with "
                 f"K {tuple(keys.shape)} / V {tuple(values.shape)} "
@@ -228,7 +242,12 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             x if x.dtype == st.dtype else x.astype(st.dtype)
             for x, st in zip(raw_xs, streams)
         ]
-        xs[0] = self._drain_extra_deps(xs[0])
+        extra = self._pop_extra_deps()
+        if extra:
+            if lease.single_run:
+                xs = [mx.depends(x, extra) for x in xs]
+            else:
+                xs[0] = mx.depends(xs[0], extra)
 
         if lease.single_run:
             views = self._ensure_run_views()
@@ -321,30 +340,23 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
         tuple[mx.array, mx.array, mx.array] | None,
     ]:
         off = int(object.__getattribute__(self, "_offset"))
-        lease: RowLease = self._lease
-        if (
-            off <= 0
-            and lease.pending_span is None
-            and lease.pending_blocks is None
-        ):
-            return None, None
-        if not lease.admitted:
-            if lease.pending_span is not None and lease.pending_len > 0:
-                if self._pool.layer_streams(self.layer_idx) is None:
-                    return None, None
-                parts = self._pool.gather_pages_layer(
-                    self.layer_idx, lease.pending_span.pages, 0, lease.pending_len
-                )
-                return (parts[0], parts[1], parts[2]), (parts[3], parts[4], parts[5])
-            if lease.pending_blocks is not None and lease.pending_len > 0:
-                if self._pool.layer_streams(self.layer_idx) is None:
-                    return None, None
-                parts = self._pool.gather_blocks_layer(
-                    self.layer_idx, lease.pending_blocks, lease.pending_len
-                )
-                return (parts[0], parts[1], parts[2]), (parts[3], parts[4], parts[5])
-            return None, None
         if off <= 0 or self._pool.layer_streams(self.layer_idx) is None:
+            return None, None
+        lease: RowLease = self._lease
+        if not lease.admitted:
+            take = min(off, int(lease.pending_len))
+            if take <= 0:
+                return None, None
+            if lease.pending_span is not None:
+                parts = self._pool.gather_pages_layer(
+                    self.layer_idx, lease.pending_span.pages, 0, take
+                )
+                return (parts[0], parts[1], parts[2]), (parts[3], parts[4], parts[5])
+            if lease.pending_blocks is not None:
+                parts = self._pool.gather_blocks_layer(
+                    self.layer_idx, lease.pending_blocks, take
+                )
+                return (parts[0], parts[1], parts[2]), (parts[3], parts[4], parts[5])
             return None, None
         if lease.single_run:
             views = self._ensure_run_views()
@@ -425,6 +437,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
         pending = self._pending_dense_deps()
         if pending:
             dk = mx.depends(dk, pending)
+            dv = mx.depends(dv, pending)
         mx.async_eval(dk, dv)
         return dk, dv
 
@@ -496,7 +509,12 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             x if x.dtype == st.dtype else x.astype(st.dtype)
             for x, st in zip(raw_xs, streams)
         ]
-        xs[0] = self._drain_extra_deps(xs[0])
+        extra = self._pop_extra_deps()
+        if extra:
+            if lease.single_run:
+                xs = [mx.depends(x, extra) for x in xs]
+            else:
+                xs[0] = mx.depends(xs[0], extra)
         if lease.single_run:
             views = self._ensure_run_views()
             object.__getattribute__(self, "_split_deps").clear()
@@ -1010,7 +1028,7 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         has_qpad = any(qp > 0 for qp in self._query_left_pad)
         valid_ends = object.__getattribute__(self, "_valid_ends")
         has_rpad_cap = valid_ends is not None and any(
-            int(r.offset) + n > int(ve)
+            _effective_row_offset(r, self.layer_idx) + n > int(ve)
             for r, ve in zip(self.rows, valid_ends)
         )
 
@@ -1117,8 +1135,9 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
             return PagedKVView(self, "k"), PagedKVView(self, "v")
 
         # Per-row path: left-padded prefill or right-padded warm rows.
-        # Pre-prepare every writing row before mutating cursors or appending so
-        # mid-batch OOM leaves state transactional.
+        # Pre-prepare every writing row before mutating batch cursors or
+        # appending so mid-batch OOM skips all row appends (earlier prepared
+        # rows may retain their admission or CoW moves).
         step_pads = [min(n, qp) for qp in self._query_left_pad]
         step_rpads = [0] * len(self.rows)
         plan: list[tuple[int, PagedQuantizedKVCache, int, int, int]] = []
@@ -1135,7 +1154,8 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                 )
                 take = rem_n
                 if cap_c is not None:
-                    take = min(rem_n, max(0, int(cap_c) - int(row_c.offset)))
+                    eff_off = _effective_row_offset(row_c, self.layer_idx)
+                    take = min(rem_n, max(0, int(cap_c) - eff_off))
                     rpad_b = rem_n - take
                     step_rpads[b] = rpad_b
             plan.append((b, row_c, skip, take, rpad_b))
@@ -1144,19 +1164,26 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                 k_sl = keys[b : b + 1, :, skip : skip + take, :]
                 v_sl = values[b : b + 1, :, skip : skip + take, :]
                 if _quant_shape_refusal(k_sl, v_sl, self.group_size, self.bits):
+                    if self.pool.layer_streams(self.layer_idx) is None:
+                        self.pool.refuse_layer(self.layer_idx)
                     raise ValueError(
                         f"PagedQuantizedKVCache layer {self.layer_idx} incompatible with "
                         f"K {tuple(k_sl.shape)} / V {tuple(v_sl.shape)} "
                         f"(bits={self.bits}, group_size={self.group_size}); "
                         "route to dense QuantizedKVCache up front"
                     )
-                kq_sl = tuple(
-                    mx.quantize(k_sl, group_size=self.group_size, bits=self.bits)
-                )
-                vq_sl = tuple(
-                    mx.quantize(v_sl, group_size=self.group_size, bits=self.bits)
-                )
-                self._prepare_row_for_append(row_c, kq_sl, vq_sl, take, cur_stream)
+                if self.pool.layer_streams(self.layer_idx) is None:
+                    kq_sl = tuple(
+                        mx.quantize(k_sl, group_size=self.group_size, bits=self.bits)
+                    )
+                    vq_sl = tuple(
+                        mx.quantize(v_sl, group_size=self.group_size, bits=self.bits)
+                    )
+                    self._prepare_row_for_append(
+                        row_c, kq_sl, vq_sl, take, cur_stream
+                    )
+                else:
+                    row_c._prepare_admit_and_grow(take, cur_stream=cur_stream)
         keys_dep = mx.depends(keys, all_pending) if all_pending else keys
         wrote_any = False
         for b, row_c, skip, take, _ in plan:
@@ -1773,6 +1800,7 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         pending = self._collect_pending_batch_deps()
         if pending:
             dk = mx.depends(dk, pending)
+            dv = mx.depends(dv, pending)
         mx.async_eval(dk, dv)
         return dk, dv
 
