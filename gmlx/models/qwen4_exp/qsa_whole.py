@@ -660,7 +660,7 @@ def paged_state(attn, cache, L: int):
     rows, or None when the paged direct-replay record does not cover it."""
     if not getattr(cache, "is_paged_qsa", False):
         return None
-    if getattr(cache, "_extra_deps", None):
+    if getattr(cache, "_extra_deps", None) or getattr(cache, "_split_deps", None):
         return None
     if getattr(cache, "_has_pos", False) or not 1 <= L <= 8:
         return None

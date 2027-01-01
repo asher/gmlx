@@ -4253,6 +4253,7 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                                     v_bits=int(ke.v_bits),
                                     tail_tokens=int(ke.tail_cap),
                                     sink_tokens=int(ke.sink_cap),
+                                    template=ke,
                                 )
                                 pkv.restore_dense_kvarn(ke)
                                 built_k.append(pkv)
@@ -5077,6 +5078,7 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                 q._ib = st[2][:, :p]
                 q.pos = None if len(st) == 3 else st[3][:, :, :p]
                 q.offset = p
+                _copy_template_flags(q, c)
                 out.append(q)
                 continue
             if getattr(c, "is_paged_msa", False):
@@ -5559,7 +5561,9 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
                 if not ok:
                     return None, False
                 subs.append(got)
-            return CacheList(*subs), True
+            from .paged_base import copy_template_flags
+
+            return copy_template_flags(CacheList(*subs), entry), True
         if getattr(entry, "is_paged_batch", False) or getattr(
             entry, "holds_row_caches", False
         ):

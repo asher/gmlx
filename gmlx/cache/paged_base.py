@@ -436,13 +436,13 @@ class PagedCacheBase:
         pool: PagePool = object.__getattribute__(self, "_pool")
         if lease.admitted and lease.pages:
             pool.append_lease_extra_deps(self.layer_idx, lease, dep_list)
-            deps = object.__getattribute__(self, "_split_deps")
+            sdeps = object.__getattribute__(self, "_split_deps")
             if lease.single_run:
                 prior = self._run_view_arrays()
                 if prior:
-                    deps.extend(prior)
+                    sdeps.extend(prior)
                 self._clear_run_views()
-            deps.extend(dep_list)
+            sdeps.extend(dep_list)
             return
         object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
@@ -1008,7 +1008,25 @@ class PagedRowBatchBase(PagedBatchBase):
         return [int(r.offset) for r in self.rows]
 
     def row_cache(self, idx: int) -> Any:
-        return self.rows[int(idx)]
+        rc = self.rows[int(idx)]
+        copy_template_flags(rc, self)
+        pending = [
+            a
+            for a in (
+                *object.__getattribute__(self, "_extra_deps"),
+                *object.__getattribute__(self, "_batch_deps"),
+            )
+            if isinstance(a, mx.array)
+        ]
+        if pending and callable(getattr(rc, "note_extra_deps", None)):
+            existing_fn = getattr(rc, "_pending_dense_deps", None)
+            existing_ids = (
+                {id(a) for a in existing_fn()} if callable(existing_fn) else set()
+            )
+            missing = [a for a in pending if id(a) not in existing_ids]
+            if missing:
+                rc.note_extra_deps(missing)
+        return rc
 
     def commit(self, *, stream: Any = None) -> None:
         for r in self.rows:

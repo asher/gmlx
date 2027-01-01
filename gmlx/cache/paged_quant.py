@@ -421,7 +421,12 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
         kt, vt = self._read_kv_tuples()
         if kt is None or vt is None:
             return None, None
-        return _dequantize_uniform(kt, vt, off, self.group_size, self.bits)
+        dk, dv = _dequantize_uniform(kt, vt, off, self.group_size, self.bits)
+        pending = self._pending_dense_deps()
+        if pending:
+            dk = mx.depends(dk, pending)
+        mx.async_eval(dk, dv)
+        return dk, dv
 
     def _detached_dense_copy(self, *, eval_now: bool = True) -> QuantizedKVCache:
         """Materialize a detached dense QuantizedKVCache, submitting the copy
@@ -1645,7 +1650,9 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
 
     def extract(self, idx: int) -> QuantizedKVCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        out = self._finalize_dense_batch(
+            self.rows[ri]._detached_dense_copy(eval_now=False)
+        )
         self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
         if out.keys is not None and out.values is not None:
             mx.async_eval(*out.keys, *out.values)
@@ -1750,16 +1757,24 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         kt = (k_out[0], k_out[1], k_out[2])
         vt = (v_out[0], v_out[1], v_out[2])
         if eval_now:
+            pending = self._collect_pending_batch_deps()
+            if pending:
+                kt = (mx.depends(kt[0], pending), kt[1], kt[2])
             mx.async_eval(*kt, *vt)
         return kt, vt
 
     def dequantize_for_apc(self):
-        kt, vt = self._materialize_padded_kv()
+        kt, vt = self._materialize_padded_kv(eval_now=False)
         if kt is None or vt is None or self._idx <= 0:
             return None, None
-        return _dequantize_uniform(
+        dk, dv = _dequantize_uniform(
             kt, vt, int(self._idx), self.group_size, self.bits
         )
+        pending = self._collect_pending_batch_deps()
+        if pending:
+            dk = mx.depends(dk, pending)
+        mx.async_eval(dk, dv)
+        return dk, dv
 
     @property
     def keys(self):

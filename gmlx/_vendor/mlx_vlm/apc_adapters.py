@@ -495,14 +495,37 @@ def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens):
     return out
 
 
+# gmlx: policy flags preserved across exact-cache clones, extracts, and disk shards.
+_KV_POLICY_FLAGS = (
+    "kv_quant_unsupported",
+    "kv_policy_exempt",
+    "_kvarn_refused",
+    "preserve_auxiliary_kv_state",
+    "dense_lift",
+)
+
+
 def _copy_kv_markers(src, dst):
     # gmlx: preserve kv policy markers across recursive CacheList / tuple / row clones.
     if dst is not None and not isinstance(dst, tuple):
-        if getattr(src, "kv_quant_unsupported", False):
-            setattr(dst, "kv_quant_unsupported", True)
-        if getattr(src, "kv_policy_exempt", False):
-            setattr(dst, "kv_policy_exempt", True)
+        for _flag in _KV_POLICY_FLAGS:
+            if getattr(src, _flag, False):
+                setattr(dst, _flag, True)
     return dst
+
+
+def _save_kv_markers(src, metadata, prefix):
+    # gmlx: persist kv policy markers into exact-shard metadata.
+    for _flag in _KV_POLICY_FLAGS:
+        if getattr(src, _flag, False):
+            metadata[f"{prefix}_{_flag}"] = "1"
+
+
+def _load_kv_markers(dst, metadata, prefix):
+    # gmlx: restore kv policy markers from exact-shard metadata.
+    for _flag in _KV_POLICY_FLAGS:
+        if metadata.get(f"{prefix}_{_flag}") == "1":
+            setattr(dst, _flag, True)
 
 
 def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):

@@ -61,7 +61,12 @@ import mlx.core as mx
 import numpy as np
 
 from ._stream_cleanup import clear_mlx_streams
-from .apc_adapters import reserve_checkpoint_capacity
+from .apc_adapters import (  # gmlx: persist all template KV policy flags
+    _copy_kv_markers,
+    _load_kv_markers,
+    _save_kv_markers,
+    reserve_checkpoint_capacity,
+)
 from .apc_coordinator import APCCoordinator, PrefillMemoryPlan
 from .apc_storage import APCNode, ByteTally, ComponentId, KVBlockHandle, StateHandle  # gmlx: stacked blocks
 from .kv_quant import from_config as kv_quant_from_config
@@ -371,11 +376,7 @@ def _clone_cache_entry_for_apc(
         def _sync_kv_markers(src_e: Any, dst_e: Any) -> None:
             if dst_e is None:
                 return
-            if not isinstance(dst_e, tuple):
-                if getattr(src_e, "kv_quant_unsupported", False):
-                    setattr(dst_e, "kv_quant_unsupported", True)
-                if getattr(src_e, "kv_policy_exempt", False):
-                    setattr(dst_e, "kv_policy_exempt", True)
+            _copy_kv_markers(src_e, dst_e)
             src_subs = getattr(src_e, "caches", None)
             dst_subs = getattr(dst_e, "caches", None)
             if isinstance(src_subs, (list, tuple)) and isinstance(
@@ -523,10 +524,7 @@ def _dense_checkpoint_prefix(prompt_cache: Sequence[Any], prefix_len: int) -> Li
             c.values = source.values[..., :prefix_len, :]
             c.offset = prefix_len
         # gmlx: preserve kv policy markers on trimmed dense prefix views.
-        if getattr(source, "kv_quant_unsupported", False):
-            setattr(c, "kv_quant_unsupported", True)
-        if getattr(source, "kv_policy_exempt", False):
-            setattr(c, "kv_policy_exempt", True)
+        _copy_kv_markers(source, c)
         out.append(c)
     return out
 
@@ -1919,10 +1917,7 @@ class DiskBlockStore:
                 except (TypeError, ValueError):
                     c.offset = 0
                 # gmlx: restore kv policy markers saved on kind="kv".
-                if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
-                    c.kv_quant_unsupported = True
-                if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
-                    c.kv_policy_exempt = True
+                _load_kv_markers(c, metadata, prefix)
                 return c
             k_entry = tensor_entries.get(f"{prefix}_k")
             v_entry = tensor_entries.get(f"{prefix}_v")
@@ -1955,10 +1950,7 @@ class DiskBlockStore:
             c.offset = off
             c.step = step
             # gmlx: restore kv policy markers saved on kind="kv".
-            if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
-                c.kv_quant_unsupported = True
-            if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
-                c.kv_policy_exempt = True
+            _load_kv_markers(c, metadata, prefix)
             eval_targets.extend([k, v])
             return c
 
@@ -1974,10 +1966,7 @@ class DiskBlockStore:
             c.offset = offset
             c._idx = idx
             # gmlx: restore kv policy markers saved on kind="rotating_kv".
-            if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
-                c.kv_quant_unsupported = True
-            if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
-                c.kv_policy_exempt = True
+            _load_kv_markers(c, metadata, prefix)
             if metadata.get(f"{prefix}_empty", "0") == "1":
                 return c
             k_entry = tensor_entries.get(f"{prefix}_k")
@@ -2206,10 +2195,7 @@ class DiskBlockStore:
             except Exception:  # gmlx: any failure to build or restore is a miss
                 return None
             # gmlx: restore kv policy markers saved on kind="checkpoint".
-            if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
-                cache.kv_quant_unsupported = True
-            if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
-                cache.kv_policy_exempt = True
+            _load_kv_markers(cache, metadata, prefix)
             eval_targets.extend(loaded_arrays)
             return cache
 
@@ -3178,10 +3164,7 @@ class DiskBlockStore:
             metadata[f"{prefix}_step"] = str(
                 int(getattr(c, "step", getattr(type(c), "step", 256)) or 0)
             )
-            if getattr(c, "kv_quant_unsupported", False):  # gmlx:
-                metadata[f"{prefix}_kv_quant_unsupported"] = "1"
-            if getattr(c, "kv_policy_exempt", False):  # gmlx:
-                metadata[f"{prefix}_kv_policy_exempt"] = "1"
+            _save_kv_markers(c, metadata, prefix)  # gmlx:
             if c.keys is None or c.values is None or off <= 0:
                 metadata[f"{prefix}_empty"] = "1"
                 return True
@@ -3216,10 +3199,7 @@ class DiskBlockStore:
                     metadata[f"{prefix}_offset"] = str(max(0, off_b))
                     metadata[f"{prefix}_idx"] = "0"
                     metadata[f"{prefix}_empty"] = "1"
-                    if getattr(c, "kv_quant_unsupported", False):
-                        metadata[f"{prefix}_kv_quant_unsupported"] = "1"
-                    if getattr(c, "kv_policy_exempt", False):
-                        metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                    _save_kv_markers(c, metadata, prefix)  # gmlx:
                     return True
                 start_b = getattr(c, "start_position", None)
                 if start_b is not None and int(start_b) != off_b - idx_b:
@@ -3231,10 +3211,7 @@ class DiskBlockStore:
                     metadata[f"{prefix}_max_size"] = str(max_sz_b)
                     metadata[f"{prefix}_offset"] = str(off_b)
                     metadata[f"{prefix}_idx"] = str(l_target)
-                    if getattr(c, "kv_quant_unsupported", False):
-                        metadata[f"{prefix}_kv_quant_unsupported"] = "1"
-                    if getattr(c, "kv_policy_exempt", False):
-                        metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                    _save_kv_markers(c, metadata, prefix)  # gmlx:
                     arrays[f"{prefix}_k"] = c.keys[
                         ..., idx_b - l_target : idx_b, :
                     ]
@@ -3254,10 +3231,7 @@ class DiskBlockStore:
                     int(getattr(c, "offset", 0) or 0)
                 )
                 metadata[f"{prefix}_idx"] = str(int(getattr(c, "_idx", 0) or 0))
-                if getattr(c, "kv_quant_unsupported", False):  # gmlx:
-                    metadata[f"{prefix}_kv_quant_unsupported"] = "1"
-                if getattr(c, "kv_policy_exempt", False):  # gmlx:
-                    metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                _save_kv_markers(c, metadata, prefix)  # gmlx:
                 if c.keys is None or c.values is None:
                     metadata[f"{prefix}_empty"] = "1"
                     return True
@@ -3391,10 +3365,7 @@ class DiskBlockStore:
         metadata[f"{prefix}_module"] = module_name
         metadata[f"{prefix}_qualname"] = qualname
         metadata[f"{prefix}_tree"] = json.dumps(structure, separators=(",", ":"))
-        if getattr(c, "kv_quant_unsupported", False):  # gmlx:
-            metadata[f"{prefix}_kv_quant_unsupported"] = "1"
-        if getattr(c, "kv_policy_exempt", False):  # gmlx:
-            metadata[f"{prefix}_kv_policy_exempt"] = "1"
+        _save_kv_markers(c, metadata, prefix)  # gmlx:
         return True
 
     def _write_exact_cache_snapshot(
@@ -5534,7 +5505,7 @@ def extract_prompt_cache_from_batch(
                 if got_sub is None:
                     return None
                 sub_out.append(got_sub)
-            return CacheList(*sub_out)
+            return _copy_kv_markers(c, CacheList(*sub_out))
         # gmlx: borrow live paged row views when storing a snapshot so
         # _store_exact_paged captures a zero-copy PageSpan instead of copying
         # the row to dense (covers PagedBatch*, BatchQSA, BatchMSA, BatchHyV4,

@@ -1599,7 +1599,9 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
 
     def extract(self, idx: int) -> KVCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        out = self._finalize_dense_batch(
+            self.rows[ri]._detached_dense_copy(eval_now=False)
+        )
         self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
         if out.keys is not None:
             if out.values is not None and int(out.values.shape[-1]) > 0:
@@ -1693,6 +1695,9 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
                 if dv > 0:
                     vals[bi : bi + 1, :, pad:end, :] = rv[:, :, :take, :]
         if eval_now:
+            pending = self._collect_pending_batch_deps()
+            if pending:
+                keys = mx.depends(keys, pending)
             if dv > 0:
                 mx.async_eval(keys, vals)
             else:
@@ -3519,7 +3524,9 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
 
     def extract(self, idx: int) -> RotatingKVCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        out = self._finalize_dense_batch(
+            self.rows[ri]._detached_dense_copy(eval_now=False)
+        )
         self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
         if out.keys is not None:
             if out.values is not None and int(out.values.shape[-1]) > 0:
@@ -3532,7 +3539,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         return self.extract(idx)
 
     def _materialize_padded_kv(
-        self, *, left_align: bool = False, extra_tail: int = 0
+        self,
+        *,
+        left_align: bool = False,
+        extra_tail: int = 0,
+        eval_now: bool = True,
     ) -> tuple[mx.array | None, mx.array | None]:
         """Materialize a dense [B, H, T_win, D] pair matching
         BatchRotatingKVCache._temporal_order for external readers. When
@@ -3593,10 +3604,14 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                 keys[bi : bi + 1, :, start:end, :] = rk
                 if dv > 0:
                     vals[bi : bi + 1, :, start:end, :] = rv
-        if dv > 0:
-            mx.async_eval(keys, vals)
-        else:
-            mx.async_eval(keys)
+        if eval_now:
+            pending = self._collect_pending_batch_deps()
+            if pending:
+                keys = mx.depends(keys, pending)
+            if dv > 0:
+                mx.async_eval(keys, vals)
+            else:
+                mx.async_eval(keys)
         return keys, vals
 
     @property
@@ -3644,7 +3659,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             if stamp is not None:
                 dense._gmlx_cascade = stamp
             return self._attach_pending_deps_to_dense(dense)
-        dense_rows = [r._detached_dense_copy() for r in self.rows]
+        dense_rows = [r._detached_dense_copy(eval_now=False) for r in self.rows]
         dense = self._finalize_dense_batch(BatchRotatingKVCache.merge(dense_rows))
         self._attach_pending_deps_to_dense(dense, eval_now=False)
         if dense.keys is not None and dense.values is not None:

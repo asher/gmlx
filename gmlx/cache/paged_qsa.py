@@ -1471,7 +1471,9 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
 
     def extract(self, idx: int) -> QSAKVCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        out = self._finalize_dense_batch(
+            self.rows[ri]._detached_dense_copy(eval_now=False)
+        )
         self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
         _eval_dense_qsa_arrays(out)
         return out

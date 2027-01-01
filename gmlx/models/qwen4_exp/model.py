@@ -3427,7 +3427,9 @@ class QSAKVCache(KVCache):
                     state[2][:, :p])
             state = head if len(state) == 3 else head + (
                 state[3][:, :, :p],)
-        return cls.from_state(state, e.meta_state)
+        from gmlx.cache.paged_base import copy_template_flags
+
+        return copy_template_flags(cls.from_state(state, e.meta_state), e)
 
     @property
     def meta_state(self):
@@ -5081,11 +5083,13 @@ class Attention(nn.Module):
                         check_blocks=("indexer" in self),
                     )
         n_ed_tail = 0
+        n_bd_tail = 0
         k_tail = k
         if is_pqsa_tail:
             ed_list = getattr(cache, "_extra_deps", None) or []
             bd_list = getattr(cache, "_batch_deps", None) or []
             n_ed_tail = len(ed_list)
+            n_bd_tail = len(bd_list)
             prev_deps = [*ed_list, *bd_list]
             if prev_deps:
                 k_tail = mx.depends(k, prev_deps)
@@ -5101,7 +5105,8 @@ class Attention(nn.Module):
         if is_pqsa_tail:
             if n_ed_tail:
                 del cache._extra_deps[:n_ed_tail]
-            cache._batch_deps = []
+            if n_bd_tail:
+                del cache._batch_deps[:n_bd_tail]
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
 
     def _attend(self, x, q, k, v, ik, mask, cache, positions,

@@ -2095,7 +2095,10 @@ def kvarn_batch_row(batch, cache, *, lease=None):
                         if isinstance(cache, PagedKVarNKVCache)
                         else cache
                     )
-                    return PagedBatchKVarNKVCache.merge([row])
+                    merged = PagedBatchKVarNKVCache.merge([row])
+                    if own_lease and not getattr(merged, "is_paged_kvarn", False):
+                        row_lease.release()
+                    return merged
                 if isinstance(cache, KVarNKVCache):
                     keys, values = cache._raw_single()
                 else:
@@ -2107,7 +2110,10 @@ def kvarn_batch_row(batch, cache, *, lease=None):
                         keys = values = None
                 if keys is not None and keys.shape[2]:
                     row.update_and_fetch(keys, values)
-                return PagedBatchKVarNKVCache.merge([row])
+                merged = PagedBatchKVarNKVCache.merge([row])
+                if own_lease and not getattr(merged, "is_paged_kvarn", False):
+                    row_lease.release()
+                return merged
             except (PagePoolOutOfMemoryError, ValueError):
                 if not own_lease:
                     raise

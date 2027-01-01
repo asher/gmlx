@@ -893,8 +893,11 @@ class QuantizedKVCache(_BaseCache):
             out.extend(batch)
         for src in (self, *rows):
             _copy_policy_flags(out, src)
-        if paged_deps and out.keys is not None:
-            out.keys = (mx.depends(out.keys[0], paged_deps), *out.keys[1:])
+        if paged_deps:
+            if out.keys is not None:
+                out.keys = (mx.depends(out.keys[0], paged_deps), *out.keys[1:])
+            else:
+                mx.async_eval(*paged_deps)
         if has_paged_row and out.keys is not None:
             mx.async_eval(*out.keys, *out.values)
         return out
