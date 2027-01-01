@@ -19,7 +19,7 @@ from ..deepseek_v32.language import Model as DSV32Model
 from ..mla import latent_length, max_absorbed_queries
 from .config import ModelConfig
 from .speculative_verifier import GlmMoeDsaExactSpeculativeVerifier, verify_logits
-from gmlx.cache.kv_append import depends_keys  # gmlx: keeps the in-place kv append
+from gmlx.cache.kv_append import depends_cache  # gmlx: keeps the in-place kv append
 
 _SPECULATIVE_VERIFIER = GlmMoeDsaExactSpeculativeVerifier()
 
@@ -101,7 +101,7 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
                 mask = sparse_mask
 
         if self.indexer is not None and cache is not None and cache[0] is not None:
-            depends_keys(cache[0], (cache[1].keys, cache[1].values))  # gmlx: keeps the in-place kv append
+            depends_cache(cache[0], cache[1])  # gmlx: keeps the in-place kv append
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -188,7 +188,10 @@ class GlmMoeDsaModel(DeepseekV32Model):
         if pipeline_rank != 0:
             h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
             if cache[-1] is not None:
-                cache[-1][0].keys = mx.depends(cache[-1][0].keys, h)
+                # gmlx: keep paged KVCache dependency without writing .keys
+                from gmlx.cache.kv_append import depends_keys
+
+                depends_keys(cache[-1][0], [h])
 
         if pipeline_size > 1:
             h = mx.distributed.all_gather(h)[: h.shape[0]]

@@ -43,9 +43,24 @@ def _groups(handles):
 
 def _gather_blocks_float_kv(pool, layer_idx: int, handles) -> tuple[mx.array, mx.array]:
     """Gather a layer's blocks as float (K, V), dequantizing 6-stream uniform
-    quantized layers on the fly."""
-    gathered = pool.gather_blocks_layer(layer_idx, handles)
+    quantized layers on the fly and handling 1/3/5-stream latent/QSA pools."""
+    streams = pool.layer_streams(layer_idx)
+    s_idx = (
+        (0, 1)
+        if (streams is not None and len(streams) in (3, 5))
+        else None
+    )
+    gathered = pool.gather_blocks_layer(layer_idx, handles, stream_indices=s_idx)
+    if len(gathered) == 1:
+        k0 = gathered[0]
+        v0 = mx.zeros(
+            (int(k0.shape[0]), int(k0.shape[1]), int(k0.shape[2]), 0),
+            dtype=k0.dtype,
+        )
+        return k0, v0
     if len(gathered) == 2:
+        return gathered[0], gathered[1]
+    if len(gathered) == 3:
         return gathered[0], gathered[1]
     if len(gathered) == 6:
         qcfg = getattr(pool, "kv_quant_config", None) or {}

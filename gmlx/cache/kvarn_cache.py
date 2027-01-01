@@ -1172,6 +1172,10 @@ class BatchKVarNKVCache(_KVarNStorage):
                 f"[kvarn] batch size {keys.shape[0]} does not match "
                 f"left_padding ({len(self.ends)} rows)."
             )
+        extra = self.__dict__.get("_extra_deps")
+        if extra and int(keys.shape[2]) > 0:
+            keys = mx.depends(keys, list(extra))
+            self.__dict__.pop("_extra_deps", None)
         if not self._allocated() or self.stage_k.shape[1] != keys.shape[1]:
             if self._pos:
                 raise RuntimeError("[kvarn] cache head count changed mid-stream.")
@@ -1692,6 +1696,7 @@ class BatchKVarNKVCache(_KVarNStorage):
                 setattr(self, f, None)
             self._idx = 0
             self._right_padding = None
+            self.__dict__.pop("_extra_deps", None)
             self._reset_rows([])
             return
         sel = mx.array(idx, dtype=mx.int32)

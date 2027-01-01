@@ -16,7 +16,7 @@ from ..mlp import DeepseekMLP as DeepseekV32MLP
 from ..rope_utils import initialize_rope
 from ..switch_layers import SwitchGLU
 from .config import ModelConfig
-from gmlx.cache.kv_append import depends_keys  # gmlx: keeps the in-place kv append
+from gmlx.cache.kv_append import depends_cache  # gmlx: keeps the in-place kv append
 
 
 class Indexer(nn.Module):
@@ -201,7 +201,7 @@ class DeepseekV32Attention(nn.Module):
                     sparse_mask = sparse_mask & mask
                 mask = sparse_mask
         if cache is not None and cache[0] is not None:
-            depends_keys(cache[0], (cache[1].keys, cache[1].values))  # gmlx: keeps the in-place kv append
+            depends_cache(cache[0], cache[1])  # gmlx: keeps the in-place kv append
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -413,7 +413,10 @@ class DeepseekV32Model(nn.Module):
         if pipeline_rank != 0:
             h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
             if cache[-1] is not None:
-                cache[-1][0].keys = mx.depends(cache[-1][0].keys, h)
+                # gmlx: keep paged KVCache dependency without writing .keys
+                from gmlx.cache.kv_append import depends_keys
+
+                depends_keys(cache[-1][0], [h])
 
         if pipeline_size > 1:
             h = mx.distributed.all_gather(h)[: h.shape[0]]

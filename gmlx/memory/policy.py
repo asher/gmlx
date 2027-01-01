@@ -2440,7 +2440,7 @@ def project_admission(gen, candidates):
             p_kind = getattr(p, "pool_kind", "dense")
             boot_bpt = float(getattr(p, "boot_per_token_bytes", 0.0) or 0.0)
             if not getattr(p, "supports_paged_view", False):
-                if p_kind in ("dense", "kvarn") and boot_bpt > 0.0:
+                if p_kind in ("dense", "kvarn", "qsa") and boot_bpt > 0.0:
                     boot_none_rem = max(0.0, boot_none_rem - boot_bpt)
                 continue
             try:
@@ -2456,7 +2456,7 @@ def project_admission(gen, candidates):
                 )
                 free_in_live = max(0, room_p - os_rec_p)
                 if free_in_live <= 0:
-                    if p_kind in ("dense", "kvarn") and boot_bpt > 0.0:
+                    if p_kind in ("dense", "kvarn", "qsa") and boot_bpt > 0.0:
                         boot_none_rem = max(0.0, boot_none_rem - boot_bpt)
                     continue
                 boot_win_rem = boot_bpt
@@ -2474,13 +2474,13 @@ def project_admission(gen, candidates):
                     is_win_rate = type(w) is int and w > 0
                     rate_val = _priced_rate(k)
                     if name == "_boot:None":
-                        if p_kind not in ("dense", "kvarn"):
+                        if p_kind not in ("dense", "kvarn", "qsa"):
                             continue
                         if boot_none_rem <= 0.0:
                             continue
                         if boot_bpt > 0.0:
                             rate_val = min(boot_none_rem, boot_bpt)
-                        elif p_kind == "kvarn" and has_dense_peer:
+                        elif p_kind in ("kvarn", "qsa") and has_dense_peer:
                             continue
                         else:
                             rate_val = boot_none_rem
@@ -2501,12 +2501,18 @@ def project_admission(gen, candidates):
                             w is None and "Paged" in name and "KVarN" in name
                         ):
                             continue
+                    elif p_kind == "qsa":
+                        if not (
+                            w is None and "Paged" in name and "QSA" in name
+                        ):
+                            continue
                     else:
                         if not (
                             w is None
                             and "Paged" in name
                             and "Window" not in name
                             and "KVarN" not in name
+                            and "QSA" not in name
                         ):
                             continue
                     tier_total += rate_val * width * _span(k, tokens)

@@ -374,6 +374,10 @@ def batch_rows(kv_cache):
     counters instead: the write index (or each row's end) of a full
     cache, the tokens written to a rolling one, less each row's left
     padding."""
+    if getattr(kv_cache, "is_paged_batch", False) and hasattr(kv_cache, "rows"):
+        positions = tuple(int(r.offset) for r in kv_cache.rows)
+        pads = tuple(int(p) for p in kv_cache._pads)
+        return positions, pads
     lp = getattr(kv_cache, "left_padding", None)
     if not isinstance(lp, mx.array):
         return None
@@ -399,12 +403,16 @@ def stamp_rows(cache):
     them, None for a cache of one sequence."""
     latents = [split_cache(c)[0] for c in cache]
     full = next((c for c in latents
-                 if c is not None and not isinstance(c, BatchRotatingKVCache)
+                 if c is not None
+                 and not isinstance(c, BatchRotatingKVCache)
+                 and not getattr(c, "is_paged_window", False)
                  and isinstance(getattr(c, "left_padding", None), mx.array)),
                 None)
     at = batch_rows(full)[0] if full is not None else None
     for c in latents:
-        if isinstance(c, BatchRotatingKVCache):
+        if isinstance(c, BatchRotatingKVCache) or getattr(
+            c, "is_paged_window", False
+        ):
             c.__dict__["_hy4_at"] = at
     return at
 
@@ -1128,6 +1136,7 @@ class HyV4FlashAttention(nn.Module):
 
     keep_sel = False
     _sinks_held = None
+    reads_paged_kv = True
 
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
@@ -1268,8 +1277,64 @@ class HyV4FlashAttention(nn.Module):
         576]: the output at the latent width, before ``unembed_out``."""
         kernel = _kq_tail_kernel("sdpa_sparse_decode")
         B, H, L, _ = q.shape
-        rows = kv.shape[2]
+        is_view = hasattr(kv, "materialize")
         r = self.kpool
+        if is_view and sel is not None:
+            pool_kernel = _kq_tail_kernel("sdpa_sparse_decode_pool")
+            c = kv.cache
+            if (
+                not self.window
+                and pool_kernel is not None
+                and getattr(c, "is_paged", False)
+                and not getattr(c, "is_paged_batch", False)
+                and not getattr(c, "is_paged_window", False)
+                and not getattr(c, "_dense_fallback", False)
+                and c.lease.admitted
+                and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q.dtype
+            ):
+                rows = int(c.offset)
+                start = max(0, offset // r * r)
+                lo = start
+                win = (
+                    c.pool.gather_lease_layer(
+                        c.lease, c.layer_idx, lo, rows - lo, stream_indices=(0,)
+                    )[0]
+                    if rows > lo
+                    else mx.zeros((B, 1, 0, int(q.shape[-1])), dtype=q.dtype)
+                )
+                win_mask = own = None
+                if L > 1:
+                    n = rows - lo
+                    held = n <= self.held_rows
+                    win_mask, own = (_step_positions if held else _positions)(
+                        offset, L, start, n, self.window, r, True
+                    )
+                if L == 1:
+                    idx = (sel[..., None] * r + _row_offsets(r)).reshape(B, 1, -1)
+                else:
+                    idx = self._picked_rows(sel, own, B, L)
+                idx = idx.astype(mx.int32)
+                ref, max_rows = c.pool.make_sdpa_pool_ref(
+                    [c.lease], c.layer_idx, [rows], stream_indices=(0,)
+                )
+                return pool_kernel(
+                    q,
+                    win,
+                    ref,
+                    idx,
+                    self.scale,
+                    sinks=self._sinks_as(q.dtype),
+                    win_mask=win_mask,
+                    score_tail=64,
+                    pool_stream_idx=0,
+                    max_pool_rows=max_rows,
+                )
+        if is_view:
+            kv = kv.materialize()
+        rows = kv.shape[2]
         # Window rows every query may read, from the first query's bound.
         if self.window:
             start = max(0, offset + 1 - self.window)
@@ -1316,7 +1381,9 @@ class HyV4FlashAttention(nn.Module):
             object.__setattr__(self, "_sinks_held", held)
         return held[1]
 
-    def _sparse_prefill_kq(self, q_nope, q_pe, kv, sel, offset: int):
+    def _sparse_prefill_kq(
+        self, q_nope, q_pe, kv, sel, offset: int, kv_new: Optional[mx.array] = None
+    ):
         """The chunk on kq's sparse prefill kernel, which reads each
         query's listed rows where they lie. None where it does not apply."""
         kernel = _kq_tail_kernel("sdpa_sparse_prefill")
@@ -1336,6 +1403,40 @@ class HyV4FlashAttention(nn.Module):
             [self._picked_rows(sel, own, B, L),
              mx.where(tail < q_pos[None, :, None], tail, -1)],
             axis=-1).astype(mx.int32)
+        if hasattr(kv, "materialize"):
+            pool_kernel = _kq_tail_kernel("sdpa_sparse_prefill_pool")
+            c = kv.cache
+            if (
+                not self.window
+                and pool_kernel is not None
+                and kv_new is not None
+                and getattr(c, "is_paged", False)
+                and not getattr(c, "is_paged_batch", False)
+                and not getattr(c, "_dense_fallback", False)
+                and c.lease.admitted
+                and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q.dtype
+                and kv_new.dtype == streams_c[0].dtype
+            ):
+                ref, max_rows = c.pool.make_sdpa_pool_ref(
+                    [c.lease], c.layer_idx, [int(c.offset)], stream_indices=(0,)
+                )
+                out = pool_kernel(
+                    q,
+                    kv_new,
+                    ref,
+                    idx,
+                    self.scale,
+                    1,
+                    sinks=self._sinks_as(q.dtype),
+                    score_tail=64,
+                    pool_stream_idx=0,
+                    max_pool_rows=max_rows,
+                )
+                return self.unembed_out(out)
+            kv = kv.materialize()
         out = kernel(q, kv, kv[:, 0], idx, self.scale, 1,
                      sinks=self._sinks_as(q.dtype), score_tail=64)
         return self.unembed_out(out)
@@ -1473,9 +1574,20 @@ class HyV4FlashAttention(nn.Module):
         cache's value slot holds nothing."""
         if kv_cache is None:
             return kv, 0
+        if hasattr(kv_cache, "sync_pending_offset"):
+            kv_cache.sync_pending_offset()
         B, _, L, _ = kv.shape
+        prev_off = int(kv_cache.offset)
         kv, _ = kv_cache.update_and_fetch(kv, _zero_values(B, L, kv.dtype))
         root_values(kv_cache)
+        if hasattr(kv, "materialize"):
+            if getattr(kv_cache, "is_paged_window", False):
+                vsp = int(kv_cache.valid_start_pos)
+                ret_len = (
+                    min(max(0, prev_off - vsp), int(kv_cache.max_size) - 1) + L
+                )
+                return kv, max(vsp, int(kv_cache.offset) - ret_len)
+            return kv, 0
         return kv, kv_cache.offset - kv.shape[2]
 
     def _select(self, x, qr, kv_cache, pool_cache, offset: int, pos=None,
@@ -1505,6 +1617,10 @@ class HyV4FlashAttention(nn.Module):
         for ``epilogue``. ``kv`` and ``q_rows`` are ``rows``'s, ``stored``
         the indexer's ``store`` where the caller built it."""
         kv_cache, pool_cache = split_cache(cache)
+        if kv_cache is not None and hasattr(kv_cache, "sync_pending_offset"):
+            kv_cache.sync_pending_offset()
+        if pool_cache is not None and hasattr(pool_cache, "sync_pending_offset"):
+            pool_cache.sync_pending_offset()
         offset = kv_cache.offset if kv_cache is not None else 0
         kv, base = self._store_rows(kv, kv_cache)
         sel = self._select(x, qr, kv_cache, pool_cache, offset, pos, stored)
@@ -1567,7 +1683,6 @@ class HyV4FlashAttention(nn.Module):
                      if ring else None)
         kv, _ = kv_cache.update_and_fetch(kv, _zero_values(B, 1, kv.dtype))
         root_values(kv_cache)
-        S = kv.shape[2]
 
         sel, binds = None, [False] * B
         if self.indexer is not None:
@@ -1580,13 +1695,109 @@ class HyV4FlashAttention(nn.Module):
             if sel is None:
                 _keep_writes(kv_cache, pool_cache)
 
-        if ring:
-            lo, win_mask = 0, ring_mask
+        is_paged_view = hasattr(kv, "materialize")
+        if (
+            is_paged_view
+            and not self.window
+            and kq
+            and sel is not None
+            and all(binds)
+            and not ring
+            and not getattr(kv_cache, "is_paged_window", False)
+            and getattr(kv_cache, "is_paged_batch", False)
+        ):
+            pool_kernel = _kq_tail_kernel("sdpa_sparse_decode_pool")
+            p_rows = kv_cache.rows
+            streams_c = kv_cache.pool.layer_streams(kv_cache.layer_idx)
+            q_cand = (
+                q_rows
+                if q_rows is not None
+                else mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1)
+            )
+            if (
+                pool_kernel is not None
+                and all(
+                    not r._dense_fallback and r.lease.admitted for r in p_rows
+                )
+                and streams_c is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q_cand.dtype
+            ):
+                r = self.kpool
+                q = q_cand
+                g_idx_rows = []
+                w_mask_rows = []
+                for p in positions:
+                    g0 = (p // r) * r
+                    row_ids = [g0 + j if g0 + j <= p else -1 for j in range(r)]
+                    g_idx_rows.append(row_ids)
+                    w_mask_rows.append([rid >= 0 for rid in row_ids])
+                g_idx = mx.array(g_idx_rows, dtype=mx.int32)
+                w_mask = mx.array(w_mask_rows, dtype=mx.bool_)[:, None, :]
+                leases = [row_c.lease for row_c in p_rows]
+                row_lens = [int(row_c.offset) for row_c in p_rows]
+                (win,) = kv_cache.pool.gather_rows_layer(
+                    leases, kv_cache.layer_idx, g_idx, row_lens, stream_indices=(0,)
+                )
+                idx = self._batch_picked(sel, positions, binds, (0,) * B)
+                ref, max_rows = kv_cache.pool.make_sdpa_pool_ref(
+                    leases, kv_cache.layer_idx, row_lens, stream_indices=(0,)
+                )
+                return self.unembed_out(
+                    pool_kernel(
+                        q,
+                        win,
+                        ref,
+                        idx,
+                        self.scale,
+                        sinks=self._sinks_as(q.dtype),
+                        win_mask=w_mask,
+                        score_tail=64,
+                        pool_stream_idx=0,
+                        max_pool_rows=max_rows,
+                    )
+                )
+
+        if is_paged_view:
+            kv = kv.materialize()
+        S = kv.shape[2]
+        if getattr(kv_cache, "is_paged_window", False) and getattr(
+            kv_cache, "is_paged_batch", False
+        ):
+            lo = 0
+            sk_rp = (
+                None
+                if is_paged_view
+                else getattr(kv_cache, "_skipped_right_pad", None)
+            )
+            w_starts = []
+            w_ends = []
+            for bi, row_c in enumerate(kv_cache.rows):
+                rpad_b = (
+                    int(sk_rp[bi])
+                    if sk_rp is not None and bi < len(sk_rp)
+                    else 0
+                )
+                end_b = max(0, S - rpad_b)
+                m_b = min(int(row_c.size()), end_b)
+                w_starts.append(end_b - m_b)
+                w_ends.append(end_b - 1)
+            win_mask = _batch_window_mask(
+                0,
+                S,
+                tuple(w_starts),
+                tuple(w_ends),
+            )
+            idx = None
         else:
-            lo, win_mask = self._batch_window(positions, pads, sel, binds, S)
+            if ring:
+                lo, win_mask = 0, ring_mask
+            else:
+                lo, win_mask = self._batch_window(positions, pads, sel, binds, S)
+            idx = (self._batch_picked(sel, positions, binds, pads)
+                   if sel is not None else None)
         win = kv[:, :, lo:] if lo else kv
-        idx = (self._batch_picked(sel, positions, binds, pads)
-               if sel is not None else None)
 
         if kq:
             q = (q_rows if q_rows is not None
@@ -1669,6 +1880,10 @@ class HyV4FlashAttention(nn.Module):
         B, L, _ = x.shape
         qr, q_flat, compressed = self.project(x)
         kv_cache, pool_cache = split_cache(cache)
+        if kv_cache is not None and hasattr(kv_cache, "sync_pending_offset"):
+            kv_cache.sync_pending_offset()
+        if pool_cache is not None and hasattr(pool_cache, "sync_pending_offset"):
+            pool_cache.sync_pending_offset()
         rows = batch_rows(kv_cache)
         if rows is not None:
             return self._close(
@@ -1702,16 +1917,22 @@ class HyV4FlashAttention(nn.Module):
             # A float32 graph: kq's matmuls hand back 16-bit rows, so
             # the attention runs at their width.
             kv = kv.astype(q_nope.dtype)
+        kv_new = kv
         kv, base = self._store_rows(kv, kv_cache)
-        S = kv.shape[2]
         sel = self._select(x, qr, kv_cache, pool_cache, offset, pos)
 
         out = None
         if L <= _GATHER_MAX_L:
             out = self._step_kq(q_nope, q_pe, kv, sel, offset, base)
         elif sel is not None:
-            out = self._sparse_prefill_kq(q_nope, q_pe, kv, sel, offset)
-        latent, k_pe = mx.split(kv, [self.kv_lora_rank], axis=-1)
+            out = self._sparse_prefill_kq(
+                q_nope, q_pe, kv, sel, offset, kv_new=kv_new
+            )
+        if out is None:
+            if hasattr(kv, "materialize"):
+                kv = kv.materialize()
+            S = kv.shape[2]
+            latent, k_pe = mx.split(kv, [self.kv_lora_rank], axis=-1)
         if out is not None:
             pass
         elif self.window:

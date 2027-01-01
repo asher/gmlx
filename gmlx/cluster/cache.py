@@ -128,8 +128,21 @@ def watch_prefix_cache(manager, prompt_cache) -> None:
     """``manager``, a prefix cache, stored a copy of ``prompt_cache``: the
     segment of each stand-in in it drops at once the entries of
     ``manager`` that hold a snapshot its follower drops for room."""
-    for c in prompt_cache:
-        if isinstance(c, RemoteSegmentCache):
+    seen_segs: set[int] = set()
+    stack = list(prompt_cache)
+    while stack:
+        c = stack.pop()
+        subs = getattr(c, "caches", None)
+        if isinstance(subs, (list, tuple)):
+            stack.extend(subs)
+            continue
+        if getattr(c, "holds_row_caches", False):
+            rows = getattr(c, "rows", None)
+            if isinstance(rows, (list, tuple)):
+                stack.extend(rows)
+                continue
+        if isinstance(c, RemoteSegmentCache) and id(c.segment) not in seen_segs:
+            seen_segs.add(id(c.segment))
             watch = getattr(c.segment, "watch_prefix_cache", None)
             if callable(watch):
                 watch(manager)

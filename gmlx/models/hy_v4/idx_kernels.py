@@ -81,12 +81,39 @@ def select(q, k, weights, topk, offset, mask):
         return mx.where(mask, scores, mx.finfo(scores.dtype).min)
 
     w = weights.astype(q.dtype)
+    is_view = hasattr(k, "materialize")
     if L == 1 or (L <= _DECODE_MAX_L and mask is not None):
+        if is_view:
+            c = k.cache
+            if (
+                not rows
+                and hasattr(_kq, "dsa_indexer_score_decode_pool")
+                and getattr(c, "is_paged", False)
+                and not getattr(c, "is_paged_batch", False)
+                and not getattr(c, "_dense_fallback", False)
+                and c.lease.admitted
+                and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q.dtype
+            ):
+                ref, max_kv = c.pool.make_sdpa_pool_ref(
+                    [c.lease], c.layer_idx, [S], stream_indices=(0,)
+                )
+                scores = _kq.dsa_indexer_score_decode_pool(
+                    q, ref, w, offset, 1, stream_idx=0, max_kv_len=max_kv
+                )
+                return mx.stop_gradient(
+                    _kq.dsa_topk_indices(hide(scores, mask), topk)
+                )
+            k = k.materialize()
         scores = _kq.dsa_indexer_score_decode(
             q, k.reshape(B, S, hd), w, offset, 1)
         return mx.stop_gradient(
             _kq.dsa_topk_indices(hide(scores, mask), topk))
 
+    if is_view:
+        k = k.materialize()
     if S != offset + L:
         return None
     # The kernels take tile multiples, and the top-k scans row r to its

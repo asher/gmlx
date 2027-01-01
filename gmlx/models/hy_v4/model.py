@@ -162,7 +162,16 @@ def _keep_writes(kv_cache, idx_cache) -> None:
     """Below the selection width no step reads the indexer's key write, so
     hang it on the keys of ``kv_cache``, which the next step reads, before
     it chains to the step-block eval."""
-    if idx_cache is not None and idx_cache.keys is not None:
+    if idx_cache is None:
+        return
+    if getattr(idx_cache, "is_paged", False) and not getattr(
+        idx_cache, "_dense_fallback", False
+    ):
+        arrs = idx_cache.pool_eval_arrays()
+        if arrs:
+            depends_keys(kv_cache, arrs)
+        return
+    if idx_cache.keys is not None:
         depends_keys(kv_cache, [idx_cache.keys])
 
 
@@ -338,6 +347,13 @@ def _one_row_entry(entry, template):
             raise ValueError(f"hy_v4: a batch of {len(entry.rows)} rows, "
                              "not one")
         return entry.rows[0]
+    if getattr(entry, "is_paged_batch", False) and hasattr(entry, "row_cache"):
+        if len(entry.rows) != 1:
+            raise ValueError(f"hy_v4: a batch of {len(entry.rows)} rows, "
+                             "not one")
+        return entry.row_cache(0)
+    if getattr(entry, "is_paged", False):
+        return entry
     inner = getattr(entry, "caches", None)
     if inner is not None:
         entry.caches = tuple(_one_row_entry(c, t)
@@ -667,6 +683,8 @@ class HyV4Indexer(nn.Module):
         if sel is not None:
             return sel
 
+        if hasattr(k, "materialize"):
+            k = k.materialize()
         scores = q @ k.swapaxes(-1, -2)
         scores = mx.maximum(scores, 0)
         scores = scores * weights.swapaxes(-1, -2)[..., None]
@@ -770,6 +788,8 @@ class HyV4Attention(nn.Module):
     bool mask and a sinks term meet in the same call.
     """
 
+    reads_paged_kv = True
+
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
         self.args = args
@@ -851,6 +871,61 @@ class HyV4Attention(nn.Module):
         if idx is not None and idx.dtype not in (mx.int32, mx.uint32):
             idx = idx.astype(mx.int32)
         sinks = self._sinks_as(q.dtype)
+        is_view = hasattr(kv, "materialize")
+        pool_kernel = (
+            _kq_tail_kernel("sdpa_sparse_decode_pool")
+            if is_view and idx is not None
+            else None
+        )
+        if is_view and pool_kernel is not None:
+            c = kv.cache
+            if (
+                getattr(c, "is_paged", False)
+                and not getattr(c, "is_paged_batch", False)
+                and not getattr(c, "_dense_fallback", False)
+                and c.lease.admitted
+                and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
+                and len(streams_c) >= 1
+                and streams_c[0].dtype in (mx.float16, mx.bfloat16)
+                and streams_c[0].dtype == q.dtype
+            ):
+                kv_len = int(c.offset)
+                ref, max_rows = c.pool.make_sdpa_pool_ref(
+                    [c.lease], c.layer_idx, [kv_len], stream_indices=(0,)
+                )
+                empty_win = mx.zeros(
+                    (B, 1, 0, int(kv.shape[-1])), dtype=q.dtype
+                )
+                outs = []
+                for j0 in range(0, L, _KQ_BLOCK):
+                    j1 = min(j0 + _KQ_BLOCK, L)
+                    qb = q if j1 - j0 == L else q[:, :, j0:j1]
+                    mb = None if mask is None else mask[j0:j1]
+                    ib = idx if j1 - j0 == L else idx[:, j0:j1]
+                    sel_mask = None
+                    if mb is not None:
+                        sel_mask = mx.take_along_axis(
+                            mx.broadcast_to(mb, (B,) + mb.shape), ib, axis=-1
+                        )
+                    outs.append(
+                        pool_kernel(
+                            qb,
+                            empty_win,
+                            ref,
+                            ib,
+                            self.scale,
+                            sinks=sinks,
+                            win_mask=None,
+                            sel_mask=sel_mask,
+                            score_tail=64,
+                            pool_stream_idx=0,
+                            max_pool_rows=max_rows,
+                        )
+                    )
+                out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+                return self.unembed_out(out)
+        if is_view:
+            kv = kv.materialize()
         outs = []
         for j0 in range(0, L, _KQ_BLOCK):
             j1 = min(j0 + _KQ_BLOCK, L)
@@ -970,6 +1045,8 @@ class HyV4Attention(nn.Module):
             out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
             return _output_gate(out, gate), top_k
 
+        if hasattr(kv, "materialize"):
+            kv = kv.materialize()
         latent, k_pe = split_rows(kv, self.kv_lora_rank)
         if top_k is not None:
             if L == 1:

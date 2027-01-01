@@ -312,6 +312,8 @@ def _is_msa_layer(args: "ModelArgs", layer_idx: int, is_sparse: bool) -> bool:
 
 
 class MiniMaxM3Attention(nn.Module):
+    reads_paged_kv = True
+
     def __init__(self, args: ModelArgs, is_sparse: bool = False, layer_idx: int = 0):
         super().__init__()
         self.num_attention_heads = args.num_attention_heads
@@ -449,19 +451,39 @@ class MiniMaxM3Attention(nn.Module):
 
         queries = self.rope(queries, offset=offset)
         keys = self.rope(keys, offset=offset)
-        K, V, IK = cache.update_and_fetch_msa(keys, values, ik)
-        S = K.shape[2]
+        if getattr(cache, "is_paged_msa", False) and not getattr(
+            cache, "_dense_fallback", False
+        ):
+            K, V, IK = cache.update_and_fetch_msa_views(keys, values, ik)
+            S = int(cache.offset)
+        else:
+            K, V, IK = cache.update_and_fetch_msa(keys, values, ik)
+            S = K.shape[2]
 
         blk = self.block_size
         nblk = (S + blk - 1) // blk
         if nblk <= self.topk_blocks:
             # Every block is selectable -> selection keeps everything and MSA
-            # is exactly dense causal attention. Run the cheap form.
-            out = self._dense_sdpa(queries, K, V, offset, L, S)
-        elif L == 1:
-            out = self._msa_decode(queries, K, V, IK, iq, S, nblk)
+            # is exactly dense causal attention. Run the cheap form (or pool
+            # SDPA when K/V are PagedKVView handles).
+            if hasattr(K, "materialize"):
+                out = scaled_dot_product_attention(
+                    queries,
+                    K,
+                    V,
+                    cache=cache,
+                    scale=self.scale,
+                    mask="causal" if L > 1 else None,
+                )
+            else:
+                out = self._dense_sdpa(queries, K, V, offset, L, S)
         else:
-            out = self._msa_prefill(queries, K, V, IK, iq, offset, L, S, nblk)
+            if hasattr(K, "materialize"):
+                K, V, IK = cache._read_msa_triple()
+            if L == 1:
+                out = self._msa_decode(queries, K, V, IK, iq, S, nblk)
+            else:
+                out = self._msa_prefill(queries, K, V, IK, iq, offset, L, S, nblk)
 
         return out.transpose(0, 2, 1, 3).reshape(B, L, -1)
 

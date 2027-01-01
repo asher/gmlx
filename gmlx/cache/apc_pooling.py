@@ -684,25 +684,16 @@ def install_batched_cachelist_admission() -> None:
         batched_eval = []
         replaced = []
         ingested_b = None
+        from .paged_kv import (
+            _entry_has_active_paged,
+            _reconcile_paged_extend_pair,
+            ingest_dense_stack_for_paged_batch,
+        )
+
         if any(
-            (
-                (
-                    getattr(ca, "is_paged_batch", False)
-                    or getattr(ca, "is_paged", False)
-                )
-                and not getattr(ca, "_dense_fallback", False)
-            )
-            and not (
-                (
-                    getattr(cb, "is_paged_batch", False)
-                    or getattr(cb, "is_paged", False)
-                )
-                and not getattr(cb, "_dense_fallback", False)
-            )
+            _entry_has_active_paged(ca) and not _entry_has_active_paged(cb)
             for ca, cb in zip(cache_a, cache_b)
         ):
-            from .paged_kv import ingest_dense_stack_for_paged_batch
-
             ingested_b = ingest_dense_stack_for_paged_batch(
                 list(cache_a), list(cache_b)
             )
@@ -711,6 +702,15 @@ def install_batched_cachelist_admission() -> None:
 
         orig_a_ids: set[int] = set()
         _collect_cache_ids(cache_a, orig_a_ids)
+        orig_a_leaves: set[int] = set()
+        _leaf_stack = list(cache_a)
+        while _leaf_stack:
+            _c = _leaf_stack.pop()
+            _subs = getattr(_c, "caches", None)
+            if isinstance(_subs, (list, tuple)):
+                _leaf_stack.extend(_subs)
+            else:
+                orig_a_leaves.add(id(_c))
         mutated_a: list[tuple[Any, int | None, bool, Any]] = []
 
         def _is_unallocated_arrays_cache(c_obj: Any) -> bool:
@@ -748,6 +748,8 @@ def install_batched_cachelist_admission() -> None:
                 if isinstance(caches_c, (list, tuple)):
                     stack.extend(reversed(caches_c))
                     continue
+                if id(cur) not in orig_a_leaves:
+                    continue
                 is_unalloc = _is_unallocated_arrays_cache(cur)
                 mutated_a.append(
                     (
@@ -772,37 +774,12 @@ def install_batched_cachelist_admission() -> None:
                 ca_orig = ca_in
                 ca: Any = _promote(ca_in)
                 cb: Any = _promote(cb_in)
-                ca_paged = getattr(ca, "is_paged_batch", False) and not getattr(
-                    ca, "_dense_fallback", False
-                )
-                cb_paged = getattr(cb, "is_paged_batch", False) and not getattr(
-                    cb, "_dense_fallback", False
-                )
-                if ca_paged != cb_paged:
-                    if ca_paged:
-                        to_dense = getattr(ca, "to_dense_batch", None)
-                        if callable(to_dense):
-                            ca = to_dense()
-                    if cb_paged:
-                        to_dense = getattr(cb, "to_dense_batch", None)
-                        if callable(to_dense):
-                            cb = to_dense()
-                if not (ca_paged and cb_paged):
-                    if getattr(ca, "is_paged_batch", False) and getattr(
-                        ca, "_dense_fallback", False
-                    ):
-                        to_dense = getattr(ca, "to_dense_batch", None)
-                        if callable(to_dense):
-                            ca = to_dense()
-                    if getattr(cb, "is_paged_batch", False) and getattr(
-                        cb, "_dense_fallback", False
-                    ):
-                        to_dense = getattr(cb, "to_dense_batch", None)
-                        if callable(to_dense):
-                            cb = to_dense()
+                ca, cb, _dem = _reconcile_paged_extend_pair(ca, cb)
+                for _d in _dem:
+                    if _d is not ca and _d is not cb:
+                        replaced.append(_d)
                 extended.append(ca)
-                if ca is ca_orig:
-                    _record_mutated_targets(ca)
+                _record_mutated_targets(ca)
                 ca.extend(cb)
                 if not _collect_no_copy_eval(ca, batched_eval):
                     eval_cache(ca)
@@ -850,6 +827,8 @@ def install_batched_cachelist_admission() -> None:
                 release_prompt_cache(extended, _seen=set(orig_a_ids))
             if ingested_b is not None:
                 release_prompt_cache(ingested_b, _seen=set(orig_a_ids))
+            if replaced:
+                release_prompt_cache(replaced, _seen=set(orig_a_ids))
             raise
         finally:
             mutated_a.clear()

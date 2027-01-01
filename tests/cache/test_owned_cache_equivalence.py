@@ -110,9 +110,11 @@ OWNED_FIXES = {
     "RotatingKVCache": {f"RotatingKVCache/{k}" for k in _TRIMMED},
     "RotatingKVCache keep": {f"RotatingKVCache keep/{k}" for k in _TRIMMED},
     # from_state orders meta_state before state and preserves keep > 0 _idx,
-    # and prefix_cache_restore un-rotates 4-tuple snapshots when keep == 0.
+    # prefix_cache_snapshot slices keep == 0 buffers to _idx, and
+    # prefix_cache_restore un-rotates 4-tuple snapshots when keep == 0.
     "BufferedRotatingKVCache": {
         "BufferedRotatingKVCache/029 from_state",
+        "BufferedRotatingKVCache/039 prefix_cache_snapshot",
         "BufferedRotatingKVCache/040 prefix_cache_restore",
     },
     "BatchRotatingKVCache": {

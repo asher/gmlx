@@ -653,7 +653,9 @@ class Glm5NextIndexer(nn.Module):
 
 
 def _dequantized(kv, cache):
-    """Materialize a possibly-quantized KV fetch as a dense array."""
+    """Materialize a possibly-quantized or paged-view KV fetch as a dense array."""
+    if hasattr(kv, "materialize"):
+        return kv.materialize()
     if isinstance(kv, tuple):
         # Cache fetches are lazy strided slices. mlx < 0.32.2
         # dequantize corrupts strided biases operands (mlx #4381). The
@@ -738,6 +740,7 @@ class Glm5NextMLAAttention(nn.Module):
     # _dequantized reads an affine-quantized latent fetch, so
     # kv_policy.attention_kv_decline lets --kv-bits quantize these layers.
     reads_quantized_kv = True
+    reads_paged_kv = True
 
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -1026,32 +1029,77 @@ class Glm5NextMLAAttention(nn.Module):
             # visible pool member or the tail, so no mask is needed. An MTP
             # verify (L = 2..8) is L such steps, one gather per query with
             # its own tail: no host sync, unlike the block route below.
-            latent_d = _dequantized(latent_all, kv_cache)
             q_n = self.embed_q(q)
-            # A spill (a query handed pools its block-mates completed) needs
-            # fewer than select_k visible pools for the block's first query;
-            # past that depth no mask is needed, and a maskless single-query
-            # call keeps the fused hd512 attention route (an array mask
-            # sends it to the materialized fallback).
             spill = (L > 1 and (offset + 1) // self._kpool
                      < self.indexer.select_k)
-            indexed = (_indexed_sdpa() if _SPARSE_INDEXED and B == 1
-                       and q_n.shape[-1] == 512
-                       and q_n.dtype == latent_d.dtype
-                       and q_n.dtype in (mx.float16, mx.bfloat16) else None)
-            if indexed is not None:
-                idx = self._sparse_decode_index(
-                    latent_d, sel_pools, offset, L, spill)
-                out = indexed(q_n, latent_d, idx, self.scale)
-            else:
-                outs = []
-                for j in range(L):
-                    kv_g, gmask = self._sparse_decode_keys(
-                        latent_d, sel_pools[:, j], offset + j, B, spill=spill)
-                    outs.append(scaled_dot_product_attention(
-                        q_n[:, :, j:j + 1], kv_g, kv_g, cache=None,
-                        scale=self.scale, mask=gmask))
-                out = outs[0] if L == 1 else mx.concatenate(outs, axis=2)
+            out = None
+            if (
+                hasattr(latent_all, "materialize")
+                and _SPARSE_INDEXED
+                and B == 1
+                and q_n.shape[-1] == 512
+                and q_n.dtype == latent_all.dtype
+                and q_n.dtype in (mx.float16, mx.bfloat16)
+            ):
+                c_view = latent_all.cache
+                row_c = (
+                    c_view.rows[0]
+                    if getattr(c_view, "is_paged_batch", False)
+                    and len(getattr(c_view, "rows", ())) == 1
+                    else c_view
+                )
+                pool_op = getattr(getattr(row_c, "pool", None), "_kq", None)
+                indexed_pool = (
+                    getattr(pool_op, "sdpa_fa_indexed_pool", None)
+                    if pool_op is not None
+                    else None
+                )
+                if (
+                    indexed_pool is not None
+                    and getattr(row_c, "is_paged", False)
+                    and not getattr(row_c, "_dense_fallback", False)
+                    and row_c.lease.admitted
+                    and (streams_c := row_c.pool.layer_streams(row_c.layer_idx))
+                    is not None
+                    and len(streams_c) == 1
+                    and streams_c[0].dtype == q_n.dtype
+                ):
+                    idx = self._sparse_decode_index(
+                        latent_all, sel_pools, offset, L, spill
+                    )
+                    ref, max_kv = row_c.pool.make_sdpa_pool_ref(
+                        [row_c.lease],
+                        row_c.layer_idx,
+                        [int(row_c.offset)],
+                        stream_indices=(0,),
+                    )
+                    out = indexed_pool(
+                        q_n,
+                        ref,
+                        idx,
+                        self.scale,
+                        kv_stream_idx=0,
+                        max_kv_len=max_kv,
+                    )
+            if out is None:
+                latent_d = _dequantized(latent_all, kv_cache)
+                indexed = (_indexed_sdpa() if _SPARSE_INDEXED and B == 1
+                           and q_n.shape[-1] == 512
+                           and q_n.dtype == latent_d.dtype
+                           and q_n.dtype in (mx.float16, mx.bfloat16) else None)
+                if indexed is not None:
+                    idx = self._sparse_decode_index(
+                        latent_d, sel_pools, offset, L, spill)
+                    out = indexed(q_n, latent_d, idx, self.scale)
+                else:
+                    outs = []
+                    for j in range(L):
+                        kv_g, gmask = self._sparse_decode_keys(
+                            latent_d, sel_pools[:, j], offset + j, B, spill=spill)
+                        outs.append(scaled_dot_product_attention(
+                            q_n[:, :, j:j + 1], kv_g, kv_g, cache=None,
+                            scale=self.scale, mask=gmask))
+                    out = outs[0] if L == 1 else mx.concatenate(outs, axis=2)
             out = self.unembed_out(out)
         elif sel_pools is not None:
             # Sparse prefill/chunk: gathered keys past the streaming

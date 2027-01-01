@@ -627,7 +627,11 @@ def _whole_layer_plan(
 
     if layer.attn.is_kv_source or layer.attn.is_index_source:
         return None
-    if local_cache is None or local_cache.keys is None:
+    if (
+        local_cache is None
+        or type(local_cache) not in (RotatingKVCache, BatchRotatingKVCache)
+        or local_cache.keys is None
+    ):
         return None
     if engram:
         if engram_rows is None or engram_mask is not None:

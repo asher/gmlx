@@ -738,8 +738,30 @@ class NemochonkIndexer(nn.Module):
         )
         if on_gpu:
             score_dec = _kq_op("dsa_indexer_score_decode")
+            score_dec_pool = _kq_op("dsa_indexer_score_decode_pool")
             topk_op = _kq_op("dsa_topk_indices")
             full_topk = _kq_op("dsa_indexer_topk")
+            if (
+                1 <= q_len <= 8
+                and topk_op is not None
+                and score_dec_pool is not None
+                and iq.dtype in (mx.bfloat16, mx.float16)
+                and getattr(cache, "is_paged_nemochonk", False)
+                and not getattr(cache, "_dense_fallback", False)
+                and cache.lease.admitted
+                and not cache.lease.single_run
+                and (streams_c := cache.pool.layer_streams(cache.layer_idx))
+                is not None
+                and len(streams_c) >= 3
+                and streams_c[2].dtype == iq.dtype
+                and _kq_indexer_supports_heads(score_dec_pool, self.n_heads)
+            ):
+                ref, max_kv = cache.make_pool_ref(stream_indices=(2,))
+                scores = score_dec_pool(
+                    iq, ref, iw, q_offset, 1, stream_idx=0, max_kv_len=max_kv
+                )
+                sel = topk_op(scores, self.top_k)
+                return sel.squeeze(1) if sel.ndim == 4 else sel
             if (
                 1 <= q_len <= 8
                 and score_dec is not None
@@ -782,6 +804,50 @@ class NemochonkIndexer(nn.Module):
         """Return ``[B_s, q_len, top_k]`` selected indices across sparse batch rows."""
         iq, iw = self.encode_q_weights(x)
         q_offsets = [r.offset - q_len for r in rows]
+        batch_sel_pool = _kq_op("qsa_batch_sparse_select_pool")
+        if (
+            batch_sel_pool is not None
+            and not self.training
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and 1 <= q_len <= 8
+            and iq.dtype in (mx.bfloat16, mx.float16)
+            and self.head_dim == 128
+            and _kq_indexer_supports_heads(batch_sel_pool, self.n_heads)
+            and self.top_k in (512, 2048)
+            and rows
+            and all(
+                getattr(r, "is_paged_nemochonk", False)
+                and not getattr(r, "_dense_fallback", False)
+                and r.lease.admitted
+                for r in rows
+            )
+            and len({id(r.pool) for r in rows}) == 1
+            and len({r.layer_idx for r in rows}) == 1
+            and (streams_c := rows[0].pool.layer_streams(rows[0].layer_idx))
+            is not None
+            and len(streams_c) >= 3
+            and streams_c[2].dtype == iq.dtype
+        ):
+            pool0 = rows[0].pool
+            li0 = rows[0].layer_idx
+            ref, max_kv = pool0.make_sdpa_pool_ref(
+                [r.lease for r in rows],
+                li0,
+                [int(r.offset) for r in rows],
+                stream_indices=(2,),
+            )
+            sel = batch_sel_pool(
+                iq,
+                ref,
+                iw,
+                q_offsets,
+                1,
+                self.top_k,
+                stream_idx=0,
+                max_kv_len=max_kv,
+            )
+            return sel.squeeze(1) if sel.ndim == 4 else sel
         batch_sel = _kq_op("qsa_batch_sparse_select")
         if (
             batch_sel is not None
@@ -836,6 +902,8 @@ class NemochonkIndexer(nn.Module):
 class NemochonkSparseMQA(nn.Module):
     """NoPE Multi-Query Attention with Lightning sparse key selection."""
 
+    reads_paged_kv = True
+
     def __init__(self, args: ModelArgs):
         super().__init__()
         dim = args.hidden_size
@@ -870,6 +938,54 @@ class NemochonkSparseMQA(nn.Module):
         rows: List[NemochonkAttnCache],
         pages: mx.array,
     ) -> mx.array:
+        sparse_pool = _kq_op("qsa_batch_sparse_attend_pool")
+        if (
+            sparse_pool is not None
+            and not self.training
+            and rows
+            and len(rows) == q.shape[0]
+            and q.shape[2] >= 1
+            and self.head_dim > 0
+            and self.head_dim == self.v_head_dim
+            and self.head_dim <= 256
+            and self.head_dim % 32 == 0
+            and all(
+                getattr(r, "is_paged_nemochonk", False)
+                and not getattr(r, "_dense_fallback", False)
+                and r.lease.admitted
+                for r in rows
+            )
+            and len({id(r.pool) for r in rows}) == 1
+            and len({r.layer_idx for r in rows}) == 1
+        ):
+            pool0 = rows[0].pool
+            li0 = rows[0].layer_idx
+            sts = pool0.layer_streams(li0)
+            if (
+                sts is not None
+                and len(sts) >= 2
+                and sts[0].dtype in (mx.bfloat16, mx.float16)
+                and sts[1].dtype == sts[0].dtype
+                and q.dtype in (sts[0].dtype, mx.float32)
+            ):
+                ref, max_kv = pool0.make_sdpa_pool_ref(
+                    [r.lease for r in rows],
+                    li0,
+                    [int(r.offset) for r in rows],
+                    stream_indices=(0, 1),
+                )
+                return sparse_pool(
+                    q,
+                    ref,
+                    pages,
+                    self.scale,
+                    page_rows=1,
+                    tail_page=False,
+                    causal=True,
+                    k_stream_idx=0,
+                    v_stream_idx=1,
+                    max_kv_len=max_kv,
+                )
         sparse_op = _kq_op("qsa_batch_sparse_attend")
         segs = [r.kv_segments() for r in rows]
         kbs = [s[0] for s in segs]
@@ -939,6 +1055,51 @@ class NemochonkSparseMQA(nn.Module):
         q: mx.array,
         rows: List[NemochonkAttnCache],
     ) -> mx.array:
+        dense_pool = _kq_op("qsa_batch_dense_attend_pool")
+        if (
+            dense_pool is not None
+            and not self.training
+            and rows
+            and len(rows) == q.shape[0]
+            and q.shape[2] >= 1
+            and self.head_dim > 0
+            and self.head_dim == self.v_head_dim
+            and self.head_dim <= 256
+            and self.head_dim % 32 == 0
+            and all(
+                getattr(r, "is_paged_nemochonk", False)
+                and not getattr(r, "_dense_fallback", False)
+                and r.lease.admitted
+                for r in rows
+            )
+            and len({id(r.pool) for r in rows}) == 1
+            and len({r.layer_idx for r in rows}) == 1
+        ):
+            pool0 = rows[0].pool
+            li0 = rows[0].layer_idx
+            sts = pool0.layer_streams(li0)
+            if (
+                sts is not None
+                and len(sts) >= 2
+                and sts[0].dtype in (mx.bfloat16, mx.float16)
+                and sts[1].dtype == sts[0].dtype
+                and q.dtype in (sts[0].dtype, mx.float32)
+            ):
+                ref, max_kv = pool0.make_sdpa_pool_ref(
+                    [r.lease for r in rows],
+                    li0,
+                    [int(r.offset) for r in rows],
+                    stream_indices=(0, 1),
+                )
+                return dense_pool(
+                    q,
+                    ref,
+                    self.scale,
+                    causal=True,
+                    k_stream_idx=0,
+                    v_stream_idx=1,
+                    max_kv_len=max_kv,
+                )
         dense_op = _kq_op("qsa_batch_dense_attend")
         segs = [r.kv_segments() for r in rows]
         kbs = [s[0] for s in segs]
@@ -1162,7 +1323,13 @@ class NemochonkSparseMQA(nn.Module):
                 )
             cache.append(k, v, ik)
             if cache.offset <= top_k:
-                if cache.tail_len == 0:
+                is_split_paged = (
+                    getattr(cache, "is_paged_nemochonk", False)
+                    and not getattr(cache, "_dense_fallback", False)
+                    and cache.lease.admitted
+                    and not cache.lease.single_run
+                )
+                if cache.tail_len == 0 and not is_split_paged:
                     n = cache.offset
                     kf = cache._kb[..., :n, :]
                     vf = cache._vb[..., :n, :]
@@ -2240,6 +2407,15 @@ def _sparse_prefill_half_precision(model, prompt_cache) -> bool:
 
     for c in prefill_decay._walk_caches(prompt_cache):
         if isinstance(c, NemochonkAttnCache):
+            if getattr(c, "is_paged_nemochonk", False) and not getattr(
+                c, "_dense_fallback", False
+            ):
+                streams = c.pool.layer_streams(c.layer_idx)
+                if streams is not None and any(
+                    st.dtype not in _HALF_DTYPES for st in streams
+                ):
+                    return False
+                continue
             for arr in (c._kb, c._vb, c._ib):
                 if arr is not None and arr.dtype not in _HALF_DTYPES:
                     return False

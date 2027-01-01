@@ -293,6 +293,27 @@ def apc_disk_namespace(
     return f"{model_path}#s{ADAPTER_SCHEMA_VERSION}-{fingerprint:08x}"
 
 
+# gmlx: unwrap nested CacheList containers in _exact_cache entries.
+def _iter_exact_cache_leaves(items: Any):
+    stack = list(reversed(items or ()))
+    while stack:
+        node = stack.pop()
+        subs = getattr(node, "caches", None)
+        if isinstance(subs, (list, tuple)):
+            stack.extend(reversed(subs))
+            continue
+        yield node
+
+
+def _release_exact_cache_entry(entry: Any) -> None:
+    if entry is None:
+        return
+    for leaf in _iter_exact_cache_leaves(getattr(entry, "prompt_cache", None)):
+        rel = getattr(leaf, "release", None)
+        if callable(rel):
+            rel()
+
+
 def _copy_mlx_array(x: mx.array) -> mx.array:
     """Materialize ``x`` into a fresh MLX-owned contiguous buffer."""
     return mx.contiguous(mx.array(x, dtype=x.dtype))
@@ -1952,6 +1973,11 @@ class DiskBlockStore:
             c = lm_cache.RotatingKVCache(max_size=max_size, keep=keep)
             c.offset = offset
             c._idx = idx
+            # gmlx: restore kv policy markers saved on kind="rotating_kv".
+            if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+                c.kv_quant_unsupported = True
+            if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+                c.kv_policy_exempt = True
             if metadata.get(f"{prefix}_empty", "0") == "1":
                 return c
             k_entry = tensor_entries.get(f"{prefix}_k")
@@ -2179,6 +2205,11 @@ class DiskBlockStore:
                 )
             except Exception:  # gmlx: any failure to build or restore is a miss
                 return None
+            # gmlx: restore kv policy markers saved on kind="checkpoint".
+            if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+                cache.kv_quant_unsupported = True
+            if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+                cache.kv_policy_exempt = True
             eval_targets.extend(loaded_arrays)
             return cache
 
@@ -2234,6 +2265,11 @@ class DiskBlockStore:
             return None
         if num_layers <= 0 or block_size <= 0:
             return None
+        # gmlx: restore zero-width MLA value tensor entries from shard metadata.
+        restored_entries = _restore_empty_tensor_entries(tensor_entries, file_metadata)
+        if restored_entries is None:
+            return None
+        tensor_entries = restored_entries
 
         token_start = start_idx * block_size
         token_end = token_start + len(block_indices) * block_size
@@ -2333,6 +2369,20 @@ class DiskBlockStore:
             except Exception as e:
                 logger.warning("APC disk shard load failed for %s: %s", shard_path, e)
                 return None
+            # gmlx: reconstruct zero-width MLA value tensors from shard metadata.
+            restored_entries = _restore_empty_tensor_entries(
+                _tensor_entries, file_metadata
+            )
+            if restored_entries is None:
+                return None
+            for _ename, _eent in restored_entries.items():
+                if (
+                    _eent.get(_EMPTY_TENSOR_MARKER) is True
+                    and _ename not in shard_arrays
+                ):
+                    shard_arrays[_ename] = mx.zeros(
+                        tuple(_eent["shape"]), dtype=_eent["mlx_dtype"]
+                    )
             if any(
                 f"{kind}{layer_idx}" not in shard_arrays
                 for layer_idx in range(shard_layers)
@@ -2781,11 +2831,15 @@ class DiskBlockStore:
                     k_parts = []
                     v_parts = []
                     for r0, r1 in ranges:
+                        streams_li = pool.layer_streams(li)  # gmlx: handle 1/3/5-stream pools
+                        n_st = len(streams_li) if streams_li is not None else 2  # gmlx: handle 1/3/5-stream pools
+                        s_idx = (0, 1) if n_st in (3, 5) else None  # gmlx: gather only K/V for QSA/MSA/Nemochonk
                         gathered = pool.gather_pages_layer(
                             li,
                             page_span.pages,
                             int(page_span_row_offset) + r0 * bs,
                             (r1 - r0) * bs,
+                            stream_indices=s_idx,  # gmlx: stream subset for 3/5-stream pools
                         )
                         if len(gathered) == 6:  # gmlx: dequantize 6-stream uniform affine slab pages
                             qcfg = getattr(pool, "kv_quant_config", None) or {}
@@ -2798,6 +2852,12 @@ class DiskBlockStore:
                             gv = mx.dequantize(
                                 vw, vs, vb, group_size=q_gs, bits=q_bits
                             )
+                        elif len(gathered) == 1:  # gmlx: 1-stream width-0 V latent pool
+                            gk = gathered[0]  # gmlx: 1-stream width-0 V latent pool
+                            gv = mx.zeros(  # gmlx: 1-stream width-0 V latent pool
+                                (int(gk.shape[0]), int(gk.shape[1]), int(gk.shape[2]), 0),  # gmlx: 1-stream width-0 V latent pool
+                                dtype=gk.dtype,  # gmlx: 1-stream width-0 V latent pool
+                            )  # gmlx: 1-stream width-0 V latent pool
                         else:
                             gk, gv = gathered[0], gathered[1]
                         k_parts.append(gk)
@@ -3129,18 +3189,81 @@ class DiskBlockStore:
             arrays[f"{prefix}_v"] = c.values[..., :off, :]
             return True
 
+        # gmlx: unwrap paged window caches to their dense rotating copy so
+        # synchronous disk spills never serialize live pool handles or
+        # uncanonicalized BufferedRotatingKVCache slack.
+        if getattr(c, "is_paged_window", False):
+            c = c._detached_dense_copy()
+
         if isinstance(c, lm_cache.RotatingKVCache):
-            metadata[f"{prefix}_kind"] = "rotating_kv"
-            metadata[f"{prefix}_keep"] = str(int(getattr(c, "keep", 0) or 0))
-            metadata[f"{prefix}_max_size"] = str(int(getattr(c, "max_size")))
-            metadata[f"{prefix}_offset"] = str(int(getattr(c, "offset", 0) or 0))
-            metadata[f"{prefix}_idx"] = str(int(getattr(c, "_idx", 0) or 0))
-            if c.keys is None or c.values is None:
-                metadata[f"{prefix}_empty"] = "1"
+            # gmlx: canonicalize keep == 0 BufferedRotatingKVCache on sync
+            # disk spills (full window -> rotating_kv, partial -> checkpoint).
+            if isinstance(c, lm_cache.BufferedRotatingKVCache) and not int(
+                getattr(c, "keep", 0) or 0
+            ):
+                max_sz_b = int(getattr(c, "max_size"))
+                off_b = int(getattr(c, "offset", 0) or 0)
+                idx_b = int(getattr(c, "_idx", 0) or 0)
+                if (
+                    c.keys is None
+                    or c.values is None
+                    or off_b <= 0
+                    or idx_b <= 0
+                ):
+                    metadata[f"{prefix}_kind"] = "rotating_kv"
+                    metadata[f"{prefix}_keep"] = "0"
+                    metadata[f"{prefix}_max_size"] = str(max_sz_b)
+                    metadata[f"{prefix}_offset"] = str(max(0, off_b))
+                    metadata[f"{prefix}_idx"] = "0"
+                    metadata[f"{prefix}_empty"] = "1"
+                    if getattr(c, "kv_quant_unsupported", False):
+                        metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+                    if getattr(c, "kv_policy_exempt", False):
+                        metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                    return True
+                start_b = getattr(c, "start_position", None)
+                if start_b is not None and int(start_b) != off_b - idx_b:
+                    return False
+                l_target = min(off_b, max_sz_b)
+                if idx_b >= l_target:
+                    metadata[f"{prefix}_kind"] = "rotating_kv"
+                    metadata[f"{prefix}_keep"] = "0"
+                    metadata[f"{prefix}_max_size"] = str(max_sz_b)
+                    metadata[f"{prefix}_offset"] = str(off_b)
+                    metadata[f"{prefix}_idx"] = str(l_target)
+                    if getattr(c, "kv_quant_unsupported", False):
+                        metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+                    if getattr(c, "kv_policy_exempt", False):
+                        metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                    arrays[f"{prefix}_k"] = c.keys[
+                        ..., idx_b - l_target : idx_b, :
+                    ]
+                    arrays[f"{prefix}_v"] = c.values[
+                        ..., idx_b - l_target : idx_b, :
+                    ]
+                    return True
+            else:
+                metadata[f"{prefix}_kind"] = "rotating_kv"
+                metadata[f"{prefix}_keep"] = str(
+                    int(getattr(c, "keep", 0) or 0)
+                )
+                metadata[f"{prefix}_max_size"] = str(
+                    int(getattr(c, "max_size"))
+                )
+                metadata[f"{prefix}_offset"] = str(
+                    int(getattr(c, "offset", 0) or 0)
+                )
+                metadata[f"{prefix}_idx"] = str(int(getattr(c, "_idx", 0) or 0))
+                if getattr(c, "kv_quant_unsupported", False):  # gmlx:
+                    metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+                if getattr(c, "kv_policy_exempt", False):  # gmlx:
+                    metadata[f"{prefix}_kv_policy_exempt"] = "1"
+                if c.keys is None or c.values is None:
+                    metadata[f"{prefix}_empty"] = "1"
+                    return True
+                arrays[f"{prefix}_k"] = c.keys
+                arrays[f"{prefix}_v"] = c.values
                 return True
-            arrays[f"{prefix}_k"] = c.keys
-            arrays[f"{prefix}_v"] = c.values
-            return True
 
         if isinstance(c, lm_cache.ChunkedKVCache):
             metadata[f"{prefix}_kind"] = "chunked_kv"
@@ -3245,8 +3368,20 @@ class DiskBlockStore:
             return False
 
         structure = _encode_checkpoint_tree(payload, prefix, arrays, [0])
-        module_name = type(c).__module__
-        qualname = type(c).__qualname__
+        # gmlx: persist the dense cache class for paged wrappers so shards load
+        # before lazy paged_* modules are imported or when paging is off.
+        ckpt_cls = type(c)
+        if getattr(c, "is_paged", False):
+            try:
+                dense_probe = ckpt_cls()
+            except TypeError:
+                dense_probe = None
+            if dense_probe is not None and not getattr(
+                dense_probe, "is_paged", False
+            ):
+                ckpt_cls = type(dense_probe)
+        module_name = ckpt_cls.__module__
+        qualname = ckpt_cls.__qualname__
         if (
             structure is None
             or _resolve_checkpoint_class(module_name, qualname) is None
@@ -3256,6 +3391,10 @@ class DiskBlockStore:
         metadata[f"{prefix}_module"] = module_name
         metadata[f"{prefix}_qualname"] = qualname
         metadata[f"{prefix}_tree"] = json.dumps(structure, separators=(",", ":"))
+        if getattr(c, "kv_quant_unsupported", False):  # gmlx:
+            metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+        if getattr(c, "kv_policy_exempt", False):  # gmlx:
+            metadata[f"{prefix}_kv_policy_exempt"] = "1"
         return True
 
     def _write_exact_cache_snapshot(
@@ -3382,13 +3521,26 @@ class DiskBlockStore:
         metadata["block_hashes"] = ",".join(str(int(b.block_hash)) for b in blocks)
         metadata["num_layers"] = str(len(layer_keys))
         metadata["block_size"] = str(int(block_size))
-        mx.eval(list(arrays.values()))
+        # gmlx: strip zero-width MLA value tensors into shard metadata before safetensors write.
+        empty_specs = _extract_empty_tensor_specs(arrays)
+        if empty_specs:
+            metadata[_EMPTY_TENSORS_METADATA] = json.dumps(
+                empty_specs, separators=(",", ":"), sort_keys=True
+            )
+        if arrays:
+            mx.eval(list(arrays.values()))
         # mx.save_safetensors only accepts ".safetensors"; route
         # the temp through a sibling that retains the suffix.
         tag = f"{os.getpid()}-{threading.get_ident()}"
         tmp = path.parent / f"{path.stem}.{tag}{self.SUFFIX}"
-        mx.save_safetensors(str(tmp), arrays, metadata=metadata)
-        os.replace(tmp, path)
+        try:
+            mx.save_safetensors(str(tmp), arrays, metadata=metadata)
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             self._disk_bytes += path.stat().st_size
         except OSError:
@@ -3775,12 +3927,9 @@ class APCManager:
                     resident -= _cache_nbytes(
                         self._exact_cache[next(iter(self._exact_cache))].prompt_cache
                     )
-                    # gmlx: release any paged PageSpan items held by evicted exact entries.
+                    # gmlx: release any paged PageSpan items (including inside CacheList) held by evicted exact entries.
                     _, _ev = self._exact_cache.popitem(last=False)
-                    for _it in getattr(_ev, "prompt_cache", ()) or ():
-                        _rel = getattr(_it, "release", None)
-                        if callable(_rel):
-                            _rel()
+                    _release_exact_cache_entry(_ev)
                 else:
                     block = self._free_head
                     while block is not None and block.block_hash is None:
@@ -3849,10 +3998,10 @@ class APCManager:
                 for key, entry in self._exact_cache.items():
                     if entry.extra_hash != extra_hash:
                         continue
-                    # gmlx: skip paged exact entries because GmlxAPCManager._lookup_exact_paged owns them.
+                    # gmlx: skip paged exact entries (including nested CacheList leaves) because GmlxAPCManager._lookup_exact_paged owns them.
                     if any(
-                        hasattr(c, "span") and hasattr(c, "layer_idx")
-                        for c in (entry.prompt_cache or ())
+                        hasattr(_node, "span") and hasattr(_node, "layer_idx")
+                        for _node in _iter_exact_cache_leaves(entry.prompt_cache)
                     ):
                         continue
                     candidate_len = _checkpoint_match_len(
@@ -3980,10 +4129,7 @@ class APCManager:
                                             ):
                                                 # gmlx: release paged spans on exact-cache eviction.
                                                 _, _ev = self._exact_cache.popitem(last=False)
-                                                for _it in getattr(_ev, "prompt_cache", ()) or ():
-                                                    _rel = getattr(_it, "release", None)
-                                                    if callable(_rel):
-                                                        _rel()
+                                                _release_exact_cache_entry(_ev)
                                     return prompt_cache, disk_prefix_len
                             with self.lock:
                                 self.stats.exact_hits += 1
@@ -4012,10 +4158,7 @@ class APCManager:
                 if best_key is not None and self._exact_cache.get(best_key) is best_entry:
                     # gmlx: release paged spans on dropped exact entry.
                     _ev = self._exact_cache.pop(best_key, None)
-                    for _it in getattr(_ev, "prompt_cache", ()) or ():
-                        _rel = getattr(_it, "release", None)
-                        if callable(_rel):
-                            _rel()
+                    _release_exact_cache_entry(_ev)
             return None, 0
         with self.lock:
             self.stats.exact_hits += 1
@@ -4047,8 +4190,11 @@ class APCManager:
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             prompt_cache, len(token_tuple), live_bytes=size
         )
-        # gmlx: remote cluster stand-ins cannot spill to disk.
-        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
+        # gmlx: remote cluster stand-ins (including inside CacheList) cannot spill to disk.
+        has_remote = any(
+            getattr(c, "cluster_remote", False)
+            for c in _iter_exact_cache_leaves(prompt_cache)
+        )
         if self.disk is not None:
             self.disk.flush()
         retain = (
@@ -4117,7 +4263,7 @@ class APCManager:
             # between clone and lock acquisition never displaces a live LRU slot.
             if any(
                 getattr(c, "cluster_remote", False) and getattr(c, "evicted", False)
-                for c in copied
+                for c in _iter_exact_cache_leaves(copied)
             ):
                 self.stats.record_reject(
                     "remote_unavailable",
@@ -4127,10 +4273,7 @@ class APCManager:
             if self._exact_cache_max > 0:
                 # gmlx: release replaced or evicted paged spans in _exact_cache.
                 _old = self._exact_cache.pop(key, None)
-                for _it in getattr(_old, "prompt_cache", ()) or ():
-                    _rel = getattr(_it, "release", None)
-                    if callable(_rel):
-                        _rel()
+                _release_exact_cache_entry(_old)
                 self._exact_cache[key] = APCExactCacheEntry(
                     token_ids=token_tuple,
                     extra_hash=int(extra_hash),
@@ -4139,10 +4282,7 @@ class APCManager:
                 self._exact_cache.move_to_end(key)
                 while len(self._exact_cache) > self._exact_cache_max:
                     _, _ev = self._exact_cache.popitem(last=False)
-                    for _it in getattr(_ev, "prompt_cache", ()) or ():
-                        _rel = getattr(_it, "release", None)
-                        if callable(_rel):
-                            _rel()
+                    _release_exact_cache_entry(_ev)
                 stored = True
         if stored:
             apc_trace(
@@ -4374,10 +4514,7 @@ class APCManager:
                     key = _sequence_hash(token_tuple, extra_hash, self.block_size)
                     # gmlx: release replaced or evicted paged spans in _exact_cache.
                     _old = self._exact_cache.pop(key, None)
-                    for _it in getattr(_old, "prompt_cache", ()) or ():
-                        _rel = getattr(_it, "release", None)
-                        if callable(_rel):
-                            _rel()
+                    _release_exact_cache_entry(_old)
                     self._exact_cache[key] = APCExactCacheEntry(
                         token_ids=token_tuple,
                         extra_hash=int(extra_hash),
@@ -4386,10 +4523,7 @@ class APCManager:
                     self._exact_cache.move_to_end(key)
                     while len(self._exact_cache) > self._exact_cache_max:
                         _, _ev = self._exact_cache.popitem(last=False)
-                        for _it in getattr(_ev, "prompt_cache", ()) or ():
-                            _rel = getattr(_it, "release", None)
-                            if callable(_rel):
-                                _rel()
+                        _release_exact_cache_entry(_ev)
                     self.stats.exact_stores += 1
                     layer_major_stored = True
             parent = SEED_PARENT_HASH
@@ -4536,10 +4670,7 @@ class APCManager:
                 self._free_push(b)
             # gmlx: release paged spans before clearing _exact_cache.
             for _ev in self._exact_cache.values():
-                for _it in getattr(_ev, "prompt_cache", ()) or ():
-                    _rel = getattr(_it, "release", None)
-                    if callable(_rel):
-                        _rel()
+                _release_exact_cache_entry(_ev)
             self._exact_cache.clear()
             self.stats = APCStats()
 
@@ -5091,12 +5222,9 @@ def make_warm_batch_kv_cache_multi(
             joined[id(pick)] = join_blocks(pick["matched_blocks"])
         return joined[id(pick)][layer_idx]
 
-    # Discover dtype / head dims from the first non-empty pick.
-    sample = next(p for p in picks if p)
-    sample_k, _ = layer_tensors(sample, 0)  # [1, H, prefix_len, D]
-    n_kv_heads = sample_k.shape[1]
-    head_dim = sample_k.shape[-1]
-    dtype = sample_k.dtype
+    # Discover dtype / head dims per layer from the first non-empty pick so
+    # asymmetric MLA (k_dim != v_dim) and 1-stream (v_dim == 0) layers merge cleanly.
+    sample = next(p for p in picks if p)  # gmlx: per-layer K/V dims in loop below
 
     # gmlx: discover unsupported_mask / quant_mask from kv_quant_config or pick pools.
     multi_pool_qcfg = None
@@ -5143,6 +5271,14 @@ def make_warm_batch_kv_cache_multi(
     out: List[Any] = []
     eval_targets: List[mx.array] = []  # gmlx: submit merged copies only when detaching paged warm caches.
     for layer_idx in range(num_layers):
+        # gmlx: probe both K and V shapes/dtypes per layer for asymmetric MLA.
+        sample_k, sample_v = layer_tensors(sample, layer_idx)
+        k_heads = sample_k.shape[1]
+        k_dim = sample_k.shape[-1]
+        k_dtype = sample_k.dtype
+        v_heads = sample_v.shape[1]
+        v_dim = sample_v.shape[-1]
+        v_dtype = sample_v.dtype
         # Build per-row warm K/V tensors of shape [1, H, max_prefix, D]; rows
         # without a hit get zeros, rows with a shorter prefix get zero left-pad.
         row_keys: List[mx.array] = []
@@ -5157,10 +5293,10 @@ def make_warm_batch_kv_cache_multi(
             if pick is None:
                 # Cold row: full pre-warm zone is left padding (zeros).
                 row_keys.append(
-                    mx.zeros((1, n_kv_heads, max_prefix, head_dim), dtype=dtype)
+                    mx.zeros((1, k_heads, max_prefix, k_dim), dtype=k_dtype)
                 )
                 row_values.append(
-                    mx.zeros((1, n_kv_heads, max_prefix, head_dim), dtype=dtype)
+                    mx.zeros((1, v_heads, max_prefix, v_dim), dtype=v_dtype)
                 )
                 continue
             wc_p = pick.get("warm_cache")  # gmlx:
@@ -5172,11 +5308,15 @@ def make_warm_batch_kv_cache_multi(
                     c_p, "_dense_fallback", False
                 ):
                     layer_has_paged_warm = True
-            warm_k, warm_v = layer_tensors(pick, layer_idx)
+            warm_k, warm_v = (
+                (sample_k, sample_v)
+                if pick is sample
+                else layer_tensors(pick, layer_idx)
+            )  # gmlx: reuse per-layer sample probe without double gather/dequant
             lp = max_prefix - pick["prefix_len"]
             if lp > 0:
-                pad_k = mx.zeros((1, n_kv_heads, lp, head_dim), dtype=dtype)
-                pad_v = mx.zeros((1, n_kv_heads, lp, head_dim), dtype=dtype)
+                pad_k = mx.zeros((1, k_heads, lp, k_dim), dtype=k_dtype)
+                pad_v = mx.zeros((1, v_heads, lp, v_dim), dtype=v_dtype)
                 warm_k = mx.concatenate([pad_k, warm_k], axis=2)
                 warm_v = mx.concatenate([pad_v, warm_v], axis=2)
             row_keys.append(warm_k)
@@ -5352,12 +5492,14 @@ def make_warm_batch_exact_cache_multi(
 
     eval_targets: List[mx.array] = []
     for c in out:
-        # gmlx: avoid triggering @property state on pooled caches.
+        # gmlx: avoid triggering @property state on pooled or CacheList caches.
         if getattr(c, "is_pooled", False):
             pea = getattr(c, "pool_eval_arrays", None)
             la = getattr(c, "lazy_arrays", None)
             arrs = pea() if callable(pea) else (la() if callable(la) else ())
             _collect_mx_arrays(arrs, eval_targets)
+        elif callable(getattr(c, "lazy_arrays", None)):  # gmlx: CacheList lazy eval
+            _collect_mx_arrays(c.lazy_arrays(), eval_targets)
         else:
             _collect_mx_arrays(c.state, eval_targets)
     if eval_targets:
@@ -5373,40 +5515,67 @@ def extract_prompt_cache_from_batch(
 ) -> Optional[List[Any]]:
     """Extract one row from batch-aware caches as single-row cache objects."""
 
+    from .models.cache import CacheList  # gmlx: recursive lazy paged extraction
+
     out: List[Any] = []
     eval_targets: List[mx.array] = []
-    for c in batch_caches:
+
+    def _extract_one(c: Any) -> Optional[Any]:  # gmlx: recursive CacheList + row-cache lazy borrow
         # gmlx: borrow remote stand-ins as row views when storing a snapshot
         # so the follower makes one snapshot clone instead of extract + clone.
         if lazy and getattr(c, "cluster_remote", False):
             row_view = getattr(c, "_row_view", None)
             if callable(row_view):
-                out.append(row_view(batch_idx))
-                continue
-        # gmlx: borrow live PagedKVCache row views when storing a snapshot so
+                return row_view(batch_idx)
+        # gmlx: recurse into CacheList when lazy so paged children borrow
+        # zero-copy row views instead of eagerly materializing to dense.
+        if lazy and isinstance(c, CacheList):
+            sub_out: List[Any] = []
+            for sub in c.caches:
+                got_sub = _extract_one(sub)
+                if got_sub is None:
+                    return None
+                sub_out.append(got_sub)
+            return CacheList(*sub_out)
+        # gmlx: borrow live paged row views when storing a snapshot so
         # _store_exact_paged captures a zero-copy PageSpan instead of copying
-        # the row to a dense KVCache (keeps hybrid multi-turn batches paged).
-        if lazy and getattr(c, "is_paged_batch", False):
+        # the row to dense (covers PagedBatch*, BatchQSA, BatchMSA, BatchHyV4,
+        # and BatchNemochonk).
+        if lazy and (
+            getattr(c, "is_paged_batch", False)
+            or getattr(c, "holds_row_caches", False)
+        ):
             row_cache = getattr(c, "row_cache", None)
             if callable(row_cache):
                 rc = row_cache(batch_idx)
                 if getattr(rc, "is_paged", False) and not getattr(
                     rc, "_dense_fallback", False
                 ):
-                    out.append(rc)
-                    continue
+                    return rc
+                # gmlx: also borrow CacheList row views holding active paged
+                # children (e.g. BatchHyV4KVCache full+indexer layers).
+                if isinstance(rc, CacheList):
+                    from gmlx.cache.paged_kv import _entry_has_active_paged
+
+                    if _entry_has_active_paged(rc):
+                        return rc
                 # gmlx: reuse detached dense KVarN extraction instead of calling
                 # extract(batch_idx) a second time on shifted rows.
                 if getattr(c, "is_paged_kvarn", False) and rc is not None:
-                    out.append(rc)
                     _collect_mx_arrays(rc.state, eval_targets)
-                    continue
+                    return rc
         extract = getattr(c, "extract", None)
         if not callable(extract):
             return None
         extracted = extract(batch_idx)
-        out.append(extracted)
         _collect_mx_arrays(extracted.state, eval_targets)
+        return extracted
+
+    for c in batch_caches:
+        got = _extract_one(c)
+        if got is None:
+            return None
+        out.append(got)
     if eval_targets:
         mx.eval(eval_targets)
     return out
@@ -5548,14 +5717,21 @@ def harvest_blocks_from_batch_cache(
     (continuous-batching prefill). With ``batch_idx`` unset, harvests a
     single-request cache. Either way, adds the new prefix to APC.
     """
-    # gmlx: sliding-window and kvarn caches are not prefix-causal block-tier
-    # caches and must never be harvested into block-mode APC.
-    from .models.cache import BatchRotatingKVCache, RotatingKVCache
+    # gmlx: sliding-window, kvarn, composite, and custom auxiliary caches
+    # (QSA/MSA/HyV4/Nemochonk) are not prefix-causal block-tier caches and must
+    # never be harvested into block-mode APC.
+    from .models.cache import BatchRotatingKVCache, CacheList, RotatingKVCache
 
     if any(
         getattr(c, "is_paged_window", False)
         or getattr(c, "is_paged_kvarn", False)
-        or isinstance(c, (RotatingKVCache, BatchRotatingKVCache))
+        or getattr(c, "is_paged_qsa", False)
+        or getattr(c, "is_paged_msa", False)
+        or getattr(c, "is_paged_hy_v4", False)
+        or getattr(c, "is_paged_hy_v4_flash", False)
+        or getattr(c, "is_paged_nemochonk", False)
+        or getattr(c, "preserve_auxiliary_kv_state", False)
+        or isinstance(c, (RotatingKVCache, BatchRotatingKVCache, CacheList))
         for c in (batch_caches or ())
     ):
         return []

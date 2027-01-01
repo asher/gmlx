@@ -75,7 +75,40 @@ def _kernels():
             name="q4_norm_rope_pf",
             input_names=["raw", "rawt", "w", "meta", "fp"],
             output_names=["out"], source=f_src, ensure_row_contiguous=True)
+        fp_src = src.replace(
+            head,
+            "    const int m = MQ;\n    const int start = meta[SLOT];\n"
+            "    const int cap = raw_shape[1];\n").replace(
+            loop,
+            "          for (int rr = 0; rr < R; rr++) {\n"
+            "            const int ra0 = ((int)(row % m) + start) * R + rr;\n"
+            "            const int ra = ra0 < cap ? ra0 : cap - 1;\n"
+            "            s = s + static_cast<float>(raw[(size_t)ra * D + e]);\n"
+            "          }\n")
+        _KERNELS["finish_single"] = mx.fast.metal_kernel(
+            name="q4_norm_rope_pf_single",
+            input_names=["raw", "w", "meta", "fp"],
+            output_names=["out"], source=fp_src, ensure_row_contiguous=True)
     return _KERNELS
+
+
+def finish_blocks_p_single(idx, ik_buf, p):
+    """The MAX_NEW block keys from block p[P_BLOCKS] on, reading raw keys
+    from one contiguous buffer ``ik_buf`` [1, cap, D]."""
+    D = ik_buf.shape[-1]
+    w = idx.k_norm.weight
+    out_t = mx.float32 if mx.float32 in (ik_buf.dtype, w.dtype) else ik_buf.dtype
+    tg = 32 * (((D + 3) // 4 + 31) // 32)
+    return _kernels()["finish_single"](
+        inputs=[ik_buf, w.astype(out_t), p, idx._finish_fp],
+        template=[("T_IN", ik_buf.dtype), ("T", out_t), ("T_OUT", out_t),
+                  ("D", D), ("DIMS", idx.rotary_dims), ("R", idx.ratio),
+                  ("NH", 0), ("MQ", MAX_NEW), ("SLOT", P_BLOCKS)],
+        grid=(tg * MAX_NEW, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(1, MAX_NEW, D)],
+        output_dtypes=[out_t],
+    )[0]
 
 
 def finish_blocks_p(idx, ib, it, p):
@@ -619,4 +652,227 @@ def dense_commit(cache, outs, L: int, *, pend: bool = False):
     _mark(cache)
     cache._tl += L
     cache.offset += L
+    return out
+
+
+def paged_state(attn, cache, L: int):
+    """Parameter values for a single-run PagedQSAKVCache sparse step of ``L``
+    rows, or None when the paged direct-replay record does not cover it."""
+    if not getattr(cache, "is_paged_qsa", False) or getattr(
+        cache, "_dense_fallback", False
+    ):
+        return None
+    if getattr(cache, "_has_pos", False) or not 1 <= L <= 8:
+        return None
+    lease = cache.lease
+    pool = cache.pool
+    if not lease.admitted or not lease.single_run or lease.extent_id < 0:
+        return None
+    streams = pool.layer_streams(cache.layer_idx)
+    if streams is None or len(streams) != 5:
+        return None
+    idx = attn.indexer
+    r, topk = attn.ratio, idx.block_topk
+    off = int(cache._offset)
+    cap = int(lease.capacity_rows)
+    if r <= 0 or off + L > cap or topk != 512 or (off + 1) // r <= topk:
+        return None
+    nb_old = int(cache._n_blocks)
+    nb_new = (off + L) // r
+    if nb_old != off // r or nb_new < nb_old or nb_new - nb_old > MAX_NEW:
+        return None
+    if nb_old + MAX_NEW > cap // r:
+        return None
+    if lease.trimmed and off < lease.max_written:
+        return None
+    if pool.would_overwrite_shared(
+        lease, off, off + L
+    ) or pool.would_overwrite_shared(
+        lease, nb_old * r, (nb_old + MAX_NEW) * r, row_granularity=r
+    ):
+        return None
+    if L == 1:
+        return (off, 0, 0, 0, nb_old, off - 1), nb_new
+    return (off, 0, 0, 0, nb_old), nb_new
+
+
+def paged_ranges(attn, cache, L: int):
+    """Valid parameter slot ranges for one paged direct-replay record."""
+    r, topk = attn.ratio, attn.indexer.block_topk
+    cap = int(cache.lease.capacity_rows)
+    lo_off = r * (topk + 1) - 1
+    out = [
+        (P_OFFSET, lo_off, cap - L),
+        (P_BLOCKS, 0, (cap // r) - MAX_NEW),
+    ]
+    if L == 1:
+        out.append((P_QOFF, lo_off - 1, cap - 2))
+    return out
+
+
+def paged_graph(
+    layer,
+    h,
+    cache,
+    p,
+    vals,
+    *,
+    kq_fold: bool = False,
+    pend: bool = False,
+):
+    """Single-run PagedQSAKVCache attention layer with offsets read from ``p``:
+    returns (layer output, rk, rv, rik, rblk) or None if ineligible."""
+    import mlx_kquant as kq
+
+    from . import model as M
+
+    attn = layer.self_attn
+    idx = attn.indexer
+    off = int(vals[0])
+    nb_old = int(vals[4])
+    is_pend_in = isinstance(h, M._Pending)
+    h_arr = h.h if is_pend_in else h
+    B, L = h_arr.shape[0], h_arr.shape[1]
+    r = attn.ratio
+    if is_pend_in:
+        hp, mixed, inject = M._mix_after(
+            layer.hc_attn, h.h, h.out, h.inject, kern=True, kq_fold=kq_fold
+        )
+    else:
+        hp = h
+        mixed, inject = layer.hc_attn(h)
+    q, gate, k, v, ik = attn._project(mixed)
+    rk0, rv0, rik0, rblk0, _ = cache._ensure_run_views()
+    half = (mx.float16, mx.bfloat16)
+    float_types = (mx.float32,) + half
+    w_k, w_q = idx.k_norm.weight, idx.q_norm.weight
+    D = idx.head_dim
+    sdt = rblk0.dtype if rblk0.dtype in half else (
+        mixed.dtype if mixed.dtype in half else None
+    )
+    if q.dtype == mx.float32 and M._attn_q16() and rk0.dtype in half:
+        q = q.astype(rk0.dtype)
+    rows_fn = attn._rows_kernel(q, rk0, rv0, cache, False, L)
+    if (
+        attn._rope_scaled is not None
+        or idx._rope_scaled is not None
+        or sdt is None
+        or M._kq_topk() is None
+        or not M._kq_score_fits(idx.n_heads, D)
+        or not M._kq_score_wide()
+        or M._norm_rope() is None
+        or D % 4
+        or idx.rotary_dims % 2
+        or idx.rotary_dims > D
+        or mixed.dtype not in float_types
+        or w_q.dtype not in float_types
+        or w_k.dtype not in float_types
+        or rik0.dtype not in float_types
+        or ik is None
+        or rows_fn is None
+    ):
+        return None
+    if getattr(idx, "_finish_fp", None) is None:
+        idx._finish_fp = mx.array(
+            [idx.k_norm.eps, float(r), M._log2f(idx.rope_theta), 1.0 / r],
+            dtype=mx.float32,
+        )
+    if getattr(idx, "_query_fp", None) is None:
+        idx._query_fp = mx.array(
+            [idx.q_norm.eps, 1.0, M._log2f(idx.rope_theta), 1.0],
+            dtype=mx.float32,
+        )
+    p_off = p[P_OFFSET : P_OFFSET + 1].squeeze()
+    q = mx.fast.rope(
+        q,
+        attn.rotary_dims,
+        traditional=False,
+        base=attn.rope_theta,
+        scale=1.0,
+        offset=p_off,
+    )
+    k = mx.fast.rope(
+        k,
+        attn.rotary_dims,
+        traditional=False,
+        base=attn.rope_theta,
+        scale=1.0,
+        offset=p_off,
+    )
+    k_in = k if k.dtype == rk0.dtype else k.astype(rk0.dtype)
+    v_in = v if v.dtype == rv0.dtype else v.astype(rv0.dtype)
+    ik_in = ik if ik.dtype == rik0.dtype else ik.astype(rik0.dtype)
+    rk = kq.kv_append_strided(rk0, k_in, off, params=p, offset_slot=P_OFFSET)
+    rv = kq.kv_append_strided(rv0, v_in, off, params=p, offset_slot=P_OFFSET)
+    rik = kq.kv_append_strided(
+        rik0, ik_in.reshape(1, 1, L, -1), off, params=p, offset_slot=P_OFFSET
+    )
+    cap = int(rik0.shape[2])
+    blk_cap = int(rblk0.shape[2])
+    new_blk = finish_blocks_p_single(idx, rik.reshape(1, cap, D), p)
+    nb_in = new_blk if new_blk.dtype == rblk0.dtype else new_blk.astype(rblk0.dtype)
+    rblk = kq.kv_append_strided(
+        rblk0,
+        nb_in.reshape(1, 1, MAX_NEW, D),
+        nb_old,
+        params=p,
+        offset_slot=P_BLOCKS,
+    )
+    qi = queries_p(idx, mixed, p, sdt)
+    rblk_3d = rblk.reshape(1, blk_cap, D)
+    rblk_s = rblk_3d if rblk_3d.dtype == sdt else rblk_3d.astype(sdt)
+    if L == 1:
+        w = M._kq_score_weights(B, 2, idx.n_heads, D, sdt)
+        s16 = kq.dsa_indexer_score_decode(
+            mx.concatenate([qi, qi], axis=2),
+            rblk_s,
+            w,
+            off - 1,
+            r,
+            params=p,
+            q_offset_slot=P_QOFF,
+        )[:, :, 1:2]
+    else:
+        w = M._kq_score_weights(B, L, idx.n_heads, D, sdt)
+        s16 = kq.dsa_indexer_score_decode(
+            qi, rblk_s, w, off, r, params=p, q_offset_slot=P_OFFSET
+        )
+    sel = M._kq_topk()(s16, idx.block_topk, True)[:, 0].view(mx.int32)
+    ends = mx.broadcast_to((p[P_OFFSET : P_OFFSET + 1] + _steps(L))[None], (B, L))
+    core = rows_fn(q, rk, rv, attn.scale, sel, ends, page_rows=r, tail_page=True)
+    out = core.transpose(0, 2, 1, 3).reshape(B, L, -1)
+    out = attn.o_proj(out * mx.sigmoid(gate))
+    hp2, mixed, inj = M._mix_after(
+        layer.hc_ffn, hp, out, inject, kern=True, kq_fold=kq_fold
+    )
+    out = M._mlp_combine(layer, hp2, mixed, inj, kern=True, pend=pend)
+    return out, rk, rv, rik, rblk
+
+
+def paged_commit(cache, outs, L: int, nb_new: int, *, pend: bool = False):
+    """Leave a single-run PagedQSAKVCache as Attention._attend leaves it."""
+    if pend:
+        from . import model as M
+
+        out = M._Pending(outs[0], outs[1], outs[2])
+        rk, rv, rik, rblk = outs[3:]
+    else:
+        out, rk, rv, rik, rblk = outs
+    cur_views = cache._ensure_run_views()
+    views = (rk, rv, rik, rblk, cur_views[4])
+    lease = cache.lease
+    pool = cache.pool
+    object.__setattr__(cache, "_run_views", views)
+    object.__setattr__(cache, "_run_version", lease.layout_version)
+    prev = int(cache._offset)
+    new_off = prev + int(L)
+    object.__setattr__(cache, "_offset", new_off)
+    object.__setattr__(cache, "_n_blocks", int(nb_new))
+    object.__getattribute__(cache, "_split_deps").clear()
+    pool.note_slab_write(
+        cache.layer_idx, lease.extent_id, views, lease_id=lease._holder_key
+    )
+    pool.note_layer_appended(
+        lease, new_off, prev_offset=prev, layer_idx=cache.layer_idx
+    )
     return out

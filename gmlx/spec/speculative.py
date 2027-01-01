@@ -5084,26 +5084,18 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
         None if id(getattr(ca, "_lease", None)) in quant_lift_leases else ca
         for ca in prompt_cache
     ]
+    from gmlx.cache.paged_kv import (
+        _entry_has_active_paged,
+        _reconcile_paged_extend_pair,
+        ingest_dense_stack_for_paged_batch,
+    )
+
     if any(
         ca is not None
-        and (
-            (
-                getattr(ca, "is_paged_batch", False)
-                or getattr(ca, "is_paged", False)
-            )
-            and not getattr(ca, "_dense_fallback", False)
-        )
-        and not (
-            (
-                getattr(cb, "is_paged_batch", False)
-                or getattr(cb, "is_paged", False)
-            )
-            and not getattr(cb, "_dense_fallback", False)
-        )
+        and _entry_has_active_paged(ca)
+        and not _entry_has_active_paged(cb)
         for ca, cb in zip(ingest_targets, inj_cache)
     ):
-        from gmlx.cache.paged_kv import ingest_dense_stack_for_paged_batch
-
         ingested_inj = ingest_dense_stack_for_paged_batch(
             ingest_targets, inj_cache
         )
@@ -5149,32 +5141,19 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
                 cur_inj_entry = src_inj[i]
                 orig_inj_members = getattr(cur_inj_entry, "caches", None)
                 other = _lift_injected_cache(cache, cur_inj_entry)
-                cache_is_paged = getattr(cache, "is_paged_batch", False) and not getattr(
-                    cache, "_dense_fallback", False
-                )
-                other_is_paged = getattr(other, "is_paged_batch", False) and not getattr(
-                    other, "_dense_fallback", False
-                )
-                if cache_is_paged != other_is_paged:
-                    if cache_is_paged:
-                        replaced.append(cache)
-                        prompt_cache[i] = cache = cache.to_dense_batch()
-                        extend_fn = cache.extend
-                    if other_is_paged:
-                        replaced.append(other)
-                        other = other.to_dense_batch()
-                if not (cache_is_paged and other_is_paged):
-                    if getattr(cache, "is_paged_batch", False) and getattr(
-                        cache, "_dense_fallback", False
-                    ):
-                        replaced.append(cache)
-                        prompt_cache[i] = cache = cache.to_dense_batch()
-                        extend_fn = cache.extend
-                    if getattr(other, "is_paged_batch", False) and getattr(
-                        other, "_dense_fallback", False
-                    ):
-                        replaced.append(other)
-                        other = other.to_dense_batch()
+                prev_cache = cache
+                prev_other = other
+                new_cache, other, _dem = _reconcile_paged_extend_pair(cache, other)
+                if new_cache is not prev_cache:
+                    prompt_cache[i] = cache = new_cache
+                    extend_fn = cache.extend
+                    if prev_cache is not other:
+                        replaced.append(prev_cache)
+                if prev_other is not other and prev_other is not cache:
+                    replaced.append(prev_other)
+                for _d in _dem:
+                    if _d is not cache and _d is not other:
+                        replaced.append(_d)
                 extend_fn(other)
                 _eval_cache(cache)
                 if orig_inj is not cache:

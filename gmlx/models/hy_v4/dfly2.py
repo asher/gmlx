@@ -79,6 +79,22 @@ def target_rows(entry, idx: mx.array, rank: int):
     [1, 1, K, rank] and [1, 1, K, rope]. The drafter's one read of the
     target's cache layout."""
     cache, _ = hy.split_cache(entry)
+    if (
+        getattr(cache, "is_paged", False)
+        and not getattr(cache, "is_paged_batch", False)
+        and not getattr(cache, "_dense_fallback", False)
+        and cache.lease.admitted
+        and not cache.lease.single_run
+        and hasattr(cache.pool, "gather_rows_layer")
+    ):
+        (rows,) = cache.pool.gather_rows_layer(
+            [cache.lease],
+            cache.layer_idx,
+            idx,
+            [int(cache.offset)],
+            stream_indices=(0,),
+        )
+        return hy.split_rows(rows, rank)
     return hy.split_rows(mx.take(cache.keys, idx, axis=2), rank)
 
 

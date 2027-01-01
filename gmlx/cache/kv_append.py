@@ -156,14 +156,103 @@ def cache_arrays(cache) -> list:
     return arrays
 
 
+def _can_attach_deps(node) -> bool:
+    if node is None:
+        return False
+    subs = getattr(node, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        return any(_can_attach_deps(s) for s in subs)
+    if callable(getattr(node, "note_extra_deps", None)):
+        return True
+    if getattr(node, "holds_row_caches", False):
+        return any(_can_attach_deps(r) for r in (getattr(node, "rows", ()) or ()))
+    if hasattr(node, "stage_k"):
+        return node.stage_k is not None
+    if hasattr(node, "_kb") and hasattr(node, "_kt"):
+        return (getattr(node, "_tl", 0) > 0 and node._kt is not None) or (
+            node._kb is not None
+        )
+    k_c = getattr(node, "keys", None)
+    return (
+        isinstance(k_c, tuple)
+        and bool(k_c)
+        and isinstance(k_c[0], mx.array)
+    ) or isinstance(k_c, mx.array)
+
+
 def depends_keys(cache, deps) -> None:
     """``cache.keys = mx.depends(cache.keys, deps)``, keeping the append in
     place: the result shares the buffer of the keys it wraps."""
+    if cache is None:
+        return
+    dep_list = (
+        [deps]
+        if isinstance(deps, mx.array)
+        else [a for a in (deps or ()) if isinstance(a, mx.array)]
+    )
+    if not dep_list:
+        return
+    subs = getattr(cache, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        for sub in reversed(subs):
+            if _can_attach_deps(sub):
+                depends_keys(sub, dep_list)
+                return
+        return
+    note = getattr(cache, "note_extra_deps", None)
+    if callable(note):
+        note(dep_list)
+        return
+    if getattr(cache, "holds_row_caches", False):
+        for r in getattr(cache, "rows", ()) or ():
+            depends_keys(r, dep_list)
+        return
+    if hasattr(cache, "stage_k"):
+        if cache.stage_k is not None:
+            cache.stage_k = mx.depends(cache.stage_k, dep_list)
+        return
+    if hasattr(cache, "_kb") and hasattr(cache, "_kt"):
+        if getattr(cache, "_tl", 0) > 0 and cache._kt is not None:
+            new_kt = mx.depends(cache._kt, dep_list)
+            own_t = getattr(cache, "_tail_own", None)
+            if own_t is not None and own_t[1] is cache._kt:
+                cache._tail_own = (own_t[0], new_kt, *own_t[2:])
+            if hasattr(cache, "_w_mark"):
+                cache._w_mark = None
+            cache._kt = new_kt
+        elif cache._kb is not None:
+            if hasattr(cache, "_w_mark"):
+                cache._w_mark = None
+            cache._kb = mx.depends(cache._kb, dep_list)
+        return
+    k_cur = getattr(cache, "keys", None)
+    if isinstance(k_cur, tuple):
+        if k_cur and isinstance(k_cur[0], mx.array):
+            cache.keys = (mx.depends(k_cur[0], dep_list), *k_cur[1:])
+        return
+    if k_cur is None:
+        return
     own = getattr(cache, "_kv_own", None)
-    held = own is not None and own[1] is cache.keys
-    cache.keys = mx.depends(cache.keys, deps)
+    held = own is not None and own[1] is k_cur
+    new_k = mx.depends(k_cur, dep_list)
+    cache.keys = new_k
     if held:
-        cache._kv_own = (own[0], cache.keys, own[2])
+        cache._kv_own = (own[0], new_k, own[2])
+
+
+def depends_cache(dst, src) -> None:
+    """Record write-ordering dependencies from ``src`` onto ``dst`` without
+    materializing a split-row paged ``src`` via ``.keys`` / ``.values``."""
+    if dst is None or src is None:
+        return
+    if getattr(src, "is_paged", False) and not getattr(
+        src, "_dense_fallback", False
+    ):
+        arrs = src.pool_eval_arrays()
+        if arrs:
+            depends_keys(dst, arrs)
+        return
+    depends_keys(dst, (src.keys, src.values))
 
 
 @lru_cache(maxsize=64)
@@ -177,6 +266,10 @@ def root_values(cache) -> None:
     """Rebind a zero-width value slot to an evaluated array of its shape, and
     the append handle with it, so no unread write chains behind the slot
     until the step-block eval and the keys still append in place."""
+    if getattr(cache, "is_paged", False) and not getattr(
+        cache, "_dense_fallback", False
+    ):
+        return
     v = cache.values
     if not isinstance(v, mx.array) or v.shape[-1] != 0:
         return

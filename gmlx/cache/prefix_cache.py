@@ -200,7 +200,11 @@ def _restore_dense_kv(
     if callable(restore_dense):
         restore_dense(keys, values, int(offset))
         return
-    from .kv_cache import QuantizedKVCache
+    from .kv_cache import (
+        BufferedRotatingKVCache,
+        QuantizedKVCache,
+        RotatingKVCache,
+    )
 
     if isinstance(c, QuantizedKVCache):
         c.keys = None
@@ -212,6 +216,57 @@ def _restore_dense_kv(
         return
     from .kv_append import release_ring
     release_ring(c)
+    if (
+        isinstance(c, RotatingKVCache)
+        and int(getattr(c, "keep", 0) or 0) == 0
+    ):
+        off = int(offset)
+        take = int(keys.shape[2]) if keys is not None else 0
+        max_sz = int(c.max_size)
+        if type(c) is RotatingKVCache and 0 < take < max_sz and off > take:
+            c.__class__ = BufferedRotatingKVCache
+            c.keep = 0
+            c.max_size = max_sz
+            c.buffer_size = 64
+            c.start_position = off - take
+            c.offset = off
+            c._idx = take
+            cap = c._capacity_for(take)
+            rk = mx.zeros((*keys.shape[:2], cap, keys.shape[-1]), dtype=keys.dtype)
+            rv = mx.zeros(
+                (*values.shape[:2], cap, values.shape[-1]), dtype=values.dtype
+            )
+            rk[..., :take, :] = keys
+            if int(values.shape[-1]) > 0:
+                rv[..., :take, :] = values
+            c.keys = rk
+            c.values = rv
+            return
+        if isinstance(c, BufferedRotatingKVCache):
+            c.offset = off
+            c._idx = take
+            c.start_position = max(0, off - take) if take > 0 else 0
+            if take > 0:
+                cap = c._capacity_for(take)
+                if take < cap:
+                    rk = mx.zeros(
+                        (*keys.shape[:2], cap, keys.shape[-1]), dtype=keys.dtype
+                    )
+                    rv = mx.zeros(
+                        (*values.shape[:2], cap, values.shape[-1]),
+                        dtype=values.dtype,
+                    )
+                    rk[..., :take, :] = keys
+                    if int(values.shape[-1]) > 0:
+                        rv[..., :take, :] = values
+                    c.keys = rk
+                    c.values = rv
+                else:
+                    c.keys, c.values = _owned_pair(keys, values)
+            else:
+                c.keys = None
+                c.values = None
+            return
     c.keys, c.values = _owned_pair(keys, values)
     c.offset = int(offset)
     if _idx is not None and hasattr(c, "_idx"):
@@ -226,11 +281,53 @@ def _restore_entry(c: Any, snap: Any) -> None:
         if callable(restore_span):
             restore_span(span)
             return
+
+        def _copy_span_flags(dst: Any) -> None:
+            if getattr(span, "kv_quant_unsupported", False):
+                dst.kv_quant_unsupported = True
+            if getattr(span, "kv_policy_exempt", False):
+                dst.kv_policy_exempt = True
+
         to_dense_kv = getattr(span, "to_dense_kvarn", None)
         if callable(to_dense_kv):
             dense = to_dense_kv()
             c.state = dense.state
             c.meta_state = dense.meta_state
+            _copy_span_flags(c)
+            return
+        span_kind = getattr(span, "kind", "")
+        if span_kind in ("qsa", "msa", "nemochonk") and hasattr(
+            span, "materialize_streams"
+        ):
+            has_pos = bool(getattr(span, "has_pos", False))
+            s_idx = (
+                (0, 1, 2, 4)
+                if (span_kind == "qsa" and has_pos)
+                else (0, 1, 2)
+            )
+            arrs, off = span.materialize_streams(stream_indices=s_idx)
+            if len(arrs) < 3 or off <= 0:
+                c.state = (None, None, None)
+                _copy_span_flags(c)
+                return
+            k_m, v_m = arrs[0], arrs[1]
+            ik_m = (
+                arrs[2]
+                if span_kind == "msa"
+                else arrs[2].reshape(1, int(off), -1)
+            )
+            if span_kind == "qsa":
+                if has_pos and len(arrs) >= 4:
+                    pos_m = arrs[3][0, :, : int(off), 0][:, None, :]
+                    mx.async_eval(k_m, v_m, ik_m, pos_m)
+                    c.state = (k_m, v_m, ik_m, pos_m)
+                else:
+                    mx.async_eval(k_m, v_m, ik_m)
+                    c.state = (k_m, v_m, ik_m)
+            else:
+                mx.async_eval(k_m, v_m, ik_m)
+                c.state = (k_m, v_m, ik_m)
+            _copy_span_flags(c)
             return
         materialize = getattr(span, "materialize", None)
         if callable(materialize):
@@ -249,18 +346,24 @@ def _restore_entry(c: Any, snap: Any) -> None:
                     c.values = tuple(mx.contiguous(a) for a in values)
                     mx.async_eval(*c.keys, *c.values)
                     c.offset = int(offset)
+                    _copy_span_flags(c)
                     return
                 keys = mx.dequantize(*keys, group_size=gs, bits=bits)
                 values = mx.dequantize(*values, group_size=gs, bits=bits)
             _restore_dense_kv(
                 c, keys, values, int(offset), _idx=int(keys.shape[2])
             )
+            _copy_span_flags(c)
             eval_arrs = []
             for side in (getattr(c, "keys", None), getattr(c, "values", None)):
-                if isinstance(side, mx.array):
+                if isinstance(side, mx.array) and int(side.shape[-1]) > 0:
                     eval_arrs.append(side)
                 elif isinstance(side, tuple):
-                    eval_arrs.extend(a for a in side if isinstance(a, mx.array))
+                    eval_arrs.extend(
+                        a
+                        for a in side
+                        if isinstance(a, mx.array) and int(a.shape[-1]) > 0
+                    )
             if eval_arrs:
                 mx.async_eval(*eval_arrs)
             return
@@ -321,6 +424,22 @@ def _restore_entry(c: Any, snap: Any) -> None:
         return
     if isinstance(snap, tuple) and snap[0] == _STATE_TAG:
         _, state, meta_state = snap
+        restore_qsa = getattr(c, "restore_dense_qsa", None)
+        if callable(restore_qsa) and len(state) >= 3:
+            off_q = int(state[0].shape[2]) if state[0] is not None else 0
+            pos_q = state[3] if len(state) >= 4 else None
+            restore_qsa(state[0], state[1], state[2], off_q, pos=pos_q)
+            return
+        restore_msa = getattr(c, "restore_dense_msa", None)
+        if callable(restore_msa) and len(state) >= 3:
+            off_m = int(state[0].shape[2]) if state[0] is not None else 0
+            restore_msa(state[0], state[1], state[2], off_m)
+            return
+        restore_nm = getattr(c, "restore_dense_nemochonk", None)
+        if callable(restore_nm) and len(state) >= 3:
+            off_n = int(state[0].shape[2]) if state[0] is not None else 0
+            restore_nm(state[0], state[1], state[2], off_n)
+            return
         if meta_state:
             c.meta_state = meta_state  # before state: setters may re-derive
         c.state = tuple(mx.contiguous(a) for a in state)
@@ -717,28 +836,22 @@ class SpecPrefixCache:
             if old2 is not None:
                 old2.release()
             # Schedule idle-budget enforcement for any PagePool whose pages
-            # were pinned by this L0 snapshot.
+            # were pinned by this L0 snapshot (including nested CacheLists).
             seen_pools: set[int] = set()
-            for item in kv_snaps:
-                sub_items = (
-                    item[1]
-                    if isinstance(item, tuple)
-                    and len(item) == 2
-                    and item[0] == _CACHELIST_TAG
-                    else (item,)
-                )
-                for sub in sub_items:
-                    if (
-                        isinstance(sub, tuple)
-                        and len(sub) == 2
-                        and sub[0] == _SPAN_TAG
-                    ):
-                        sp = getattr(sub[1], "span", None)
-                        pl = getattr(sp, "pool", None)
-                        if pl is not None and id(pl) not in seen_pools:
-                            seen_pools.add(id(pl))
-                            with pl._lock:
-                                pl._pending_idle_budget = True
+            stack = list(kv_snaps)
+            while stack:
+                sub = stack.pop()
+                if not isinstance(sub, tuple) or len(sub) < 2:
+                    continue
+                if sub[0] == _CACHELIST_TAG:
+                    stack.extend(sub[1])
+                elif sub[0] == _SPAN_TAG:
+                    sp = getattr(sub[1], "span", None)
+                    pl = getattr(sp, "pool", None)
+                    if pl is not None and id(pl) not in seen_pools:
+                        seen_pools.add(id(pl))
+                        with pl._lock:
+                            pl._pending_idle_budget = True
         finally:
             if not committed:
                 _release_snaps(kv_snaps)

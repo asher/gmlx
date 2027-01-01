@@ -1071,6 +1071,13 @@ def ckpt_layout(prompt_cache, block_size: int = 16):
             tags.append(_rot_tag(c))
         elif qsa is not None:
             tags.append(qsa)
+        elif (
+            hasattr(c, "update_and_fetch_msa")
+            or getattr(c, "is_paged_hy_v4", False)
+            or getattr(c, "is_paged_hy_v4_flash", False)
+            or type(c).__name__ in ("HyV4KVCache", "HyV4FlashKVCache")
+        ):
+            return None
         elif isinstance(c, KVCache):
             tags.append("kv")
         elif isinstance(c, ArraysCache):
@@ -1399,6 +1406,12 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                                 tail_v=s.tail_v,
                                 meta_state=s.meta_state,
                                 pool=s.pool,
+                                kv_quant_unsupported=bool(
+                                    getattr(s, "kv_quant_unsupported", False)
+                                ),
+                                kv_policy_exempt=bool(
+                                    getattr(s, "kv_policy_exempt", False)
+                                ),
                             )
                         )
                     else:
@@ -1496,10 +1509,26 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                     from .kv_cache import KVCache
 
                     disk_tails = []
+                    is_qsa_sp = getattr(sp.pool, "pool_kind", "") == "qsa"
+                    s_idx_t = (0, 1) if is_qsa_sp else None
                     for li in layer_ids:
-                        tk, tv = sp.pool.gather_pages_layer(
-                            li, sp.pages, disk_b_full, disk_tail_len
+                        gathered_t = sp.pool.gather_pages_layer(
+                            li,
+                            sp.pages,
+                            disk_b_full,
+                            disk_tail_len,
+                            stream_indices=s_idx_t,
                         )
+                        if len(gathered_t) == 1:
+                            import mlx.core as mx
+
+                            tk = gathered_t[0]
+                            tv = mx.zeros(
+                                (int(tk.shape[0]), int(tk.shape[1]), int(tk.shape[2]), 0),
+                                dtype=tk.dtype,
+                            )
+                        else:
+                            tk, tv = gathered_t[0], gathered_t[1]
                         kc = KVCache()
                         kc.keys = tk
                         kc.values = tv
@@ -1577,13 +1606,53 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                         "APC paged window replay stand-in disk save failed",
                         exc_info=True,
                     )
+            disk_qsa_arg = snap.qsa
+            if (
+                pinned_kv_span is not None
+                and getattr(pinned_kv_span.pool, "pool_kind", "") == "qsa"
+                and snap.qsa
+                and isinstance(snap.qsa[0], tuple)
+                and snap.qsa[0][0] == "paged_qsa"
+            ):
+                from gmlx.eval_guard import guard
+
+                q_lids = (
+                    pinned_kv_span.layer_indices
+                    if getattr(pinned_kv_span, "layer_indices", None)
+                    else tuple(range(len(snap.qsa)))
+                )
+                disk_qsa_arg = []
+                eval_q_s = []
+                for li_q, qmeta in zip(q_lids, snap.qsa):
+                    _, ratio_q, has_pos_q, _nb_q = qmeta
+                    s_idx_q = (2, 4) if has_pos_q else (2,)
+                    q_arrs = pinned_kv_span.pool.gather_pages_layer(
+                        li_q,
+                        pinned_kv_span.pages,
+                        0,
+                        snap.p,
+                        stream_indices=s_idx_q,
+                    )
+                    ik_d = q_arrs[0].reshape(1, int(snap.p), -1)
+                    eval_q_s.append(ik_d)
+                    pos_d = None
+                    if has_pos_q and len(q_arrs) >= 2:
+                        pos_d = q_arrs[1][0, :, : int(snap.p), 0][:, None, :]
+                        eval_q_s.append(pos_d)
+                    disk_qsa_arg.append((ik_d, pos_d, int(ratio_q)))
+                if eval_q_s:
+                    guard.eval(
+                        *eval_q_s,
+                        site="ckpt-replay-standin-qsa",
+                        owner="scratch",
+                    )
             _ckpt_disk_write(manager, list(snap.ids), prompt_cache,
                              snap.layout, snap.p, disk_b_full,
                              disk_tail_len,
                              disk_states_override if disk_states_override is not None else snap.states,
                              disk_tails,
                              ckpt_extra_hash(snap.extra_hash),
-                             qsa_streams=snap.qsa)
+                             qsa_streams=disk_qsa_arg)
         return True
     except Exception:
         _log.warning("APC ckpt replay stand-in failed; storing p=N",
@@ -2513,20 +2582,33 @@ def ckpt_store(
         inline_caches = [c for c in prompt_cache
                          if not isinstance(c, (KVCache, RotatingKVCache))]
 
-        all_paged_kv = (
+        has_qsa_kv = any(hasattr(c, "update_and_fetch_qsa") for c in kv_caches)
+        all_paged_qsa = (
             bool(kv_caches)
+            and has_qsa_kv
+            and all(
+                getattr(c, "is_paged_qsa", False)
+                and not getattr(c, "_dense_fallback", False)
+                for c in kv_caches
+            )
+            and len({id(c.pool) for c in kv_caches}) == 1
+            and len({id(c.lease) for c in kv_caches}) == 1
+        )
+        all_paged_kv = all_paged_qsa or (
+            bool(kv_caches)
+            and not has_qsa_kv
             and all(
                 getattr(c, "is_paged", False)
                 and not getattr(c, "_dense_fallback", False)
                 for c in kv_caches
             )
-            and not any(hasattr(c, "update_and_fetch_qsa") for c in kv_caches)
             and len({id(c.pool) for c in kv_caches}) == 1
             and len({id(c.lease) for c in kv_caches}) == 1
         )
         orig_b_full = b_full
         orig_tail_len = tail_len
         disk_paged_tails: list[Any] | None = None
+        disk_paged_qsa_streams: list[Any] | None = None
 
         store_blocks = getattr(manager, "store_ckpt_blocks", None)
         # The disk writer thread reads evaluated arrays only. A copy in
@@ -2685,10 +2767,32 @@ def ckpt_store(
                 from gmlx.eval_guard import guard
 
                 disk_paged_tails = []
+                s_idx_t = (0, 1) if all_paged_qsa else None
                 for c in kv_caches:
-                    tk, tv = pool.gather_pages_layer(
-                        c.layer_idx, kv_span.pages, orig_b_full, orig_tail_len
+                    g_t = pool.gather_pages_layer(
+                        c.layer_idx,
+                        kv_span.pages,
+                        orig_b_full,
+                        orig_tail_len,
+                        stream_indices=s_idx_t,
                     )
+                    if len(g_t) == 1:
+                        import mlx.core as mx
+
+                        tk = g_t[0]
+                        v_dt = getattr(c, "_v_dtype", None) or tk.dtype
+                        v_h = getattr(c, "_v_heads", None)
+                        tv = mx.zeros(
+                            (
+                                int(tk.shape[0]),
+                                int(v_h) if v_h is not None else int(tk.shape[1]),
+                                int(tk.shape[2]),
+                                0,
+                            ),
+                            dtype=v_dt,
+                        )
+                    else:
+                        tk, tv = g_t[0], g_t[1]
                     kc = KVCache()
                     kc.keys = tk
                     kc.values = tv
@@ -2699,6 +2803,34 @@ def ckpt_store(
                     site="ckpt-store-paged-tails",
                     owner="scratch",
                 )
+            if skeleton_disk and getattr(manager, "disk", None) is not None and all_paged_qsa:
+                from gmlx.eval_guard import guard
+
+                disk_paged_qsa_streams = []
+                eval_dq = []
+                for c in kv_caches:
+                    has_pos_q = bool(getattr(c, "_has_pos", False))
+                    s_idx_q = (2, 4) if has_pos_q else (2,)
+                    q_arrs = pool.gather_pages_layer(
+                        c.layer_idx,
+                        kv_span.pages,
+                        0,
+                        p,
+                        stream_indices=s_idx_q,
+                    )
+                    ik_d = q_arrs[0].reshape(1, p, -1)
+                    eval_dq.append(ik_d)
+                    pos_d = None
+                    if has_pos_q and len(q_arrs) >= 2:
+                        pos_d = q_arrs[1][0, :, :p, 0][:, None, :]
+                        eval_dq.append(pos_d)
+                    disk_paged_qsa_streams.append((ik_d, pos_d, int(c.ratio)))
+                if eval_dq:
+                    guard.eval(
+                        *eval_dq,
+                        site="ckpt-store-paged-qsa-streams",
+                        owner="scratch",
+                    )
         elif b_full > 0 and kv_caches:
             lk = [c.keys[..., :b_full, :] for c in kv_caches]
             lv = [c.values[..., :b_full, :] for c in kv_caches]
@@ -2951,10 +3083,21 @@ def ckpt_store(
                     return 0
                 states.append(st_c)
         # QSA layers: the chain carries only k/v, so the indexer key
-        # stream (and mrope positions) ride the record whole. ik is one
-        # raw key per token; a 3k-token 12-layer store runs ~10 MB.
+        # stream (and mrope positions) ride the record whole. For paged QSA
+        # checkpoints, kv_span on qsa_pool already holds all 5 streams so the
+        # in-RAM record stores lightweight metadata only (zero dense copy).
         qsa_streams = None
-        if any(hasattr(c, "update_and_fetch_qsa") for c in kv_caches):
+        if all_paged_qsa:
+            qsa_streams = [
+                (
+                    "paged_qsa",
+                    int(c.ratio),
+                    bool(getattr(c, "_has_pos", False)),
+                    min(int(getattr(c, "_n_blocks", 0) or 0), p // int(c.ratio)),
+                )
+                for c in kv_caches
+            ]
+        elif has_qsa_kv:
             import mlx.core as mx
             qsa_streams = []
             for c in kv_caches:
@@ -3077,7 +3220,11 @@ def ckpt_store(
                     states,
                     disk_paged_tails if all_paged_kv else tails,
                     salted,
-                    qsa_streams=qsa_streams,
+                    qsa_streams=(
+                        disk_paged_qsa_streams
+                        if all_paged_qsa
+                        else qsa_streams
+                    ),
                 )
         finally:
             for ksp_p in disk_pin_spans:
@@ -3260,8 +3407,6 @@ def _assemble_from_record(manager, rec, geometry_check=None):
     try:
         if n_kv:
             if kv_span is not None:
-                from .paged_kv import PagedKVCache
-
                 pool = kv_span.pool
                 lease = pool.create_lease()
                 kv_lease_alloc = lease
@@ -3271,10 +3416,45 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                     if getattr(kv_span, "layer_indices", None)
                     else tuple(range(n_kv))
                 )
-                for li in layer_ids:
-                    pc = PagedKVCache.create(pool, lease, li)
-                    pc.set_pending_span(kv_span, rec.p)
-                    paged_kv_layers.append(pc)
+                if getattr(pool, "pool_kind", "dense") == "qsa":
+                    from .paged_qsa import PagedQSAKVCache
+
+                    qsa_meta_list = rec.qsa or ()
+                    for idx_q, li in enumerate(layer_ids):
+                        qmeta = (
+                            qsa_meta_list[idx_q]
+                            if idx_q < len(qsa_meta_list)
+                            else None
+                        )
+                        if (
+                            isinstance(qmeta, tuple)
+                            and len(qmeta) >= 4
+                            and qmeta[0] == "paged_qsa"
+                        ):
+                            ratio_q = int(qmeta[1])
+                            has_pos_q = bool(qmeta[2])
+                            nb_q = int(qmeta[3])
+                        else:
+                            q_tags = [t for t in rec.layout if _is_qsa(t)]
+                            ratio_q = (
+                                int(q_tags[idx_q].split(":")[1])
+                                if idx_q < len(q_tags)
+                                else 4
+                            )
+                            has_pos_q = False
+                            nb_q = 0
+                        pq = PagedQSAKVCache.create(pool, lease, li, ratio=ratio_q)
+                        pq.set_pending_span(
+                            kv_span, rec.p, has_pos=has_pos_q, n_blocks=nb_q
+                        )
+                        paged_kv_layers.append(pq)
+                else:
+                    from .paged_kv import PagedKVCache
+
+                    for li in layer_ids:
+                        pc = PagedKVCache.create(pool, lease, li)
+                        pc.set_pending_span(kv_span, rec.p)
+                        paged_kv_layers.append(pc)
             else:
                 if rec.b_full > 0:
                     if block_layers(rec.main_blocks[0]) != n_kv:
@@ -3356,13 +3536,20 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                     warm.append(kc)
                 kv_i += 1
             elif _is_qsa(tag):
-                ik, qpos, ratio = rec.qsa[qsa_i]
-                st = layer_kv[kv_i] + ((ik,) if qpos is None else (ik, qpos))
-                qc = _qsa_cache_cls()(ratio)
-                qc.state = st
-                if qc.offset != rec.p:
-                    return None
-                warm.append(qc)
+                if (
+                    paged_kv_layers is not None
+                    and kv_span is not None
+                    and getattr(kv_span.pool, "pool_kind", "") == "qsa"
+                ):
+                    warm.append(paged_kv_layers[kv_i])
+                else:
+                    ik, qpos, ratio = rec.qsa[qsa_i]
+                    st = layer_kv[kv_i] + ((ik,) if qpos is None else (ik, qpos))
+                    qc = _qsa_cache_cls()(ratio)
+                    qc.state = st
+                    if qc.offset != rec.p:
+                        return None
+                    warm.append(qc)
                 kv_i += 1
                 qsa_i += 1
             elif _is_rot(tag):
@@ -3878,6 +4065,9 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
         warm: list[Any] = []
         plain_kv_slots: list[int] = []
         plain_kv_states: list[tuple[mx.array, mx.array]] = []
+        qsa_disk_slots: list[
+            tuple[int, int, mx.array, mx.array, mx.array, mx.array | None]
+        ] = []
         kvarn_disk_slots: list[tuple[int, Any]] = []
         kv_i = rot_i = 0
         ok_warm = False
@@ -3920,16 +4110,26 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                                 "APC ckpt disk miss: qsa ik %d != %d",
                                 0 if ik is None else int(ik.shape[1]), p)
                             return None, 0
-                        st = kv_state + (ik[:, :p],)
-                        if getattr(e, "pos", None) is not None:
-                            st = st + (e.pos[:, :, :p],)
-                        kc = _qsa_cache_cls()(int(tag.split(":")[1]))
-                        kc.state = st
-                        if kc.offset != p:
+                        if int(kv_state[0].shape[2]) != p:
                             _log.info("APC ckpt disk miss: kv assembled %d != %d",
-                                      kc.offset, p)
+                                      int(kv_state[0].shape[2]), p)
                             return None, 0
-                        warm.append(kc)
+                        pos_e = (
+                            e.pos[:, :, :p]
+                            if getattr(e, "pos", None) is not None
+                            else None
+                        )
+                        qsa_disk_slots.append(
+                            (
+                                len(warm),
+                                int(tag.split(":")[1]),
+                                kv_state[0],
+                                kv_state[1],
+                                ik[:, :p],
+                                pos_e,
+                            )
+                        )
+                        warm.append(None)
                     else:
                         plain_kv_slots.append(len(warm))
                         plain_kv_states.append(kv_state)
@@ -3948,6 +4148,72 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                     warm.append(None)
                 else:
                     warm.append(e)
+            if qsa_disk_slots:
+                from .page_pool import PagePoolOutOfMemoryError, pool_for_kind
+                from .paged_kv import commit_prompt_cache
+
+                qsa_pool = pool_for_kind(
+                    getattr(manager, "kv_pool", None), "qsa"
+                )
+                paged_qsa_d: list[Any] | None = None
+                if qsa_pool is not None:
+                    from .paged_qsa import PagedQSAKVCache
+
+                    qlease_d = None
+                    try:
+                        qsa_pool.ensure_num_layers(len(qsa_disk_slots))
+                        qlease_d = qsa_pool.create_lease()
+                        built_q: list[Any] = []
+                        for li_q, (_, ratio_q, kq_a, vq_a, ik_a, pos_a) in enumerate(
+                            qsa_disk_slots
+                        ):
+                            pq = PagedQSAKVCache.create(
+                                qsa_pool, qlease_d, li_q, ratio=ratio_q
+                            )
+                            pq.restore_dense_qsa(kq_a, vq_a, ik_a, p, pos=pos_a)
+                            if pq._dense_fallback:
+                                raise PagePoolOutOfMemoryError(
+                                    "qsa PagePool exhausted during disk restore"
+                                )
+                            built_q.append(pq)
+                        eval_q = [
+                            a for pq in built_q for a in pq.pool_eval_arrays()
+                        ]
+                        if eval_q:
+                            from gmlx.eval_guard import guard
+
+                            guard.eval(
+                                *eval_q,
+                                site="ckpt-disk-qsa-paged",
+                                owner="scratch",
+                            )
+                        commit_prompt_cache(built_q)
+                        paged_qsa_d = built_q
+                    except BaseException as exc:
+                        if qlease_d is not None:
+                            qlease_d.release()
+                        if not isinstance(exc, (PagePoolOutOfMemoryError, ValueError)):
+                            raise
+                        paged_qsa_d = None
+                if paged_qsa_d is not None:
+                    for (slot_i, *_), pq in zip(qsa_disk_slots, paged_qsa_d):
+                        warm[slot_i] = pq
+                else:
+                    for slot_i, ratio_q, kq_a, vq_a, ik_a, pos_a in qsa_disk_slots:
+                        kc = _qsa_cache_cls()(ratio_q)
+                        st_q = (
+                            (kq_a, vq_a, ik_a)
+                            if pos_a is None
+                            else (kq_a, vq_a, ik_a, pos_a)
+                        )
+                        kc.state = st_q
+                        if kc.offset != p:
+                            _log.info(
+                                "APC ckpt disk miss: kv assembled %d != %d",
+                                kc.offset, p,
+                            )
+                            return None, 0
+                        warm[slot_i] = kc
             paged_kv_k: list[Any] | None = None
             if kvarn_disk_slots:
                 from .page_pool import PagePoolOutOfMemoryError, pool_for_kind
@@ -4536,15 +4802,24 @@ def evict_snapshot_rings(fraction: float) -> int:
 
 
 def _cache_offset_max(prompt_cache) -> int:
-    p = 0
-    for c in prompt_cache or ():
+    from .apc_manager import _iter_cache_leaves
+    from .kv_cache import KVCache, QuantizedKVCache, RotatingKVCache
+
+    kv_max = 0
+    any_max = 0
+    for c in _iter_cache_leaves(prompt_cache or ()):
         off = getattr(c, "offset", None)
         if off is not None:
             try:
-                p = max(p, int(off))
+                val = int(off)
             except (TypeError, ValueError):
                 return 0
-    return p
+            any_max = max(any_max, val)
+            if getattr(c, "is_paged", False) or isinstance(
+                c, (KVCache, RotatingKVCache, QuantizedKVCache)
+            ):
+                kv_max = max(kv_max, val)
+    return kv_max if kv_max > 0 else any_max
 
 
 def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
@@ -4711,6 +4986,14 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
                             sp,
                             c_src.layer_idx,
                             max_size=int(getattr(c_src, "max_size", 0) or 0),
+                            v_dtype=getattr(c_src, "_v_dtype", None),
+                            v_heads=getattr(c_src, "_v_heads", None),
+                            kv_quant_unsupported=bool(
+                                getattr(c_src, "kv_quant_unsupported", False)
+                            ),
+                            kv_policy_exempt=bool(
+                                getattr(c_src, "kv_policy_exempt", False)
+                            ),
                         )
                     )
                     continue
@@ -4786,8 +5069,8 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
     full-attention layers), rotating windows and recurrent states from the
     snapshot clones (or zero-copy PageSpans)."""
     from .kv_cache import KVCache, RotatingKVCache, release_prompt_cache
-    from .page_pool import KVarNPageSpan, LayerPageSpan
-    from .paged_kv import PagedKVCache, PagedWindowKVCache
+    from .page_pool import KVarNPageSpan, LayerPageSpan, owned_copy
+    from .paged_kv import PagedKVCache, PagedWindowKVCache, _copy_template_flags
     from .paged_kvarn import PagedKVarNKVCache
 
     out: list[Any] = []
@@ -4803,6 +5086,44 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
             ):
                 # A batched QSA row: the tick took no snapshot of it.
                 return None
+            if (
+                getattr(c, "is_paged_qsa", False)
+                and not getattr(c, "_dense_fallback", False)
+            ):
+                if int(c.offset) < p:
+                    return None
+                from .paged_qsa import PagedQSAKVCache
+
+                lid = id(c.lease)
+                sp = kv_spans_by_lease.get(lid)
+                if sp is None:
+                    sp = c.pool.capture_span(
+                        c.lease, p, retire=False, holder_refs=1
+                    )
+                    if sp is None:
+                        return None
+                    kv_spans_by_lease[lid] = sp
+                    kv_lease = sp.pool.create_lease()
+                    kv_leases_by_lease[lid] = kv_lease
+                else:
+                    kv_lease = kv_leases_by_lease[lid]
+                pq = PagedQSAKVCache.create(
+                    sp.pool,
+                    kv_lease,
+                    int(c.layer_idx),
+                    ratio=int(c.ratio),
+                    template=c,
+                )
+                pq.set_pending_span(
+                    sp,
+                    p,
+                    has_pos=bool(getattr(c, "_has_pos", False)),
+                    n_blocks=min(
+                        int(getattr(c, "_n_blocks", 0) or 0), p // int(c.ratio)
+                    ),
+                )
+                out.append(pq)
+                continue
             if _qsa_tag(c) is not None:
                 if int(c.offset) < p:
                     return None
@@ -4815,6 +5136,56 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                 q.pos = None if len(st) == 3 else st[3][:, :, :p]
                 q.offset = p
                 out.append(q)
+                continue
+            if (
+                getattr(c, "is_paged_msa", False)
+                and not getattr(c, "_dense_fallback", False)
+            ):
+                if int(c.offset) < p:
+                    return None
+                from .paged_latent import PagedMSAKVCache
+
+                lid = id(c.lease)
+                sp = kv_spans_by_lease.get(lid)
+                if sp is None:
+                    sp = c.pool.capture_span(
+                        c.lease, p, retire=False, holder_refs=1
+                    )
+                    if sp is None:
+                        return None
+                    kv_spans_by_lease[lid] = sp
+                    kv_lease = sp.pool.create_lease()
+                    kv_leases_by_lease[lid] = kv_lease
+                else:
+                    kv_lease = kv_leases_by_lease[lid]
+                pm = PagedMSAKVCache.create(
+                    sp.pool, kv_lease, int(c.layer_idx), template=c
+                )
+                pm.set_pending_span(sp, p)
+                out.append(pm)
+                continue
+            if hasattr(c, "update_and_fetch_msa"):
+                if int(getattr(c, "offset", 0) or 0) < p:
+                    return None
+                st = c.state
+                if (
+                    len(st) < 3
+                    or st[0] is None
+                    or st[1] is None
+                    or st[2] is None
+                ):
+                    return None
+                import mlx.core as mx
+                from gmlx.models.minimax_m3 import MSAKVCache
+
+                mc = MSAKVCache()
+                _copy_template_flags(mc, c)
+                mc.keys = owned_copy(st[0][..., :p, :])
+                mc.values = owned_copy(st[1][..., :p, :])
+                mc.ik = owned_copy(st[2][..., :p, :])
+                mx.async_eval(mc.keys, mc.values, mc.ik)
+                mc.offset = p
+                out.append(mc)
                 continue
             if (
                 isinstance(c, PagedKVCache)
@@ -4835,14 +5206,69 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                     kv_leases_by_lease[lid] = kv_lease
                 else:
                     kv_lease = kv_leases_by_lease[lid]
-                pk = PagedKVCache.create(sp.pool, kv_lease, int(c.layer_idx))
+                pk = type(c).create(
+                    sp.pool, kv_lease, int(c.layer_idx), template=c
+                )
+                object.__setattr__(
+                    pk, "_v_dtype", object.__getattribute__(c, "_v_dtype")
+                )
+                object.__setattr__(
+                    pk, "_v_heads", object.__getattribute__(c, "_v_heads")
+                )
                 pk.set_pending_span(sp, p)
                 out.append(pk)
                 continue
             if isinstance(c, KVCache) and not isinstance(c, RotatingKVCache):
-                if c.keys is None or int(getattr(c, "offset", 0) or 0) < p:
+                c_eff = (
+                    object.__getattribute__(c, "_dense")
+                    if (
+                        isinstance(c, PagedKVCache)
+                        and getattr(c, "_dense_fallback", False)
+                    )
+                    else c
+                )
+                if (
+                    c_eff.keys is None
+                    or int(getattr(c_eff, "offset", 0) or 0) < p
+                ):
                     return None
-                k = c._row_view(0)
+                is_hy_latent = False
+                if type(c_eff).__name__ in ("HyV4KVCache", "HyV4FlashKVCache"):
+                    from gmlx.models.hy_v4.model import HyV4KVCache
+                    from gmlx.models.hy_v4_flash.model import HyV4FlashKVCache
+
+                    is_hy_latent = isinstance(
+                        c_eff, (HyV4KVCache, HyV4FlashKVCache)
+                    )
+                if is_hy_latent:
+                    import mlx.core as mx
+
+                    k = type(c_eff)()
+                    _copy_template_flags(k, c)
+                    k.keys = owned_copy(c_eff.keys[0:1, :, :p, :])
+                    if (
+                        c_eff.values is not None
+                        and int(c_eff.values.shape[-1]) > 0
+                    ):
+                        k.values = owned_copy(c_eff.values[0:1, :, :p, :])
+                        mx.async_eval(k.keys, k.values)
+                    else:
+                        v_h = (
+                            int(c_eff.values.shape[1])
+                            if c_eff.values is not None
+                            else 0
+                        )
+                        v_dt = (
+                            c_eff.values.dtype
+                            if c_eff.values is not None
+                            else k.keys.dtype
+                        )
+                        k.values = mx.zeros((1, v_h, p, 0), dtype=v_dt)
+                        mx.async_eval(k.keys)
+                    k.offset = p
+                    out.append(k)
+                    continue
+                k = c_eff._row_view(0)
                 drop = int(k.offset) - p
                 if drop > 0:
                     k.trim(drop)
@@ -4893,10 +5319,34 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                         )
                         lease = sp.pool.create_lease(window_size=w)
                         leases_by_span[id(sp)] = lease
-                    w_c = int(getattr(c, "max_size", 0) or sp.window_size)
-                    pw = PagedWindowKVCache.create(
-                        sp.pool, lease, item.layer_idx, w_c
+                    c_rows = getattr(c, "rows", None)
+                    c_tmpl = (
+                        c_rows[0]
+                        if getattr(c, "is_paged_batch", False) and c_rows
+                        else c
                     )
+                    w_c = int(
+                        getattr(item, "max_size", 0)
+                        or getattr(c_tmpl, "max_size", 0)
+                        or sp.window_size
+                    )
+                    pw = PagedWindowKVCache.create(
+                        sp.pool, lease, item.layer_idx, w_c, template=c_tmpl
+                    )
+                    v_dt_w = getattr(item, "v_dtype", None)
+                    if v_dt_w is None:
+                        v_dt_w = getattr(c_tmpl, "_v_dtype", None)
+                    if v_dt_w is not None:
+                        object.__setattr__(pw, "_v_dtype", v_dt_w)
+                    v_h_w = getattr(item, "v_heads", None)
+                    if v_h_w is None:
+                        v_h_w = getattr(c_tmpl, "_v_heads", None)
+                    if v_h_w is not None:
+                        object.__setattr__(pw, "_v_heads", int(v_h_w))
+                    if getattr(item, "kv_quant_unsupported", False):
+                        object.__setattr__(pw, "kv_quant_unsupported", True)
+                    if getattr(item, "kv_policy_exempt", False):
+                        object.__setattr__(pw, "kv_policy_exempt", True)
                     pw.set_pending_span(sp, p)
                     out.append(pw)
                 else:
@@ -5165,57 +5615,79 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
 
     # Zero-copy paged exact retirement: store a PageSpan directly for a lone
     # PagedKVCache stack (row == 0) or a batch stack containing PagedBatchKVCache
-    # layers (pure or hybrid with RotatingKVCache / ArraysCache / SwitchRouter).
+    # layers (pure or hybrid with RotatingKVCache / ArraysCache / CacheList /
+    # RowBatchCache).
+    from .apc_manager import _iter_cache_leaves
+    from .kv_cache import CacheList, KVCache, QuantizedKVCache, RotatingKVCache
+    from .paged_kv import _entry_has_active_paged
+
+    def _has_batch_entry(caches: Any) -> bool:
+        for leaf in _iter_cache_leaves(caches or ()):
+            if getattr(leaf, "is_paged_batch", False) or getattr(
+                leaf, "holds_row_caches", False
+            ):
+                return True
+        return _apc._prompt_cache_is_batch_shaped(caches or ())
+
+    def _borrow_paged_row(entry: Any, row_idx: int) -> tuple[Any, bool]:
+        if isinstance(entry, CacheList):
+            subs: list[Any] = []
+            for sub in entry.caches:
+                got, ok = _borrow_paged_row(sub, row_idx)
+                if not ok:
+                    return None, False
+                subs.append(got)
+            return CacheList(*subs), True
+        if getattr(entry, "is_paged_batch", False) or getattr(
+            entry, "holds_row_caches", False
+        ):
+            bsz_c = (
+                int(getattr(entry, "batch_size", 0))
+                if hasattr(entry, "batch_size")
+                else len(getattr(entry, "rows", ()))
+            )
+            if not (0 <= row_idx < bsz_c):
+                return None, False
+            rc = entry.row_cache(row_idx)
+            if (
+                getattr(rc, "is_paged", False)
+                and not getattr(rc, "_dense_fallback", False)
+            ) or (isinstance(rc, CacheList) and _entry_has_active_paged(rc)):
+                return rc, True
+            one = _row_snapshot([entry], row_idx, lazy=True)
+            if one is None or len(one) != 1:
+                return None, False
+            return one[0], True
+        if getattr(entry, "is_paged", False) and not getattr(
+            entry, "_dense_fallback", False
+        ):
+            if row_idx != 0:
+                return None, False
+            return entry, True
+        one = _row_snapshot([entry], row_idx, lazy=True)
+        if one is None or len(one) != 1:
+            return None, False
+        return one[0], True
+
     paged_target = None
+    has_batch_any = _has_batch_entry(prompt_cache)
     if (
         row == 0
         and prompt_cache
-        and any(
-            getattr(c, "is_paged", False)
-            and not getattr(c, "is_paged_batch", False)
-            and not getattr(c, "_dense_fallback", False)
-            for c in prompt_cache
-        )
-        and not any(getattr(c, "is_paged_batch", False) for c in prompt_cache)
+        and not has_batch_any
+        and _entry_has_active_paged(prompt_cache)
     ):
         paged_target = prompt_cache
-    elif (
-        prompt_cache
-        and any(
-            getattr(c, "is_paged_batch", False)
-            and 0
-            <= row
-            < (
-                int(getattr(c, "batch_size", 0))
-                if hasattr(c, "batch_size")
-                else len(getattr(c, "rows", ()))
-            )
-            for c in prompt_cache
-        )
-    ):
+    elif prompt_cache and has_batch_any and _entry_has_active_paged(prompt_cache):
         cand: list[Any] = []
         ok_hybrid = True
         for c in prompt_cache:
-            if getattr(c, "is_paged_batch", False):
-                bsz_c = (
-                    int(getattr(c, "batch_size", 0))
-                    if hasattr(c, "batch_size")
-                    else len(getattr(c, "rows", ()))
-                )
-                if not (0 <= row < bsz_c):
-                    ok_hybrid = False
-                    break
-                cand.append(c.row_cache(row))
-            else:
-                one = _row_snapshot([c], row, lazy=True)
-                if one is None or len(one) != 1:
-                    ok_hybrid = False
-                    break
-                cand.append(one[0])
-        if ok_hybrid and any(
-            getattr(r, "is_paged", False) and not getattr(r, "_dense_fallback", False)
-            for r in cand
-        ):
+            got, ok = _borrow_paged_row(c, row)
+            if not ok:
+                ok_hybrid = False
+                break
+            cand.append(got)
+        if ok_hybrid and _entry_has_active_paged(cand):
             paged_target = cand
 
     if paged_target is not None:
@@ -5226,7 +5698,12 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
             _log.warning("APC retirement skipped: row covers %d tokens, key %d",
                          covered, len(ids))
             return 0
-        for c in paged_target:
+        for c in _iter_cache_leaves(paged_target):
+            if not (
+                getattr(c, "is_paged", False)
+                or isinstance(c, (KVCache, RotatingKVCache, QuantizedKVCache))
+            ):
+                continue
             off = getattr(c, "offset", None)
             if isinstance(off, int) and off != len(ids):
                 _log.warning(

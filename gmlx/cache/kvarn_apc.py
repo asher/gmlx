@@ -205,10 +205,18 @@ def install_kvarn_apc() -> None:
             if c.left_padding.shape[0] != 1:
                 return None
             out = c.extract(0)
+            if getattr(c, "kv_quant_unsupported", False):
+                out.kv_quant_unsupported = True
+            if getattr(c, "kv_policy_exempt", False):
+                out.kv_policy_exempt = True
             eval_targets.extend(out.state)
             return out
         if isinstance(c, PagedKVarNKVCache):
             out = c._detached_dense_copy()
+            if getattr(c, "kv_quant_unsupported", False):
+                out.kv_quant_unsupported = True
+            if getattr(c, "kv_policy_exempt", False):
+                out.kv_policy_exempt = True
             eval_targets.extend(out.state)
             return out
         if not isinstance(c, KVarNKVCache):
@@ -219,6 +227,10 @@ def install_kvarn_apc() -> None:
             )
         state = tuple(_copy(a) for a in c.state)
         out = type(c).from_state(state, c.meta_state)
+        if getattr(c, "kv_quant_unsupported", False):
+            out.kv_quant_unsupported = True
+        if getattr(c, "kv_policy_exempt", False):
+            out.kv_policy_exempt = True
         eval_targets.extend(state)
         return out
 
@@ -268,10 +280,14 @@ def install_kvarn_apc() -> None:
         # KVarNKVCache.from_state, whose meta arity the rotating subclass
         # does not match. Writing one would cost a disk record that can
         # only ever miss.
-        if type(c) is not KVarNKVCache:
+        if type(c) not in (KVarNKVCache, PagedKVarNKVCache):
             return stock_snap(self, c, prefix, arrays, metadata)
         metadata[f"{prefix}_kind"] = "kq_kvarn"
         metadata[f"{prefix}_meta"] = ",".join(c.meta_state)
+        if getattr(c, "kv_quant_unsupported", False):
+            metadata[f"{prefix}_kv_quant_unsupported"] = "1"
+        if getattr(c, "kv_policy_exempt", False):
+            metadata[f"{prefix}_kv_policy_exempt"] = "1"
         for j, a in enumerate(c.state):
             arrays[f"{prefix}_s{j}"] = a
         return True
@@ -317,6 +333,10 @@ def install_kvarn_apc() -> None:
         except (KeyError, TypeError, ValueError):
             # Unknown layout or version: a clean cold miss, never a crash.
             return None
+        if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
+            out.kv_quant_unsupported = True
+        if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
+            out.kv_policy_exempt = True
         eval_targets.extend(state)
         return out
 

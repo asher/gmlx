@@ -1128,25 +1128,16 @@ def _extend_cache(cache_a, cache_b):
     # dense rows into the pool so the live paged batch avoids copying every row
     # to dense (falls back to to_dense_batch on OOM or mismatch).
     ingested_b = None
+    from gmlx.cache.paged_kv import (  # gmlx: recursive CacheList and paged batch join
+        _entry_has_active_paged,
+        _reconcile_paged_extend_pair,
+        ingest_dense_stack_for_paged_batch,
+    )
+
     if any(
-        (
-            (
-                getattr(ca, "is_paged_batch", False)
-                or getattr(ca, "is_paged", False)
-            )
-            and not getattr(ca, "_dense_fallback", False)
-        )
-        and not (
-            (
-                getattr(cb, "is_paged_batch", False)
-                or getattr(cb, "is_paged", False)
-            )
-            and not getattr(cb, "_dense_fallback", False)
-        )
+        _entry_has_active_paged(ca) and not _entry_has_active_paged(cb)
         for ca, cb in zip(cache_a, cache_b)
     ):
-        from gmlx.cache.paged_kv import ingest_dense_stack_for_paged_batch
-
         ingested_b = ingest_dense_stack_for_paged_batch(list(cache_a), list(cache_b))
     src_b = ingested_b if ingested_b is not None else cache_b
     # gmlx: snapshot pre-extend cache_a identities so partial-failure unwind
@@ -1154,6 +1145,15 @@ def _extend_cache(cache_a, cache_b):
     # transferred leases.
     orig_a_ids: set[int] = set()
     cache._collect_cache_ids(cache_a, orig_a_ids)
+    orig_a_leaves: set[int] = set()  # gmlx: includes non-releasable leaves
+    _leaf_stack = list(cache_a)
+    while _leaf_stack:
+        _c = _leaf_stack.pop()
+        _subs = getattr(_c, "caches", None)
+        if isinstance(_subs, (list, tuple)):
+            _leaf_stack.extend(_subs)
+        else:
+            orig_a_leaves.add(id(_c))
     mutated_a: list = []
 
     def _is_unallocated_arrays_cache(c_obj):
@@ -1192,6 +1192,8 @@ def _extend_cache(cache_a, cache_b):
             caches_c = getattr(cur, "caches", None)
             if isinstance(caches_c, (list, tuple)):
                 stack.extend(reversed(caches_c))
+                continue
+            if id(cur) not in orig_a_leaves:  # gmlx: record only original cache_a leaves
                 continue
             is_unalloc = _is_unallocated_arrays_cache(cur)
             mutated_a.append(
@@ -1247,32 +1249,14 @@ def _extend_cache(cache_a, cache_b):
             for entry in (ca, cb):
                 if not callable(getattr(entry, "extend", None)):
                     raise ValueError(f"{type(entry)} does not yet support batching")
-            # gmlx: mixed paged-batch + dense-batch join demotes the paged side to a
-            # submitted dense BatchKVCache before extend() so source leases release cleanly.
-            # Also unwrap any _dense_fallback paged batch when its partner is dense or demoted.
-            ca_paged = getattr(ca, "is_paged_batch", False) and not getattr(
-                ca, "_dense_fallback", False
-            )
-            cb_paged = getattr(cb, "is_paged_batch", False) and not getattr(
-                cb, "_dense_fallback", False
-            )
-            if ca_paged != cb_paged:
-                if ca_paged:
-                    ca = ca.to_dense_batch()
-                if cb_paged:
-                    cb = cb.to_dense_batch()
-            if not (ca_paged and cb_paged):
-                if getattr(ca, "is_paged_batch", False) and getattr(
-                    ca, "_dense_fallback", False
-                ):
-                    ca = ca.to_dense_batch()
-                if getattr(cb, "is_paged_batch", False) and getattr(
-                    cb, "_dense_fallback", False
-                ):
-                    cb = cb.to_dense_batch()
+            # gmlx: reconcile paged/dense and supports_paged_view=False batch
+            # pairs recursively across CacheList wrappers before extend().
+            ca, cb, _dem = _reconcile_paged_extend_pair(ca, cb)
+            for _d in _dem:
+                if _d is not ca and _d is not cb:
+                    replaced.append(_d)
             extended.append(ca)
-            if ca is ca_orig:
-                _record_mutated_targets(ca)
+            _record_mutated_targets(ca)  # gmlx: covers rebuilt CacheList children
             ca.extend(cb)
             if not _collect_no_copy_eval(ca, pooled_eval):
                 # gmlx: one layer's joined copy at a time, not every layer's at the
@@ -1319,6 +1303,8 @@ def _extend_cache(cache_a, cache_b):
             cache.release_prompt_cache(extended, _seen=set(orig_a_ids))
         if ingested_b is not None:
             cache.release_prompt_cache(ingested_b, _seen=set(orig_a_ids))
+        if replaced:  # gmlx: release promoted/demoted intermediates on failure
+            cache.release_prompt_cache(replaced, _seen=set(orig_a_ids))  # gmlx:
         raise
     finally:
         mutated_a.clear()
@@ -3417,10 +3403,23 @@ class PromptProcessingBatch:
         )
         max_toks = getattr(self, "max_tokens", None)
         max_tokens = int(max_toks[0]) if max_toks else 0
-        for c in caches:
+        # gmlx: walk nested CacheList and row-batch containers so MLA stacks
+        # (deepseek_v32, glm_moe_dsa, glm5_next, hy_v4) also stamp their hints.
+        stack = list(caches)
+        while stack:
+            c = stack.pop()
+            if c is None:
+                continue
             stamp = getattr(c, "set_admission_hint", None)
             if callable(stamp):
                 stamp(prompt_tokens, max_tokens)
+            subs = getattr(c, "caches", None)
+            if isinstance(subs, (list, tuple)):
+                stack.extend(subs)
+            elif getattr(c, "holds_row_caches", False):
+                rows = getattr(c, "rows", None)
+                if isinstance(rows, (list, tuple)):
+                    stack.extend(rows)
 
     @staticmethod
     def _detach_meta_apc_blocks(meta: dict) -> list:
