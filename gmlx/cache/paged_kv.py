@@ -2820,7 +2820,7 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         for c in caches:
             if isinstance(c, PagedWindowKVCache):
                 extra_deps.extend(c._pending_dense_deps())
-                dense_list.append(c._detached_dense_copy())
+                dense_list.append(c._detached_dense_copy(eval_now=False))
             else:
                 dense_list.append(c)
         merged = BatchRotatingKVCache.merge(dense_list)

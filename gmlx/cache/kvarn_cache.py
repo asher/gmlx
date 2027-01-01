@@ -1760,6 +1760,9 @@ class BatchKVarNKVCache(_KVarNStorage):
                 f"[kvarn] cannot extend with {type(other).__name__} "
                 "(mismatched class or kvarn parameters)."
             )
+        from gmlx.cache.paged_base import copy_template_flags
+
+        copy_template_flags(self, other)
         if not self._pads:
             # An emptied batch adopts the incoming rows as they are.
             for f in self._ARRAY_FIELDS:
@@ -1815,12 +1818,17 @@ class BatchKVarNKVCache(_KVarNStorage):
         adopts copies of its buffers bit-exactly, horizon included; a
         padded row rebuilds from its recovered raw K/V, one
         re-quantization pass."""
+        from gmlx.cache.paged_base import copy_template_flags
+
         s, e = self.starts[idx], self.ends[idx]
-        out = KVarNKVCache(
-            k_bits=self.k_bits,
-            v_bits=self.v_bits,
-            tail_tokens=self.tail_cap,
-            sink_tokens=self.sink_cap,
+        out = copy_template_flags(
+            KVarNKVCache(
+                k_bits=self.k_bits,
+                v_bits=self.v_bits,
+                tail_tokens=self.tail_cap,
+                sink_tokens=self.sink_cap,
+            ),
+            self,
         )
         if e - s <= 0:
             return out
@@ -1866,14 +1874,19 @@ class BatchKVarNKVCache(_KVarNStorage):
                     "[kvarn] merge requires KVarNKVCache rows with matching "
                     "kvarn parameters."
                 )
+        from gmlx.cache.paged_base import merge_template_flags
+
         lengths = [c.offset for c in caches]
         max_len = max(lengths)
-        out = cls(
-            [max_len - n for n in lengths],
-            k_bits=first.k_bits,
-            v_bits=first.v_bits,
-            tail_tokens=first.tail_cap,
-            sink_tokens=first.sink_cap,
+        out = merge_template_flags(
+            cls(
+                [max_len - n for n in lengths],
+                k_bits=first.k_bits,
+                v_bits=first.v_bits,
+                tail_tokens=first.tail_cap,
+                sink_tokens=first.sink_cap,
+            ),
+            *caches,
         )
         if max_len == 0:
             return out

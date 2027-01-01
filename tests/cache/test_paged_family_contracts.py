@@ -2790,3 +2790,40 @@ def test_row_cache_dequant_apc_markers_and_kvarn_qsa_whole_guards(
         hp.drain()
     finally:
         hp.close()
+
+    # 7. QSA and Nemochonk disk exact-shard installers and BatchKVarNKVCache
+    # merge/extend/extract preserve all 5 TEMPLATE_POLICY_FLAGS.
+    from gmlx.cache.apc_qsa import install_qsa_apc_support
+    from gmlx.models.nemochonk.cache import install_nemochonk_apc_support
+
+    install_qsa_apc_support()
+    install_nemochonk_apc_support()
+    for tag, c_inst in (
+        ("qsa", QSAKVCache(4)),
+        ("nemo", NemochonkAttnCache()),
+    ):
+        for flag in TEMPLATE_POLICY_FLAGS:
+            setattr(c_inst, flag, True)
+        h_val = 22345 if tag == "qsa" else 22346
+        assert store.save_exact_cache(
+            h_val, tuple(range(1, 5)), 0, [c_inst], synchronous=True
+        )
+        got = store.load_exact_cache(h_val)
+        assert got is not None and len(got[2]) == 1
+        for flag in TEMPLATE_POLICY_FLAGS:
+            assert getattr(got[2][0], flag, False) is True
+
+    kv_a = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+    kv_b = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+    for flag in TEMPLATE_POLICY_FLAGS:
+        setattr(kv_b, flag, True)
+    bk_a = BatchKVarNKVCache.merge([kv_a])
+    bk_b = BatchKVarNKVCache.merge([kv_b])
+    for flag in TEMPLATE_POLICY_FLAGS:
+        assert getattr(bk_b, flag, False) is True
+    bk_a.extend(bk_b)
+    for flag in TEMPLATE_POLICY_FLAGS:
+        assert getattr(bk_a, flag, False) is True
+    ex_k = bk_a.extract(1)
+    for flag in TEMPLATE_POLICY_FLAGS:
+        assert getattr(ex_k, flag, False) is True

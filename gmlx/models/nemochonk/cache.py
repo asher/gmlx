@@ -554,9 +554,14 @@ def install_nemochonk_apc_support() -> None:
     def snap_entry(self, c, prefix, arrays, metadata):
         if not isinstance(c, NemochonkAttnCache):
             return stock_snap(self, c, prefix, arrays, metadata)
+        from gmlx.cache.paged_base import TEMPLATE_POLICY_FLAGS
+
         off = int(getattr(c, "offset", 0) or 0)
         metadata[f"{prefix}_kind"] = "kq_nemochonk"
         metadata[f"{prefix}_offset"] = str(off)
+        for _flag in TEMPLATE_POLICY_FLAGS:
+            if getattr(c, _flag, False):
+                metadata[f"{prefix}_{_flag}"] = "1"
         if c.ik is None or off <= 0:
             metadata[f"{prefix}_empty"] = "1"
             return True
@@ -591,7 +596,12 @@ def install_nemochonk_apc_support() -> None:
                 eval_targets=eval_targets,
                 prefix_len=prefix_len,
             )
+        from gmlx.cache.paged_base import TEMPLATE_POLICY_FLAGS
+
         out = NemochonkAttnCache()
+        for _flag in TEMPLATE_POLICY_FLAGS:
+            if metadata.get(f"{prefix}_{_flag}") == "1":
+                setattr(out, _flag, True)
         if metadata.get(f"{prefix}_empty") == "1":
             return out
         ik_ent = tensor_entries.get(f"{prefix}_ik")
