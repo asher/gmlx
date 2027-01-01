@@ -37,9 +37,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   workflows without subprocess wrappers.
 - `gmlx validate --json` adds `template_controls` reporting each text model's
   supported thinking modes and reasoning-effort levels.
+- `gmlx chat` renders LaTeX math as Unicode, with stacked fractions, sums,
+  matrices and aligned equations. Themes gain a `math` slot for its color.
 
 ### Fixed
 
+- `gmlx chat` no longer strips the backslashes from `\( \)` and `\[ \]` math,
+  which left the raw LaTeX in replies.
 - `gmlx train` no longer includes the first padding token after each sequence
   in its cross-entropy loss.
 - `POST /v1/systemone` letter and template readouts with `samples > 1` now
