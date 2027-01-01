@@ -441,8 +441,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                                     "droppable graph build"
                                 ) from None
                             raise
-                    if n > 0:
-                        extra = self._pop_extra_deps()
+                    extra = self._pop_extra_deps()
                     backfill = _identity_pos_slab(0, prev)
                     if extra:
                         backfill = mx.depends(backfill, extra)

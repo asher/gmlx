@@ -4950,6 +4950,8 @@ def _lift_injected_cache(cache, other):
         stamp = getattr(other, "_gmlx_cascade", None)
         if stamp is not None:
             lifted._gmlx_cascade = stamp
+        if getattr(other, "_kq_force_dense", False):
+            lifted._kq_force_dense = True
         return lifted
     return other
 

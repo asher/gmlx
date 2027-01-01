@@ -3811,13 +3811,27 @@ def test_overlength_force_dense_row_batch_detach_tick_guard_and_fences(
             102,
         ]
 
-        # (b) Strike 2 on _kq_broken fails the already dense-only culprit
-        # immediately without adding innocent sibling 102 to st.rebuilt.
+        # (b) When an already dense-only long row (101, len 260) shares a batch
+        # with an offending paged row (102, len 252 hitting lookahead > 256),
+        # _pick_context_limit_uids picks 102 instead of killing innocent 101.
+        gen_pref = _make_gen([101, 102])
+        st_pref = _tg._state(gen_pref)
+        st_pref.ledger[101] = _tg._Row([1] * 260, 32, None, None, None)
+        st_pref.ledger[102] = _tg._Row([2] * 252, 32, None, None, None)
+        _tg._mark_dense_only(gen_pref, [101])
+        _tg._contain(gen_pref, st_pref, PagePoolContextLimitError("verify overshoot"))
+        assert gen_pref._kq_dense_only_uids == {101, 102}
+        assert 101 in st_pref.ledger and 102 in st_pref.ledger
+        assert [q[0] for q in gen_pref._unprocessed_sequences] == [102]
+
+        # (c) Strike 2 on _kq_broken when all candidates are already dense-only
+        # fails the largest culprit immediately without adding sibling 102 to
+        # st.rebuilt.
         gen_rep = _make_gen([101, 102])
         st_rep = _tg._state(gen_rep)
         st_rep.ledger[101] = _tg._Row([1] * 256, 32, None, None, None)
         st_rep.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
-        _tg._mark_dense_only(gen_rep, [101])
+        _tg._mark_dense_only(gen_rep, [101, 102])
         failed_rep: list[int] = []
         monkeypatch.setattr(
             _tg, "_row_failed_callbacks", [lambda u, info: failed_rep.append(u)]
@@ -3985,7 +3999,7 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
         st_cb = _tg._state(gen_cb)
         st_cb.ledger[101] = _tg._Row([1] * 260, 32, None, None, None)
         st_cb.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
-        _tg._mark_dense_only(gen_cb, [101])
+        _tg._mark_dense_only(gen_cb, [101, 102])
         failed_cb: list[int] = []
         monkeypatch.setattr(
             _tg, "_row_failed_callbacks", [lambda u, info: failed_cb.append(u)]

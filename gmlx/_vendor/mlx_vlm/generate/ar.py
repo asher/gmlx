@@ -3432,19 +3432,19 @@ class PromptProcessingBatch:
                 prefill_length=max_length,
                 kv_pool=active_kv_pool,
             )
-        if self._kq_force_dense:  # gmlx: detach any paged warm_cache and stamp dense-only
-            if _has_paged_cache_entry(self.prompt_cache):
-                old_pc = self.prompt_cache
-                dense_pc: List[Any] = [
-                    _detach_paged_cache_entry(c) for c in old_pc
-                ]
-                cache.release_prompt_cache(old_pc, exclude=dense_pc)
-                self.prompt_cache = dense_pc
-            _mark_force_dense(self.prompt_cache)
-        self._stamp_paged_hint(self.prompt_cache)
-
         # gmlx: release self.prompt_cache if any post-build init step raises.
         try:
+            if self._kq_force_dense:  # gmlx: detach any paged warm_cache and stamp dense-only
+                if _has_paged_cache_entry(self.prompt_cache):
+                    old_pc = self.prompt_cache
+                    dense_pc: List[Any] = [
+                        _detach_paged_cache_entry(c) for c in old_pc
+                    ]
+                    cache.release_prompt_cache(old_pc, exclude=dense_pc)
+                    self.prompt_cache = dense_pc
+                _mark_force_dense(self.prompt_cache)
+            self._stamp_paged_hint(self.prompt_cache)
+
             # Declare per-row right-padding on each cache so finalize() can roll
             # it into left-padding once the prefill forward pass is complete.
             if right_pad_per_row is not None and any(right_pad_per_row):

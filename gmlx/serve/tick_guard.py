@@ -179,16 +179,18 @@ def _pick_context_limit_uids(gen, st: _TickState, cands) -> list:
     uids = list(dict.fromkeys(cands))
     if not uids:
         return []
+    dense_only = getattr(gen, "_kq_dense_only_uids", None) or ()
+    cands_eff = [u for u in uids if u not in dense_only] or uids
     max_rows = _pool_max_non_window_rows(getattr(gen, "kv_pool", None))
     if max_rows > 0:
         over = []
-        for u in uids:
+        for u in cands_eff:
             row = st.ledger.get(u)
             if row is not None and (len(row.prompt_ids) + len(row.committed)) >= max_rows:
                 over.append(u)
         if over:
             return over
-    return [_largest(st, uids)]
+    return [_largest(st, cands_eff)]
 
 
 def is_memory_error(e: BaseException) -> bool:
