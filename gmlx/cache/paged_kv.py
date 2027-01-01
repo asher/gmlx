@@ -34,6 +34,7 @@ from gmlx.cache.page_pool import (
     KVarNPageSpan as KVarNPageSpan,
     LayerPageSpan,
     PagePool,
+    PagePoolCapacityLimitError,
     PagePoolContextLimitError,
     PagePoolOutOfMemoryError,
     PageSpan,
@@ -2185,11 +2186,9 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
                 )
             if new_off - lease.start_pos > lease.capacity_rows:
                 pool.ensure_capacity(lease, new_off, stream=cur_stream)
-        except PagePoolContextLimitError as exc:
+        except PagePoolCapacityLimitError as exc:
             if lease.no_grow > 0:
-                raise PagePoolContextLimitError(
-                    f"paged_no_grow violation: {exc}"
-                ) from None
+                raise type(exc)(f"paged_no_grow violation: {exc}") from None
             raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:

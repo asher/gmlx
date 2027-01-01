@@ -132,6 +132,17 @@ def _is_paged_context_limit(e: BaseException) -> bool:
     return err_cls is not None and isinstance(e, err_cls)
 
 
+def _is_paged_capacity_limit(e: BaseException) -> bool:
+    """A paged KV request hit a fixed PagePool structural limit
+    (context_length, MAX_EXTENTS slots, or max_rows table rows) rather than a
+    Metal/host allocator refusal."""
+    pp = sys.modules.get("gmlx.cache.page_pool")
+    if pp is None:
+        return False
+    err_cls = getattr(pp, "PagePoolCapacityLimitError", None)
+    return err_cls is not None and isinstance(e, err_cls)
+
+
 def _dense_only_uids(gen) -> set:
     uids = getattr(gen, "_kq_dense_only_uids", None)
     if uids is None:
@@ -1735,6 +1746,7 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
                  st.fail_streak, str(e).splitlines()[0][:200])
     drain_for("engine-tick")
     ctx_limit = _is_paged_context_limit(e)
+    cap_limit = _is_paged_capacity_limit(e)
     if (
         not ctx_limit
         and not getattr(e, "_kq_prefill_fail", False)
@@ -1752,18 +1764,32 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
     if is_command_buffer_failure(e):
         _drop_engine(gen, st, e)
         return  # every row is requeued; no victim on this strike
-    if ctx_limit:
+    if cap_limit:
         decode_b = list(getattr(e, "_kq_broken", ()) or ())
         prefill_b = list(getattr(e, "_kq_prefill_broken", ()) or ())
         cands = list(dict.fromkeys([*prefill_b, *decode_b]))
+        limit_kind = "context" if ctx_limit else "capacity"
         if cands:
-            culprits = _pick_context_limit_uids(gen, st, cands)
+            if ctx_limit:
+                culprits = _pick_context_limit_uids(gen, st, cands)
+            else:
+                dense_only = getattr(gen, "_kq_dense_only_uids", None) or ()
+                prefill_eff = [
+                    u for u in dict.fromkeys(prefill_b) if u not in dense_only
+                ]
+                pick_pool = (
+                    prefill_eff
+                    if prefill_eff
+                    else [u for u in cands if u not in dense_only] or cands
+                )
+                culprits = [_largest(st, pick_pool)]
             newly_dense = _mark_dense_only(gen, culprits)
             if newly_dense:
                 st.fail_streak = 0
                 _log.warning(
-                    "[tick-guard] paged context limit hit; switching %s to "
+                    "[tick-guard] paged %s limit hit; switching %s to "
                     "dense cache on replay",
+                    limit_kind,
                     sorted(newly_dense),
                 )
                 _rebuild_broken(gen, st, e, mark_rebuilt=False)
@@ -1775,12 +1801,21 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
             )
             return
         live_uids = [u for u, _nt in _live_decode_rows(gen)]
-        culprits = _pick_context_limit_uids(gen, st, live_uids)
+        if ctx_limit:
+            culprits = _pick_context_limit_uids(gen, st, live_uids)
+        else:
+            dense_only = getattr(gen, "_kq_dense_only_uids", None) or ()
+            live_eff = [
+                u for u in dict.fromkeys(live_uids) if u not in dense_only
+            ] or list(dict.fromkeys(live_uids))
+            culprits = [_largest(st, live_eff)] if live_eff else []
         if not culprits:
             victim = _pick_victim(gen, st)
             culprits = [victim] if victim is not None else []
         if not culprits:
-            _log.error("[tick-guard] paged context limit with no removable row")
+            _log.error(
+                "[tick-guard] paged %s limit with no removable row", limit_kind
+            )
             return
         newly_dense = _mark_dense_only(gen, culprits)
         if not newly_dense:
@@ -1790,8 +1825,9 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
             return
         st.fail_streak = 0
         _log.warning(
-            "[tick-guard] paged context limit hit; isolating %s for dense "
+            "[tick-guard] paged %s limit hit; isolating %s for dense "
             "replay",
+            limit_kind,
             sorted(newly_dense),
         )
         swept_all: list = []

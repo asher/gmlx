@@ -2061,7 +2061,7 @@ def kvarn_batch_row(batch, cache, *, lease=None):
     parameters adopts its buffers/lease bit-exactly; an fp16 row or a kvarn row
     at other widths ingests its recovered K/V into a fresh row."""
     from gmlx.cache.page_pool import (
-        PagePoolContextLimitError,
+        PagePoolCapacityLimitError,
         PagePoolOutOfMemoryError,
     )
     from gmlx.cache.paged_kv import kq_has_paged_kvarn_ops
@@ -2138,7 +2138,7 @@ def kvarn_batch_row(batch, cache, *, lease=None):
                 if own_lease and not getattr(merged, "is_paged_kvarn", False):
                     row_lease.release()
                 return merged
-            except PagePoolContextLimitError:
+            except PagePoolCapacityLimitError:
                 if not own_lease:
                     raise
                 row_lease.release()

@@ -29,7 +29,7 @@ from gmlx.cache.kvarn_cache import (
 from gmlx.cache.page_pool import (
     KVarNPageSpan,
     PagePool,
-    PagePoolContextLimitError,
+    PagePoolCapacityLimitError,
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
@@ -391,11 +391,9 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
         need_tok = self.n_sealed * GROUP
         try:
             self._pool.admit_lease(lease, need_tok, stream=cur_stream)
-        except PagePoolContextLimitError as exc:
+        except PagePoolCapacityLimitError as exc:
             if lease.no_grow > 0:
-                raise PagePoolContextLimitError(
-                    f"paged_no_grow violation: {exc}"
-                ) from None
+                raise type(exc)(f"paged_no_grow violation: {exc}") from None
             raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:
@@ -478,11 +476,9 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
                 )
             if new_tok > lease.capacity_rows:
                 pool.ensure_capacity(lease, new_tok, stream=cur_stream)
-        except PagePoolContextLimitError as exc:
+        except PagePoolCapacityLimitError as exc:
             if lease.no_grow > 0:
-                raise PagePoolContextLimitError(
-                    f"paged_no_grow violation: {exc}"
-                ) from None
+                raise type(exc)(f"paged_no_grow violation: {exc}") from None
             raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:
@@ -1472,9 +1468,9 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 self._bind_records_if_needed(h, d)
                 try:
                     self.pool.admit_lease(lease, g * GROUP, stream=cur_stream)
-                except PagePoolContextLimitError as exc:
+                except PagePoolCapacityLimitError as exc:
                     if any(ls.no_grow > 0 for ls in self.leases):
-                        raise PagePoolContextLimitError(
+                        raise type(exc)(
                             f"paged_no_grow violation: {exc}"
                         ) from None
                     raise
@@ -1553,9 +1549,9 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 for b, og, ng in pre_seals:
                     if ng > og:
                         self._ensure_lease_capacity(b, og, ng, cur_stream)
-            except PagePoolContextLimitError as exc:
+            except PagePoolCapacityLimitError as exc:
                 if any(ls.no_grow > 0 for ls in self.leases):
-                    raise PagePoolContextLimitError(
+                    raise type(exc)(
                         f"paged_no_grow violation: {exc}"
                     ) from None
                 raise
@@ -1600,9 +1596,9 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
         try:
             for b in range(b_size):
                 self._ensure_lease_capacity(b, g, g + m, cur_stream)
-        except PagePoolContextLimitError as exc:
+        except PagePoolCapacityLimitError as exc:
             if any(ls.no_grow > 0 for ls in self.leases):
-                raise PagePoolContextLimitError(
+                raise type(exc)(
                     f"paged_no_grow violation: {exc}"
                 ) from None
             raise
@@ -1679,9 +1675,9 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
         try:
             for b, g_b in zip(rows, groups):
                 self._ensure_lease_capacity(b, g_b, g_b + 1, cur_stream)
-        except PagePoolContextLimitError as exc:
+        except PagePoolCapacityLimitError as exc:
             if any(ls.no_grow > 0 for ls in self.leases):
-                raise PagePoolContextLimitError(
+                raise type(exc)(
                     f"paged_no_grow violation: {exc}"
                 ) from None
             raise

@@ -28,7 +28,7 @@ from gmlx.cache import refusals
 from gmlx.cache.page_pool import (
     LayerPageSpan,
     PagePool,
-    PagePoolContextLimitError,
+    PagePoolCapacityLimitError,
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
@@ -428,9 +428,9 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                             pool.ensure_capacity(
                                 lease, new_off, stream=cur_stream, force_move=True
                             )
-                        except PagePoolContextLimitError as exc:
+                        except PagePoolCapacityLimitError as exc:
                             if lease.no_grow > 0:
-                                raise PagePoolContextLimitError(
+                                raise type(exc)(
                                     f"paged_no_grow violation: {exc}"
                                 ) from None
                             raise
@@ -546,9 +546,9 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                     stream=cur_stream,
                     force_move=True,
                 )
-            except PagePoolContextLimitError as exc:
+            except PagePoolCapacityLimitError as exc:
                 if lease.no_grow > 0:
-                    raise PagePoolContextLimitError(
+                    raise type(exc)(
                         f"paged_no_grow violation: {exc}"
                     ) from None
                 raise
@@ -648,9 +648,9 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         off = int(object.__getattribute__(self, "_offset"))
         try:
             self._pool.admit_lease(lease, max(off, lease.pending_len))
-        except PagePoolContextLimitError as exc:
+        except PagePoolCapacityLimitError as exc:
             if lease.no_grow > 0:
-                raise PagePoolContextLimitError(
+                raise type(exc)(
                     f"paged_no_grow violation: {exc}"
                 ) from None
             raise

@@ -97,15 +97,25 @@ SMALL_ADMIT_FRAC = 0.25
 
 
 class PagePoolOutOfMemoryError(RuntimeError):
-    """Raised when PagePool cannot allocate pages (all 16 extents full or
-    allocation refused). Recognized by tick_guard.is_memory_error and
-    is_allocator_refusal for clean request containment and rebuild."""
+    """Raised when PagePool cannot allocate pages (real Metal/host allocator
+    refusal or structural pool capacity limit). Recognized by
+    tick_guard.is_memory_error and is_allocator_refusal."""
 
 
-class PagePoolContextLimitError(PagePoolOutOfMemoryError, ValueError):
+class PagePoolCapacityLimitError(PagePoolOutOfMemoryError):
+    """Raised when a PagePool hits a fixed structural slot limit while host RAM
+    is not exhausted: all MAX_EXTENTS extent slots occupied, all max_rows table
+    rows occupied, or a row exceeding max_pages_per_row (context_length).
+
+    Subclasses PagePoolOutOfMemoryError so existing OOM callers still catch it,
+    while allowing tick_guard to isolate the affected row(s) onto dense replay
+    instead of treating a structural pool-table cap as a fatal RAM OOM."""
+
+
+class PagePoolContextLimitError(PagePoolCapacityLimitError, ValueError):
     """Raised when a row exceeds a PagePool's fixed page-table width
     (``max_pages_per_row * page_size``). Subclasses both
-    ``PagePoolOutOfMemoryError`` (so ``tick_guard`` isolates and requeues the
+    ``PagePoolCapacityLimitError`` (so ``tick_guard`` isolates and requeues the
     row dense without crashing sibling requests) and ``ValueError``."""
 
 
@@ -2215,6 +2225,10 @@ class PagePool:
         free_eid = next(
             (i for i in range(MAX_EXTENTS) if self._extents[i] is None), None
         )
+        if free_eid is None and self.drop_empty_extents() > 0:
+            free_eid = next(
+                (i for i in range(MAX_EXTENTS) if self._extents[i] is None), None
+            )
         if free_eid is None:
             return None
         sched = self.extent_schedule()
@@ -4052,7 +4066,7 @@ class PagePool:
         if not self._free_rows:
             self._drain_locked()
         if not self._free_rows:
-            raise PagePoolOutOfMemoryError(
+            raise PagePoolCapacityLimitError(
                 f"PagePool exhausted all {self.max_rows} table rows"
             )
         return self._free_rows.popleft()
@@ -4270,6 +4284,11 @@ class PagePool:
                     # Roll back partial split allocation cleanly.
                     for pid in picked:
                         self._quarantine_page(pid)
+                    if all(e is not None for e in self._extents):
+                        raise PagePoolCapacityLimitError(
+                            f"PagePool exhausted all {MAX_EXTENTS} extent slots "
+                            f"(cannot allocate {need} pages, only {len(picked)} available)"
+                        )
                     raise PagePoolOutOfMemoryError(
                         f"PagePool out of memory: cannot allocate {need} pages "
                         f"(only {len(picked)} available)"

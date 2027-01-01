@@ -4585,3 +4585,301 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
         assert dp2.live_page_count() == 0
     finally:
         dp2.close()
+
+
+def test_structural_capacity_limit_vs_metal_oom_containment(monkeypatch):
+    """Structural PagePool limits (16-extent exhaustion and max_rows table
+    exhaustion) raise PagePoolCapacityLimitError so tick_guard isolates and
+    replays dense without touching st.rebuilt, while genuine Metal allocator
+    refusals still raise plain PagePoolOutOfMemoryError on the standard
+    tick_guard OOM path."""
+    from gmlx.cache.page_pool import (
+        MAX_EXTENTS,
+        PagePoolCapacityLimitError,
+        PagePoolContextLimitError,
+    )
+    from gmlx.memory import policy as _policy
+    from gmlx.serve import tick_guard as _tg
+
+    # 1. Exception hierarchy and tick_guard classification.
+    assert issubclass(PagePoolCapacityLimitError, PagePoolOutOfMemoryError)
+    assert not issubclass(PagePoolCapacityLimitError, ValueError)
+    assert issubclass(PagePoolContextLimitError, PagePoolCapacityLimitError)
+    assert issubclass(PagePoolContextLimitError, ValueError)
+
+    cap_err = PagePoolCapacityLimitError("16 extents full")
+    ctx_err = PagePoolContextLimitError("over context")
+    oom_err = PagePoolOutOfMemoryError("metal alloc refused")
+    assert _tg.is_memory_error(cap_err) is True
+    assert _tg.is_allocator_refusal(cap_err) is True
+    assert _tg._is_paged_capacity_limit(cap_err) is True
+    assert _tg._is_paged_context_limit(cap_err) is False
+    assert _tg._is_paged_capacity_limit(ctx_err) is True
+    assert _tg._is_paged_context_limit(ctx_err) is True
+    assert _tg._is_paged_capacity_limit(oom_err) is False
+    assert _tg._is_paged_context_limit(oom_err) is False
+
+    # 2. 16-extent exhaustion raises PagePoolCapacityLimitError, and
+    # _allocate_extent recovers empty extent slots before declaring exhaustion.
+    bpp = 2 * 2 * 128 * 32 * 2
+    dp_ext = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=4096,
+        budget_bytes=bpp,
+        pool_kind="dense",
+    )
+    held_ext: list[PagedKVCache] = []
+    try:
+        for idx in range(MAX_EXTENTS):
+            with dp_ext._lock:
+                ext = dp_ext._allocate_extent(1, allow_floor=True)
+                assert ext is not None
+                pids = dp_ext._claim_run(ext.extent_id, 0, 1)
+                c = PagedKVCache.create(dp_ext, dp_ext.create_lease(), 0)
+                dp_ext._bind_lease_pages(c.lease, pids, True, offset=0, committed=0)
+            _append_single("kv", c, 16, seed=9900 + idx)
+            mx.eval(*c.pool_eval_arrays())
+            held_ext.append(c)
+
+        ls_17 = dp_ext.create_lease()
+        with pytest.raises(PagePoolCapacityLimitError) as exc_17:
+            dp_ext.admit_lease(ls_17, 128)
+        assert not isinstance(exc_17.value, PagePoolContextLimitError)
+        assert _tg._is_paged_capacity_limit(exc_17.value) is True
+        ls_17.release()
+
+        # Releasing one row and draining its page leaves an empty extent slot
+        # that _allocate_extent must drop automatically on a 2-page admission.
+        freed = held_ext.pop()
+        release_prompt_cache([freed])
+        dp_ext.drain()
+        assert all(e is not None for e in dp_ext._extents)
+        ls_2p = dp_ext.create_lease()
+        dp_ext.admit_lease(ls_2p, 256)
+        assert ls_2p.admitted is True and len(ls_2p.pages) >= 2
+        ls_2p.release()
+        release_prompt_cache(held_ext)
+        dp_ext.drain()
+        assert dp_ext.live_page_count() == 0
+    finally:
+        dp_ext.close()
+
+    # 3. Genuine Metal allocator refusal with free extent slots raises plain
+    # PagePoolOutOfMemoryError (NOT PagePoolCapacityLimitError).
+    dp_oom = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=512,
+        budget_bytes=4 << 20,
+        pool_kind="dense",
+    )
+    try:
+        s_oom = dp_oom._kq.KVStream(2, 32, 1, mx.float16)
+        dp_oom.bind_layer(0, [s_oom, s_oom])
+
+        def _metal_refuse(_ext, _li):
+            raise RuntimeError(
+                "[metal::malloc] Attempting to allocate 1024 bytes"
+            )
+
+        monkeypatch.setattr(dp_oom, "_alloc_extent_layer_slab", _metal_refuse)
+        ls_oom = dp_oom.create_lease()
+        with pytest.raises(PagePoolOutOfMemoryError) as exc_oom:
+            dp_oom.admit_lease(ls_oom, 128)
+        assert not isinstance(exc_oom.value, PagePoolCapacityLimitError)
+        assert _tg._is_paged_capacity_limit(exc_oom.value) is False
+        ls_oom.release()
+    finally:
+        dp_oom.close()
+
+    # 4. Table-row (max_rows) exhaustion raises PagePoolCapacityLimitError.
+    dp_rows = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=256,
+        max_rows=2,
+        budget_bytes=4 << 20,
+        pool_kind="dense",
+    )
+    try:
+        ls_a = dp_rows.create_lease()
+        ls_b = dp_rows.create_lease()
+        dp_rows.admit_lease(ls_a, 128)
+        dp_rows.admit_lease(ls_b, 128)
+        ls_c = dp_rows.create_lease()
+        with pytest.raises(PagePoolCapacityLimitError) as exc_row:
+            dp_rows.admit_lease(ls_c, 128)
+        assert not isinstance(exc_row.value, PagePoolContextLimitError)
+        assert _tg._is_paged_capacity_limit(exc_row.value) is True
+        ls_c.release()
+        ls_b.release()
+        ls_a.release()
+        dp_rows.drain()
+        assert dp_rows.live_page_count() == 0
+    finally:
+        dp_rows.close()
+
+    # 5. tick_guard._contain: PagePoolCapacityLimitError prefers incoming
+    # prefill rows over decode rows, isolates the largest non-dense-only row
+    # when decode fails, and fails on strike 2; plain PagePoolOutOfMemoryError
+    # stays on the standard tick_guard OOM path without marking dense-only.
+    on_oom_calls: list[int] = []
+    monkeypatch.setattr(
+        _policy, "on_oom", lambda _g: on_oom_calls.append(1) or 0
+    )
+
+    class _FakeGenBatch:
+        def __init__(self, uids):
+            self.uids = list(uids)
+            self._all_uids = list(uids)
+            self.prompt_cache = []
+
+        def __len__(self):
+            return len(self.uids)
+
+        def filter(self, keep):
+            self.uids = [self.uids[i] for i in keep]
+            self._all_uids = list(self.uids)
+
+    def _make_gen(decode_uids, prefill_uids=None):
+        gb = _FakeGenBatch(decode_uids)
+        pb = (
+            types.SimpleNamespace(
+                uids=list(prefill_uids),
+                prompt_cache=[],
+                _release_apc_meta_blocks=lambda: None,
+            )
+            if prefill_uids is not None
+            else None
+        )
+
+        def _remove(uid):
+            if uid not in gb.uids:
+                return False
+            gb.filter([i for i, u in enumerate(gb.uids) if u != uid])
+            return True
+
+        return types.SimpleNamespace(
+            kv_pool=None,
+            model=None,
+            apc_manager=None,
+            _generation_batch=gb,
+            _prompt_batch=pb,
+            _unprocessed_sequences=[],
+            remove=_remove,
+            _kq_empty_generation_batch=lambda: gb.filter([]),
+        )
+
+    # 5a. Prefill + decode broken on capacity limit -> marks prefill uid (202)
+    # dense-only rather than decode uid (201), runs on_oom once, keeps st.rebuilt empty.
+    gen_pd = _make_gen([201], prefill_uids=[202])
+    st_pd = _tg._state(gen_pd)
+    st_pd.ledger[201] = _tg._Row([1] * 120, 32, None, None, None)
+    st_pd.ledger[202] = _tg._Row([2] * 32, 32, None, None, None)
+    err_pd = PagePoolCapacityLimitError("exhausted 16 extents")
+    _tg.mark_broken(err_pd, [201])
+    _tg.mark_prefill_broken(err_pd, [202])
+    on_oom_calls.clear()
+    _tg._contain(gen_pd, st_pd, err_pd)
+    assert len(on_oom_calls) == 1
+    assert gen_pd._kq_dense_only_uids == {202}
+    assert st_pd.rebuilt == set()
+    assert st_pd.fail_streak == 0
+    assert sorted(q[0] for q in gen_pd._unprocessed_sequences) == [201, 202]
+
+    # 5b. Unmarked decode capacity limit -> isolates largest live row (101),
+    # leaves 102 running paged; repeat strike 2 on already dense-only 101 fails it.
+    gen_dec = _make_gen([101, 102])
+    st_dec = _tg._state(gen_dec)
+    st_dec.ledger[101] = _tg._Row([1] * 120, 32, None, None, None)
+    st_dec.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
+    _tg._contain(gen_dec, st_dec, PagePoolCapacityLimitError("16 extents"))
+    assert gen_dec._kq_dense_only_uids == {101}
+    assert gen_dec._generation_batch.uids == [102]
+    assert [q[0] for q in gen_dec._unprocessed_sequences] == [101]
+    assert st_dec.rebuilt == set()
+    assert st_dec.fail_streak == 0
+
+    failed_cap: list[int] = []
+    monkeypatch.setattr(
+        _tg, "_row_failed_callbacks", [lambda u, _info: failed_cap.append(u)]
+    )
+    gen_dec._generation_batch.uids = [101]
+    gen_dec._generation_batch._all_uids = [101]
+    _tg._contain(gen_dec, st_dec, PagePoolCapacityLimitError("16 extents"))
+    assert failed_cap == [101]
+    assert 101 not in gen_dec._kq_dense_only_uids
+
+    # 5c. Plain PagePoolOutOfMemoryError (real Metal OOM) never marks
+    # _kq_dense_only_uids; strike 1 keeps batch for retry and strike 2 rebuilds
+    # victim 101 on st.rebuilt.
+    gen_real = _make_gen([101, 102])
+    st_real = _tg._state(gen_real)
+    st_real.ledger[101] = _tg._Row([1] * 120, 32, None, None, None)
+    st_real.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
+    _tg._contain(gen_real, st_real, PagePoolOutOfMemoryError("metal OOM"))
+    assert not getattr(gen_real, "_kq_dense_only_uids", None)
+    assert st_real.fail_streak == 1
+    assert gen_real._generation_batch.uids == [101, 102]
+    _tg._contain(gen_real, st_real, PagePoolOutOfMemoryError("metal OOM"))
+    assert not getattr(gen_real, "_kq_dense_only_uids", None)
+    assert 101 in st_real.rebuilt
+    assert gen_real._generation_batch.uids == [102]
+
+    # 6. paged_no_grow preserves PagePoolCapacityLimitError, and
+    # kvarn_batch_row stamps _kq_force_dense and releases its lease cleanly.
+    dp_ng = _make_pool_for("kv", num_layers=1)
+    try:
+        s_ng = dp_ng._kq.KVStream(2, 32, 1, mx.float16)
+        dp_ng.bind_layer(0, [s_ng, s_ng])
+        ls_ng = dp_ng.create_lease()
+        c_ng = PagedKVCache.create(dp_ng, ls_ng, 0)
+
+        def _raise_cap(*_a, **_kw):
+            raise PagePoolCapacityLimitError("table rows full")
+
+        monkeypatch.setattr(dp_ng, "admit_lease", _raise_cap)
+        ls_ng.no_grow = 1
+        with pytest.raises(PagePoolCapacityLimitError, match="paged_no_grow"):
+            c_ng.update_and_fetch(
+                mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                mx.ones((1, 2, 4, 32), dtype=mx.float16),
+            )
+        ls_ng.no_grow = 0
+        release_prompt_cache([c_ng])
+        dp_ng.drain()
+        assert dp_ng.pool_unclosed_leases == 0
+    finally:
+        dp_ng.close()
+
+    if kq_has_paged_kvarn_ops():
+        kp_cap = _make_pool_for("kvarn", num_layers=1)
+        try:
+            from gmlx.cache.kvarn_cache import (
+                BatchKVarNKVCache,
+                KVarNKVCache,
+                kvarn_batch_row,
+            )
+
+            pk_seed = PagedKVarNKVCache.create(
+                kp_cap, kp_cap.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=128
+            )
+            pbk_cap = PagedBatchKVarNKVCache.merge([pk_seed])
+
+            def _raise_cap_k(*_a, **_kw):
+                raise PagePoolCapacityLimitError("16 extents full")
+
+            monkeypatch.setattr(
+                PagedKVarNKVCache, "restore_dense_kvarn", _raise_cap_k
+            )
+            out_cap = kvarn_batch_row(
+                pbk_cap, KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            )
+            assert type(out_cap) is BatchKVarNKVCache
+            assert getattr(out_cap, "_kq_force_dense", False) is True
+            release_prompt_cache([pbk_cap])
+            kp_cap.drain()
+            assert kp_cap.pool_unclosed_leases == 0
+        finally:
+            kp_cap.close()

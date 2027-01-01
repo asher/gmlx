@@ -21,7 +21,7 @@ from gmlx.cache.kv_cache import _POLICY_FLAG_ATTRS as TEMPLATE_POLICY_FLAGS
 from gmlx.cache.page_pool import (
     LayerPageSpan,
     PagePool,
-    PagePoolContextLimitError,
+    PagePoolCapacityLimitError,
     PagePoolOutOfMemoryError,
     PageSpan,
     RowLease,
@@ -1079,11 +1079,9 @@ class PagedCacheBase:
                 )
             elif new_off - int(lease.start_pos) > lease.capacity_rows:
                 pool.ensure_capacity(lease, new_off, stream=cur_stream)
-        except PagePoolContextLimitError as exc:
+        except PagePoolCapacityLimitError as exc:
             if lease.no_grow > 0:
-                raise PagePoolContextLimitError(
-                    f"paged_no_grow violation: {exc}"
-                ) from None
+                raise type(exc)(f"paged_no_grow violation: {exc}") from None
             raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:
