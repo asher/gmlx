@@ -209,14 +209,26 @@ def copy_template_flags(dst: Any, src: Any) -> Any:
     """Copy per-layer policy flags from ``src`` onto ``dst``."""
     if src is None or dst is None:
         return dst
-    return LayerCacheMeta.from_cache(src).apply_to(dst)
+    meta = LayerCacheMeta.from_cache(src)
+    if hasattr(dst, "_layer_meta"):
+        cur = object.__getattribute__(dst, "_layer_meta")
+        if isinstance(cur, LayerCacheMeta):
+            meta = LayerCacheMeta.merge(cur, meta)
+            object.__setattr__(dst, "_layer_meta", meta)
+    return meta.apply_to(dst)
 
 
 def merge_template_flags(dst: Any, *srcs: Any) -> Any:
     """Merge per-layer policy flags from ``srcs`` onto ``dst``."""
     if dst is None or not srcs:
         return dst
-    return LayerCacheMeta.merge(*srcs).apply_to(dst)
+    meta = LayerCacheMeta.merge(*srcs)
+    if hasattr(dst, "_layer_meta"):
+        cur = object.__getattribute__(dst, "_layer_meta")
+        if isinstance(cur, LayerCacheMeta):
+            meta = LayerCacheMeta.merge(cur, meta)
+            object.__setattr__(dst, "_layer_meta", meta)
+    return meta.apply_to(dst)
 
 
 def walk_paged_leases(caches: Any) -> list[RowLease]:
@@ -434,13 +446,24 @@ class PagedCacheBase:
             return
         object.__getattribute__(self, "_extra_deps").extend(dep_list)
 
+    def _pending_dense_deps(self) -> list[mx.array]:
+        """Collect all queued write-ordering deps (_extra_deps + _split_deps)."""
+        out: list[mx.array] = []
+        ed = object.__getattribute__(self, "_extra_deps")
+        if ed:
+            out.extend(a for a in ed if isinstance(a, mx.array))
+        sd = object.__getattribute__(self, "_split_deps")
+        if sd:
+            out.extend(a for a in sd if isinstance(a, mx.array))
+        return out
+
     def _attach_pending_deps_to_dense(
         self, out: Any, *, eval_now: bool = True
     ) -> Any:
         """Preserve queued write-ordering deps when materializing a dense copy."""
-        ed = object.__getattribute__(self, "_extra_deps")
-        if ed:
-            attach_or_eval_deps(out, ed, eval_now=eval_now)
+        pending = self._pending_dense_deps()
+        if pending:
+            attach_or_eval_deps(out, pending, eval_now=eval_now)
         return out
 
     def pool_eval_arrays(self) -> list[mx.array]:
@@ -1041,9 +1064,13 @@ class PagedRowBatchBase(PagedBatchBase):
         ]
         rows = [self.rows[row_idx]] if row_idx is not None else list(self.rows)
         for r in rows:
-            red = getattr(r, "_extra_deps", None)
-            if red:
-                deps.extend(a for a in red if isinstance(a, mx.array))
+            fn = getattr(r, "_pending_dense_deps", None)
+            if callable(fn):
+                deps.extend(fn())
+            else:
+                red = getattr(r, "_extra_deps", None)
+                if red:
+                    deps.extend(a for a in red if isinstance(a, mx.array))
         return deps
 
     def _attach_pending_deps_to_dense(

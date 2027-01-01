@@ -43,6 +43,7 @@ from gmlx.cache.page_pool import (
 from gmlx.cache.paged_base import (
     PagedCacheBase,
     PagedRowBatchBase,
+    attach_or_eval_deps,
     merge_template_flags,
 )
 
@@ -676,9 +677,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             if isinstance(r, PagedQuantizedKVCache):
                 if r.bits != self.bits or r.group_size != self.group_size or int(r.offset) != pl:
                     return None
-                ed = object.__getattribute__(r, "_extra_deps")
-                if ed:
-                    extra_deps.extend(ed)
+                extra_deps.extend(r._pending_dense_deps())
                 dc = r._detached_dense_copy()
             elif isinstance(r, QuantizedKVCache):
                 if r.bits != self.bits or r.group_size != self.group_size or int(r.offset) != pl:
@@ -701,8 +700,8 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
         for b in batch_rows[1:]:
             out.extend(b)
         merge_template_flags(out, *rows)
-        if extra_deps and out.keys is not None:
-            out.keys = (mx.depends(out.keys[0], extra_deps), *out.keys[1:])
+        if extra_deps:
+            attach_or_eval_deps(out, extra_deps, eval_now=False)
         if out.keys is not None:
             mx.async_eval(*out.keys, *out.values)
         elif eval_targets:
@@ -737,9 +736,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
         dense_rows = []
         for c in caches:
             if isinstance(c, PagedQuantizedKVCache):
-                ed = object.__getattribute__(c, "_extra_deps")
-                if ed:
-                    extra_deps.extend(ed)
+                extra_deps.extend(c._pending_dense_deps())
                 dense_rows.append(c._detached_dense_copy())
             else:
                 dense_rows.append(c)
@@ -758,8 +755,8 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
         for b in batch_rows[1:]:
             out.extend(b)
         merge_template_flags(out, *caches)
-        if extra_deps and out.keys is not None:
-            out.keys = (mx.depends(out.keys[0], extra_deps), *out.keys[1:])
+        if extra_deps:
+            attach_or_eval_deps(out, extra_deps, eval_now=False)
         if out.keys is not None:
             mx.async_eval(*out.keys, *out.values)
         return out

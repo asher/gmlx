@@ -1636,3 +1636,114 @@ def test_batch_write_fences_qsa_cow_flags_order_and_tuples():
         assert dp2.live_page_count() == 0
     finally:
         dp2.close()
+
+
+def test_admitted_split_deps_qsa_lift_and_spec_kv_quant_metadata(monkeypatch):
+    """Admitted paged caches preserve _split_deps across dense demotion after
+    trim-to-0; _reconcile_paged_extend_pair QSA lift and spec kv_quant lifts
+    preserve pending write fences and policy flags; copy_template_flags keeps
+    _layer_meta synchronized."""
+    import gmlx.cache.paged_base as _pbase
+    from gmlx.cache.paged_base import copy_template_flags
+    from gmlx.cache.paged_kv import _reconcile_paged_extend_pair
+    from gmlx.spec.kv_quant import dequantize_exact_row, dequantize_lift_cache
+
+    evaled: list[Any] = []
+    orig_mx = _pbase.mx
+
+    class _SpyEvalMx:
+        def __getattr__(self, name):
+            return getattr(orig_mx, name)
+
+        def async_eval(self, *args):
+            evaled.extend(args)
+            return orig_mx.async_eval(*args)
+
+    # 1. Admitted PagedKVCache trimmed to 0 preserves _split_deps on _detached_dense_copy.
+    dp = _make_pool_for("kv", num_layers=1)
+    try:
+        c = PagedKVCache.create(dp, dp.create_lease(), 0)
+        _append_single("kv", c, 8, seed=801)
+        mx.eval(*c.pool_eval_arrays())
+        c.trim(8)
+        assert c.offset == 0 and c.lease.admitted is True
+        dep_sp = mx.ones((1,), dtype=mx.float16)
+        c.note_extra_deps([dep_sp])
+        assert any(a is dep_sp for a in c._split_deps)
+        assert c._extra_deps == []
+
+        monkeypatch.setattr(_pbase, "mx", _SpyEvalMx())
+        dense_c = c._detached_dense_copy()
+        monkeypatch.setattr(_pbase, "mx", orig_mx)
+        assert type(dense_c) is KVCache
+        assert any(a is dep_sp for a in evaled)
+
+        # copy_template_flags updates _layer_meta as well as instance attrs.
+        tmpl = KVCache()
+        tmpl.kv_policy_exempt = True
+        copy_template_flags(c, tmpl)
+        assert c.layer_meta.kv_policy_exempt is True
+
+        release_prompt_cache([c])
+        dp.drain()
+    finally:
+        dp.close()
+
+    # 2. _reconcile_paged_extend_pair QSA lift preserves batch deps and flags
+    # (including cold padded _merge_qsa_rows_to_batch_kv).
+    qp = _make_pool_for("qsa", num_layers=1)
+    try:
+        qr = PagedQSAKVCache.create(qp, qp.create_lease(), 0, ratio=4)
+        qr.kv_policy_exempt = True
+        qb = PagedBatchQSAKVCache(qp, 0, [qr], prefill_left_pad=[4])
+        qb.dense_lift = True
+        dep_q = mx.ones((1,), dtype=mx.float16)
+        qb.note_extra_deps([dep_q])
+        evaled.clear()
+        monkeypatch.setattr(_pbase, "mx", _SpyEvalMx())
+        out_a, out_b, demoted = _reconcile_paged_extend_pair(qb, BatchKVCache([0]))
+        monkeypatch.setattr(_pbase, "mx", orig_mx)
+        assert type(out_a) is BatchKVCache
+        assert getattr(out_a, "kv_policy_exempt", False) is True
+        assert getattr(out_a, "kv_quant_unsupported", False) is True
+        assert any(a is dep_q for a in evaled)
+        assert qb in demoted
+        release_prompt_cache(demoted)
+        qp.drain()
+    finally:
+        qp.close()
+
+    # 3. Spec kv_quant lift/recovery and QuantizedKVCache.prefix_cache_merge
+    # preserve pending deps and policy flags on paged quantized caches.
+    q8p = _make_pool_for("quant", num_layers=1)
+    try:
+        pq = PagedQuantizedKVCache.create(
+            q8p, q8p.create_lease(), 0, group_size=64, bits=8
+        )
+        pq.kv_policy_exempt = True
+        dep_q8 = mx.ones((1,), dtype=mx.float16)
+        pq.note_extra_deps([dep_q8])
+        evaled.clear()
+        monkeypatch.setattr(_pbase, "mx", _SpyEvalMx())
+        lifted = dequantize_lift_cache(pq)
+        assert getattr(lifted, "kv_policy_exempt", False) is True
+        assert any(a is dep_q8 for a in evaled)
+
+        evaled.clear()
+        rec = dequantize_exact_row([pq])[0]
+        assert type(rec) is KVCache
+        assert getattr(rec, "kv_policy_exempt", False) is True
+        assert any(a is dep_q8 for a in evaled)
+
+        evaled.clear()
+        pm = QuantizedKVCache(group_size=64, bits=8).prefix_cache_merge([pq], [0])
+        monkeypatch.setattr(_pbase, "mx", orig_mx)
+        assert isinstance(pm, BatchQuantizedKVCache)
+        assert getattr(pm, "kv_policy_exempt", False) is True
+        assert any(a is dep_q8 for a in evaled)
+
+        release_prompt_cache([pq])
+        q8p.drain()
+        assert q8p.live_page_count() == 0
+    finally:
+        q8p.close()

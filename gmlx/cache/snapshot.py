@@ -5259,18 +5259,16 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                         or getattr(c_tmpl, "max_size", 0)
                         or sp.window_size
                     )
+                    from gmlx.cache.paged_base import LayerCacheMeta
+
                     pw = PagedWindowKVCache.create(
                         sp.pool, lease, item.layer_idx, w_c, template=c_tmpl
                     )
-                    pw._apply_span_meta(item)
-                    if getattr(pw, "_v_dtype", None) is None:
-                        v_dt_w = getattr(c_tmpl, "_v_dtype", None)
-                        if v_dt_w is not None:
-                            object.__setattr__(pw, "_v_dtype", v_dt_w)
-                    if getattr(pw, "_v_heads", None) is None:
-                        v_h_w = getattr(c_tmpl, "_v_heads", None)
-                        if v_h_w is not None:
-                            object.__setattr__(pw, "_v_heads", int(v_h_w))
+                    merged_meta = LayerCacheMeta.merge(
+                        item, object.__getattribute__(pw, "_layer_meta")
+                    )
+                    object.__setattr__(pw, "_layer_meta", merged_meta)
+                    merged_meta.apply_to(pw)
                     pw.set_pending_span(sp, p)
                     out.append(pw)
                 else:

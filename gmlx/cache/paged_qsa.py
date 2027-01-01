@@ -88,7 +88,9 @@ def _merge_qsa_rows_to_batch_kv(
         and any(int(p) > 0 for p in prefill_left_pad)
     ):
         if out_kv.keys is None:
-            out_kv = BatchKVCache([int(p) for p in prefill_left_pad])
+            out_kv = merge_template_flags(
+                BatchKVCache([int(p) for p in prefill_left_pad]), *row_list
+            )
         elif any(
             int(r.size()) == 0 and int(p) > 0
             for r, p in zip(row_list, prefill_left_pad)
@@ -448,7 +450,8 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                     stream=cur_stream,
                     stream_indices=s_idx,
                 )
-            object.__setattr__(self, "_split_deps", list(res))
+            if res:
+                object.__setattr__(self, "_split_deps", list(res))
 
         object.__setattr__(self, "_offset", new_off)
         pool.note_layer_appended(
@@ -931,8 +934,9 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                     stream=cur_stream,
                     stream_indices=s_idx,
                 )
-                object.__setattr__(self, "_split_deps", list(res))
-                mx.async_eval(*res)
+                if res:
+                    object.__setattr__(self, "_split_deps", list(res))
+                    mx.async_eval(*res)
             object.__setattr__(self, "_offset", off)
             object.__setattr__(self, "_n_blocks", 0)
             object.__setattr__(self, "_has_pos", pos_in is not None)
@@ -1075,8 +1079,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 a
                 for r in flat
                 if isinstance(r, PagedQSAKVCache)
-                for a in object.__getattribute__(r, "_extra_deps")
-                if isinstance(a, mx.array)
+                for a in r._pending_dense_deps()
             ]
             dense_rows = [
                 r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
@@ -1118,8 +1121,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             a
             for r in flat
             if isinstance(r, PagedQSAKVCache)
-            for a in object.__getattribute__(r, "_extra_deps")
-            if isinstance(a, mx.array)
+            for a in r._pending_dense_deps()
         ]
         dense_rows = [
             r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
@@ -1338,7 +1340,9 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
                 ik = src.ik[:, : src.offset, :]
                 rc.restore_dense_qsa(k, v, ik, int(src.offset), pos=src.pos)
             out_rows.append(rc)
-        return cls(pool, layer_idx, out_rows, prefill_left_pad=plp)
+        return cls(
+            pool, layer_idx, out_rows, prefill_left_pad=plp, template=cb
+        )
 
     def extend(self, other: Any) -> None:
         if isinstance(other, PagedBatchQSAKVCache) and (

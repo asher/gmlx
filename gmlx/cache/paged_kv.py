@@ -403,7 +403,8 @@ class PagedKVCache(PagedCacheBase, KVCache):
             res = pool.append_leases_layer(
                 [lease], self.layer_idx, xs_in, [prev], stream=cur_stream
             )
-            object.__setattr__(self, "_split_deps", list(res))
+            if res:
+                object.__setattr__(self, "_split_deps", list(res))
             object.__setattr__(self, "_offset", new_off)
             pool.note_layer_appended(
                 lease,
@@ -420,7 +421,8 @@ class PagedKVCache(PagedCacheBase, KVCache):
         res = pool.scatter_lease_layer(
             lease, self.layer_idx, xs_sc, prev, stream=cur_stream
         )
-        object.__setattr__(self, "_split_deps", list(res))
+        if res:
+            object.__setattr__(self, "_split_deps", list(res))
         object.__setattr__(self, "_offset", new_off)
         pool.note_layer_appended(
             lease,
@@ -764,9 +766,7 @@ class PagedKVCache(PagedCacheBase, KVCache):
         dense_list: list[Any] = []
         for c in caches:
             if isinstance(c, PagedKVCache):
-                ed = object.__getattribute__(c, "_extra_deps")
-                if ed:
-                    extra_deps.extend(ed)
+                extra_deps.extend(c._pending_dense_deps())
                 dense_list.append(c._detached_dense_copy())
             else:
                 dense_list.append(c)
@@ -813,9 +813,7 @@ class PagedKVCache(PagedCacheBase, KVCache):
         dense_rows: list[KVCache] = []
         for r in rows:
             if isinstance(r, PagedKVCache):
-                ed = object.__getattribute__(r, "_extra_deps")
-                if ed:
-                    extra_deps.extend(ed)
+                extra_deps.extend(r._pending_dense_deps())
                 dense_rows.append(r._detached_dense_copy())
             else:
                 view = KVCache()
@@ -2783,9 +2781,7 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         dense_list = []
         for c in caches:
             if isinstance(c, PagedWindowKVCache):
-                ed = object.__getattribute__(c, "_extra_deps")
-                if ed:
-                    extra_deps.extend(ed)
+                extra_deps.extend(c._pending_dense_deps())
                 dense_list.append(c._detached_dense_copy())
             else:
                 dense_list.append(c)
@@ -2839,9 +2835,7 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         dense_rows: list[RotatingKVCache] = []
         for r in rows:
             if isinstance(r, PagedWindowKVCache):
-                ed = object.__getattribute__(r, "_extra_deps")
-                if ed:
-                    extra_deps.extend(ed)
+                extra_deps.extend(r._pending_dense_deps())
                 dense_rows.append(r._detached_dense_copy())
             elif isinstance(r, BufferedRotatingKVCache):
                 view_b = BufferedRotatingKVCache(
@@ -4325,7 +4319,11 @@ def _set_cache_at_path(stack: list[Any], path: tuple[int, ...], val: Any) -> Non
             members[sub_path[0]] = new_val
         else:
             members[sub_path[0]] = _rebuild(members[sub_path[0]], sub_path[1:], new_val)
-        return CacheList(*members)
+        rebuilt = _copy_template_flags(CacheList(*members), node)
+        stamp = getattr(node, "_gmlx_cascade", None)
+        if stamp is not None:
+            rebuilt._gmlx_cascade = stamp
+        return rebuilt
 
     stack[path[0]] = _rebuild(stack[path[0]], path[1:], val)
 
@@ -5065,8 +5063,12 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
                 new_b[idx] = sb
                 changed_b = True
             demoted.extend(d_sub)
-        out_a = CacheList(*new_a) if changed_a else ca
-        out_b = CacheList(*new_b) if changed_b else cb
+        out_a = _copy_template_flags(CacheList(*new_a), ca) if changed_a else ca
+        out_b = _copy_template_flags(CacheList(*new_b), cb) if changed_b else cb
+        if changed_a and getattr(ca, "_gmlx_cascade", None) is not None:
+            out_a._gmlx_cascade = ca._gmlx_cascade
+        if changed_b and getattr(cb, "_gmlx_cascade", None) is not None:
+            out_b._gmlx_cascade = cb._gmlx_cascade
         return out_a, out_b, demoted
 
     demoted = []
@@ -5089,15 +5091,31 @@ def _reconcile_paged_extend_pair(ca: Any, cb: Any) -> tuple[Any, Any, list[Any]]
     def _lift_qsa_to_batch_kv(x: Any) -> Any:
         from gmlx.cache.paged_qsa import _merge_qsa_rows_to_batch_kv
 
+        rows_x = getattr(x, "rows", ()) or ()
         dense_rows = [
             r._detached_dense_copy()
             if getattr(r, "is_paged_qsa", False)
             else r
-            for r in getattr(x, "rows", ())
+            for r in rows_x
         ]
         out_kv = _merge_qsa_rows_to_batch_kv(
             dense_rows, getattr(x, "_prefill_left_pad", None)
         )
+        pending_q = [
+            a
+            for a in (
+                *(getattr(x, "_extra_deps", ()) or ()),
+                *(getattr(x, "_batch_deps", ()) or ()),
+            )
+            if isinstance(a, mx.array)
+        ]
+        for r in rows_x:
+            fn = getattr(r, "_pending_dense_deps", None)
+            if callable(fn):
+                pending_q.extend(fn())
+        if pending_q:
+            attach_or_eval_deps(out_kv, pending_q)
+        merge_template_flags(out_kv, x, *rows_x)
         stamp = getattr(x, "_gmlx_cascade", None)
         if stamp is not None:
             out_kv._gmlx_cascade = stamp

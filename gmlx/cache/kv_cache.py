@@ -864,6 +864,7 @@ class QuantizedKVCache(_BaseCache):
             return None
 
         has_paged_row = any(getattr(r, "is_paged", False) for r in rows)
+        paged_deps = []
         batch_rows = []
         for row in rows:
             batch = BatchQuantizedKVCache(
@@ -871,8 +872,11 @@ class QuantizedKVCache(_BaseCache):
             )
             if isinstance(row, QuantizedKVCache):
                 if getattr(row, "is_paged", False):
-                    if row.offset > 0:
-                        dc = row._detached_dense_copy()
+                    fn = getattr(row, "_pending_dense_deps", None)
+                    if callable(fn):
+                        paged_deps.extend(fn())
+                    dc = row._detached_dense_copy()
+                    if dc.keys is not None and dc.offset > 0:
                         batch.keys = dc.keys
                         batch.values = dc.values
                         batch._idx = int(dc.offset)
@@ -887,6 +891,10 @@ class QuantizedKVCache(_BaseCache):
         out = batch_rows[0]
         for batch in batch_rows[1:]:
             out.extend(batch)
+        for src in (self, *rows):
+            _copy_policy_flags(out, src)
+        if paged_deps and out.keys is not None:
+            out.keys = (mx.depends(out.keys[0], paged_deps), *out.keys[1:])
         if has_paged_row and out.keys is not None:
             mx.async_eval(*out.keys, *out.values)
         return out

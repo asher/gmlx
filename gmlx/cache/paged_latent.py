@@ -228,20 +228,12 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
         for c in flat:
             if isinstance(c, PagedBatchKVCache):
                 for r in c.rows:
-                    row_extra_deps.extend(
-                        a
-                        for a in object.__getattribute__(r, "_extra_deps")
-                        if isinstance(a, mx.array)
-                    )
+                    row_extra_deps.extend(r._pending_dense_deps())
                 dense_list.extend(c.extract(i) for i in range(c.batch_size))
             elif isinstance(c, BatchKVCache):
                 dense_list.extend(c.extract(i) for i in range(c.batch_size))
             elif isinstance(c, PagedKVCache):
-                row_extra_deps.extend(
-                    a
-                    for a in object.__getattribute__(c, "_extra_deps")
-                    if isinstance(a, mx.array)
-                )
+                row_extra_deps.extend(c._pending_dense_deps())
                 dense_list.append(c._detached_dense_copy())
             else:
                 dense_list.append(c)
@@ -425,7 +417,8 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
                 [prev],
                 stream=cur_stream,
             )
-            object.__setattr__(self, "_split_deps", list(res))
+            if res:
+                object.__setattr__(self, "_split_deps", list(res))
         else:
             res = pool.scatter_lease_layer(
                 lease,
@@ -434,7 +427,8 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
                 prev,
                 stream=cur_stream,
             )
-            object.__setattr__(self, "_split_deps", list(res))
+            if res:
+                object.__setattr__(self, "_split_deps", list(res))
 
         object.__setattr__(self, "_offset", new_off)
         pool.note_layer_appended(
@@ -890,7 +884,8 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
                 [prev],
                 stream=cur_stream,
             )
-            object.__setattr__(self, "_split_deps", list(res))
+            if res:
+                object.__setattr__(self, "_split_deps", list(res))
         else:
             res = pool.scatter_lease_layer(
                 lease,
@@ -899,7 +894,8 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
                 prev,
                 stream=cur_stream,
             )
-            object.__setattr__(self, "_split_deps", list(res))
+            if res:
+                object.__setattr__(self, "_split_deps", list(res))
         object.__setattr__(self, "_offset", new_off)
         pool.note_layer_appended(
             lease,
@@ -1261,8 +1257,7 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
             a
             for r in flat
             if isinstance(r, PagedNemochonkAttnCache)
-            for a in object.__getattribute__(r, "_extra_deps")
-            if isinstance(a, mx.array)
+            for a in r._pending_dense_deps()
         ]
         dense_rows = [
             r._detached_dense_copy()
@@ -1305,7 +1300,13 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
     def merge(cls, caches: Sequence[Any]) -> BatchNemochonkAttnCache:
         if not caches:
             raise ValueError("Cannot merge empty cache list")
-        if len(caches) == 1 and type(caches[0]) is cls:
+        if (
+            len(caches) == 1
+            and type(caches[0]) is cls
+            and caches[0].all_rows_compatible()
+            and caches[0].pool.supports_paged_view
+            and kq_has_paged_batch_ops(caches[0].pool._kq)
+        ):
             return caches[0]
         return PagedNemochonkAttnCache.merge(list(caches))
 
@@ -1461,7 +1462,7 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
                 ik = src.ik_full()
                 rc.restore_dense_nemochonk(k, v, ik, int(src.offset))
             out_rows.append(rc)
-        return cls(pool, layer_idx, out_rows)
+        return cls(pool, layer_idx, out_rows, template=cb)
 
     def extend(self, other: Any) -> None:
         if isinstance(other, PagedBatchNemochonkAttnCache) and (
