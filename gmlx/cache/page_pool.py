@@ -52,14 +52,34 @@ REGION_MAX_ELEMS = (1 << 31) - 1
 # 8-byte uint64 slab element divisibility).
 REGION_ALIGN_BYTES = 64
 
-# Allocator-refusal RuntimeError markers from MLX / Metal (excludes non-memory
-# command-buffer timeouts or faults, which must stay RuntimeError).
+# Synchronous allocator-refusal RuntimeError markers from MLX / Metal.
+# Command-buffer execution errors (timeouts, page faults, or async
+# kIOGPUCommandBufferCallbackErrorOutOfMemory) spoil prior queued GPU work
+# and must propagate unchanged to tick_guard rather than being swallowed or
+# reclassified as a synchronous allocator refusal.
 _METAL_OOM_MARKS = (
     "metal::malloc",
     "Insufficient Memory",
     "Attempting to allocate",
-    "kIOGPUCommandBufferCallbackErrorOutOfMemory",
 )
+
+_GPU_FAULT_MARKS = (
+    "Command buffer execution failed",
+    "kIOGPUCommand",
+)
+
+
+def _is_allocator_oom(exc: BaseException) -> bool:
+    """True only for synchronous memory-allocation refusals, never for
+    command-buffer execution faults or command-buffer OOMs."""
+    if isinstance(exc, MemoryError):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc)
+    if any(m in msg for m in _GPU_FAULT_MARKS):
+        return False
+    return any(m in msg for m in _METAL_OOM_MARKS)
 
 # Page states.
 PAGE_FREE = 0
@@ -1954,10 +1974,7 @@ class PagePool:
                 self._layer_streams[li] = None
                 self._refresh_bound_flag()
                 mx.clear_cache()
-                if isinstance(exc, MemoryError) or (
-                    isinstance(exc, RuntimeError)
-                    and any(m in str(exc) for m in _METAL_OOM_MARKS)
-                ):
+                if _is_allocator_oom(exc):
                     raise PagePoolOutOfMemoryError(
                         f"layer {li} slab allocation failed: {exc}"
                     ) from exc
@@ -2249,13 +2266,11 @@ class PagePool:
                 ext.slabs = [None] * self.num_layers
                 ext.total_bytes = 0
                 mx.clear_cache()
-                # Non-memory command-buffer faults (timeouts, page faults) must
-                # propagate unchanged so callers never evict or reclassify them
-                # as out of memory.
-                if not (
-                    isinstance(exc, MemoryError)
-                    or any(m in str(exc) for m in _METAL_OOM_MARKS)
-                ):
+                # Non-allocator command-buffer failures (timeouts, page faults,
+                # or async command-buffer OOMs) must propagate unchanged so
+                # callers never swallow, evict, or misclassify them as a
+                # synchronous allocator refusal.
+                if not _is_allocator_oom(exc):
                     raise
                 if attempt <= 1:
                     return None

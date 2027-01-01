@@ -186,26 +186,30 @@ def _slice_axis2_bytes(tree: Any, length: int) -> int:
 def _quantized_deq_bytes(c: Any, n_toks: int) -> int | None:
     if n_toks <= 0:
         return 0
-    ks = getattr(c, "keys", None)
-    vs = getattr(c, "values", None)
-    if not (isinstance(ks, tuple) and isinstance(vs, tuple) and ks and vs):
+    bits = getattr(c, "bits", None)
+    if (
+        not isinstance(bits, int)
+        or isinstance(bits, bool)
+        or bits <= 0
+        or 32 % bits != 0
+    ):
         return None
-    group_size = int(getattr(c, "group_size", 64) or 64)
+    pack = 32 // bits
     total = 0
-    for packed in (ks, vs):
-        if len(packed) < 2 or not isinstance(packed[1], mx.array):
+    for side in (getattr(c, "keys", None), getattr(c, "values", None)):
+        if not isinstance(side, (tuple, list)) or len(side) < 2:
             return None
-        scales = packed[1]
-        if scales.ndim < 3 or int(scales.shape[2]) <= 0:
+        q, scales = side[0], side[1]
+        if (
+            not isinstance(q, mx.array)
+            or not isinstance(scales, mx.array)
+            or q.ndim < 4
+        ):
             return None
-        elems = 1
-        for ax, dim in enumerate(scales.shape):
-            if ax == 2:
-                elems *= min(n_toks, int(dim))
-            elif ax == scales.ndim - 1:
-                elems *= int(dim) * group_size
-            else:
-                elems *= int(dim)
+        toks = max(0, min(int(n_toks), int(q.shape[2])))
+        elems = (
+            int(q.shape[0]) * int(q.shape[1]) * toks * int(q.shape[3]) * pack
+        )
         total += elems * int(scales.dtype.size)
     return total
 
@@ -319,6 +323,8 @@ def copied_bytes_for_cache(c: Any) -> int | None:
     """Compute exact clone bytes for layer ``c`` from shapes and metadata with
     zero allocations and zero side effects. Returns None to fall back to source
     bytes when ``c`` overrides cloning in an unrecognized way."""
+    if getattr(c, "is_paged", False):
+        return None
     if callable(getattr(c, "extract", None)) and callable(
         getattr(c, "is_single_row", None)
     ):
@@ -356,7 +362,9 @@ def copied_bytes_for_cache(c: Any) -> int | None:
         )
     ):
         return spec.copied_bytes_single(c)
-    if callable(getattr(c, "dequantize_for_apc", None)):
+    if callable(getattr(c, "dequantize_for_apc", None)) and not callable(
+        getattr(c, "prefix_cache_snapshot", None)
+    ):
         n_toks = int(getattr(c, "offset", getattr(c, "_idx", 0)) or 0)
         return _quantized_deq_bytes(c, n_toks)
     return None

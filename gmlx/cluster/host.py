@@ -1729,43 +1729,6 @@ def _clone_bytes(caches) -> int:
     return total
 
 
-def _slice_axis2_bytes(tree, n_tokens: int) -> int:
-    """Bytes of MLX arrays in ``tree`` sliced to ``n_tokens`` along axis 2,
-    computed from shapes without slicing or allocating."""
-    import mlx.core as mx
-
-    if tree is None:
-        return 0
-    if isinstance(tree, mx.array):
-        if tree.ndim >= 3 and tree.shape[2] > 0:
-            keep = max(0, min(int(n_tokens), int(tree.shape[2])))
-            return (int(tree.nbytes) // int(tree.shape[2])) * keep
-        return int(tree.nbytes)
-    if isinstance(tree, (list, tuple)):
-        return sum(_slice_axis2_bytes(v, n_tokens) for v in tree)
-    return 0
-
-
-def _quantized_deq_bytes(c, n_tokens: int) -> int | None:
-    """Float bytes a uniform-quantized cache would dequantize to for ``n_tokens``,
-    computed from packed shapes without calling ``dequantize_for_apc()``."""
-    bits = getattr(c, "bits", None)
-    if not isinstance(bits, int) or bits <= 0 or 32 % bits != 0:
-        return None
-    pack = 32 // bits
-    total = 0
-    for side in (getattr(c, "keys", None), getattr(c, "values", None)):
-        if not isinstance(side, (tuple, list)) or len(side) < 2:
-            return None
-        q, scales = side[0], side[1]
-        if q is None or scales is None or q.ndim < 4:
-            return None
-        toks = max(0, min(int(n_tokens), int(q.shape[2])))
-        elems = int(q.shape[0]) * int(q.shape[1]) * toks * int(q.shape[3]) * pack
-        total += elems * int(scales.dtype.size)
-    return total
-
-
 def _copied_bytes(c) -> int | None:
     """The bytes ``apc_adapters.clone_cache_entry`` copies for layer
     ``c``, computed from shapes and metadata with no allocations or side
@@ -1775,20 +1738,6 @@ def _copied_bytes(c) -> int | None:
     from gmlx.cache.family_registry import copied_bytes_for_cache
 
     return copied_bytes_for_cache(c)
-
-
-def _array_bytes(tree) -> int:
-    """The bytes of each MLX array in ``tree``, once per place it sits, as
-    the clone copies each."""
-    import mlx.core as mx
-
-    if isinstance(tree, mx.array):
-        return int(tree.nbytes)
-    if isinstance(tree, dict):
-        return sum(_array_bytes(v) for v in tree.values())
-    if isinstance(tree, (list, tuple)):
-        return sum(_array_bytes(v) for v in tree)
-    return 0
 
 
 def _reply(caches, nbytes: int) -> dict:

@@ -1747,3 +1747,499 @@ def test_admitted_split_deps_qsa_lift_and_spec_kv_quant_metadata(monkeypatch):
         assert q8p.live_page_count() == 0
     finally:
         q8p.close()
+
+
+def test_command_buffer_oom_propagates_without_conversion_or_eviction(monkeypatch):
+    """GPU command-buffer OOMs (kIOGPUCommandBufferCallbackErrorOutOfMemory)
+    must remain raw RuntimeError rather than converting to
+    PagePoolOutOfMemoryError or triggering cache eviction."""
+    from gmlx.cache.page_pool import _is_allocator_oom
+
+    cb_oom = RuntimeError(
+        "Command buffer execution failed "
+        "(kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+    )
+    assert _is_allocator_oom(cb_oom) is False
+    assert _is_allocator_oom(RuntimeError("kIOGPUCommandBufferCallbackErrorOutOfMemory")) is False
+    assert _is_allocator_oom(RuntimeError("Command buffer execution failed: Insufficient Memory")) is False
+    assert _is_allocator_oom(RuntimeError("[metal::malloc] Attempting to allocate 4096 bytes")) is True
+
+    dp = _make_pool_for("kv", num_layers=2)
+    try:
+        s = dp._kq.KVStream(2, 64, 1, mx.float16)
+        dp.bind_layer(0, [s, s])
+        evict_calls = {"n": 0}
+        dp.register_evict_callback(
+            lambda _b: evict_calls.__setitem__("n", evict_calls["n"] + 1) or 0
+        )
+
+        ls0 = dp.create_lease()
+        dp.admit_lease(ls0, dp.page_size)
+
+        def _cb_oom_alloc(_ext, _li):
+            raise RuntimeError(
+                "Command buffer execution failed "
+                "(kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+            )
+
+        monkeypatch.setattr(dp, "_alloc_extent_layer_slab", _cb_oom_alloc)
+        with pytest.raises(RuntimeError, match="kIOGPUCommandBufferCallbackErrorOutOfMemory"):
+            dp.bind_layer(1, [s, s])
+        assert dp.layer_streams(1) is None
+        assert evict_calls["n"] == 0
+
+        with pytest.raises(RuntimeError, match="kIOGPUCommandBufferCallbackErrorOutOfMemory"):
+            dp._allocate_extent(2, allow_floor=True)
+        assert evict_calls["n"] == 0
+
+        ls0.release()
+        dp.drain()
+        assert dp.live_page_count() == 0
+    finally:
+        dp.close()
+
+
+def test_batched_left_pad_prefill_and_filter_preserve_write_fences():
+    """Per-row batched prefill preserves pending _extra_deps and _batch_deps
+    across skipped left-padded cold rows and all-skipped chunks; non-empty
+    filter() retains _batch_deps across all paged batch cache families;
+    Qwen4Exp left-padded _attend_rows forwards deps onto skipped rows."""
+    from gmlx.models.qwen4_exp.model import Attention, ModelArgs
+
+    # 1. PagedBatchKVCache: all-skipped chunk keeps _extra_deps + _batch_deps;
+    # partially skipped chunk forwards deps to skipped row before filter([0]);
+    # non-empty filter retains _batch_deps.
+    dp = _make_pool_for("kv", num_layers=1)
+    try:
+        r0 = PagedKVCache.create(dp, dp.create_lease(), 0)
+        r1 = PagedKVCache.create(dp, dp.create_lease(), 0)
+        pb = PagedBatchKVCache(dp, 0, [r0, r1], left_padding=[8, 4])
+        dep_e = mx.ones((1,), dtype=mx.float16)
+        dep_b = mx.ones((1,), dtype=mx.float16)
+        pb.note_extra_deps([dep_e])
+        object.__setattr__(pb, "_batch_deps", [dep_b])
+
+        # Chunk of 4 tokens: row 0 skipped (pad 8->4), row 1 skipped (pad 4->0).
+        k4 = mx.ones((2, 2, 4, 64), dtype=mx.float16)
+        v4 = mx.ones((2, 2, 4, 64), dtype=mx.float16)
+        pb.update_and_fetch(k4, v4)
+        assert any(a is dep_e for a in pb._extra_deps)
+        assert any(a is dep_b for a in pb._batch_deps)
+
+        # Next chunk of 4 tokens: row 0 still skipped (pad 4->0), row 1 writes.
+        pb.update_and_fetch(k4, v4)
+        assert pb._extra_deps == []
+        assert pb._batch_deps == []
+        assert any(a is dep_e for a in r0._extra_deps)
+        assert any(a is dep_b for a in r0._extra_deps)
+
+        # Non-empty filter retains _batch_deps; empty filter clears it.
+        dep_f = mx.ones((1,), dtype=mx.float16)
+        object.__setattr__(pb, "_batch_deps", [dep_f])
+        pb.filter([0])
+        assert any(a is dep_f for a in pb._batch_deps)
+        assert any(a is dep_f for a in pb.pool_eval_arrays())
+        # Surviving skipped row 0 still holds dep_e and dep_b in pool_eval_arrays().
+        assert any(a is dep_e for a in pb.pool_eval_arrays())
+        assert any(a is dep_b for a in pb.pool_eval_arrays())
+
+        # Fast path A consumes _batch_deps cleanly when unpadded B == 1 writes.
+        pb.update_and_fetch(
+            mx.ones((1, 2, 2, 64), dtype=mx.float16),
+            mx.ones((1, 2, 2, 64), dtype=mx.float16),
+        )
+        assert pb._batch_deps == []
+
+        object.__setattr__(pb, "_batch_deps", [dep_f])
+        pb.filter([])
+        assert pb._batch_deps == []
+        release_prompt_cache([pb])
+        dp.drain()
+    finally:
+        dp.close()
+
+    # 2. PagedBatchWindowKVCache: partially skipped chunk + non-empty filter.
+    wp = _make_pool_for("window", num_layers=1)
+    try:
+        w0 = PagedWindowKVCache.create(
+            wp, wp.create_lease(window_size=32), 0, max_size=32
+        )
+        w1 = PagedWindowKVCache.create(
+            wp, wp.create_lease(window_size=32), 0, max_size=32
+        )
+        pbw = PagedBatchWindowKVCache(
+            wp, 0, [w0, w1], max_size=32, left_padding=[8, 0]
+        )
+        dep_we = mx.ones((1,), dtype=mx.float16)
+        dep_wb = mx.ones((1,), dtype=mx.float16)
+        pbw.note_extra_deps([dep_we])
+        object.__setattr__(pbw, "_batch_deps", [dep_wb])
+        pbw.update_and_fetch(
+            mx.ones((2, 2, 4, 64), dtype=mx.float16),
+            mx.ones((2, 2, 4, 64), dtype=mx.float16),
+        )
+        assert any(a is dep_we for a in w0._extra_deps)
+        assert any(a is dep_wb for a in w0._extra_deps)
+        dep_wf = mx.ones((1,), dtype=mx.float16)
+        object.__setattr__(pbw, "_batch_deps", [dep_wf])
+        pbw.filter([0])
+        assert any(a is dep_wf for a in pbw._batch_deps)
+        pbw.filter([])
+        assert pbw._batch_deps == []
+        release_prompt_cache([pbw])
+        wp.drain()
+    finally:
+        wp.close()
+
+    # 3. PagedBatchQuantizedKVCache: partially skipped chunk + non-empty filter.
+    qp = _make_pool_for("quant", num_layers=1)
+    try:
+        q0 = PagedQuantizedKVCache.create(
+            qp, qp.create_lease(), 0, group_size=64, bits=8
+        )
+        q1 = PagedQuantizedKVCache.create(
+            qp, qp.create_lease(), 0, group_size=64, bits=8
+        )
+        pbq = PagedBatchQuantizedKVCache(
+            qp, 0, [q0, q1], left_padding=[8, 0], group_size=64, bits=8
+        )
+        dep_qe = mx.ones((1,), dtype=mx.float16)
+        dep_qb = mx.ones((1,), dtype=mx.float16)
+        pbq.note_extra_deps([dep_qe])
+        object.__setattr__(pbq, "_batch_deps", [dep_qb])
+        pbq.update_and_fetch(
+            mx.ones((2, 2, 4, 64), dtype=mx.float16),
+            mx.ones((2, 2, 4, 64), dtype=mx.float16),
+        )
+        assert any(a is dep_qe for a in q0._extra_deps)
+        assert any(a is dep_qb for a in q0._extra_deps)
+        dep_qf = mx.ones((1,), dtype=mx.float16)
+        object.__setattr__(pbq, "_batch_deps", [dep_qf])
+        pbq.filter([0])
+        assert any(a is dep_qf for a in pbq._batch_deps)
+        pbq.filter([])
+        assert pbq._batch_deps == []
+        release_prompt_cache([pbq])
+        qp.drain()
+    finally:
+        qp.close()
+
+    # 4. PagedBatchQSAKVCache: non-empty filter + Attention._attend_rows left-pad
+    # forwards deps onto skipped row 0.
+    qsa_pool = _make_pool_for("qsa", num_layers=1)
+    try:
+        qs0 = PagedQSAKVCache.create(qsa_pool, qsa_pool.create_lease(), 0, ratio=4)
+        qs1 = PagedQSAKVCache.create(qsa_pool, qsa_pool.create_lease(), 0, ratio=4)
+        bqs = PagedBatchQSAKVCache(
+            qsa_pool, 0, [qs0, qs1], prefill_left_pad=[8, 0]
+        )
+        dep_s1 = mx.ones((1,), dtype=mx.float16)
+        dep_s2 = mx.ones((1,), dtype=mx.float16)
+        bqs.note_extra_deps([dep_s1])
+        bqs._batch_deps = [dep_s2]
+
+        args = ModelArgs(
+            hidden_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            indexer_budget=256,
+            compress_ratios=[4],
+            layer_types=["full_attention"],
+        )
+        attn = Attention(args, 0)
+        attn.set_dtype(mx.float16)
+        x_in = mx.ones((2, 4, 64), dtype=mx.float16)
+        out = attn(x_in, mask=None, cache=bqs)
+        assert out.shape == (2, 4, 64)
+        assert bqs._extra_deps == []
+        assert bqs._batch_deps == []
+        assert any(a is dep_s1 for a in qs0._extra_deps)
+        assert any(a is dep_s2 for a in qs0._extra_deps)
+
+        dep_sf = mx.ones((1,), dtype=mx.float16)
+        bqs._batch_deps = [dep_sf]
+        bqs.filter([0])
+        assert any(a is dep_sf for a in bqs._batch_deps)
+        assert any(a is dep_sf for a in bqs.pool_eval_arrays())
+        bqs.filter([])
+        assert bqs._batch_deps == []
+        release_prompt_cache([bqs])
+        qsa_pool.drain()
+    finally:
+        qsa_pool.close()
+
+    # 5. PagedBatchNemochonkAttnCache: non-empty filter retains _batch_deps.
+    npool = _make_pool_for("nemochonk", num_layers=1)
+    try:
+        n0 = PagedNemochonkAttnCache.create(npool, npool.create_lease(), 0)
+        n1 = PagedNemochonkAttnCache.create(npool, npool.create_lease(), 0)
+        bn = PagedBatchNemochonkAttnCache(npool, 0, [n0, n1])
+        dep_nf = mx.ones((1,), dtype=mx.float16)
+        bn._batch_deps = [dep_nf]
+        bn.filter([0])
+        assert any(a is dep_nf for a in bn._batch_deps)
+        assert any(a is dep_nf for a in bn.pool_eval_arrays())
+        bn.filter([])
+        assert bn._batch_deps == []
+        release_prompt_cache([bn])
+        npool.drain()
+    finally:
+        npool.close()
+
+
+def test_copied_bytes_for_cache_skips_paged_quant_and_float_bits():
+    """copied_bytes_for_cache stays zero-alloc on paged quantized caches
+    (without admitting pending spans), skips float-bit quantized caches, and
+    does not fall through to dequantize_for_apc when prefix_cache_snapshot exists."""
+    qp = _make_pool_for("quant", num_layers=1)
+    try:
+        src = PagedQuantizedKVCache.create(
+            qp, qp.create_lease(), 0, group_size=64, bits=8
+        )
+        _append_single("quant", src, 8, seed=901)
+        mx.eval(*src.pool_eval_arrays())
+        sp = qp.capture_span(src.lease, 8, retire=False)
+        assert sp is not None
+
+        pending_pq = PagedQuantizedKVCache.create(
+            qp, qp.create_lease(), 0, group_size=64, bits=8
+        )
+        pending_pq.set_pending_span(sp, 8)
+        assert pending_pq.lease.admitted is False
+        assert copied_bytes_for_cache(pending_pq) is None
+        assert pending_pq.lease.admitted is False
+
+        sp.release()
+        release_prompt_cache([src, pending_pq])
+        qp.drain()
+    finally:
+        qp.close()
+
+    # Float-bit quantized cache (such as TurboQuant) must return None instead
+    # of over-estimating via integer bit-packing formula.
+    float_bit_cache = types.SimpleNamespace(
+        bits=3.5,
+        group_size=32,
+        offset=16,
+        keys=(
+            mx.zeros((1, 2, 16, 4), dtype=mx.uint32),
+            mx.zeros((1, 2, 16, 2), dtype=mx.float16),
+            mx.zeros((1, 2, 16, 2), dtype=mx.float16),
+        ),
+        values=(
+            mx.zeros((1, 2, 16, 4), dtype=mx.uint32),
+            mx.zeros((1, 2, 16, 2), dtype=mx.float16),
+            mx.zeros((1, 2, 16, 2), dtype=mx.float16),
+        ),
+    )
+    assert copied_bytes_for_cache(float_bit_cache) is None
+
+    # Quantized cache exposing prefix_cache_snapshot must not fall through to
+    # dequantize_for_apc branch inside copied_bytes_for_cache.
+    snap_only_q = types.SimpleNamespace(
+        bits=3.5,
+        group_size=32,
+        offset=16,
+        keys=float_bit_cache.keys,
+        values=float_bit_cache.values,
+        prefix_cache_snapshot=lambda: {},
+        dequantize_for_apc=lambda: (_ for _ in ()).throw(AssertionError("called")),
+    )
+    assert copied_bytes_for_cache(snap_only_q) is None
+
+
+def test_kvarn_batch_run_views_survive_merge_extend_filter_and_row_cache(monkeypatch):
+    """PagedKVarNKVCache.prefix_cache_merge rejects mismatched prefix_lens;
+    PagedBatchKVarNKVCache.merge gates on supports_paged_view; and lazy
+    _run_views slab writes are preserved across filter, extend, row_cache,
+    extract, to_dense_batch, and merge."""
+    _skip_if_unavailable("kvarn")
+    import gmlx.cache.paged_base as _pbase
+
+    kp = _make_pool_for("kvarn", num_layers=1)
+    try:
+        # 1. prefix_cache_merge rejects len(prefix_lens) != 1.
+        pk_pm = PagedKVarNKVCache.create(
+            kp, kp.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=128
+        )
+        assert pk_pm.prefix_cache_merge([pk_pm], []) is None
+        assert pk_pm.prefix_cache_merge([pk_pm], [0, 0]) is None
+        release_prompt_cache([pk_pm])
+
+        # 2. supports_paged_view=False falls back to dense BatchKVarNKVCache.
+        kp_nopv = _make_pool_for("kvarn", num_layers=1)
+        kp_nopv.supports_paged_view = False
+        try:
+            pk_np = PagedKVarNKVCache.create(
+                kp_nopv, kp_nopv.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=128
+            )
+            merged_np = PagedBatchKVarNKVCache.merge([pk_np])
+            assert type(merged_np) is BatchKVarNKVCache
+            release_prompt_cache([pk_np])
+            kp_nopv.drain()
+        finally:
+            kp_nopv.close()
+
+        # 3. Single-row PagedKVarNKVCache._run_views transferred on merge().
+        rv_s = mx.ones((1,), dtype=mx.float16)
+        pk0 = PagedKVarNKVCache.create(
+            kp, kp.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=128
+        )
+        object.__setattr__(pk0, "_run_views", (rv_s,))
+        pb_m = PagedBatchKVarNKVCache.merge([pk0])
+        assert isinstance(pb_m, PagedBatchKVarNKVCache)
+        assert any(a is rv_s for a in pb_m._batch_deps)
+        assert object.__getattribute__(pk0, "_run_views") is None
+
+        # 4. PagedBatchKVarNKVCache._run_views preserved across filter([0]),
+        # extend(), row_cache(0), extract(0), and to_dense_batch().
+        rv_b1 = mx.ones((1,), dtype=mx.float16)
+        pb_m._run_views = (rv_b1,)
+        pb_m.filter([0])
+        assert pb_m._run_views is None
+        assert any(a is rv_b1 for a in pb_m._batch_deps)
+
+        rv_b2 = mx.ones((1,), dtype=mx.float16)
+        pb_other = PagedBatchKVarNKVCache.merge(
+            [
+                PagedKVarNKVCache.create(
+                    kp, kp.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=128
+                )
+            ]
+        )
+        pb_other._run_views = (rv_b2,)
+        pb_m.extend(pb_other)
+        assert pb_other._run_views is None
+        assert any(a is rv_b2 for a in pb_m._batch_deps)
+
+        rv_b3 = mx.ones((1,), dtype=mx.float16)
+        pb_m._run_views = (rv_b3,)
+        rc0 = pb_m.row_cache(0)
+        assert any(a is rv_b3 for a in rc0.pool_eval_arrays())
+
+        evaled: list[Any] = []
+        orig_mx = _pbase.mx
+
+        class _SpyEvalMx:
+            def __getattr__(self, name):
+                return getattr(orig_mx, name)
+
+            def async_eval(self, *args):
+                evaled.extend(args)
+                return orig_mx.async_eval(*args)
+
+        monkeypatch.setattr(_pbase, "mx", _SpyEvalMx())
+        ex0 = pb_m.extract(0)
+        assert type(ex0) is KVarNKVCache
+        assert any(a is rv_b3 for a in evaled)
+        evaled.clear()
+        db = pb_m.to_dense_batch()
+        assert type(db) is BatchKVarNKVCache
+        assert any(a is rv_b3 for a in evaled)
+        monkeypatch.setattr(_pbase, "mx", orig_mx)
+
+        release_prompt_cache([pb_m])
+        kp.drain()
+        assert kp.live_page_count() == 0
+    finally:
+        kp.close()
+
+
+def test_dense_batch_merge_and_spec_lift_preserve_all_policy_flags_and_requant_fences(
+    monkeypatch,
+):
+    """BatchKVCache.merge, BatchRotatingKVCache.merge, and
+    lift_host_cache_stack preserve all TEMPLATE_POLICY_FLAGS; and
+    PagedQuantizedKVCache.to_quantized re-quantization attaches pending write
+    fences and submits mx.async_eval."""
+    import gmlx.cache.paged_base as _pbase
+    import gmlx.cache.paged_quant as _pquant
+    from gmlx.cache.paged_base import TEMPLATE_POLICY_FLAGS
+    from gmlx.spec.kv_quant import lift_host_cache_stack
+
+    # 1. BatchKVCache.merge and BatchRotatingKVCache.merge preserve all 5 flags.
+    k0, k1 = KVCache(), KVCache()
+    for flag in TEMPLATE_POLICY_FLAGS:
+        setattr(k0, flag, True)
+    bk = BatchKVCache.merge([k0, k1])
+    for flag in TEMPLATE_POLICY_FLAGS:
+        assert getattr(bk, flag, False) is True, f"BatchKVCache.merge dropped {flag}"
+
+    r0, r1 = RotatingKVCache(max_size=16), RotatingKVCache(max_size=16)
+    for flag in TEMPLATE_POLICY_FLAGS:
+        setattr(r0, flag, True)
+    br = BatchRotatingKVCache.merge([r0, r1])
+    for flag in TEMPLATE_POLICY_FLAGS:
+        assert (
+            getattr(br, flag, False) is True
+        ), f"BatchRotatingKVCache.merge dropped {flag}"
+
+    # 2. lift_host_cache_stack preserves all 5 flags including _kvarn_refused.
+    qc = QuantizedKVCache(group_size=64, bits=8)
+    for flag in TEMPLATE_POLICY_FLAGS:
+        setattr(qc, flag, True)
+    lifted_stack = lift_host_cache_stack([qc])
+    for flag in TEMPLATE_POLICY_FLAGS:
+        assert (
+            getattr(lifted_stack[0], flag, False) is True
+        ), f"lift_host_cache_stack dropped {flag}"
+
+    # 3. PagedQuantizedKVCache.to_quantized attaches pending deps and calls async_eval.
+    qp = _make_pool_for("quant", num_layers=1)
+    try:
+        pq = PagedQuantizedKVCache.create(
+            qp, qp.create_lease(), 0, group_size=64, bits=8
+        )
+        _append_single("quant", pq, 8, seed=905)
+        mx.eval(*pq.pool_eval_arrays())
+        dep_rq = mx.ones((1,), dtype=mx.float16)
+        pq.note_extra_deps([dep_rq])
+
+        eval_calls: list[Any] = []
+        orig_pq_mx = _pquant.mx
+
+        class _SpyPQMx:
+            def __getattr__(self, name):
+                return getattr(orig_pq_mx, name)
+
+            def async_eval(self, *args):
+                eval_calls.extend(args)
+                return orig_pq_mx.async_eval(*args)
+
+        monkeypatch.setattr(_pquant, "mx", _SpyPQMx())
+        q4 = pq.to_quantized(group_size=64, bits=4)
+        monkeypatch.setattr(_pquant, "mx", orig_pq_mx)
+        assert type(q4) is QuantizedKVCache
+        assert q4.bits == 4 and q4.offset == 8
+        assert q4.keys is not None and len(eval_calls) >= 6
+
+        # Empty PagedQuantizedKVCache.to_quantized also flushes pending deps.
+        pq_e = PagedQuantizedKVCache.create(
+            qp, qp.create_lease(), 0, group_size=64, bits=8
+        )
+        dep_e = mx.ones((1,), dtype=mx.float16)
+        pq_e.note_extra_deps([dep_e])
+        base_evals: list[Any] = []
+        orig_pb_mx = _pbase.mx
+
+        class _SpyPBMx:
+            def __getattr__(self, name):
+                return getattr(orig_pb_mx, name)
+
+            def async_eval(self, *args):
+                base_evals.extend(args)
+                return orig_pb_mx.async_eval(*args)
+
+        monkeypatch.setattr(_pbase, "mx", _SpyPBMx())
+        q4_e = pq_e.to_quantized(group_size=64, bits=4)
+        monkeypatch.setattr(_pbase, "mx", orig_pb_mx)
+        assert type(q4_e) is QuantizedKVCache and q4_e.offset == 0
+        assert any(a is dep_e for a in base_evals)
+
+        release_prompt_cache([pq, pq_e])
+        qp.drain()
+        assert qp.live_page_count() == 0
+    finally:
+        qp.close()

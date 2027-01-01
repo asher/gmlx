@@ -309,8 +309,10 @@ def lift_host_cache_stack(caches) -> list:
             and id(getattr(c, "_lease", None)) in quant_lease_ids
             and hasattr(c, "_detached_dense_copy")
         ):
+            from gmlx.cache.paged_base import copy_template_flags
+
             dc = c._detached_dense_copy()
-            lifted = BatchKVCache.merge([dc])
+            lifted = copy_template_flags(BatchKVCache.merge([dc]), c)
             carry_stamp(c, lifted)
             return lifted
         if hasattr(c, "filter") and hasattr(c, "extend"):

@@ -1034,6 +1034,9 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
         cur_stream = mx.default_stream(mx.default_device())
         ed = object.__getattribute__(self, "_extra_deps")
         extra_deps = list(ed) if ed else []
+        bd = object.__getattribute__(self, "_batch_deps")
+        batch_deps = list(bd) if bd else []
+        all_pending = [*extra_deps, *batch_deps]
         has_qpad = any(qp > 0 for qp in self._query_left_pad)
         valid_ends = object.__getattribute__(self, "_valid_ends")
         has_rpad_cap = valid_ends is not None and any(
@@ -1052,11 +1055,12 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
             and self._right_padding is None
         ):
             r0 = self.rows[0]
-            k_a = mx.depends(keys, extra_deps) if extra_deps else keys
+            k_a = mx.depends(keys, all_pending) if all_pending else keys
             out_k, out_v = r0.update_and_fetch(k_a, values)
             if extra_deps:
                 del ed[: len(extra_deps)]
-            object.__getattribute__(self, "_batch_deps").clear()
+            if batch_deps:
+                del bd[: len(batch_deps)]
             object.__setattr__(self, "_last_step_query_pads", None)
             object.__setattr__(self, "_last_step_query_right_pads", None)
             object.__setattr__(self, "_last_step_len", n)
@@ -1080,7 +1084,7 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
             is_single = len(streams) == 1
             k_in = keys if keys.dtype == streams[0].dtype else keys.astype(streams[0].dtype)
             row_extra_counts: list[tuple[list[mx.array], int]] = []
-            all_extra: list[mx.array] = list(extra_deps)
+            all_extra: list[mx.array] = list(all_pending)
             for r in self.rows:
                 red = object.__getattribute__(r, "_extra_deps")
                 if red:
@@ -1161,7 +1165,7 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
                     take,
                     cur_stream,
                 )
-        keys_dep = mx.depends(keys, extra_deps) if extra_deps else keys
+        keys_dep = mx.depends(keys, all_pending) if all_pending else keys
         wrote_any = False
         for b, row_c, skip, take, _ in plan:
             if take > 0:
@@ -1170,9 +1174,15 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
                     keys_dep[b : b + 1, :, skip : skip + take, :],
                     values[b : b + 1, :, skip : skip + take, :],
                 )
-        if extra_deps and wrote_any:
-            del ed[: len(extra_deps)]
-        object.__getattribute__(self, "_batch_deps").clear()
+        if wrote_any:
+            if all_pending:
+                for _, row_c, _, take, _ in plan:
+                    if take <= 0:
+                        row_c.note_extra_deps(all_pending)
+            if extra_deps:
+                del ed[: len(extra_deps)]
+            if batch_deps:
+                del bd[: len(batch_deps)]
         for b, _, skip, _, rpad_b in plan:
             self._query_left_pad[b] -= skip
             if rpad_b > 0:
@@ -1347,7 +1357,6 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
         new_qpad = [self._query_left_pad[i] for i in kept]
         object.__setattr__(self, "rows", new_rows)
         object.__setattr__(self, "_query_left_pad", new_qpad)
-        object.__setattr__(self, "_batch_deps", [])
         object.__setattr__(self, "_last_step_query_pads", None)
         object.__setattr__(self, "_last_step_query_right_pads", None)
         ve = object.__getattribute__(self, "_valid_ends")
@@ -1378,6 +1387,7 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
                 object.__setattr__(self, "_right_padding", None)
         if not kept:
             object.__getattribute__(self, "_extra_deps").clear()
+            object.__setattr__(self, "_batch_deps", [])
             object.__setattr__(self, "_idx", 0)
             self._set_pads([])
             self._clear_row_ends()
@@ -2998,6 +3008,9 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
 
         # Fast path A: B == 1 unpadded single-run keeps 1.00x native speed,
         # sinks, gemma4 shared_kv, and window_sdpa.claim prefill parity.
+        bd = object.__getattribute__(self, "_batch_deps")
+        batch_deps = list(bd) if bd else []
+        all_pending = [*extra_deps, *batch_deps]
         if (
             b_size == 1
             and not has_qpad
@@ -3007,11 +3020,12 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
             and self._right_padding is None
         ):
             r0 = self.rows[0]
-            k_a = mx.depends(keys, extra_deps) if extra_deps else keys
+            k_a = mx.depends(keys, all_pending) if all_pending else keys
             out_k, out_v = r0.update_and_fetch(k_a, values)
             if extra_deps:
                 del ed[: len(extra_deps)]
-            object.__getattribute__(self, "_batch_deps").clear()
+            if batch_deps:
+                del bd[: len(batch_deps)]
             object.__setattr__(self, "_last_step_query_pads", None)
             object.__setattr__(self, "_last_step_query_right_pads", None)
             object.__setattr__(self, "_last_step_len", n)
@@ -3050,7 +3064,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                 else keys.astype(streams[0].dtype)
             )
             row_extra_counts: list[tuple[list[mx.array], int]] = []
-            all_extra: list[mx.array] = list(extra_deps)
+            all_extra: list[mx.array] = list(all_pending)
             for r in self.rows:
                 red = object.__getattribute__(r, "_extra_deps")
                 if red:
@@ -3144,7 +3158,7 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                     cur_stream,
                     max_auto_commit=max_ac,
                 )
-        keys_dep = mx.depends(keys, extra_deps) if extra_deps else keys
+        keys_dep = mx.depends(keys, all_pending) if all_pending else keys
         wrote_any = False
         want_dense_step = not self.pool.supports_paged_view
         for b, row_c, skip, take, _, cap_c, cum_rpad in plan:
@@ -3163,9 +3177,15 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                 rk_e, rv_e = row_c._read_window_kv()
                 if rk_e is not None and rv_e is not None:
                     step_kv.append((b, rk_e, rv_e, cum_rpad))
-        if extra_deps and wrote_any:
-            del ed[: len(extra_deps)]
-        object.__getattribute__(self, "_batch_deps").clear()
+        if wrote_any:
+            if all_pending:
+                for _, row_c, _, take, _, _, _ in plan:
+                    if take <= 0:
+                        row_c.note_extra_deps(all_pending)
+            if extra_deps:
+                del ed[: len(extra_deps)]
+            if batch_deps:
+                del bd[: len(batch_deps)]
         for b, _, skip, _, rpad_b, _, _ in plan:
             self._query_left_pad[b] -= skip
             if rpad_b > 0:

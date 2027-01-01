@@ -4982,20 +4982,25 @@ class Attention(nn.Module):
                             check_blocks=("indexer" in self),
                         )
             n_ed = 0
+            n_bd = 0
+            prev_deps = []
             k_in = k
             if is_pqsa and writing_rows:
                 ed_list = getattr(cache, "_extra_deps", None) or []
                 bd_list = getattr(cache, "_batch_deps", None) or []
                 n_ed = len(ed_list)
+                n_bd = len(bd_list)
                 prev_deps = [*ed_list, *bd_list]
                 if prev_deps:
                     k_in = mx.depends(k, prev_deps)
             H, D = self.num_attention_heads, self.head_dim
             new_lpad = [p - min(p, L) for p in lpad]
             outs = []
+            skipped_rows = []
             for i, row in enumerate(rows):
                 drop = min(lpad[i], L)
                 if drop >= L:
+                    skipped_rows.append(row)
                     outs.append(mx.zeros((1, H, L, D), dtype=q.dtype))
                     continue
                 s_i = slice(i, i + 1)
@@ -5013,9 +5018,14 @@ class Attention(nn.Module):
                 outs.append(out_i)
             lpad[:] = new_lpad
             if is_pqsa and writing_rows:
+                if prev_deps:
+                    for row in skipped_rows:
+                        if callable(getattr(row, "note_extra_deps", None)):
+                            row.note_extra_deps(prev_deps)
                 if n_ed:
                     del cache._extra_deps[:n_ed]
-                cache._batch_deps = []
+                if n_bd:
+                    del cache._batch_deps[:n_bd]
             if not any(p > 0 for p in lpad):
                 cache._prefill_left_pad = None
             return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)

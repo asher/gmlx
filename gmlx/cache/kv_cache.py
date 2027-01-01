@@ -3304,16 +3304,12 @@ class BatchKVCache(_BaseCache):
     def merge(cls, caches):
         lengths = [c.size() for c in caches]
         max_length = max(lengths)
-        has_unsup = any(getattr(c, "kv_quant_unsupported", False) for c in caches)
-        has_exempt = any(getattr(c, "kv_policy_exempt", False) for c in caches)
 
         # No cache has content so make an empty one
         if max_length == 0:
             out_empty = BatchKVCache([0] * len(caches))
-            if has_unsup:
-                out_empty.kv_quant_unsupported = True
-            if has_exempt:
-                out_empty.kv_policy_exempt = True
+            for c in caches:
+                _copy_policy_flags(out_empty, c)
             return out_empty
 
         padding = [max_length - length for length in lengths]
@@ -3338,10 +3334,8 @@ class BatchKVCache(_BaseCache):
         cache.values = values
         cache.offset = cache.offset + keys.shape[2]
         cache._idx = keys.shape[2]
-        if has_unsup:
-            cache.kv_quant_unsupported = True
-        if has_exempt:
-            cache.kv_policy_exempt = True
+        for c in caches:
+            _copy_policy_flags(cache, c)
 
         return cache
 
@@ -4068,20 +4062,12 @@ class BatchRotatingKVCache(_BaseCache):
                 ordered.append((tk, tv))
                 lengths.append(length)
         max_length = max(lengths)
-        has_unsup = any(
-            getattr(c, "kv_quant_unsupported", False) for c in caches
-        )
-        has_exempt = any(
-            getattr(c, "kv_policy_exempt", False) for c in caches
-        )
 
         # No cache has content so make an empty one
         if max_length == 0:
             out_empty = cls(caches[0].max_size, [0] * len(caches))
-            if has_unsup:
-                out_empty.kv_quant_unsupported = True
-            if has_exempt:
-                out_empty.kv_policy_exempt = True
+            for c in caches:
+                _copy_policy_flags(out_empty, c)
             return out_empty
 
         padding = [max_length - length for length in lengths]
@@ -4109,10 +4095,8 @@ class BatchRotatingKVCache(_BaseCache):
         set_host_row(cache, "offset", offsets)
         cache._idx = keys.shape[2]
         cache._offset = keys.shape[2]
-        if has_unsup:
-            cache.kv_quant_unsupported = True
-        if has_exempt:
-            cache.kv_policy_exempt = True
+        for c in caches:
+            _copy_policy_flags(cache, c)
 
         return cache
 

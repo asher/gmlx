@@ -1414,8 +1414,8 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
         keep_set = set(keep)
         dropped = [r for idx, r in enumerate(self.rows) if idx not in keep_set]
         self.rows = [self.rows[i] for i in keep]
-        self._batch_deps = []
         if not keep:
+            self._batch_deps = []
             self._extra_deps = []
         if self._prefill_left_pad is not None:
             lpad = [self._prefill_left_pad[i] for i in keep]
