@@ -55,7 +55,9 @@ For RFT warm-starts from `gmlx rl`, write filtered trajectories directly to
 rft-data/train.jsonl`, then pass `--data ./rft-data --mask-prompt` to
 `gmlx train`. Before setting `--thinking` or `--reasoning-effort`, check
 what the model's chat template supports with
-`gmlx validate model.gguf --json | jq '.template_controls'`.
+`gmlx validate model.gguf --json | jq '.template_controls'`. For in-process
+training from Python, use `gmlx.train_lora` (see
+[Python API](python.md#training-and-rl)).
 
 For models with thinking or effort template controls, pass `--thinking` or
 `--reasoning-effort` so training renders the same template mode you plan to

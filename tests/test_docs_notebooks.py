@@ -23,6 +23,7 @@ _EXPECTED_NOTEBOOKS = {
     "examples/rl/multiturn-env-rlvr.ipynb",
     "examples/rl/adapter-types-and-cvec-rl.ipynb",
     "examples/rl/decision-steering-lora.ipynb",
+    "examples/rl/metal-kernel-rlvr.ipynb",
 }
 
 

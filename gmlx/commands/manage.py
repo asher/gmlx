@@ -112,12 +112,13 @@ def _build_report(ref: remote.Ref, *, arch: str | None = None,
     per-shard header scans the streaming plan prices from, or None when
     a remote header does not parse as one (the report still stands)."""
     if ref.kind == "local":
-        if not os.path.exists(ref.raw):
+        local_path = os.path.expanduser(ref.raw)
+        if not os.path.exists(local_path):
             raise remote.RemoteError(
                 f"no such file: {ref.raw} (validate takes a local path, "
                 "hf:<org>/<repo>/<file.gguf>, or an http(s):// URL)")
         try:
-            scans = _scan_local(ref.raw)
+            scans = _scan_local(local_path)
             return _report_from_scans(scans, arch=arch), len(scans), scans
         except FileNotFoundError as e:
             # An incomplete split set - surface it as a clean verdict, not a traceback.
@@ -602,6 +603,27 @@ def _print_repo_listing(e: remote.AmbiguousRepo) -> None:
               "ref for the streaming plan.")
 
 
+def validate(
+    ref: str | os.PathLike[str],
+    *,
+    arch: str | None = None,
+    hf_source: str | None = None,
+    max_mb: int | None = None,
+) -> dict:
+    """Validate a local GGUF, ``hf:`` ref, or HTTP(S) URL without loading weights.
+
+    Returns the same dict that ``gmlx validate --json`` emits (including
+    ``loadable``, ``usable``, ``arch``, and ``template_controls`` for text
+    models). Raises ``gmlx.load.remote.RemoteError`` on fetch/parse errors, or
+    ``gmlx.load.remote.AmbiguousRepo`` when an ``hf:`` repo holds multiple GGUFs.
+    """
+    resolved = _resolve_to_file(remote.parse_ref(os.fspath(ref)))
+    report, n_shards, scans = _build_report(resolved, arch=arch, max_mb=max_mb)
+    size_bytes = _ref_size_bytes(resolved, report)
+    return _verdict(resolved, report, hf_source=hf_source, n_shards=n_shards,
+                    size_bytes=size_bytes, scans=scans)
+
+
 # validate
 def cmd_validate(argv: list | None = None, prog: str = "gmlx validate") -> int:
     ap = argparse.ArgumentParser(
@@ -623,9 +645,7 @@ def cmd_validate(argv: list | None = None, prog: str = "gmlx validate") -> int:
     a = ap.parse_args(argv)
 
     try:
-        ref = _resolve_to_file(remote.parse_ref(a.ref))
-        report, n_shards, scans = _build_report(ref, arch=a.arch,
-                                                max_mb=a.max_mb)
+        v = validate(a.ref, arch=a.arch, hf_source=a.hf_source, max_mb=a.max_mb)
     except remote.AmbiguousRepo as e:
         # A repo with several models is a listing, not a failure: print the
         # ready-to-paste refs and succeed (the README promises exactly this).
@@ -639,9 +659,6 @@ def cmd_validate(argv: list | None = None, prog: str = "gmlx validate") -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
-    size_bytes = _ref_size_bytes(ref, report)
-    v = _verdict(ref, report, hf_source=a.hf_source, n_shards=n_shards,
-                 size_bytes=size_bytes, scans=scans)
     if a.json:
         print(json.dumps(v, indent=2))
     else:

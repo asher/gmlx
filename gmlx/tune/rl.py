@@ -4485,7 +4485,7 @@ def eval_rl_model(
 
 
 def eval_rl(
-    model_path: str,
+    model_path: str | os.PathLike[str],
     *,
     prompts: Sequence[dict[str, Any]],
     reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
@@ -4497,7 +4497,11 @@ def eval_rl(
     should_stop: Callable[[], bool] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Load a GGUF model (optionally with a read-only ``--init-adapter``) and run ``--eval-only`` rollouts."""
+    """Load a GGUF model (optionally with a read-only ``--init-adapter``) and run ``--eval-only`` rollouts.
+
+    Frees the loaded model and MLX cache before returning.
+    """
+    model_path = os.fspath(model_path)
     cfg = _promote_eval_only_config(config)
 
     if reward_fn is not None and cfg.reward_cmd is not None:
@@ -4569,35 +4573,41 @@ def eval_rl(
             base_bytes,
             _base_names,
         ) = _load_model_for_rl(resolved, cfg, stack)
+        try:
+            if should_stop is not None and should_stop():
+                return {"summary": {}, "stopped_early": True, "n_rft_written": 0}
+            if worker is not None:
+                worker.check_alive()
+            if env_w is not None:
+                env_w.check_alive()
 
-        if should_stop is not None and should_stop():
-            return {"summary": {}, "stopped_early": True, "n_rft_written": 0}
-        if worker is not None:
-            worker.check_alive()
-        if env_w is not None:
-            env_w.check_alive()
+            return eval_rl_model(
+                model,
+                tokenizer,
+                model_config,
+                prompts=prompts,
+                reward_fn=reward_fn,
+                reward_worker=worker,
+                env_step_fn=env_step_fn,
+                env_worker=env_w,
+                config=cfg,
+                base_arch=base_arch,
+                outside_wired=outside,
+                unwired_pre=unwired_pre,
+                base_bytes=base_bytes,
+                should_stop=should_stop,
+                log_fn=log_fn,
+            )
+        finally:
+            import gc
 
-        return eval_rl_model(
-            model,
-            tokenizer,
-            model_config,
-            prompts=prompts,
-            reward_fn=reward_fn,
-            reward_worker=worker,
-            env_step_fn=env_step_fn,
-            env_worker=env_w,
-            config=cfg,
-            base_arch=base_arch,
-            outside_wired=outside,
-            unwired_pre=unwired_pre,
-            base_bytes=base_bytes,
-            should_stop=should_stop,
-            log_fn=log_fn,
-        )
+            del model, model_config, tokenizer
+            gc.collect()
+            mx.clear_cache()
 
 
 def train_rl(
-    model_path: str,
+    model_path: str | os.PathLike[str],
     *,
     prompts: Sequence[dict[str, Any]] | None = None,
     dpo_pairs: Sequence[dict[str, Any]] | None = None,
@@ -4606,12 +4616,17 @@ def train_rl(
         [Sequence[EnvStepInput]], Sequence[EnvStepOutput | Mapping[str, Any]]
     ]
     | None = None,
-    out_path: str,
+    out_path: str | os.PathLike[str],
     config: RLConfig | None = None,
     should_stop: Callable[[], bool] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> tuple[str, int]:
-    """Load a resident GGUF model, run RLVR or DPO/SimPO, and export a GGUF adapter or control vector."""
+    """Load a resident GGUF model, run RLVR or DPO/SimPO, and export a GGUF adapter or control vector.
+
+    Frees the loaded model and MLX cache before returning.
+    """
+    model_path = os.fspath(model_path)
+    out_path = os.fspath(out_path)
     cfg = config or RLConfig()
     if cfg.eval_only:
         raise ValueError("train_rl does not accept eval_only=True; call eval_rl instead")
@@ -4738,33 +4753,40 @@ def train_rl(
             base_bytes,
             base_names,
         ) = _load_model_for_rl(resolved, cfg, stack)
-        if should_stop is not None and should_stop():
-            return out_path, 0
-        if worker is not None:
-            worker.check_alive()
-        if env_w is not None:
-            env_w.check_alive()
+        try:
+            if should_stop is not None and should_stop():
+                return out_path, 0
+            if worker is not None:
+                worker.check_alive()
+            if env_w is not None:
+                env_w.check_alive()
 
-        summary = train_rl_model(
-            model,
-            tokenizer,
-            model_config,
-            prompts=prompts,
-            dpo_pairs=dpo_pairs,
-            reward_fn=reward_fn,
-            reward_worker=worker,
-            env_step_fn=env_step_fn,
-            env_worker=env_w,
-            config=cfg,
-            out_path=out_path,
-            base_arch=base_arch,
-            base_names=base_names,
-            model_identity=ident,
-            outside_wired=outside,
-            unwired_pre=unwired_pre,
-            base_bytes=base_bytes,
-            should_stop=should_stop,
-            prepare_lora=True,
-            log_fn=log_fn,
-        )
-    return out_path, int(summary["n_modules"])
+            summary = train_rl_model(
+                model,
+                tokenizer,
+                model_config,
+                prompts=prompts,
+                dpo_pairs=dpo_pairs,
+                reward_fn=reward_fn,
+                reward_worker=worker,
+                env_step_fn=env_step_fn,
+                env_worker=env_w,
+                config=cfg,
+                out_path=out_path,
+                base_arch=base_arch,
+                base_names=base_names,
+                model_identity=ident,
+                outside_wired=outside,
+                unwired_pre=unwired_pre,
+                base_bytes=base_bytes,
+                should_stop=should_stop,
+                prepare_lora=True,
+                log_fn=log_fn,
+            )
+            return out_path, int(summary["n_modules"])
+        finally:
+            import gc
+
+            del model, model_config, tokenizer
+            gc.collect()
+            mx.clear_cache()

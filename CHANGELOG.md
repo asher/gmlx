@@ -20,7 +20,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decoding, chat-template inspection, and bias-rule previews.
 - Opt-in paged KV cache (`GMLX_KV_PAGED`) for full-attention, window, 8-bit
   uniform, KVarN, MLA latent, indexer, and QSA serve caches (needs `mlx-kquant==0.7.4`).
-- `gmlx rl` and `gmlx.tune.rl.train_rl` accept `--reasoning-effort`
+- `gmlx rl` and `train_rl` accept `--reasoning-effort`
   (`RLConfig.reasoning_effort`) to set reasoning depth via chat templates.
 - `gmlx train` adds `--mask-prompt`, `--thinking`, `--reasoning-effort`,
   `--keys`, `--lr-schedule`, `--warmup-steps`, `--min-lr-ratio`, and `--grad-clip`.
@@ -30,6 +30,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   collection with `--temperature 0`, `--top-p`, `--rollouts-out`, and `--rft-out`.
 - `gmlx train` and `gmlx rl` accept `--keys all` to adapt every exportable
   dense linear projection automatically.
+- Top-level Python API exports `resolve_model`, `validate`, `kld`,
+  `train_lora`, `train_rl`, `RLConfig`, and `eval_rl_model` for running GGUF
+  workflows without subprocess wrappers.
 - `gmlx validate --json` adds `template_controls` reporting each text model's
   supported thinking modes and reasoning-effort levels.
 

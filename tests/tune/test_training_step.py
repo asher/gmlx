@@ -285,6 +285,7 @@ def test_train_loads_flash_next_without_the_expert_store(monkeypatch, tmp_path):
     monkeypatch.setattr(train, "save_trained_adapter", lambda *a, **k: 0)
     load_model("base.gguf")
     assert seen["stored"] > 0  # a serving load stores the experts
+    (tmp_path / "train.jsonl").write_text('{"text": "hi"}\n', encoding="utf-8")
     train.train_lora("base.gguf", str(tmp_path), str(tmp_path / "out.gguf"),
                      iters=1, rank=4)
     assert seen["stored"] == 0 and math.isfinite(seen["loss"])

@@ -521,7 +521,7 @@ finished, and exits with code `130`.
 
 ## Example notebooks
 
-Four self-contained Jupyter notebooks under `examples/rl/` run end to end
+Five self-contained Jupyter notebooks under `examples/rl/` run end to end
 on Apple Silicon with a local GGUF (no external dataset downloads
 required):
 
@@ -547,6 +547,18 @@ required):
   sweeps runtime strength in one model load, and checks drift with
   `gmlx kld`. Targets `Qwen4-35B-A3B-Q8_0` or `Qwen3.5-9B-Q4_K_M` on
   smaller Macs.
+- [`examples/rl/metal-kernel-rlvr.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/metal-kernel-rlvr.ipynb):
+  runs a two-stage post-training pipeline in-process via the top-level `gmlx`
+  Python API (`resolve_model`, `validate`, `train_lora`, `train_rl`,
+  `eval_rl_model`, and `kld`, matching the CLI flags) over 366 disjoint Apple
+  Silicon `mx.fast.metal_kernel` autograd and continuous-speedup optimization
+  tasks: Stage 1 on-policy context-distilled RFT (`mask_prompt=True`,
+  `keys=("all",)`) with a promotion gate, followed by Stage 2 stacked 3-turn
+  `dapo` RLVR (`init_adapter`, `stack_init_adapter=True`, `keys=("all",)`,
+  `prompt_order="stratified"`, `best_adapter_out`, `metrics_out`, and an
+  isolated `--env-cmd` JSONL worker), locked OOD greedy and 3-seed evaluation,
+  live GPU kernel benchmarking, Python retention checks, and drift scoring.
+  Targets `Muse-Glimmer-1.5-30B-NVFP4` or a coding-capable 9B+ GGUF.
 
 ## Where to go next
 
@@ -566,4 +578,5 @@ required):
 - [Example notebooks](#example-notebooks): runnable walkthroughs under
   [`examples/rl/`](https://github.com/asher/gmlx/blob/main/examples/rl/README.md)
   covering single-turn RLVR, preference optimization, multi-turn
-  environments, all four adapter types, and decision-steering LoRA.
+  environments, all four adapter types, decision-steering LoRA, and
+  Metal kernel RLVR.

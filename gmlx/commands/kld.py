@@ -963,6 +963,94 @@ def parse_args(argv: list[str], prog: str = "gmlx kld") -> argparse.Namespace:
     return args
 
 
+def kld(
+    model: str | os.PathLike[str],
+    texts: str | os.PathLike[str] | list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...],
+    *,
+    adapters: str | os.PathLike[str] | list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...] | None = None,
+    control_vectors: str | os.PathLike[str] | list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...] | None = None,
+    control_vector_layer_range: tuple[int, int] | None = None,
+    control_vector_mode: str | None = None,
+    reference: str | os.PathLike[str] | None = None,
+    ctx: int = 512,
+    chunks: int | None = None,
+    config: str | os.PathLike[str] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+    progress_fn: Callable[[dict], None] | None = None,
+) -> list[dict]:
+    """Score KL divergence and same-top-p agreement in one model load.
+
+    Matches ``gmlx kld`` and returns one result dict per ``(text, point)``
+    with ``mean_kld``, ``mean_kld_unc``, ``same_top_p``, ``same_top_p_unc``,
+    ``positions``, ``chunks``, ``ctx``, ``adapter``, ``strength``,
+    ``reference``, and ``text``. Each adapter or control-vector entry accepts
+    ``PATH`` or ``PATH:STRENGTH``. Raises ``Refusal`` on invalid inputs.
+    """
+    import io
+
+    text_list = [texts] if isinstance(texts, (str, os.PathLike)) else list(texts)
+    if not text_list:
+        raise Refusal("at least one text path is required")
+    argv: list[str] = []
+    for t in text_list:
+        argv.append(f"--text={os.fspath(t)}")
+    if reference is not None:
+        argv.append(f"--reference={os.fspath(reference)}")
+    if ctx is not None:
+        argv.append(f"--ctx={ctx}")
+    if chunks is not None:
+        argv.append(f"--chunks={chunks}")
+    if config is not None:
+        argv.append(f"--config={os.fspath(config)}")
+    adapter_list = (
+        ()
+        if adapters is None
+        else (
+            [adapters]
+            if isinstance(adapters, (str, os.PathLike))
+            else list(adapters)
+        )
+    )
+    for ad in adapter_list:
+        argv.append(f"--adapter={os.fspath(ad)}")
+    cvec_list = (
+        ()
+        if control_vectors is None
+        else (
+            [control_vectors]
+            if isinstance(control_vectors, (str, os.PathLike))
+            else list(control_vectors)
+        )
+    )
+    for cv in cvec_list:
+        argv.append(f"--control-vector={os.fspath(cv)}")
+    if control_vector_layer_range is not None:
+        if (
+            isinstance(control_vector_layer_range, (str, bytes))
+            or not isinstance(control_vector_layer_range, (list, tuple))
+            or len(control_vector_layer_range) != 2
+        ):
+            raise Refusal(
+                "control_vector_layer_range must be a 2-tuple of (lo, hi) integers"
+            )
+        lo, hi = control_vector_layer_range
+        argv.extend(["--control-vector-layer-range", str(lo), str(hi)])
+    if control_vector_mode is not None:
+        argv.append(f"--control-vector-mode={control_vector_mode}")
+    argv.extend(["--", os.fspath(model)])
+
+    err_buf = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err_buf):
+            args = parse_args(argv, prog="gmlx.kld")
+    except SystemExit as exc:
+        msg = err_buf.getvalue().strip() or f"invalid kld arguments (exit {exc.code})"
+        raise Refusal(msg.splitlines()[-1].removeprefix("gmlx.kld: error: ")) from None
+    emit = progress_fn or (lambda _rec: None)
+    log = log_fn or (lambda _msg: None)
+    return run(args, emit, log)
+
+
 def cmd_kld(argv: list[str], prog: str = "gmlx kld") -> int:
     args = parse_args(argv, prog)
     out = sys.stdout

@@ -868,22 +868,30 @@ def save_trained_adapter(model, config, *, base_arch: str, out_path: str,
 def resolve_model_arg(base: str, config: str | None = None) -> tuple[str, str | None, str | None]:
     """Resolve a ``model`` argument the way ``run`` and ``chat`` do: a bare
     name that is not a path on disk and does not end in ``.gguf`` is a
-    server-config model id or alias. Returns ``(path, note, error)``: the
-    path to use, a note about the resolution for the log (or None), and an
-    error message when the config could not be read (or None)."""
-    if (os.path.exists(os.path.expanduser(base))
-            or "/" in base or os.sep in base
-            or base.lower().endswith(".gguf")):
-        return base, None, None
+    server-config model id or alias (including discovered models and
+    ``@profile`` suffixes). Returns ``(path, note, error)``: the path to use,
+    a note about the resolution for the log (or None), and an error message
+    when the config could not be read (or None)."""
+    raw = os.fspath(base)
+    if (os.path.exists(os.path.expanduser(raw))
+            or "/" in raw or os.sep in raw
+            or raw.lower().endswith(".gguf")):
+        return raw, None, None
     import gmlx.config as cfgmod
+    from gmlx.load.discovery import fill_families, merge_discovered
     try:
         cfg, cfg_path = cfgmod.load_cli_config(config)
-        rm = cfgmod.resolve_cli_model(base, cfg) if cfg is not None else None
+        if cfg is None:
+            return raw, None, None
+        if raw.split("@", 1)[0] not in cfg.models and raw not in cfg.aliases:
+            merge_discovered(cfg)
+        fill_families(cfg)
+        rm = cfgmod.resolve_cli_model(raw, cfg)
     except cfgmod.ConfigError as e:
-        return base, None, str(e)
+        return raw, None, str(e)
     if rm is None:
-        return base, None, None
-    return rm.path, f"'{base}' -> {rm.path}  (from {cfg_path})", None
+        return raw, None, None
+    return rm.path, f"'{raw}' -> {rm.path}  (from {cfg_path})", None
 
 
 def probe_writable(path: str) -> str | None:
