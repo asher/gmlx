@@ -4744,8 +4744,8 @@ class TestPagedWindowServeAndCheckpointRegressions:
             pw.close()
 
         # 8) All-cold PagedBatch chunk with return_shared_kv=True must not pass
-        # (None, None) to mx.async_eval, and mid-verify OOM fallback in
-        # owned_server_rounds_batch still re-reads valid shared_kv.
+        # (None, None) to mx.async_eval, and injected pool OOM propagates cleanly
+        # without leaking pages.
         pool_e8 = build_page_pool_for_model(
             lm, env={"GMLX_KV_PAGED": "all"}, context_length=512
         )

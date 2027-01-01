@@ -300,6 +300,8 @@ def lift_host_cache_stack(caches) -> list:
             ):
                 lifted = type(c).merge([c])
                 carry_stamp(c, lifted)
+                if getattr(c, "_kq_force_dense", False):
+                    setattr(lifted, "_kq_force_dense", True)
                 return lifted
             members = tuple(_lift_one(m) for m in c.caches)
             if any(m is not o for m, o in zip(members, c.caches)):
@@ -307,6 +309,8 @@ def lift_host_cache_stack(caches) -> list:
 
                 lifted = copy_template_flags(type(c)(*members), c)
                 carry_stamp(c, lifted)
+                if getattr(c, "_kq_force_dense", False):
+                    setattr(lifted, "_kq_force_dense", True)
                 return lifted
             return c
         if (
@@ -322,6 +326,8 @@ def lift_host_cache_stack(caches) -> list:
             dc = c._detached_dense_copy()
             lifted = copy_template_flags(BatchKVCache.merge([dc]), c)
             carry_stamp(c, lifted)
+            if getattr(c, "_kq_force_dense", False):
+                setattr(lifted, "_kq_force_dense", True)
             return lifted
         if hasattr(c, "filter") and hasattr(c, "extend"):
             return c

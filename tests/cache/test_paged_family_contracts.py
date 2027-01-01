@@ -3554,7 +3554,17 @@ def test_kvarn_sealing_deps_quant_single_run_deps_per_row_quant_and_qsa_extend(
             finally:
                 monkeypatch.setattr(mx, "depends", orig_dep_k)
             assert any(a is k_big for a in wired_targets)
-            assert len(wired_targets) >= 2
+            assert any(a is v_big for a in wired_targets)
+            assert (
+                sum(
+                    1
+                    for a in wired_targets
+                    if a.shape == pb_k.stage_k.shape
+                    and a is not k_big
+                    and a is not v_big
+                )
+                >= 2
+            )
             mx.eval(*pb_k.pool_eval_arrays())
             release_prompt_cache([pb_k])
             kp.drain()
@@ -3889,18 +3899,13 @@ def test_overlength_force_dense_row_batch_detach_tick_guard_and_fences(
         and kq_has_paged_kvarn_ops()
     ):
         from gmlx.cache import kvarn_serve as _ks
+        from kvarn_testlib import Args as _KVarNArgs
 
         kp = _make_pool_for("kvarn", num_layers=1)
         try:
-            class _FakeKVarNLayer:
-                num_key_value_heads = 2
-                head_dim = 128
-
             class _FakeKVarNModel:
-                layers = [_FakeKVarNLayer()]
-                args = types.SimpleNamespace(
-                    num_key_value_heads=2, head_dim=128
-                )
+                layers = [object()]
+                args = _KVarNArgs(head_dim=128)
 
                 def make_cache(self):
                     return [KVCache()]
@@ -3922,14 +3927,15 @@ def test_overlength_force_dense_row_batch_detach_tick_guard_and_fences(
                 {"kv_quant_scheme": "kvarn", "kv_pool": kp},
                 ckpt_active=True,
             )
-            if converted:
-                assert type(k_batch.prompt_cache[0]) is KVarNKVCache
-                assert (
-                    getattr(k_batch.prompt_cache[0], "_kq_force_dense", False)
-                    is True
-                )
+            assert converted is True
+            assert type(k_batch.prompt_cache[0]) is KVarNKVCache
+            assert (
+                getattr(k_batch.prompt_cache[0], "_kq_force_dense", False)
+                is True
+            )
             kp.drain()
             assert kp.live_page_count() == 0
+            assert kp.pool_unclosed_leases == 0
         finally:
             kp.close()
 
@@ -4089,10 +4095,13 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
                 ppb_fail.set_prompt_cache([p_fail2])
         finally:
             monkeypatch.setattr(_ar_mod, "_detach_paged_cache_entry", orig_det)
+        assert p_fail1.lease.released is True
+        assert p_fail2.lease.released is True
 
         release_prompt_cache([pb])
         dp.drain()
         assert dp.live_page_count() == 0
+        assert dp.pool_unclosed_leases == 0
     finally:
         dp.close()
 
@@ -4241,9 +4250,8 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
                 a.dtype == mx.int32 and int(a.shape[2]) == 2 for a in fenced_bf
             )
             # Unattached sibling layer on a pending-span VLM lease exposes
-            # _pending_qsa_has_pos on row.lease (not row); verify qwen4_exp
-            # _attend_rows tail loop forwards prev_deps onto row._extra_deps
-            # when positions is None.
+            # _pending_qsa_has_pos on row.lease (not row), which qwen4_exp
+            # _attend_rows inspects before forwarding prev_deps on text steps.
             qpool2 = _make_pool_for("qsa", num_layers=2)
             try:
                 src_l = qpool2.create_lease()
@@ -4304,16 +4312,17 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
                 fenced_n.append(arr)
             return orig_dep(arr, deps)
 
+        k_n = mx.ones((1, 2, 4, 32), dtype=mx.float16)
+        v_n = mx.ones((1, 2, 4, 32), dtype=mx.float16)
+        ik_n = mx.ones((1, 4, 16), dtype=mx.float16)
         monkeypatch.setattr(mx, "depends", _spy_n)
         try:
-            pbn.append_batch(
-                mx.ones((1, 2, 4, 32), dtype=mx.float16),
-                mx.ones((1, 2, 4, 32), dtype=mx.float16),
-                mx.ones((1, 4, 16), dtype=mx.float16),
-            )
+            pbn.append_batch(k_n, v_n, ik_n)
         finally:
             monkeypatch.setattr(mx, "depends", orig_dep)
-        assert len(fenced_n) >= 3
+        assert any(a is k_n for a in fenced_n)
+        assert any(a is v_n for a in fenced_n)
+        assert any(a is ik_n for a in fenced_n)
         release_prompt_cache([pbn])
         npool.drain()
     finally:
@@ -4472,12 +4481,16 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
             release_prompt_cache([pbk, pk_rest])
             kp.drain()
             assert kp.live_page_count() == 0
+            assert kp.pool_unclosed_leases == 0
         finally:
             kp.close()
 
-    # 7. promote_single_to_batch preserves _kq_force_dense across cache types.
+    # 7. promote_single_to_batch and lift_host_cache_stack preserve
+    # _kq_force_dense, and KVarNRotatingKVCache does not route to
+    # BatchKVarNKVCache.merge.
     from gmlx.cache.family_registry import promote_single_to_batch
     from gmlx.cache.kv_cache import CacheList, QuantizedKVCache
+    from gmlx.cache.kvarn_cache import KVarNRotatingKVCache
 
     kv_fd = KVCache()
     kv_fd._kq_force_dense = True
@@ -4488,10 +4501,13 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
     cl_fd_s = CacheList(kv_fd)
     cl_fd_s._kq_force_dense = True
     assert getattr(promote_single_to_batch(cl_fd_s), "_kq_force_dense", False) is True
+    krot = KVarNRotatingKVCache(max_size=512, k_bits=6, v_bits=6, tail_tokens=128)
+    assert promote_single_to_batch(krot) is krot
 
     from gmlx.spec.kv_quant import (
         dequantize_lift_cache,
         kvarn_lift_cache,
+        lift_host_cache_stack,
         lift_single_cache,
     )
 
@@ -4500,3 +4516,72 @@ def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
     kvn_fd = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
     kvn_fd._kq_force_dense = True
     assert getattr(kvarn_lift_cache(kvn_fd), "_kq_force_dense", False) is True
+    lifted_cl = lift_host_cache_stack([cl_fd_s])[0]
+    assert getattr(lifted_cl, "_kq_force_dense", False) is True
+
+    # 8. Sliding-window admit_lease subtracts pending_span.window_start_pos so
+    # warm hits with absolute need_rows > context_length (but local rows within
+    # context_length) admit cleanly; unsynced pending sibling detaches full
+    # prefix instead of empty.
+    from gmlx._vendor.mlx_vlm.generate import ar as _ar_det
+
+    wp_lim = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=256,
+        budget_bytes=4 << 20,
+        pool_kind="window",
+    )
+    try:
+        wsrc = PagedWindowKVCache.create(
+            wp_lim, wp_lim.create_lease(window_size=64), 0, max_size=64
+        )
+        for step_len in (128, 96, 96):
+            kw = mx.ones((1, 2, step_len, 64), dtype=mx.float16)
+            vw = mx.ones((1, 2, step_len, 64), dtype=mx.float16)
+            wsrc.update_and_fetch(kw, vw)
+            mx.eval(*wsrc.pool_eval_arrays())
+        wsp = wp_lim.capture_span(wsrc.lease, 320, retire=False)
+        assert wsp is not None and int(wsp.window_start_pos) > 0
+        # Attach pending_span directly (dropped_pages == 0, start_pos == 0)
+        # and admit at need_rows=324 (> context_length=256) where local rows fit.
+        w_ls = wp_lim.create_lease(window_size=64)
+        w_ls.pending_span = wsp
+        w_ls.pending_len = int(wsp.window_offset)
+        wsp.pin()
+        wp_lim.admit_lease(w_ls, 324)
+        assert w_ls.admitted is True
+        wsp.release()
+        w_ls.release()
+        release_prompt_cache([wsrc])
+        wp_lim.drain()
+        assert wp_lim.live_page_count() == 0
+    finally:
+        wp_lim.close()
+
+    dp2 = _make_pool_for("kv", num_layers=2)
+    try:
+        ls_s = dp2.create_lease()
+        s0 = PagedKVCache.create(dp2, ls_s, 0)
+        s1 = PagedKVCache.create(dp2, ls_s, 1)
+        _append_single("kv", s0, 16, seed=981)
+        _append_single("kv", s1, 16, seed=982)
+        mx.eval(*s0.pool_eval_arrays(), *s1.pool_eval_arrays())
+        sp2 = dp2.capture_span(ls_s, 16, retire=False)
+        assert sp2 is not None
+        ls_p = dp2.create_lease()
+        p0 = PagedKVCache.create(dp2, ls_p, 0)
+        p1 = PagedKVCache.create(dp2, ls_p, 1)
+        p0.set_pending_span(sp2, 16)
+        # Layer 1 has not synced its pending offset yet; both direct detach and
+        # _detach_paged_cache_entry must preserve the 16-token prefix.
+        assert p1.offset == 0
+        det_p1 = _ar_det._detach_paged_cache_entry(p1)
+        assert type(det_p1) is KVCache and det_p1.offset == 16
+        assert det_p1.keys is not None and int(det_p1.keys.shape[2]) == 16
+        sp2.release()
+        release_prompt_cache([s0, s1, p0, p1])
+        dp2.drain()
+        assert dp2.live_page_count() == 0
+    finally:
+        dp2.close()

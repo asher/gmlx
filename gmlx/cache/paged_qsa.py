@@ -1058,6 +1058,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         lease.committed = max(lease.committed, off)
 
     def _detached_dense_copy(self, *, eval_now: bool = True) -> QSAKVCache:
+        self.sync_pending_offset()
         out = self._finalize_dense_copy(QSAKVCache(self.ratio))
         off = self.offset
         if off <= 0:

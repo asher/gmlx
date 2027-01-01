@@ -6324,7 +6324,13 @@ def test_depends_keys_all_paged_and_dense_cache_types():
         depends_keys(pk, h)
         assert pk.stage_k is not prev_psk
         assert pk._split_deps == []
-        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
+        from gmlx.cache.paged_kv import kq_has_paged_kvarn_ops
+
+        if (
+            mx.metal.is_available()
+            and mx.default_device().type == mx.DeviceType.gpu
+            and kq_has_paged_kvarn_ops()
+        ):
             kk = mx.ones((1, 2, 4, 128), dtype=mx.float16)
             vk = mx.ones((1, 2, 4, 128), dtype=mx.float16)
             pk.update_and_fetch(kk, vk)
@@ -6340,7 +6346,11 @@ def test_depends_keys_all_paged_and_dense_cache_types():
         depends_keys(pbk, h)
         assert pbk.stage_k is not prev_pbsk
         assert any(a is h for a in pbk._batch_deps)
-        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
+        if (
+            mx.metal.is_available()
+            and mx.default_device().type == mx.DeviceType.gpu
+            and kq_has_paged_kvarn_ops()
+        ):
             pbk.update_and_fetch(
                 mx.ones((1, 2, 1, 128), dtype=mx.float16),
                 mx.ones((1, 2, 1, 128), dtype=mx.float16),
@@ -7924,7 +7934,13 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         kv_alloc.filter([0])
         assert any(a is h_ka for a in kv_alloc._batch_deps)
         assert kv_alloc.stage_k is not prev_sk
-        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
+        from gmlx.cache.paged_kv import kq_has_paged_kvarn_ops
+
+        if (
+            mx.metal.is_available()
+            and mx.default_device().type == mx.DeviceType.gpu
+            and kq_has_paged_kvarn_ops()
+        ):
             h_ku = mx.ones((1, 2), dtype=mx.float32)
             kv_alloc._batch_deps = [h_ku]
             kv_alloc.update_and_fetch(

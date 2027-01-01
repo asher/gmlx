@@ -693,11 +693,12 @@ def promote_single_to_batch(c: Any) -> Any:
     if getattr(c, "kv_quant_scheme", None) == "kvarn" and not hasattr(
         c, "ends"
     ):
-        from gmlx.cache.kvarn_cache import BatchKVarNKVCache
+        from gmlx.cache.kvarn_cache import BatchKVarNKVCache, KVarNKVCache
 
-        out = BatchKVarNKVCache.merge([c])
-        copy_template_flags(out, c)
-        return _carry_force_dense(out, c)
+        if type(c) is KVarNKVCache:
+            out = BatchKVarNKVCache.merge([c])
+            copy_template_flags(out, c)
+            return _carry_force_dense(out, c)
     merge_fn = getattr(c, "merge", None)
     if callable(merge_fn):
         out = merge_fn([c])

@@ -444,6 +444,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
     def _detached_dense_copy(self, *, eval_now: bool = True) -> QuantizedKVCache:
         """Materialize a detached dense QuantizedKVCache, submitting the copy
         via mx.async_eval before any source lease release."""
+        self.sync_pending_offset()
         off = self.offset
         out = self._finalize_dense_copy(
             QuantizedKVCache(group_size=self.group_size, bits=self.bits)

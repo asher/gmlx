@@ -468,8 +468,8 @@ def _install_ppb_fastpath(_ar):
                 getattr(self, "prompt_cache", None), exclude=new_caches
             )
             self.prompt_cache = new_caches
-            if force_dense:
-                _ar._mark_force_dense(self.prompt_cache)
+        if force_dense:
+            _ar._mark_force_dense(self.prompt_cache)
         stamp_fn = getattr(self, "_stamp_paged_hint", None)
         if callable(stamp_fn):
             stamp_fn(self.prompt_cache)

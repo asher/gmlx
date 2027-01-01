@@ -3108,6 +3108,9 @@ def _detach_paged_cache_entry(c):
     if getattr(c, "is_paged_batch", False):
         return c.to_dense_batch()
     if getattr(c, "is_paged", False):
+        sync = getattr(c, "sync_pending_offset", None)
+        if callable(sync):
+            sync()
         return c._detached_dense_copy()
     subs = getattr(c, "caches", None)
     if isinstance(subs, (list, tuple)) and _has_paged_cache_entry(subs):

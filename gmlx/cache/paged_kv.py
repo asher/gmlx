@@ -704,6 +704,7 @@ class PagedKVCache(PagedCacheBase, KVCache):
     # ---- Dense copy-out methods (submit-before-release via mx.async_eval) ---
 
     def _detached_dense_copy(self, *, eval_now: bool = True) -> KVCache:
+        self.sync_pending_offset()
         out = self._finalize_dense_copy(self._new_dense_copy())
         k, v = self._read_kv_pair()
         off = self.offset
@@ -2135,9 +2136,14 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
         max_win_rows = pool.max_pages_per_row * pool.page_size
         try:
             if not lease.admitted:
-                if (new_off - lease.start_pos) > max_win_rows:
+                base_start = (
+                    max(lease.start_pos, int(lease.pending_span.window_start_pos))
+                    if lease.pending_span is not None
+                    else lease.start_pos
+                )
+                if (new_off - base_start) > max_win_rows:
                     raise PagePoolContextLimitError(
-                        f"window step needs {new_off - lease.start_pos} local rows, "
+                        f"window step needs {new_off - base_start} local rows, "
                         f"exceeds window PagePool table limit {max_win_rows}"
                     )
                 was_pending_attached = (
@@ -2746,6 +2752,7 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
     # ---- Dense copy-out methods (submit-before-release via mx.async_eval) ---
 
     def _detached_dense_copy(self, *, eval_now: bool = True) -> RotatingKVCache:
+        self.sync_pending_offset()
         k, v = self._read_window_kv()
         off = self.offset
         if k is None or v is None or off <= 0:

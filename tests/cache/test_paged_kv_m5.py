@@ -3507,7 +3507,25 @@ class TestPagedQuantAndKVarNRegressions:
             assert mk0 is not None and int(mk0.shape[2]) == 32
             sp0.release()
 
-            # Unbound unsupported shape marks layer refused while bound layer 0 stays active.
+            # Bound layer 0 stays active and unrefused while an unbound layer
+            # seeing an incompatible head_dim is marked refused.
+            qp_ref = _make_uniform_pool(num_layers=2, bits=8, group_size=64)
+            try:
+                lr0 = qp_ref.create_lease()
+                qr0 = PagedQuantizedKVCache.create(qp_ref, lr0, 0, group_size=64, bits=8)
+                qr1 = PagedQuantizedKVCache.create(qp_ref, lr0, 1, group_size=64, bits=8)
+                qr0.update_and_fetch(k1, v1)
+                with pytest.raises(ValueError):
+                    qr1.update_and_fetch(
+                        mx.ones((1, 2, 4, 48), dtype=mx.float16),
+                        mx.ones((1, 2, 4, 48), dtype=mx.float16),
+                    )
+                assert qp_ref.is_layer_refused(1) is True
+                assert qp_ref.is_layer_refused(0) is False
+                release_prompt_cache([qr0, qr1])
+                qp_ref.drain()
+            finally:
+                qp_ref.close()
             assert q0.is_active_paged is True
             assert qp.is_layer_refused(0) is False
             release_prompt_cache([q0, f1, m0, m1])
@@ -5923,7 +5941,8 @@ class TestPagedQuantAndKVarNRegressions:
                 with paged_no_grow([pb_ng]):
                     with pytest.raises(RuntimeError, match="paged_no_grow"):
                         pb_ng._bind_records_if_needed(2, 128)
-                # Non-pool MemoryError inside paged_no_grow propagates unchanged.
+                # Non-pool MemoryError during bind_layer propagates unchanged
+                # (and inside paged_no_grow on admit_lease as well).
                 orig_bind = kp_ng.bind_layer
 
                 def _mem_err(*_a, **_kw):
@@ -5935,6 +5954,19 @@ class TestPagedQuantAndKVarNRegressions:
                         pb_ng._bind_records_if_needed(2, 128)
                 finally:
                     kp_ng.bind_layer = orig_bind  # type: ignore[method-assign]
+                pb_ng._bind_records_if_needed(2, 128)
+                pb_ng._alloc(1, 2, 128)
+                pb_ng.ends = [256]
+                orig_admit = kp_ng.admit_lease
+                kp_ng.admit_lease = _mem_err  # type: ignore[method-assign]
+                try:
+                    with paged_no_grow([pb_ng]):
+                        with pytest.raises(MemoryError, match="host oom"):
+                            pb_ng._ensure_all_pending_admitted(
+                                mx.default_stream(mx.default_device())
+                            )
+                finally:
+                    kp_ng.admit_lease = orig_admit  # type: ignore[method-assign]
                 release_prompt_cache([pb_ng])
                 kp_ng.drain()
             finally:
@@ -6211,7 +6243,7 @@ class TestPagedQuantAndKVarNRegressions:
             assert _max_abs_diff(r1.keys, k24_b) < 1e-5
 
             # Case 2b: unadmitted sp2 attached -> r0.trim(24) -> restore [dense_0, sp1_l1].
-            # (Reading r0.keys/r1.keys above admitted ls_r, so re-attach sp2 first.)
+            # (prepare_paged_capacity above admitted ls_r, so re-attach sp2 first.)
             r0.restore_l0_span(sp2_l0)
             r1.restore_l0_span(sp2_l1)
             assert ls_r.admitted is False and ls_r._pending_attached_layers == {0, 1}

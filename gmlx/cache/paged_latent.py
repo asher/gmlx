@@ -699,6 +699,7 @@ class PagedMSAKVCache(PagedCacheBase, MSAKVCache):
         lease.committed = max(lease.committed, off)
 
     def _detached_dense_copy(self) -> MSAKVCache:
+        self.sync_pending_offset()
         out = self._finalize_dense_copy(MSAKVCache())
         off = self.offset
         if off <= 0:
@@ -1216,6 +1217,7 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
         lease.committed = max(lease.committed, off)
 
     def _detached_dense_copy(self, *, eval_now: bool = True) -> NemochonkAttnCache:
+        self.sync_pending_offset()
         out = self._finalize_dense_copy(NemochonkAttnCache(self._tail_cap))
         off = self.offset
         if off <= 0:

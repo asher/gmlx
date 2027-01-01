@@ -4308,7 +4308,12 @@ class PagePool:
         if lease.released:
             raise RuntimeError("cannot admit a released RowLease")
         p = self.page_size
-        need_local_admit = max(0, int(need_rows) - lease.start_pos)
+        base_start = (
+            max(lease.start_pos, int(lease.pending_span.window_start_pos))
+            if lease.pending_span is not None
+            else lease.start_pos
+        )
+        need_local_admit = max(0, int(need_rows) - base_start)
         need_pages_admit = max(1, math.ceil(max(1, need_local_admit) / p))
         if need_pages_admit > self.max_pages_per_row:
             msg = (
@@ -5257,8 +5262,8 @@ class PagePool:
         (extending in place or moving to a larger run if needed).
 
         Raises RuntimeError if a move or pool mutation is attempted inside
-        ``paged_no_grow``. Raises ValueError if local rows exceed the pool's
-        ``max_pages_per_row``.
+        ``paged_no_grow``. Raises PagePoolContextLimitError (a ValueError
+        subclass) if local rows exceed the pool's ``max_pages_per_row``.
         """
         with self._lock:
             self._bind_owner_thread()
