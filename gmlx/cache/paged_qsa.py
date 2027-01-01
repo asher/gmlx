@@ -1085,14 +1085,15 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             dik = arrs[2].reshape(1, plen, -1)
             out._kb, out._vb, out._ib = dk, dv, dik
             out.offset = plen
-            self._attach_pending_deps_to_dense(out, eval_now=False)
             if has_pos:
                 dpos = _pos_from_slab(arrs[3], plen)
                 out.pos = dpos
+                self._attach_pending_deps_to_dense(out, eval_now=False)
                 if eval_now:
                     mx.async_eval(out._kb, out._vb, out._ib, out.pos)
             else:
                 out.pos = None
+                self._attach_pending_deps_to_dense(out, eval_now=False)
                 if eval_now:
                     mx.async_eval(out._kb, out._vb, out._ib)
             return out
@@ -1104,14 +1105,16 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         kc, vc, ikc = owned_copy(k), owned_copy(v), owned_copy(ik)
         out._kb, out._vb, out._ib = kc, vc, ikc
         out.offset = off
-        self._attach_pending_deps_to_dense(out, eval_now=False)
         if p is not None:
             pc = owned_copy(p)
             out.pos = pc
+            self._attach_pending_deps_to_dense(out, eval_now=False)
             if eval_now:
                 mx.async_eval(out._kb, out._vb, out._ib, out.pos)
-        elif eval_now:
-            mx.async_eval(out._kb, out._vb, out._ib)
+        else:
+            self._attach_pending_deps_to_dense(out, eval_now=False)
+            if eval_now:
+                mx.async_eval(out._kb, out._vb, out._ib)
         return out
 
     def prefix_cache_snapshot(self) -> dict[str, Any]:

@@ -1168,6 +1168,10 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                     if (
                         k_sl.ndim == 4
                         and v_sl.ndim == 4
+                        and int(k_sl.shape[0]) == 1
+                        and int(v_sl.shape[0]) == 1
+                        and int(k_sl.shape[2]) == int(v_sl.shape[2])
+                        and k_sl.dtype == v_sl.dtype
                         and self.pool.layer_streams(self.layer_idx) is None
                     ):
                         self.pool.refuse_layer(self.layer_idx)
@@ -1492,6 +1496,11 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                     f"PagedBatchQuantizedKVCache.extend geometry mismatch: "
                     f"expected (bits={self.bits}, group_size={self.group_size}), "
                     f"got (bits={int(other.bits)}, group_size={int(other.group_size)})"
+                )
+            if getattr(other, "_kq_force_dense", False):
+                raise TypeError(
+                    "PagedBatchQuantizedKVCache.extend cannot ingest a dense-only "
+                    "(_kq_force_dense) BatchQuantizedKVCache into a PagePool"
                 )
             if self.pool.num_layers > 1:
                 raise TypeError(

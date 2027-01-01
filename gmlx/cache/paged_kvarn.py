@@ -216,9 +216,11 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
                     extra = [a for a in rv if isinstance(a, mx.array)] + extra
                 self._clear_run_views()
         if self.stage_k is not None:
-            self.stage_k = mx.depends(self.stage_k, extra)
-        else:
-            object.__getattribute__(self, "_extra_deps").extend(extra)
+            for f in _SIDE_FIELDS:
+                a = getattr(self, f, None)
+                if isinstance(a, mx.array):
+                    setattr(self, f, mx.depends(a, extra))
+        object.__getattribute__(self, "_extra_deps").extend(extra)
 
     def _allocated(self) -> bool:
         return self.stage_k is not None
@@ -389,6 +391,12 @@ class PagedKVarNKVCache(PagedCacheBase, KVarNKVCache):
         need_tok = self.n_sealed * GROUP
         try:
             self._pool.admit_lease(lease, need_tok, stream=cur_stream)
+        except PagePoolContextLimitError as exc:
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(
+                    f"paged_no_grow violation: {exc}"
+                ) from None
+            raise
         except (PagePoolOutOfMemoryError, ValueError):
             if lease.no_grow > 0:
                 raise RuntimeError(
@@ -1460,6 +1468,12 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 self._bind_records_if_needed(h, d)
                 try:
                     self.pool.admit_lease(lease, g * GROUP, stream=cur_stream)
+                except PagePoolContextLimitError as exc:
+                    if any(ls.no_grow > 0 for ls in self.leases):
+                        raise PagePoolContextLimitError(
+                            f"paged_no_grow violation: {exc}"
+                        ) from None
+                    raise
                 except (PagePoolOutOfMemoryError, ValueError):
                     if any(ls.no_grow > 0 for ls in self.leases):
                         raise RuntimeError(
@@ -1905,9 +1919,12 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             self._reset_rows(pads)
             return
         if self.stage_k is not None:
-            deps = self._drain_pending_batch_deps()
+            deps = self._all_pending_deps()
             if deps:
-                self.stage_k = mx.depends(self.stage_k, deps)
+                for f in _SIDE_FIELDS:
+                    a = getattr(self, f, None)
+                    if isinstance(a, mx.array):
+                        setattr(self, f, mx.depends(a, deps))
         self._set_pads(pads)
 
     def _compatible_paged(self, other: Any) -> bool:
@@ -1965,9 +1982,11 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             ]
             if od:
                 if self.stage_k is not None:
-                    self.stage_k = mx.depends(self.stage_k, od)
-                else:
-                    self._batch_deps.extend(od)
+                    for f in _SIDE_FIELDS:
+                        a = getattr(self, f, None)
+                        if isinstance(a, mx.array):
+                            setattr(self, f, mx.depends(a, od))
+                self._batch_deps.extend(od)
 
         if not self._pads:
             self_deps = self._drain_pending_batch_deps(include_run_views=True)
@@ -2095,7 +2114,11 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             sides.append(ca)
         if pending:
             rc.note_extra_deps(pending)
-            sides[0] = rc.stage_k
+            sides = [
+                getattr(rc, f)
+                for f in _SIDE_FIELDS
+                if isinstance(getattr(rc, f, None), mx.array)
+            ]
         rc.offset = int(e)
         rc.n_sealed = int(self.n_sealed_row(i))
         rc.tail_start = int(self.tail_start_row(i))
@@ -2249,8 +2272,8 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
         out.axes_v = mx.concatenate(av_rows, axis=0) if b_size > 1 else owned_copy(av_rows[0])
         for f in _SIDE_FIELDS:
             setattr(out, f, owned_copy(getattr(self, f)))
-        if pending and out.stage_k is not None:
-            out.stage_k = mx.depends(out.stage_k, pending)
+        if pending:
+            attach_or_eval_deps(out, pending, eval_now=False)
         out.starts = list(self.starts)
         out.ends = list(self.ends)
         out.tail_ends = list(self.tail_ends)
@@ -2406,8 +2429,13 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 if len(grown) > 1
                 else owned_copy(grown[0]),
             )
-        if pending_deps and out.stage_k is not None:
-            out.stage_k = mx.depends(out.stage_k, pending_deps)
+        if pending_deps:
+            if out.stage_k is not None:
+                for f in _SIDE_FIELDS:
+                    a = getattr(out, f, None)
+                    if isinstance(a, mx.array):
+                        setattr(out, f, mx.depends(a, pending_deps))
+            out._batch_deps.extend(pending_deps)
         out.starts = [0] * len(caches)
         out.ends = list(lengths)
         out.tail_ends = [int(c.tail_len) for c in caches]
@@ -2508,6 +2536,8 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             self._run_views = None
             self._run_version = -1
         if self.stage_k is not None:
-            self.stage_k = mx.depends(self.stage_k, extra)
-        else:
-            self._batch_deps.extend(extra)
+            for f in _SIDE_FIELDS:
+                a = getattr(self, f, None)
+                if isinstance(a, mx.array):
+                    setattr(self, f, mx.depends(a, extra))
+        self._batch_deps.extend(extra)

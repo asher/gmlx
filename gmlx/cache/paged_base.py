@@ -188,7 +188,18 @@ def _attached_dep_targets(node: Any) -> list[mx.array]:
         return out
     if hasattr(node, "stage_k"):
         out = []
-        for attr in ("stage_k", "stage_v", "horizon_k", "horizon_v", "tail_k", "tail_v"):
+        for attr in (
+            "stage_k",
+            "stage_v",
+            "horizon_k",
+            "horizon_v",
+            "tail_k",
+            "tail_v",
+            "codes_k",
+            "axes_k",
+            "codes_v",
+            "axes_v",
+        ):
             a = getattr(node, attr, None)
             if isinstance(a, mx.array):
                 out.append(a)
@@ -244,7 +255,18 @@ def _attach_all_streams_deps(cache: Any, dep_list: list[mx.array]) -> bool:
         return attached
     if hasattr(cache, "stage_k"):
         attached = False
-        for attr in ("stage_k", "stage_v", "horizon_k", "horizon_v", "tail_k", "tail_v"):
+        for attr in (
+            "stage_k",
+            "stage_v",
+            "horizon_k",
+            "horizon_v",
+            "tail_k",
+            "tail_v",
+            "codes_k",
+            "axes_k",
+            "codes_v",
+            "axes_v",
+        ):
             a = getattr(cache, attr, None)
             if isinstance(a, mx.array):
                 setattr(cache, attr, mx.depends(a, dep_list))
@@ -1173,6 +1195,45 @@ class PagedRowBatchBase(PagedBatchBase):
                 if isinstance(a, mx.array) and id(a) not in existing_ids:
                     row_ed.append(a)
                     existing_ids.add(id(a))
+        return rc
+
+    def take_row_cache(
+        self, idx: int, *, clear_batch_deps: bool = False
+    ) -> Any:
+        """Return live row entry ``idx`` and transfer pending batch write
+        fences (both ``_extra_deps`` and ``_batch_deps``) onto it, for callers
+        that run single-row attention and replace or re-merge the batch wrapper."""
+        rc = self.row_cache(idx)
+        pending: list[mx.array] = []
+        seen_ids: set[int] = set()
+        for attr in ("_extra_deps", "_batch_deps"):
+            dep_list = object.__getattribute__(self, attr)
+            if dep_list:
+                for a in dep_list:
+                    if isinstance(a, mx.array) and id(a) not in seen_ids:
+                        seen_ids.add(id(a))
+                        pending.append(a)
+        if pending:
+            note = getattr(rc, "note_extra_deps", None)
+            if callable(note):
+                rc_lease = getattr(rc, "lease", None)
+                existing_ids = (
+                    {id(a) for a in object.__getattribute__(rc, "_extra_deps")}
+                    if (
+                        rc_lease is not None
+                        and not rc_lease.admitted
+                        and hasattr(rc, "_extra_deps")
+                    )
+                    else set()
+                )
+                missing = [a for a in pending if id(a) not in existing_ids]
+                if missing:
+                    note(missing)
+            else:
+                attach_or_eval_deps(rc, pending)
+        if clear_batch_deps:
+            object.__getattribute__(self, "_extra_deps").clear()
+            object.__getattribute__(self, "_batch_deps").clear()
         return rc
 
     def commit(self, *, stream: Any = None) -> None:

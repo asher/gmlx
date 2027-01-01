@@ -779,14 +779,14 @@ def _close_speech(gen, uid) -> None:
 
 
 def _take_out_or_drop(gen, st: _TickState, uid, *, keep_out: bool,
-                      carry: BaseException | None = None, also=()):
+                      carry: BaseException | None = None, also=(), leave=()):
     """``_take_out``, with a command buffer failure inside the removal sent
     to the command buffer recovery: nothing the engine holds is valid, so
-    it is dropped and every row requeues, except ``uid`` when ``keep_out``.
-    ``carry`` is the error being contained, whose prefill rows go too,
-    and ``also`` rows the caller took out already. A fault that is not a
-    memory error counts toward the guard's one contained fault. Returns
-    ``(_DROPPED, [])`` then."""
+    it is dropped and every row requeues, except ``uid`` when ``keep_out``
+    and any rows in ``leave``. ``carry`` is the error being contained, whose
+    prefill rows go too, and ``also`` rows the caller took out already. A
+    fault that is not a memory error counts toward the guard's one contained
+    fault. Returns ``(_DROPPED, [])`` then."""
     from gmlx.eval_guard import drain_for
 
     try:
@@ -806,10 +806,13 @@ def _take_out_or_drop(gen, st: _TickState, uid, *, keep_out: bool,
         drain_for("engine-remove")
         mx.clear_cache()
         # The filter can have taken the row out before the failure.
-        if keep_out:
-            _drop_engine(gen, st, err, leave=(uid,), also=also)
-        else:
-            _drop_engine(gen, st, err, also=[*also, uid])
+        leave_uids = (
+            tuple(dict.fromkeys((*leave, uid)))
+            if keep_out
+            else tuple(dict.fromkeys(leave))
+        )
+        also_uids = list(also) if keep_out else [*also, uid]
+        _drop_engine(gen, st, err, leave=leave_uids, also=also_uids)
         if keep_out:
             _close_speech(gen, uid)
     # Out here the error's frames, which hold the dropped batch, are gone.
@@ -1356,20 +1359,33 @@ def _rebuild_broken(
         if fail_victim is not None and fail_victim in decode_order:
             decode_order.remove(fail_victim)
             decode_order.insert(0, fail_victim)
+        leave_victim = (fail_victim,) if fail_victim is not None else ()
         for i, uid in enumerate(decode_order):
             is_victim = fail_victim is not None and uid == fail_victim
             prior = [u for u in decode_order[:i] if u != fail_victim]
             if is_victim:
                 with retirement_blocked():
                     removed, out = _take_out_or_drop(
-                        gen, st, uid, keep_out=True, carry=e, also=prior
+                        gen,
+                        st,
+                        uid,
+                        keep_out=True,
+                        carry=e,
+                        also=prior,
+                        leave=leave_victim,
                     )
             else:
                 removed, out = _take_out_or_drop(
-                    gen, st, uid, keep_out=False, carry=e, also=prior
+                    gen,
+                    st,
+                    uid,
+                    keep_out=False,
+                    carry=e,
+                    also=prior,
+                    leave=leave_victim,
                 )
             if removed is _DROPPED:
-                if fail_victim is not None and fail_victim in decode_order[: i + 1]:
+                if fail_victim is not None:
                     _fail_row_permanently(
                         gen, st, fail_victim, str(e), remove=False
                     )

@@ -3918,3 +3918,395 @@ def test_overlength_force_dense_row_batch_detach_tick_guard_and_fences(
             assert kp.live_page_count() == 0
         finally:
             kp.close()
+
+
+def test_prefill_victim_drop_kvarn_qsa_nemochonk_fences_and_force_dense_extend(
+    monkeypatch,
+):
+    """Covers:
+    - tick_guard strike-2 prefill victim left out and failed on decode _DROPPED,
+    - KVarN note_extra_deps / filter / to_dense_batch / _detached_dense_copy
+      fencing across all 10 streams and 128-boundary seals,
+    - PagedQSAKVCache._detached_dense_copy fencing out.pos on admitted &
+      pending-span VLM rows,
+    - kvarn_batch_row and 1-layer PagedBatch*.extend refusing _kq_force_dense,
+    - qwen35 _extract_row_cache and take_row_cache batch-dep forwarding,
+    - PagedBatchNemochonkAttnCache per-row fallback fencing keys/values/ik,
+    - ckpt._maybe_detach_force_dense_warm detaching paged L1 warm caches.
+    """
+    from gmlx.cache.kv_cache import BatchQuantizedKVCache, BatchRotatingKVCache
+    from gmlx.cache.page_pool import PagePoolContextLimitError
+    from gmlx.models.qwen35 import language as _q35_lang
+    from gmlx.models.qwen35 import owned as _q35_owned
+    from gmlx.serve import tick_guard as _tg
+    from gmlx.spec import ckpt as _ckpt
+
+    # 1. tick_guard: strike-2 prefill fail_victim is left out of _drop_engine
+    # and failed permanently when removing a decode row hits a command buffer
+    # failure (_DROPPED).
+    dp = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=256,
+        budget_bytes=4 << 20,
+        pool_kind="dense",
+    )
+    try:
+        class _DropBatch:
+            def __init__(self, uids):
+                self.uids = list(uids)
+                self._all_uids = list(uids)
+                self.prompt_cache = []
+
+            def __len__(self):
+                return len(self.uids)
+
+            def filter(self, keep):
+                self.uids = [self.uids[i] for i in keep]
+                self._all_uids = list(self.uids)
+
+        gb = _DropBatch([102])
+
+        def _remove_cb_fail(uid):
+            raise RuntimeError(
+                "Command buffer execution failed: Insufficient Memory"
+            )
+
+        gen_cb = types.SimpleNamespace(
+            kv_pool=dp,
+            model=None,
+            apc_manager=None,
+            _generation_batch=gb,
+            _prompt_batch=None,
+            _unprocessed_sequences=[],
+            remove=_remove_cb_fail,
+            _kq_empty_generation_batch=lambda: gb.filter([]),
+        )
+        st_cb = _tg._state(gen_cb)
+        st_cb.ledger[101] = _tg._Row([1] * 260, 32, None, None, None)
+        st_cb.ledger[102] = _tg._Row([2] * 32, 32, None, None, None)
+        _tg._mark_dense_only(gen_cb, [101])
+        failed_cb: list[int] = []
+        monkeypatch.setattr(
+            _tg, "_row_failed_callbacks", [lambda u, info: failed_cb.append(u)]
+        )
+        err_cb = PagePoolContextLimitError("strike-2 prefill victim")
+        _tg.mark_broken(err_cb, [102])
+        err_cb._kq_prefill_broken = [101]
+        _tg._contain(gen_cb, st_cb, err_cb)
+        assert failed_cb == [101]
+        assert 101 not in st_cb.ledger
+        assert [q[0] for q in gen_cb._unprocessed_sequences] == [102]
+
+        # 2. 1-layer PagedBatchKVCache.extend refuses _kq_force_dense partner;
+        # qwen35 _extract_row_cache forwards _batch_deps to each row without
+        # clearing for sibling rows; take_row_cache leaves deps intact on OOB.
+        r0 = PagedKVCache.create(dp, dp.create_lease(), 0)
+        r1 = PagedKVCache.create(dp, dp.create_lease(), 0)
+        _append_single("kv", r0, 4, seed=971)
+        _append_single("kv", r1, 4, seed=972)
+        mx.eval(*r0.pool_eval_arrays(), *r1.pool_eval_arrays())
+        pb = PagedBatchKVCache(dp, 0, [r0, r1])
+        fd_bkv = BatchKVCache([0])
+        fd_bkv._kq_force_dense = True
+        with pytest.raises(TypeError, match="_kq_force_dense"):
+            pb.extend(fd_bkv)
+
+        dep_q35 = mx.ones((1,), dtype=mx.float16)
+        object.__setattr__(pb, "_batch_deps", [dep_q35])
+        with pytest.raises(IndexError):
+            pb.take_row_cache(5, clear_batch_deps=True)
+        assert pb._batch_deps == [dep_q35]
+        rc_a = _q35_lang._extract_row_cache(pb, 0)
+        rc_b = _q35_owned._extract_row_cache(pb, 1)
+        assert rc_a is r0 and rc_b is r1
+        assert any(a is dep_q35 for a in r0.pool_eval_arrays())
+        assert any(a is dep_q35 for a in r1.pool_eval_arrays())
+        assert pb._batch_deps == [dep_q35]
+
+        # _maybe_detach_force_dense_warm detaches paged warm caches when
+        # batch._kv_pool is None and manager.kv_pool is set.
+        p_warm = PagedKVCache.create(dp, dp.create_lease(), 0)
+        _append_single("kv", p_warm, 4, seed=973)
+        mx.eval(*p_warm.pool_eval_arrays())
+        fake_batch = types.SimpleNamespace(
+            _kv_pool=None, _kq_force_dense=False, prompt_cache=[KVCache()]
+        )
+        fake_mgr = types.SimpleNamespace(kv_pool=dp)
+        det_w = _ckpt._maybe_detach_force_dense_warm(
+            fake_batch, fake_mgr, [p_warm]
+        )
+        assert type(det_w[0]) is KVCache and det_w[0].offset == 4
+        assert getattr(det_w[0], "_kq_force_dense", False) is True
+        release_prompt_cache([pb])
+        dp.drain()
+        assert dp.live_page_count() == 0
+    finally:
+        dp.close()
+
+    # 3. 1-layer PagedBatchWindowKVCache.extend and
+    # PagedBatchQuantizedKVCache.extend refuse _kq_force_dense partners.
+    wp = _make_pool_for("window", num_layers=1)
+    try:
+        pbw = PagedBatchWindowKVCache(
+            wp,
+            0,
+            [PagedWindowKVCache.create(wp, wp.create_lease(window_size=32), 0, max_size=32)],
+            max_size=32,
+        )
+        fd_br = BatchRotatingKVCache(32, [0])
+        fd_br._kq_force_dense = True
+        with pytest.raises(TypeError, match="_kq_force_dense"):
+            pbw.extend(fd_br)
+        release_prompt_cache([pbw])
+        wp.drain()
+    finally:
+        wp.close()
+
+    qp = _make_pool_for("quant", num_layers=1)
+    try:
+        pbq = PagedBatchQuantizedKVCache(
+            qp,
+            0,
+            [PagedQuantizedKVCache.create(qp, qp.create_lease(), 0, group_size=64, bits=8)],
+            group_size=64,
+            bits=8,
+        )
+        fd_bq = BatchQuantizedKVCache([0], group_size=64, bits=8)
+        fd_bq._kq_force_dense = True
+        with pytest.raises(TypeError, match="_kq_force_dense"):
+            pbq.extend(fd_bq)
+        release_prompt_cache([pbq])
+        qp.drain()
+    finally:
+        qp.close()
+
+    # 4. PagedQSAKVCache._detached_dense_copy fences out.pos (4 arrays total)
+    # on both admitted and unadmitted pending-span VLM rows.
+    if kq_has_paged_qsa_ops():
+        qpool = _make_pool_for("qsa", num_layers=1)
+        try:
+            q_vlm = PagedQSAKVCache.create(qpool, qpool.create_lease(), 0, ratio=4)
+            pos4 = mx.arange(4, dtype=mx.int32).reshape(1, 1, 4) * mx.ones(
+                (3, 1, 4), dtype=mx.int32
+            )
+            q_vlm.append_qsa(
+                mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                mx.ones((1, 4, 16), dtype=mx.float16),
+                pos=pos4,
+            )
+            mx.eval(*q_vlm.pool_eval_arrays())
+            sp_vlm = qpool.capture_span(q_vlm.lease, 4, retire=False)
+            assert sp_vlm is not None
+            dep_q1 = mx.ones((1,), dtype=mx.float16)
+            q_vlm.note_extra_deps([dep_q1])
+            fenced_adm: list[Any] = []
+            orig_dep = mx.depends
+
+            def _spy_q1(arr, deps):
+                if any(
+                    d is dep_q1
+                    for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+                ):
+                    fenced_adm.append(arr)
+                return orig_dep(arr, deps)
+
+            monkeypatch.setattr(mx, "depends", _spy_q1)
+            try:
+                det_adm = q_vlm._detached_dense_copy()
+            finally:
+                monkeypatch.setattr(mx, "depends", orig_dep)
+            assert det_adm.pos is not None
+            assert len(fenced_adm) >= 4
+            assert any(
+                a.shape == det_adm.pos.shape and a.dtype == mx.int32
+                for a in fenced_adm
+            )
+
+            q_pend = PagedQSAKVCache.create(qpool, qpool.create_lease(), 0, ratio=4)
+            q_pend.set_pending_span(sp_vlm, 4, has_pos=True)
+            dep_q2 = mx.ones((1,), dtype=mx.float16)
+            q_pend.note_extra_deps([dep_q2])
+            fenced_pend: list[Any] = []
+
+            def _spy_q2(arr, deps):
+                if any(
+                    d is dep_q2
+                    for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+                ):
+                    fenced_pend.append(arr)
+                return orig_dep(arr, deps)
+
+            monkeypatch.setattr(mx, "depends", _spy_q2)
+            try:
+                det_pend = q_pend._detached_dense_copy()
+            finally:
+                monkeypatch.setattr(mx, "depends", orig_dep)
+            assert det_pend.pos is not None
+            assert len(fenced_pend) >= 4
+            assert any(
+                a.shape == det_pend.pos.shape and a.dtype == mx.int32
+                for a in fenced_pend
+            )
+            sp_vlm.release()
+            release_prompt_cache([q_vlm, q_pend])
+            qpool.drain()
+        finally:
+            qpool.close()
+
+    # 5. PagedBatchNemochonkAttnCache per-row fallback fences keys, values, ik.
+    npool = _make_pool_for("nemochonk", num_layers=1)
+    try:
+        from gmlx.cache.paged_latent import (
+            PagedBatchNemochonkAttnCache,
+            PagedNemochonkAttnCache,
+        )
+
+        nr = PagedNemochonkAttnCache.create(npool, npool.create_lease(), 0)
+        pbn = PagedBatchNemochonkAttnCache(npool, 0, [nr])
+        dep_n = mx.ones((1,), dtype=mx.float16)
+        pbn.note_extra_deps([dep_n])
+        import gmlx.cache.paged_latent as _plat
+
+        monkeypatch.setattr(_plat, "kq_has_paged_batch_ops", lambda *a, **k: False)
+        fenced_n: list[Any] = []
+        orig_dep = mx.depends
+
+        def _spy_n(arr, deps):
+            if any(
+                d is dep_n
+                for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+            ):
+                fenced_n.append(arr)
+            return orig_dep(arr, deps)
+
+        monkeypatch.setattr(mx, "depends", _spy_n)
+        try:
+            pbn.append_batch(
+                mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                mx.ones((1, 2, 4, 32), dtype=mx.float16),
+                mx.ones((1, 4, 16), dtype=mx.float16),
+            )
+        finally:
+            monkeypatch.setattr(mx, "depends", orig_dep)
+        assert len(fenced_n) >= 3
+        release_prompt_cache([pbn])
+        npool.drain()
+    finally:
+        npool.close()
+
+    # 6. KVarN: note_extra_deps on offset=128 fences 128-token seal,
+    # _detached_dense_copy and to_dense_batch fence all 10 streams, and
+    # kvarn_batch_row refuses to re-ingest _kq_force_dense caches.
+    if (
+        mx.metal.is_available()
+        and mx.default_device().type == mx.DeviceType.gpu
+        and kq_has_paged_kvarn_ops()
+    ):
+        from gmlx.cache.kvarn_cache import kvarn_batch_row
+
+        kp = _make_pool_for("kvarn", num_layers=1)
+        try:
+            pk = PagedKVarNKVCache.create(
+                kp, kp.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=128
+            )
+            k128 = mx.ones((1, 2, 128, 128), dtype=mx.float16)
+            v128 = mx.ones((1, 2, 128, 128), dtype=mx.float16)
+            pk.update_and_fetch(k128, v128)
+            mx.eval(*pk.pool_eval_arrays())
+            assert pk.offset == 128 and pk.n_sealed == 0 and pk.lease.admitted is False
+
+            dep_s = mx.ones((1,), dtype=mx.float16)
+            pk.note_extra_deps([dep_s])
+            assert any(a is dep_s for a in pk._extra_deps)
+            fenced_seal: list[Any] = []
+            orig_dep = mx.depends
+
+            def _spy_seal(arr, deps):
+                if any(
+                    d is dep_s
+                    for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+                ):
+                    fenced_seal.append(arr)
+                return orig_dep(arr, deps)
+
+            monkeypatch.setattr(mx, "depends", _spy_seal)
+            try:
+                pk.update_and_fetch(k128, v128)
+            finally:
+                monkeypatch.setattr(mx, "depends", orig_dep)
+            assert any(a is k128 for a in fenced_seal)
+            assert any(a is v128 for a in fenced_seal)
+            mx.eval(*pk.pool_eval_arrays())
+            assert pk.n_sealed == 1
+
+            # _detached_dense_copy fences all 10 KVarN streams (6 side + 4 record).
+            dep_det = mx.ones((1,), dtype=mx.float16)
+            pk.note_extra_deps([dep_det])
+            fenced_det: list[Any] = []
+
+            def _spy_det(arr, deps):
+                if any(
+                    d is dep_det
+                    for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+                ):
+                    fenced_det.append(arr)
+                return orig_dep(arr, deps)
+
+            monkeypatch.setattr(mx, "depends", _spy_det)
+            try:
+                det_k = pk._detached_dense_copy()
+            finally:
+                monkeypatch.setattr(mx, "depends", orig_dep)
+            assert det_k.n_sealed == 1 and len(fenced_det) >= 10
+            assert sum(1 for a in fenced_det if a.dtype == mx.uint32) == 2
+            assert sum(1 for a in fenced_det if a.ndim == 5) == 2
+
+            # PagedBatchKVarNKVCache.to_dense_batch fences all 10 streams.
+            pbk = PagedBatchKVarNKVCache.merge([pk])
+            dep_bk = mx.ones((1,), dtype=mx.float16)
+            pbk.note_extra_deps([dep_bk])
+            assert any(a is dep_bk for a in pbk._batch_deps)
+            fenced_bk: list[Any] = []
+
+            def _spy_bk(arr, deps):
+                if any(
+                    d is dep_bk
+                    for d in (deps if isinstance(deps, (list, tuple)) else [deps])
+                ):
+                    fenced_bk.append(arr)
+                return orig_dep(arr, deps)
+
+            monkeypatch.setattr(mx, "depends", _spy_bk)
+            try:
+                det_bk = pbk.to_dense_batch()
+            finally:
+                monkeypatch.setattr(mx, "depends", orig_dep)
+            assert type(det_bk) is BatchKVarNKVCache and len(fenced_bk) >= 10
+            assert sum(1 for a in fenced_bk if a.dtype == mx.uint32) == 2
+            assert sum(1 for a in fenced_bk if a.ndim == 5) == 2
+
+            # kvarn_batch_row refuses to re-ingest _kq_force_dense row into 1-layer pool.
+            fd_k = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
+            fd_k._kq_force_dense = True
+            created_ls: list[Any] = []
+            orig_create = kp.create_lease
+
+            def _track_ls(*a, **kw):
+                ls = orig_create(*a, **kw)
+                created_ls.append(ls)
+                return ls
+
+            monkeypatch.setattr(kp, "create_lease", _track_ls)
+            out_fd = kvarn_batch_row(pbk, fd_k)
+            monkeypatch.setattr(kp, "create_lease", orig_create)
+            assert type(out_fd) is BatchKVarNKVCache
+            assert getattr(out_fd, "_kq_force_dense", False) is True
+            assert len(created_ls) == 0
+
+            release_prompt_cache([pbk])
+            kp.drain()
+            assert kp.live_page_count() == 0
+        finally:
+            kp.close()

@@ -6339,7 +6339,13 @@ def test_depends_keys_all_paged_and_dense_cache_types():
         prev_pbsk = pbk.stage_k
         depends_keys(pbk, h)
         assert pbk.stage_k is not prev_pbsk
-        assert pbk._batch_deps == []
+        assert any(a is h for a in pbk._batch_deps)
+        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
+            pbk.update_and_fetch(
+                mx.ones((1, 2, 1, 128), dtype=mx.float16),
+                mx.ones((1, 2, 1, 128), dtype=mx.float16),
+            )
+            assert pbk._batch_deps == []
         lk.release()
     finally:
         kp.close()
@@ -7895,7 +7901,9 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         assert kv_m._batch_deps == []
         kv_m.release()
 
-        # Allocated PagedBatchKVarNKVCache drains _batch_deps on update_and_fetch and filter().
+        # Allocated PagedBatchKVarNKVCache fences side buffers and keeps
+        # _batch_deps across filter() (for 128-boundary seals / to_dense_batch),
+        # then drains _batch_deps on update_and_fetch().
         kv_alloc = PagedBatchKVarNKVCache(
             kv_pool,
             0,
@@ -7914,7 +7922,7 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         prev_sk = kv_alloc.stage_k
         kv_alloc._batch_deps = [h_ka]
         kv_alloc.filter([0])
-        assert kv_alloc._batch_deps == []
+        assert any(a is h_ka for a in kv_alloc._batch_deps)
         assert kv_alloc.stage_k is not prev_sk
         if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
             h_ku = mx.ones((1, 2), dtype=mx.float32)

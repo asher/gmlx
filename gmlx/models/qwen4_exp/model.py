@@ -5002,6 +5002,22 @@ class Attention(nn.Module):
                     ik_in = mx.depends(ik, prev_deps)
                     if positions is not None:
                         pos_in = mx.depends(positions, prev_deps)
+                    else:
+                        for i, row in enumerate(rows):
+                            if (
+                                min(lpad[i], L) < L
+                                and getattr(row, "is_paged_qsa", False)
+                                and (
+                                    getattr(row, "_has_pos", False)
+                                    or getattr(row, "_pending_qsa_has_pos", False)
+                                )
+                            ):
+                                row_ed = object.__getattribute__(row, "_extra_deps")
+                                seen_r = {id(a) for a in row_ed}
+                                for dep in prev_deps:
+                                    if id(dep) not in seen_r:
+                                        row_ed.append(dep)
+                                        seen_r.add(id(dep))
             H, D = self.num_attention_heads, self.head_dim
             new_lpad = [p - min(p, L) for p in lpad]
             outs = []
@@ -5107,6 +5123,18 @@ class Attention(nn.Module):
                 ik_tail = mx.depends(ik, prev_deps)
                 if positions is not None:
                     pos_tail = mx.depends(positions, prev_deps)
+                else:
+                    for row in rows:
+                        if getattr(row, "is_paged_qsa", False) and (
+                            getattr(row, "_has_pos", False)
+                            or getattr(row, "_pending_qsa_has_pos", False)
+                        ):
+                            row_ed = object.__getattribute__(row, "_extra_deps")
+                            seen_r = {id(a) for a in row_ed}
+                            for dep in prev_deps:
+                                if id(dep) not in seen_r:
+                                    row_ed.append(dep)
+                                    seen_r.add(id(dep))
         outs = []
         for i, row in enumerate(rows):
             s = slice(i, i + 1)

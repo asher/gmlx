@@ -1494,8 +1494,10 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
         n_ed = len(self._extra_deps)
         prev_deps = [*self._extra_deps, *self._batch_deps]
         keys_dep = mx.depends(keys, prev_deps) if prev_deps else keys
+        values_dep = mx.depends(values, prev_deps) if prev_deps else values
+        ik_dep = mx.depends(ik, prev_deps) if prev_deps else ik
         for b, r in enumerate(self.rows):
-            r.append(keys_dep[b : b + 1], values[b : b + 1], ik[b : b + 1])
+            r.append(keys_dep[b : b + 1], values_dep[b : b + 1], ik_dep[b : b + 1])
         if n_ed:
             del self._extra_deps[:n_ed]
         self._batch_deps = []

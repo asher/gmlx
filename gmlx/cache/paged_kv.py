@@ -1451,6 +1451,11 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
         if not isinstance(other, PagedBatchKVCache) or other.pool is not self.pool or other.layer_idx != self.layer_idx:
             # Ingesting a dense BatchKVCache inside single-layer extend() would
             # mint an independent RowLease per layer on multi-layer pools.
+            if getattr(other, "_kq_force_dense", False):
+                raise TypeError(
+                    "PagedBatchKVCache.extend cannot ingest a dense-only "
+                    "(_kq_force_dense) BatchKVCache into a PagePool"
+                )
             if self.pool.num_layers > 1:
                 raise TypeError(
                     "PagedBatchKVCache.extend cannot ingest a dense BatchKVCache "
@@ -3470,6 +3475,11 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
                 raise ValueError(
                     f"PagedBatchWindowKVCache.extend window mismatch: "
                     f"expected max_size={self.max_size}, got {int(other.max_size)}"
+                )
+            if getattr(other, "_kq_force_dense", False):
+                raise TypeError(
+                    "PagedBatchWindowKVCache.extend cannot ingest a dense-only "
+                    "(_kq_force_dense) BatchRotatingKVCache into a PagePool"
                 )
             if self.pool.num_layers > 1:
                 raise TypeError(

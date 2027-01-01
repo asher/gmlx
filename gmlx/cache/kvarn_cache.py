@@ -2064,9 +2064,11 @@ def kvarn_batch_row(batch, cache, *, lease=None):
     from gmlx.cache.paged_kv import kq_has_paged_kvarn_ops
     from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
 
+    force_dense = bool(getattr(cache, "_kq_force_dense", False))
     if isinstance(batch, PagedBatchKVarNKVCache):
         can_paged_batch = bool(
-            batch.pool.supports_paged_view
+            not force_dense
+            and batch.pool.supports_paged_view
             and kq_has_paged_kvarn_ops(batch.pool._kq)
         )
         if can_paged_batch and isinstance(cache, PagedBatchKVarNKVCache) and cache.batch_size == 1:
@@ -2151,7 +2153,10 @@ def kvarn_batch_row(batch, cache, *, lease=None):
         cache = cache._detached_dense_copy()
     if type(cache) is KVarNKVCache:
         if (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap) == params:
-            return copy_template_flags(BatchKVarNKVCache.merge([cache]), cache)
+            out = copy_template_flags(BatchKVarNKVCache.merge([cache]), cache)
+            if force_dense:
+                out._kq_force_dense = True
+            return out
         keys, values = cache._raw_single()
     else:
         off = int(getattr(cache, "offset", 0) or 0)
@@ -2171,7 +2176,10 @@ def kvarn_batch_row(batch, cache, *, lease=None):
     )
     if keys is not None and keys.shape[2]:
         row.update_and_fetch(keys, values)
-    return copy_template_flags(BatchKVarNKVCache.merge([row]), cache)
+    out = copy_template_flags(BatchKVarNKVCache.merge([row]), cache)
+    if force_dense:
+        out._kq_force_dense = True
+    return out
 
 def ensure_registered():
     """Register the kvarn cache classes (gmlx.cache.bind.register), so
