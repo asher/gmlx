@@ -1965,7 +1965,14 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             sink_tokens=self.sink_cap,
             template=self,
         )
+        pending = [
+            a
+            for a in (*self._extra_deps, *self._batch_deps)
+            if isinstance(a, mx.array)
+        ]
         if e <= 0 or not self._allocated():
+            if pending:
+                rc.note_extra_deps(pending)
             return rc
         sides = []
         for f in _SIDE_FIELDS:
@@ -1977,6 +1984,10 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
             ca = owned_copy(a)
             setattr(rc, f, ca)
             sides.append(ca)
+        if pending:
+            rc.stage_k = mx.depends(rc.stage_k, pending)
+            sides[0] = rc.stage_k
+            rc.note_extra_deps(pending)
         rc.offset = int(e)
         rc.n_sealed = int(self.n_sealed_row(i))
         rc.tail_start = int(self.tail_start_row(i))
@@ -2211,7 +2222,6 @@ class PagedBatchKVarNKVCache(PagedBatchBase, BatchKVarNKVCache):
                 else:
                     dense_rows.append(c)
             merged = BatchKVarNKVCache.merge(dense_rows)
-            _clear_collected_deps()
             if pending_deps:
                 attach_or_eval_deps(merged, pending_deps)
             merge_template_flags(merged, *caches)

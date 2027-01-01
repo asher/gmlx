@@ -153,6 +153,8 @@ class LayerCacheMeta:
 def _attached_dep_targets(node: Any) -> list[mx.array]:
     if node is None:
         return []
+    if getattr(node, "is_paged", False):
+        return list(node.pool_eval_arrays())
     subs = getattr(node, "caches", None)
     if isinstance(subs, (list, tuple)):
         out: list[mx.array] = []
@@ -234,7 +236,7 @@ def walk_paged_leases(caches: Any) -> list[RowLease]:
                 leases.append(cur)
             continue
         if isinstance(cur, (list, tuple)):
-            stack.extend(cur)
+            stack.extend(reversed(cur))
             continue
         if getattr(cur, "is_paged", False):
             ls = getattr(cur, "_lease", None)
@@ -247,10 +249,10 @@ def walk_paged_leases(caches: Any) -> list[RowLease]:
                     if isinstance(item, RowLease) and id(item) not in seen_lease:
                         seen_lease.add(id(item))
                         leases.append(item)
-        for attr in ("caches", "rows"):
+        for attr in ("rows", "caches"):
             sub = getattr(cur, attr, None)
             if isinstance(sub, (list, tuple)):
-                stack.extend(sub)
+                stack.extend(reversed(sub))
     return leases
 
 
@@ -268,12 +270,12 @@ def iter_paged_caches(caches: Any) -> list[Any]:
             out.append(cur)
             continue
         if isinstance(cur, (list, tuple)):
-            stack.extend(cur)
+            stack.extend(reversed(cur))
             continue
-        for attr in ("caches", "rows"):
+        for attr in ("rows", "caches"):
             sub = getattr(cur, attr, None)
             if isinstance(sub, (list, tuple)):
-                stack.extend(sub)
+                stack.extend(reversed(sub))
     return out
 
 

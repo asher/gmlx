@@ -2243,12 +2243,20 @@ class PagePool:
                 self._extents[free_eid] = ext
                 self._hole_slabs.clear()
                 return ext
-            except (RuntimeError, MemoryError):
+            except (RuntimeError, MemoryError) as exc:
                 # Partial-allocation rollback: discard every slab allocated so
                 # far and clear MLX's cache before falling back or failing.
                 ext.slabs = [None] * self.num_layers
                 ext.total_bytes = 0
                 mx.clear_cache()
+                # Non-memory command-buffer faults (timeouts, page faults) must
+                # propagate unchanged so callers never evict or reclassify them
+                # as out of memory.
+                if not (
+                    isinstance(exc, MemoryError)
+                    or any(m in str(exc) for m in _METAL_OOM_MARKS)
+                ):
+                    raise
                 if attempt <= 1:
                     return None
                 attempt = max(1, attempt // 2)
@@ -4229,7 +4237,12 @@ class PagePool:
                     if rem == 0:
                         return picked
             if not found_any:
-                ext = self._allocate_extent(rem, allow_floor=True)
+                try:
+                    ext = self._allocate_extent(rem, allow_floor=True)
+                except BaseException:
+                    for pid in picked:
+                        self._quarantine_page(pid)
+                    raise
                 if ext is None:
                     # Roll back partial split allocation cleanly.
                     for pid in picked:
@@ -7673,17 +7686,22 @@ class PagePool:
                                 ),
                             )
                         else:
+                            from gmlx.cache.paged_base import copy_template_flags
+
                             plp = getattr(orig, "_prefill_left_pad", None)
                             eff_pads = list(plp) if plp is not None else list(pads)
                             q_rows = [
-                                PagedQSAKVCache.create(
-                                    self,
-                                    lease,
-                                    paged_li,
-                                    ratio=ratio_i,
-                                    template=orig.rows[bi]
-                                    if bi < len(orig.rows)
-                                    else None,
+                                copy_template_flags(
+                                    PagedQSAKVCache.create(
+                                        self,
+                                        lease,
+                                        paged_li,
+                                        ratio=ratio_i,
+                                        template=orig.rows[bi]
+                                        if bi < len(orig.rows)
+                                        else orig,
+                                    ),
+                                    orig,
                                 )
                                 for bi, lease in enumerate(leases)
                             ]
@@ -7695,6 +7713,7 @@ class PagePool:
                                     paged_li,
                                     q_rows,
                                     prefill_left_pad=eff_pads,
+                                    template=orig,
                                 ),
                             )
                         wrapped_any_q = True
@@ -7840,6 +7859,7 @@ class PagePool:
                             v_bits=int(orig.v_bits),
                             tail_tokens=int(orig.tail_cap),
                             sink_tokens=int(orig.sink_cap),
+                            template=orig,
                         )
                         wrapped_any = True
                 except BaseException:
@@ -8128,27 +8148,36 @@ class PagePool:
                                 )
                                 wrapped_any = True
                             elif type(orig).__name__ == "BatchMSAKVCache":
+                                from gmlx.cache.paged_base import copy_template_flags
                                 from gmlx.models.minimax_m3 import BatchMSAKVCache
 
                                 _set_cache_at_path(
                                     out,
                                     path,
-                                    BatchMSAKVCache(
-                                        [
-                                            latent_mod_b.PagedMSAKVCache.create(
-                                                self,
-                                                lease,
-                                                paged_li,
-                                                template=orig.rows[bi]
-                                                if bi < len(orig.rows)
-                                                else None,
-                                            )
-                                            for bi, lease in enumerate(leases)
-                                        ]
+                                    copy_template_flags(
+                                        BatchMSAKVCache(
+                                            [
+                                                copy_template_flags(
+                                                    latent_mod_b.PagedMSAKVCache.create(
+                                                        self,
+                                                        lease,
+                                                        paged_li,
+                                                        template=orig.rows[bi]
+                                                        if bi < len(orig.rows)
+                                                        else orig,
+                                                    ),
+                                                    orig,
+                                                )
+                                                for bi, lease in enumerate(leases)
+                                            ]
+                                        ),
+                                        orig,
                                     ),
                                 )
                                 wrapped_any = True
                             elif type(orig).__name__ == "BatchNemochonkAttnCache":
+                                from gmlx.cache.paged_base import copy_template_flags
+
                                 _set_cache_at_path(
                                     out,
                                     path,
@@ -8156,20 +8185,25 @@ class PagePool:
                                         self,
                                         paged_li,
                                         [
-                                            latent_mod_b.PagedNemochonkAttnCache.create(
-                                                self,
-                                                lease,
-                                                paged_li,
-                                                template=orig.rows[bi]
-                                                if bi < len(orig.rows)
-                                                else None,
+                                            copy_template_flags(
+                                                latent_mod_b.PagedNemochonkAttnCache.create(
+                                                    self,
+                                                    lease,
+                                                    paged_li,
+                                                    template=orig.rows[bi]
+                                                    if bi < len(orig.rows)
+                                                    else orig,
+                                                ),
+                                                orig,
                                             )
                                             for bi, lease in enumerate(leases)
                                         ],
+                                        template=orig,
                                     ),
                                 )
                                 wrapped_any = True
                             elif type(orig).__name__ == "BatchHyV4KVCache":
+                                from gmlx.cache.paged_base import copy_template_flags
                                 from gmlx.models.hy_v4.model import (
                                     BatchHyV4KVCache,
                                 )
@@ -8177,18 +8211,24 @@ class PagePool:
                                 _set_cache_at_path(
                                     out,
                                     path,
-                                    BatchHyV4KVCache(
-                                        [
-                                            latent_mod_b.PagedHyV4KVCache.create(
-                                                self,
-                                                lease,
-                                                paged_li,
-                                                template=orig.rows[bi]
-                                                if bi < len(orig.rows)
-                                                else None,
-                                            )
-                                            for bi, lease in enumerate(leases)
-                                        ]
+                                    copy_template_flags(
+                                        BatchHyV4KVCache(
+                                            [
+                                                copy_template_flags(
+                                                    latent_mod_b.PagedHyV4KVCache.create(
+                                                        self,
+                                                        lease,
+                                                        paged_li,
+                                                        template=orig.rows[bi]
+                                                        if bi < len(orig.rows)
+                                                        else orig,
+                                                    ),
+                                                    orig,
+                                                )
+                                                for bi, lease in enumerate(leases)
+                                            ]
+                                        ),
+                                        orig,
                                     ),
                                 )
                                 wrapped_any = True

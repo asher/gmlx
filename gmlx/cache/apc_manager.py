@@ -109,10 +109,13 @@ def _store_helpers():
 
 
 def _iter_cache_leaves(items):
-    """Yield leaf cache / span entries, unwrapping any nested CacheList."""
+    """Yield leaf cache / span entries, unwrapping any nested CacheList or tuple."""
     stack = list(reversed(items or ()))
     while stack:
         node = stack.pop()
+        if isinstance(node, (list, tuple)):
+            stack.extend(reversed(node))
+            continue
         subs = getattr(node, "caches", None)
         if isinstance(subs, (list, tuple)):
             stack.extend(reversed(subs))

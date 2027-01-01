@@ -4978,6 +4978,8 @@ class Attention(nn.Module):
                             v[s_i, :, t_s],
                             ik[s_i, t_s],
                             cur_stream,
+                            need_pos=(positions is not None),
+                            check_blocks=("indexer" in self),
                         )
             n_ed = 0
             k_in = k
@@ -5060,7 +5062,14 @@ class Attention(nn.Module):
             for i, row in enumerate(rows):
                 if getattr(row, "is_paged_qsa", False):
                     s = slice(i, i + 1)
-                    row._prepare_row_for_append(k[s], v[s], ik[s], cur_stream)
+                    row._prepare_row_for_append(
+                        k[s],
+                        v[s],
+                        ik[s],
+                        cur_stream,
+                        need_pos=(positions is not None),
+                        check_blocks=("indexer" in self),
+                    )
         n_ed_tail = 0
         k_tail = k
         if is_pqsa_tail:

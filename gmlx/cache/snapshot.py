@@ -5262,20 +5262,15 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                     pw = PagedWindowKVCache.create(
                         sp.pool, lease, item.layer_idx, w_c, template=c_tmpl
                     )
-                    v_dt_w = getattr(item, "v_dtype", None)
-                    if v_dt_w is None:
+                    pw._apply_span_meta(item)
+                    if getattr(pw, "_v_dtype", None) is None:
                         v_dt_w = getattr(c_tmpl, "_v_dtype", None)
-                    if v_dt_w is not None:
-                        object.__setattr__(pw, "_v_dtype", v_dt_w)
-                    v_h_w = getattr(item, "v_heads", None)
-                    if v_h_w is None:
+                        if v_dt_w is not None:
+                            object.__setattr__(pw, "_v_dtype", v_dt_w)
+                    if getattr(pw, "_v_heads", None) is None:
                         v_h_w = getattr(c_tmpl, "_v_heads", None)
-                    if v_h_w is not None:
-                        object.__setattr__(pw, "_v_heads", int(v_h_w))
-                    if getattr(item, "kv_quant_unsupported", False):
-                        object.__setattr__(pw, "kv_quant_unsupported", True)
-                    if getattr(item, "kv_policy_exempt", False):
-                        object.__setattr__(pw, "kv_policy_exempt", True)
+                        if v_h_w is not None:
+                            object.__setattr__(pw, "_v_heads", int(v_h_w))
                     pw.set_pending_span(sp, p)
                     out.append(pw)
                 else:

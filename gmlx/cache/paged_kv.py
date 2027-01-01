@@ -3481,10 +3481,14 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
         return batch
 
     def extract(self, idx: int) -> RotatingKVCache:
-        return self.rows[int(idx)]._detached_dense_copy()
+        ri = int(idx)
+        out = self.rows[ri]._detached_dense_copy()
+        return self._attach_pending_deps_to_dense(out, row_idx=ri)
 
     def _row_view(self, idx: int) -> RotatingKVCache:
-        return self.rows[int(idx)]._detached_dense_copy()
+        ri = int(idx)
+        out = self.rows[ri]._detached_dense_copy()
+        return self._attach_pending_deps_to_dense(out, row_idx=ri)
 
     def _materialize_padded_kv(
         self, *, left_align: bool = False, extra_tail: int = 0
@@ -4991,7 +4995,7 @@ def ingest_dense_stack_for_paged_batch(
                 _apply_ingest_flags(wrapped, ca, cb)
                 _set_cache_at_path(out, path, wrapped)
         return out
-    except PagePoolOutOfMemoryError:
+    except (PagePoolOutOfMemoryError, ValueError):
         for lease in all_leases:
             lease.release()
         return None

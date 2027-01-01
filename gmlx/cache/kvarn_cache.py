@@ -2108,7 +2108,7 @@ def kvarn_batch_row(batch, cache, *, lease=None):
                 if keys is not None and keys.shape[2]:
                     row.update_and_fetch(keys, values)
                 return PagedBatchKVarNKVCache.merge([row])
-            except PagePoolOutOfMemoryError:
+            except (PagePoolOutOfMemoryError, ValueError):
                 if not own_lease:
                     raise
                 row_lease.release()

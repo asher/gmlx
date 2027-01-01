@@ -1351,8 +1351,25 @@ def test_kvarn_batch_row_error_unwind_and_multi_batch_merge(monkeypatch):
         kp.drain()
         assert kp.pool_unclosed_leases == 0
 
+        # wrap_batch_prompt_cache preserves policy flags on PagedBatchKVarNKVCache.
+        bk_tmpl = BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=128)
+        bk_tmpl.kv_policy_exempt = True
+        bk_tmpl.kv_quant_unsupported = True
+        wrapped_k = kp.wrap_batch_prompt_cache([bk_tmpl], [0])
+        assert isinstance(wrapped_k[0], PagedBatchKVarNKVCache)
+        assert getattr(wrapped_k[0], "kv_policy_exempt", False) is True
+        assert getattr(wrapped_k[0], "kv_quant_unsupported", False) is True
+
+        # row_cache zero-copy view preserves pending batch deps.
+        dep_rc = mx.ones((1,), dtype=mx.float16)
+        wrapped_k[0].note_extra_deps([dep_rc])
+        rc0 = wrapped_k[0].row_cache(0)
+        assert any(a is dep_rc for a in rc0.pool_eval_arrays())
+        release_prompt_cache(wrapped_k)
+
         # Multi-entry merge containing PagedBatchKVarNKVCache falls back to
-        # dense BatchKVarNKVCache cleanly without writing unread _extra_deps.
+        # dense BatchKVarNKVCache cleanly without writing unread _extra_deps
+        # and without clearing deps on live caller caches.
         ls_b = kp.create_lease()
         pk_b = PagedKVarNKVCache.create(kp, ls_b, 0, k_bits=6, v_bits=6, tail_tokens=128)
         pb_b = PagedBatchKVarNKVCache.merge([pk_b])
@@ -1362,6 +1379,7 @@ def test_kvarn_batch_row_error_unwind_and_multi_batch_merge(monkeypatch):
         assert type(merged) is BatchKVarNKVCache
         assert len(merged.ends) == 2
         assert not hasattr(merged, "_extra_deps")
+        assert any(a is dep for a in pb_a.pool_eval_arrays())
 
         release_prompt_cache([pb_a, pb_b])
         kp.drain()
@@ -1369,3 +1387,252 @@ def test_kvarn_batch_row_error_unwind_and_multi_batch_merge(monkeypatch):
         assert kp.pool_unclosed_leases == 0
     finally:
         kp.close()
+
+
+def test_allocate_extent_fault_propagation_and_split_unwind(monkeypatch):
+    """Non-memory GPU command-buffer faults in _allocate_extent propagate
+    without evicting or reclassifying to PagePoolOutOfMemoryError, and
+    _alloc_split_pages quarantines any claimed pages on fault."""
+    dp = _make_pool_for("kv", num_layers=1)
+    try:
+        s = dp._kq.KVStream(2, 64, 1, mx.float16)
+        dp.bind_layer(0, [s, s])
+        evict_calls = {"n": 0}
+        dp.register_evict_callback(
+            lambda _b: evict_calls.__setitem__("n", evict_calls["n"] + 1) or 0
+        )
+
+        # Allocate first extent with 2 free pages, claim 1, then inject a
+        # command-buffer timeout when _alloc_split_pages tries a new extent.
+        ls0 = dp.create_lease()
+        dp.admit_lease(ls0, dp.page_size)
+        assert dp.live_page_count() >= 1
+
+        def _gpu_fault(_ext, _li):
+            raise RuntimeError("Command buffer execution failed: timeout")
+
+        monkeypatch.setattr(dp, "_alloc_extent_layer_slab", _gpu_fault)
+
+        with pytest.raises(RuntimeError, match="Command buffer execution failed"):
+            dp._allocate_extent(2, allow_floor=True)
+        assert evict_calls["n"] == 0
+
+        # Claim remaining free pages in extent 0 + require extra extent -> fault
+        # must quarantine the picked pages instead of leaking them.
+        live_before = dp.live_page_count()
+        with dp._lock:
+            free_in_ext0 = sum(
+                length for _, length in dp._extents[0].free_runs()
+            )
+        with pytest.raises(RuntimeError, match="Command buffer execution failed"):
+            with dp._lock:
+                dp._alloc_split_pages(free_in_ext0 + 2)
+        dp.drain()
+        assert dp.live_page_count() == live_before
+        assert evict_calls["n"] == 0
+
+        ls0.release()
+        dp.drain()
+        assert dp.live_page_count() == 0
+    finally:
+        dp.close()
+
+
+def test_ingest_and_kvarn_batch_row_handle_context_length_value_error():
+    """Dense-to-paged batch admission catches ValueError (such as offset
+    exceeding pool.context_length) cleanly and falls back without leaking."""
+    dp = PagePool(
+        num_layers=1, page_size=128, context_length=128, pool_kind="dense"
+    )
+    try:
+        tmpl = PagedBatchKVCache(
+            dp, 0, [PagedKVCache.create(dp, dp.create_lease(), 0)]
+        )
+        dense_long = BatchKVCache([0])
+        k256 = mx.ones((1, 2, 256, 64), dtype=mx.float16)
+        v256 = mx.ones((1, 2, 256, 64), dtype=mx.float16)
+        mx.eval(k256, v256)
+        dense_long.update_and_fetch(k256, v256)
+        assert ingest_dense_stack_for_paged_batch([tmpl], [dense_long]) is None
+        release_prompt_cache([tmpl])
+        dp.drain()
+        assert dp.live_page_count() == 0
+        assert dp.pool_unclosed_leases == 0
+    finally:
+        dp.close()
+
+
+def test_batch_write_fences_qsa_cow_flags_order_and_tuples():
+    """Cover PagedBatchWindowKVCache.extract deps, QSA/Nemochonk extend dep
+    order, QSA VLM backfill & block CoW pre-prepare + mixed pending has_pos,
+    wrap_batch_prompt_cache flags, walk_paged_leases order, RingSliding wrap
+    copied_bytes, and tuple exact-tier span round-trip."""
+    from gmlx._vendor.mlx_vlm.models.unlimited_ocr.language import (
+        RingSlidingKVCache,
+    )
+    from gmlx.cache.apc_manager import _iter_cache_leaves
+    from gmlx.cache.paged_base import (
+        attach_or_eval_deps,
+        iter_paged_caches,
+        walk_paged_leases,
+    )
+
+    # 1. walk_paged_leases & iter_paged_caches preserve forward order.
+    dp = _make_pool_for("kv", num_layers=2)
+    try:
+        l0 = dp.create_lease()
+        l1 = dp.create_lease()
+        c0 = PagedKVCache.create(dp, l0, 0)
+        c1 = PagedKVCache.create(dp, l1, 1)
+        assert walk_paged_leases([c0, c1]) == [l0, l1]
+        assert iter_paged_caches([c0, c1]) == [c0, c1]
+        # attach_or_eval_deps safely handles a paged cache with eval_now=True.
+        attach_or_eval_deps(c0, [mx.ones((1,), dtype=mx.float16)], eval_now=True)
+        assert len(c0._extra_deps) == 1
+        release_prompt_cache([c0, c1])
+        dp.drain()
+    finally:
+        dp.close()
+
+    # 2. PagedBatchWindowKVCache.extract / _row_view preserve batch deps.
+    wp = _make_pool_for("window", num_layers=1)
+    try:
+        pw0 = PagedWindowKVCache.create(
+            wp, wp.create_lease(window_size=32), 0, max_size=32
+        )
+        pbw = PagedBatchWindowKVCache(wp, 0, [pw0], max_size=32)
+        dep_w = mx.ones((1,), dtype=mx.float16)
+        pbw.note_extra_deps([dep_w])
+        ex = pbw.extract(0)
+        rv = pbw._row_view(0)
+        assert isinstance(ex, RotatingKVCache) and isinstance(rv, RotatingKVCache)
+        release_prompt_cache([pbw])
+        wp.drain()
+    finally:
+        wp.close()
+
+    # 3. PagedBatchNemochonkAttnCache.extend & PagedBatchQSAKVCache.extend
+    # keep other._extra_deps on self._extra_deps when other has an unadmitted row.
+    npool = _make_pool_for("nemochonk", num_layers=1)
+    try:
+        n_adm = PagedNemochonkAttnCache.create(npool, npool.create_lease(), 0)
+        _append_single("nemochonk", n_adm, 8, seed=701)
+        mx.eval(*n_adm.pool_eval_arrays())
+        n_unadm = PagedNemochonkAttnCache.create(npool, npool.create_lease(), 0)
+        bn_a = PagedBatchNemochonkAttnCache(npool, 0, [n_adm])
+        bn_b = PagedBatchNemochonkAttnCache(npool, 0, [n_unadm])
+        dep_n = mx.ones((1,), dtype=mx.float16)
+        bn_b.note_extra_deps([dep_n])
+        bn_a.extend(bn_b)
+        assert any(a is dep_n for a in bn_a._extra_deps)
+        release_prompt_cache([bn_a])
+        npool.drain()
+    finally:
+        npool.close()
+
+    # 4. QSA: extend dep order, wrap_batch_prompt_cache outer flags, and
+    # _prepare_row_for_append stream-4 backfill CoW + mixed pending has_pos.
+    qpool = _make_pool_for("qsa", num_layers=2)
+    try:
+        # wrap_batch_prompt_cache preserves outer BatchQSAKVCache flags.
+        from gmlx.models.qwen4_exp.model import BatchQSAKVCache
+
+        bq_dense = BatchQSAKVCache([QSAKVCache(4), QSAKVCache(4)])
+        bq_dense.kv_policy_exempt = True
+        wrapped_q = qpool.wrap_batch_prompt_cache([bq_dense], [0, 0])
+        assert isinstance(wrapped_q[0], PagedBatchQSAKVCache)
+        assert getattr(wrapped_q[0], "kv_policy_exempt", False) is True
+        assert all(
+            getattr(r, "kv_policy_exempt", False) is True for r in wrapped_q[0].rows
+        )
+        release_prompt_cache(wrapped_q)
+
+        # extend dep order with unadmitted row.
+        q_adm = PagedQSAKVCache.create(qpool, qpool.create_lease(), 0, ratio=4)
+        _append_single("qsa", q_adm, 8, seed=702)
+        mx.eval(*q_adm.pool_eval_arrays())
+        q_unadm = PagedQSAKVCache.create(qpool, qpool.create_lease(), 0, ratio=4)
+        bq_a = PagedBatchQSAKVCache(qpool, 0, [q_adm])
+        bq_b = PagedBatchQSAKVCache(qpool, 0, [q_unadm])
+        dep_q = mx.ones((1,), dtype=mx.float16)
+        bq_b.note_extra_deps([dep_q])
+        bq_a.extend(bq_b)
+        assert any(a is dep_q for a in bq_a._extra_deps)
+
+        # Stream-4 backfill CoW triggered inside _prepare_row_for_append.
+        sp_q = qpool.capture_span(q_adm.lease, 8, retire=False)
+        assert sp_q is not None
+        assert qpool.would_overwrite_shared(q_adm.lease, 0, 8) is True
+        pages_before = list(q_adm.lease.pages)
+        k_q = mx.ones((1, 2, 4, 32), dtype=mx.float16)
+        v_q = mx.ones((1, 2, 4, 32), dtype=mx.float16)
+        ik_q = mx.ones((1, 4, 16), dtype=mx.float16)
+        q_adm._prepare_row_for_append(
+            k_q, v_q, ik_q, mx.default_stream(mx.default_device()), need_pos=True
+        )
+        assert list(q_adm.lease.pages) != pages_before
+
+        # Mixed pending has_pos across siblings preserves _has_pos on append_qsa.
+        ls_m = qpool.create_lease()
+        qm0 = PagedQSAKVCache.create(qpool, ls_m, 0, ratio=4)
+        qm1 = PagedQSAKVCache.create(qpool, ls_m, 1, ratio=4)
+        qm0.set_pending_span(sp_q, 8, has_pos=False)
+        qm1.set_pending_span(sp_q, 8, has_pos=True)
+        qm0.append_qsa(k_q, v_q, ik_q, pos=None)
+        assert qm0._has_pos is True
+
+        sp_q.release()
+        release_prompt_cache([bq_a, qm0, qm1])
+        qpool.drain()
+        assert qpool.live_page_count() == 0
+    finally:
+        qpool.close()
+
+    # 5. RingSlidingKVCache wrapped copied_bytes caps at prefill_length + window_size.
+    rs = RingSlidingKVCache(window_size=4)
+    k6 = mx.ones((1, 2, 6, 32), dtype=mx.float16)
+    v6 = mx.ones((1, 2, 6, 32), dtype=mx.float16)
+    rs.update_and_fetch(k6, v6)
+    for _ in range(8):
+        rs.update_and_fetch(
+            mx.ones((1, 2, 1, 32), dtype=mx.float16),
+            mx.ones((1, 2, 1, 32), dtype=mx.float16),
+        )
+    assert rs.offset == 14
+    assert copied_bytes_for_cache(rs) == (6 + 4) * 2 * 32 * 2 * 2
+
+    # 6. Tuple-composite exact-tier span capture/materialize/restore & _iter_cache_leaves.
+    dp2 = _make_pool_for("kv", num_layers=1)
+    try:
+        ls_t = dp2.create_lease()
+        pt = PagedKVCache.create(dp2, ls_t, 0)
+        _append_single("kv", pt, 8, seed=703)
+        mx.eval(*pt.pool_eval_arrays())
+        sp_t = dp2.capture_span(ls_t, 8, retire=False)
+        assert sp_t is not None
+        tup_cap = capture_exact_span_item(
+            (pt, ArraysCache(size=1)),
+            {id(dp2): sp_t},
+            clone_fn=lambda x: x,
+            retire=False,
+        )
+        assert isinstance(tup_cap, tuple) and isinstance(tup_cap[0], LayerPageSpan)
+        leaves = list(_iter_cache_leaves([tup_cap]))
+        assert tup_cap[0] in leaves
+        mat_t, mat_ev = materialize_span_to_dense(tup_cap, eval_copy=True)
+        if mat_ev:
+            mx.eval(*mat_ev)
+        assert isinstance(mat_t, tuple) and type(mat_t[0]) is KVCache
+        rest_t = restore_exact_span_item(
+            tup_cap,
+            lambda p, _s, w: p.create_lease(window_size=w),
+            clone_fn=lambda x: x,
+        )
+        assert isinstance(rest_t, tuple) and isinstance(rest_t[0], PagedKVCache)
+        tup_cap[0].release()
+        sp_t.release()
+        release_prompt_cache([pt, rest_t])
+        dp2.drain()
+        assert dp2.live_page_count() == 0
+    finally:
+        dp2.close()

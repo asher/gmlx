@@ -285,6 +285,15 @@ def _copied_bytes_kv(c: Any) -> int:
     return total
 
 
+def _copied_bytes_ring_sliding(c: Any) -> int:
+    prefill = getattr(c, "prefill_length", None)
+    if prefill is None:
+        end = int(c.offset)
+    else:
+        end = min(int(c.offset), int(prefill) + int(c.window_size))
+    return _slice_axis2_bytes(c.keys, end) + _slice_axis2_bytes(c.values, end)
+
+
 def _copied_bytes_pooling(c: Any) -> int:
     return _array_bytes((c.buf_kv, c.buf_gate, c.pooled))
 
@@ -675,8 +684,9 @@ def promote_single_to_batch(c: Any) -> Any:
 def materialize_span_to_dense(
     item: Any, *, eval_copy: bool = True
 ) -> tuple[Any, list[mx.array]]:
-    """Materialize a LayerPageSpan, KVarNPageSpan, or CacheList of spans into
-    a detached dense cache object plus any arrays requiring async_eval."""
+    """Materialize a LayerPageSpan, KVarNPageSpan, CacheList, or tuple of
+    spans into a detached dense cache object plus any arrays requiring
+    async_eval."""
     if isinstance(item, kc.CacheList):
         subs = []
         evals: list[mx.array] = []
@@ -685,6 +695,14 @@ def materialize_span_to_dense(
             subs.append(ds)
             evals.extend(ev)
         return copy_template_flags(kc.CacheList(*subs), item), evals
+    if isinstance(item, tuple):
+        subs = []
+        evals = []
+        for s in item:
+            ds, ev = materialize_span_to_dense(s, eval_copy=eval_copy)
+            subs.append(ds)
+            evals.extend(ev)
+        return tuple(subs), evals
 
     if getattr(item, "is_kvarn_span", False):
         dk = item.to_dense_kvarn(eval_arrays=eval_copy)
@@ -804,16 +822,21 @@ def restore_exact_span_item(
 ) -> Any:
     """Restore one stored exact-tier item (LayerPageSpan, KVarNPageSpan,
     CacheList, or dense cache) into a warm single-row cache."""
-    if isinstance(item, kc.CacheList):
-        sub = [
-            restore_exact_span_item(
+    if isinstance(item, (kc.CacheList, tuple)):
+        children = item.caches if isinstance(item, kc.CacheList) else item
+        sub: list[Any] = []
+        for s in children:
+            got = restore_exact_span_item(
                 s, lease_for_span, target_len=target_len, clone_fn=clone_fn
             )
-            for s in item.caches
-        ]
-        if any(x is None for x in sub):
-            return None
-        return copy_template_flags(kc.CacheList(*sub), item)
+            if got is None:
+                if sub:
+                    kc.release_prompt_cache(sub)
+                return None
+            sub.append(got)
+        if isinstance(item, kc.CacheList):
+            return copy_template_flags(kc.CacheList(*sub), item)
+        return tuple(sub)
 
     if getattr(item, "is_kvarn_span", False):
         kp = item.span.pool if item.span is not None else item.pool
@@ -945,9 +968,10 @@ def capture_exact_span_item(
     KVarNPageSpan, CacheList, or cloned dense cache for exact-tier storage."""
     from gmlx.cache.page_pool import KVarNPageSpan, LayerPageSpan
 
-    if isinstance(c, kc.CacheList):
+    if isinstance(c, (kc.CacheList, tuple)):
+        children = c.caches if isinstance(c, kc.CacheList) else c
         sub: list[Any] = []
-        for s in c.caches:
+        for s in children:
             got = capture_exact_span_item(
                 s,
                 span_by_pool,
@@ -962,11 +986,15 @@ def capture_exact_span_item(
                     cur = stack.pop()
                     if isinstance(cur, kc.CacheList):
                         stack.extend(cur.caches)
+                    elif isinstance(cur, (list, tuple)):
+                        stack.extend(cur)
                     elif isinstance(cur, (LayerPageSpan, KVarNPageSpan)):
                         cur.release()
                 return None
             sub.append(got)
-        return copy_template_flags(kc.CacheList(*sub), c)
+        if isinstance(c, kc.CacheList):
+            return copy_template_flags(kc.CacheList(*sub), c)
+        return tuple(sub)
 
     if getattr(c, "is_paged_kvarn", False):
         sp_k = span_by_pool.get(id(c.pool))
@@ -1493,7 +1521,7 @@ register_family(
         exact_trimmable=False,
         supports_ckpt_tier=False,
         class_keys=(("gmlx._vendor.", "RingSlidingKVCache"),),
-        copied_bytes_single=_copied_bytes_kv,
+        copied_bytes_single=_copied_bytes_ring_sliding,
         snapshot_owner_names=((_KC_MOD, "_BaseCache"), (_KC_MOD, "KVCache")),
     )
 )

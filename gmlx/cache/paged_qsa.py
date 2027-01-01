@@ -278,10 +278,39 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         values: mx.array,
         ik: mx.array,
         cur_stream: Any,
+        *,
+        need_pos: bool = False,
+        check_blocks: bool = False,
     ) -> int:
         self._bind_if_needed(keys, values, ik)
+        has_pos = bool(
+            object.__getattribute__(self, "_has_pos")
+            or getattr(self._lease, "_pending_qsa_has_pos", False)
+        )
+        n = int(keys.shape[2])
+        want_pos_cow = bool(need_pos and not has_pos)
+        ratio = self.ratio
+        n_blocks_cur = int(object.__getattribute__(self, "_n_blocks"))
+
+        def _extra_cow(ls: RowLease, prev_o: int, new_o: int) -> bool:
+            if want_pos_cow and prev_o > 0 and self._pool.would_overwrite_shared(
+                ls, 0, prev_o
+            ):
+                return True
+            if check_blocks and ratio > 0:
+                new_b = new_o // ratio
+                if new_b > n_blocks_cur and self._pool.would_overwrite_shared(
+                    ls,
+                    n_blocks_cur * ratio,
+                    new_b * ratio,
+                    row_granularity=ratio,
+                ):
+                    return True
+            return False
+
+        cow_fn = _extra_cow if (want_pos_cow or check_blocks) else None
         return self._prepare_admit_and_grow(
-            int(keys.shape[2]), cur_stream=cur_stream
+            n, cur_stream=cur_stream, extra_cow_check=cow_fn
         )
 
     def _write_pos_range(
@@ -329,8 +358,17 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         ik: mx.array,
         pos: mx.array | None = None,
     ) -> bool:
+        # Read pending_qsa_has_pos BEFORE _prepare_row_for_append because
+        # admit_lease clears lease._pending_qsa_has_pos on admission.
+        pre_has_pos = bool(
+            object.__getattribute__(self, "_has_pos")
+            or getattr(self._lease, "_pending_qsa_has_pos", False)
+        )
+        need_pos = pos is not None or pre_has_pos
         cur_stream = mx.default_stream(mx.default_device())
-        prev = self._prepare_row_for_append(keys, values, ik, cur_stream)
+        prev = self._prepare_row_for_append(
+            keys, values, ik, cur_stream, need_pos=need_pos
+        )
         pool: PagePool = self._pool
         lease: RowLease = self._lease
         n = int(keys.shape[2])
@@ -338,11 +376,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         streams = pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
 
-        has_pos = bool(
-            object.__getattribute__(self, "_has_pos")
-            or getattr(self._lease, "_pending_qsa_has_pos", False)
-        )
-        need_pos = pos is not None or has_pos
+        has_pos = bool(pre_has_pos or object.__getattribute__(self, "_has_pos"))
         pos_in: mx.array | None = None
         if need_pos:
             if not has_pos:
@@ -362,7 +396,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                     self._write_pos_range(
                         _identity_pos_slab(0, prev), 0, cur_stream
                     )
-                object.__setattr__(self, "_has_pos", True)
+            object.__setattr__(self, "_has_pos", True)
             pos_in = (
                 _pos_to_slab(pos)
                 if pos is not None
@@ -1037,6 +1071,13 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         if any(getattr(e, "dense_lift", False) for e in entries) or any(
             getattr(r, "dense_lift", False) for r in flat
         ):
+            row_extra_deps = [
+                a
+                for r in flat
+                if isinstance(r, PagedQSAKVCache)
+                for a in object.__getattribute__(r, "_extra_deps")
+                if isinstance(a, mx.array)
+            ]
             dense_rows = [
                 r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
                 for r in flat
@@ -1045,7 +1086,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 dense_rows, lpad if has_lpad else None
             )
             _attach_deps_to_dense_qsa_batch(
-                out_kv, (*merged_deps, *merged_extra_deps)
+                out_kv, (*merged_deps, *merged_extra_deps, *row_extra_deps)
             )
             merge_template_flags(out_kv, *entries)
             return out_kv
@@ -1073,6 +1114,13 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 out_b.note_extra_deps(merged_extra_deps)
             merge_template_flags(out_b, *entries)
             return out_b
+        row_extra_deps = [
+            a
+            for r in flat
+            if isinstance(r, PagedQSAKVCache)
+            for a in object.__getattribute__(r, "_extra_deps")
+            if isinstance(a, mx.array)
+        ]
         dense_rows = [
             r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
             for r in flat
@@ -1081,7 +1129,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             dense_rows, prefill_left_pad=lpad if has_lpad else None
         )
         _attach_deps_to_dense_qsa_batch(
-            out_dense, (*merged_deps, *merged_extra_deps)
+            out_dense, (*merged_deps, *merged_extra_deps, *row_extra_deps)
         )
         merge_template_flags(out_dense, *entries)
         return out_dense
@@ -1103,12 +1151,15 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
         rows: Sequence[PagedQSAKVCache],
         *,
         prefill_left_pad: Sequence[int] | None = None,
+        template: Any = None,
     ) -> None:
         BatchQSAKVCache.__init__(
             self, list(rows), prefill_left_pad=prefill_left_pad
         )
         self.ratio = int(rows[0].ratio) if rows else 4
-        self._init_batch_base(pool, layer_idx, sources=rows)
+        self._init_batch_base(
+            pool, layer_idx, template=template, sources=rows
+        )
 
     @classmethod
     def merge(cls, caches: Sequence[Any]) -> BatchQSAKVCache:
@@ -1327,8 +1378,8 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
                 list(other_lpad) if other_lpad is not None else [0] * n_other
             )
             self._prefill_left_pad = lpad if any(p > 0 for p in lpad) else None
-        self._transfer_extend_deps(other)
         self.rows.extend(other_rows)
+        self._transfer_extend_deps(other)
         if isinstance(other, BatchQSAKVCache):
             other.rows.clear()
             other._prefill_left_pad = None

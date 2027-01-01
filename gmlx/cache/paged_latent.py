@@ -224,18 +224,32 @@ class PagedHyV4FlashKVCache(PagedKVCache, HyV4FlashKVCache):
             return out_pb
 
         dense_list: list[Any] = []
+        row_extra_deps: list[mx.array] = []
         for c in flat:
             if isinstance(c, PagedBatchKVCache):
+                for r in c.rows:
+                    row_extra_deps.extend(
+                        a
+                        for a in object.__getattribute__(r, "_extra_deps")
+                        if isinstance(a, mx.array)
+                    )
                 dense_list.extend(c.extract(i) for i in range(c.batch_size))
             elif isinstance(c, BatchKVCache):
                 dense_list.extend(c.extract(i) for i in range(c.batch_size))
             elif isinstance(c, PagedKVCache):
+                row_extra_deps.extend(
+                    a
+                    for a in object.__getattribute__(c, "_extra_deps")
+                    if isinstance(a, mx.array)
+                )
                 dense_list.append(c._detached_dense_copy())
             else:
                 dense_list.append(c)
         out_b = BatchKVCache.merge(dense_list)
-        if merged_batch_deps or merged_extra_deps:
-            attach_or_eval_deps(out_b, [*merged_batch_deps, *merged_extra_deps])
+        if merged_batch_deps or merged_extra_deps or row_extra_deps:
+            attach_or_eval_deps(
+                out_b, [*merged_batch_deps, *merged_extra_deps, *row_extra_deps]
+            )
         merge_template_flags(out_b, *caches)
         return out_b
 
@@ -1243,6 +1257,13 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
                 out_b.note_extra_deps(merged_extra_deps)
             merge_template_flags(out_b, *entries)
             return out_b
+        row_extra_deps = [
+            a
+            for r in flat
+            if isinstance(r, PagedNemochonkAttnCache)
+            for a in object.__getattribute__(r, "_extra_deps")
+            if isinstance(a, mx.array)
+        ]
         dense_rows = [
             r._detached_dense_copy()
             if isinstance(r, PagedNemochonkAttnCache)
@@ -1251,7 +1272,7 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
         ]
         out_dense = BatchNemochonkAttnCache.merge(dense_rows)
         _attach_deps_to_dense_nemochonk_batch(
-            out_dense, (*merged_deps, *merged_extra_deps)
+            out_dense, (*merged_deps, *merged_extra_deps, *row_extra_deps)
         )
         merge_template_flags(out_dense, *entries)
         return out_dense
@@ -1272,9 +1293,13 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
         pool: PagePool,
         layer_idx: int,
         rows: Sequence[PagedNemochonkAttnCache],
+        *,
+        template: Any = None,
     ) -> None:
         BatchNemochonkAttnCache.__init__(self, list(rows))
-        self._init_batch_base(pool, layer_idx, sources=rows)
+        self._init_batch_base(
+            pool, layer_idx, template=template, sources=rows
+        )
 
     @classmethod
     def merge(cls, caches: Sequence[Any]) -> BatchNemochonkAttnCache:
@@ -1459,8 +1484,8 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
                 "PagedBatchNemochonkAttnCache.extend requires compatible "
                 "paged rows on the same pool and layer"
             )
-        self._transfer_extend_deps(other)
         self.rows.extend(other_rows)
+        self._transfer_extend_deps(other)
         if isinstance(other, BatchNemochonkAttnCache):
             other.rows.clear()
 
