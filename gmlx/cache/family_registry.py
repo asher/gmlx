@@ -421,8 +421,10 @@ def is_block_tier_eligible(c: Any) -> bool:
         return False
     if isinstance(c, (kc.CacheList, tuple)):
         return False
-    if getattr(c, "preserve_auxiliary_kv_state", False) or getattr(
-        c, "is_paged_hy_v4_flash", False
+    if (
+        getattr(c, "preserve_auxiliary_kv_state", False)
+        or getattr(c, "is_paged_hy_v4_flash", False)
+        or getattr(c, "is_paged_window", False)
     ):
         return False
     spec = family_spec_for(c, exact=True)
@@ -1030,7 +1032,14 @@ def capture_exact_span_item(
                     c.layer_idx,
                     kind="qsa",
                     ratio=ratio_v,
-                    has_pos=bool(getattr(c, "_has_pos", False)),
+                    has_pos=bool(
+                        getattr(c, "_has_pos", False)
+                        or getattr(
+                            getattr(c, "_lease", None),
+                            "_pending_qsa_has_pos",
+                            False,
+                        )
+                    ),
                     n_blocks=nb_v,
                     **meta.span_kwargs(),
                 )

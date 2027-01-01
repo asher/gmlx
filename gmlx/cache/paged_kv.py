@@ -680,12 +680,12 @@ class PagedKVCache(PagedCacheBase, KVCache):
 
     # ---- Dense copy-out methods (submit-before-release via mx.async_eval) ---
 
-    def _detached_dense_copy(self) -> KVCache:
+    def _detached_dense_copy(self, *, eval_now: bool = True) -> KVCache:
         out = self._finalize_dense_copy(self._new_dense_copy())
         k, v = self._read_kv_pair()
         off = self.offset
         if k is None or v is None or off <= 0:
-            return self._attach_pending_deps_to_dense(out)
+            return self._attach_pending_deps_to_dense(out, eval_now=eval_now)
         kc = owned_copy(k)
         if int(v.shape[-1]) > 0:
             vc = owned_copy(v)
@@ -696,10 +696,11 @@ class PagedKVCache(PagedCacheBase, KVCache):
         out.offset = off
         self._attach_pending_deps_to_dense(out, eval_now=False)
         # Submit-before-release: ensure owned copy reads slab before any drain.
-        if int(v.shape[-1]) > 0:
-            mx.async_eval(out.keys, out.values)
-        else:
-            mx.async_eval(out.keys)
+        if eval_now:
+            if int(v.shape[-1]) > 0:
+                mx.async_eval(out.keys, out.values)
+            else:
+                mx.async_eval(out.keys)
         return out
 
     def _row_view(self, idx: int) -> KVCache:
@@ -767,7 +768,7 @@ class PagedKVCache(PagedCacheBase, KVCache):
         for c in caches:
             if isinstance(c, PagedKVCache):
                 extra_deps.extend(c._pending_dense_deps())
-                dense_list.append(c._detached_dense_copy())
+                dense_list.append(c._detached_dense_copy(eval_now=False))
             else:
                 dense_list.append(c)
         merged = KVCache.merge(dense_list)
@@ -1344,9 +1345,7 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
         n_rows = len(self.rows)
         kept = [i if i >= 0 else n_rows + i for i in raw_kept]
         keep_set = set(kept)
-        for idx, row_c in enumerate(self.rows):
-            if idx not in keep_set:
-                row_c.release()
+        dropped = [row_c for idx, row_c in enumerate(self.rows) if idx not in keep_set]
         ends = (
             [self._row_ends[i] for i in kept]
             if self._row_ends is not None
@@ -1356,6 +1355,10 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
         new_pads = [self._pads[i] for i in kept]
         new_qpad = [self._query_left_pad[i] for i in kept]
         object.__setattr__(self, "rows", new_rows)
+        if dropped:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(dropped, exclude=new_rows)
         object.__setattr__(self, "_query_left_pad", new_qpad)
         object.__setattr__(self, "_last_step_query_pads", None)
         object.__setattr__(self, "_last_step_query_right_pads", None)
@@ -1596,13 +1599,17 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
 
     def extract(self, idx: int) -> KVCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy()
-        return self._attach_pending_deps_to_dense(out, row_idx=ri)
+        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
+        if out.keys is not None:
+            if out.values is not None and int(out.values.shape[-1]) > 0:
+                mx.async_eval(out.keys, out.values)
+            else:
+                mx.async_eval(out.keys)
+        return out
 
     def _row_view(self, idx: int) -> KVCache:
-        ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy()
-        return self._attach_pending_deps_to_dense(out, row_idx=ri)
+        return self.extract(idx)
 
     def to_dense_batch(self) -> Any:
         """Materialize a detached dense BatchKVCache (submitted via mx.async_eval
@@ -1619,7 +1626,7 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
                 dense._gmlx_cascade = stamp
             return self._attach_pending_deps_to_dense(dense)
         dense = self._finalize_dense_batch(BatchKVCache(list(self._pads)))
-        k, v = self._materialize_padded_kv()
+        k, v = self._materialize_padded_kv(eval_now=False)
         dense.keys = k
         dense.values = v
         dense._idx = int(self._idx)
@@ -1633,13 +1640,20 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
         stamp = getattr(self, "_gmlx_cascade", None)
         if stamp is not None:
             dense._gmlx_cascade = stamp
-        return self._attach_pending_deps_to_dense(dense)
+        self._attach_pending_deps_to_dense(dense, eval_now=False)
+        if dense.keys is not None:
+            if dense.values is not None and int(dense.values.shape[-1]) > 0:
+                mx.async_eval(dense.keys, dense.values)
+            else:
+                mx.async_eval(dense.keys)
+        return dense
 
     def _materialize_padded_kv(
         self,
         *,
         left_align: bool = False,
         custom_pads: Sequence[int] | None = None,
+        eval_now: bool = True,
     ) -> tuple[mx.array | None, mx.array | None]:
         """Materialize a dense [B, H, _idx, D] pair for external readers (for
         example _mtp_shared_kv_from_prompt_cache or tests). When ``left_align``
@@ -1678,10 +1692,11 @@ class PagedBatchKVCache(PagedRowBatchBase, _BaseCache):
                 keys[bi : bi + 1, :, pad:end, :] = rk[:, :, :take, :]
                 if dv > 0:
                     vals[bi : bi + 1, :, pad:end, :] = rv[:, :, :take, :]
-        if dv > 0:
-            mx.async_eval(keys, vals)
-        else:
-            mx.async_eval(keys)
+        if eval_now:
+            if dv > 0:
+                mx.async_eval(keys, vals)
+            else:
+                mx.async_eval(keys)
         return keys, vals
 
     @property
@@ -2653,18 +2668,26 @@ class PagedWindowKVCache(PagedCacheBase, RotatingKVCache):
 
     # ---- Dense copy-out methods (submit-before-release via mx.async_eval) ---
 
-    def _detached_dense_copy(self) -> RotatingKVCache:
+    def _detached_dense_copy(self, *, eval_now: bool = True) -> RotatingKVCache:
         k, v = self._read_window_kv()
         off = self.offset
         if k is None or v is None or off <= 0:
             out = self._finalize_dense_copy(
                 RotatingKVCache(max_size=self.max_size, keep=0)
             )
-            return self._attach_pending_deps_to_dense(out)
+            return self._attach_pending_deps_to_dense(out, eval_now=eval_now)
         out = self._finalize_dense_copy(
-            self._build_dense_window_cache(self.max_size, k, v, off)
+            self._build_dense_window_cache(
+                self.max_size, k, v, off, eval_arrays=False
+            )
         )
-        return self._attach_pending_deps_to_dense(out)
+        self._attach_pending_deps_to_dense(out, eval_now=False)
+        if eval_now and out.keys is not None:
+            if out.values is not None and int(out.values.shape[-1]) > 0:
+                mx.async_eval(out.keys, out.values)
+            else:
+                mx.async_eval(out.keys)
+        return out
 
     @classmethod
     def from_state(cls, state: Any, meta_state: Any = None) -> RotatingKVCache:
@@ -3496,13 +3519,17 @@ class PagedBatchWindowKVCache(PagedBatchKVCache):
 
     def extract(self, idx: int) -> RotatingKVCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy()
-        return self._attach_pending_deps_to_dense(out, row_idx=ri)
+        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
+        if out.keys is not None:
+            if out.values is not None and int(out.values.shape[-1]) > 0:
+                mx.async_eval(out.keys, out.values)
+            else:
+                mx.async_eval(out.keys)
+        return out
 
     def _row_view(self, idx: int) -> RotatingKVCache:
-        ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy()
-        return self._attach_pending_deps_to_dense(out, row_idx=ri)
+        return self.extract(idx)
 
     def _materialize_padded_kv(
         self, *, left_align: bool = False, extra_tail: int = 0
@@ -4871,7 +4898,7 @@ def ingest_dense_stack_for_paged_batch(
                             wrapped = _PagedBatchKVarNKVCache.merge(kv_rows)
                             if not isinstance(wrapped, _PagedBatchKVarNKVCache):
                                 raise PagePoolOutOfMemoryError(
-                                    "kvarn batch merge fell back to dense during ingest"
+                                    "kvarn batch merge returned dense during ingest"
                                 )
                             cb_off_raw = getattr(cb, "offset", None)
                             cb_lp_raw = getattr(cb, "left_padding", None)

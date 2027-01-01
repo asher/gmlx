@@ -45,9 +45,29 @@ from gmlx.models.nemochonk.cache import (
 
 
 def _attach_deps_to_dense_nemochonk_batch(
-    batch: BatchNemochonkAttnCache, deps: Sequence[mx.array]
+    batch: BatchNemochonkAttnCache,
+    deps: Sequence[mx.array],
+    *,
+    eval_now: bool = True,
 ) -> None:
-    attach_or_eval_deps(batch, deps)
+    attach_or_eval_deps(batch, deps, eval_now=eval_now)
+
+
+def _eval_dense_nemochonk_arrays(cache: Any) -> None:
+    arrs: list[mx.array] = []
+    if isinstance(cache, BatchNemochonkAttnCache):
+        for r in cache.rows:
+            for attr in ("_kb", "_vb", "_ib"):
+                a = getattr(r, attr, None)
+                if isinstance(a, mx.array):
+                    arrs.append(a)
+    elif isinstance(cache, NemochonkAttnCache):
+        for attr in ("_kb", "_vb", "_ib"):
+            a = getattr(cache, attr, None)
+            if isinstance(a, mx.array):
+                arrs.append(a)
+    if arrs:
+        mx.async_eval(*arrs)
 
 
 class PagedHyV4KVCache(PagedKVCache, HyV4KVCache):
@@ -1153,11 +1173,11 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
             mx.async_eval(*eval_arrs)
         lease.committed = max(lease.committed, off)
 
-    def _detached_dense_copy(self) -> NemochonkAttnCache:
+    def _detached_dense_copy(self, *, eval_now: bool = True) -> NemochonkAttnCache:
         out = self._finalize_dense_copy(NemochonkAttnCache(self._tail_cap))
         off = self.offset
         if off <= 0:
-            return self._attach_pending_deps_to_dense(out)
+            return self._attach_pending_deps_to_dense(out, eval_now=eval_now)
         lease: RowLease = self._lease
         if not lease.admitted:
             span = lease.pending_span
@@ -1167,7 +1187,7 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
                 or plen <= 0
                 or self._pool.layer_streams(self.layer_idx) is None
             ):
-                return self._attach_pending_deps_to_dense(out)
+                return self._attach_pending_deps_to_dense(out, eval_now=eval_now)
             dk, dv, dik4 = self._pool.gather_pages_layer(
                 self.layer_idx, span.pages, 0, plen
             )
@@ -1175,7 +1195,8 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
             out._kb, out._vb, out._ib = dk, dv, dik
             out.offset = plen
             self._attach_pending_deps_to_dense(out, eval_now=False)
-            mx.async_eval(out._kb, out._vb, out._ib)
+            if eval_now:
+                mx.async_eval(out._kb, out._vb, out._ib)
             return out
         k, v = self.kv_full()
         ik = self.ik_full()
@@ -1183,7 +1204,8 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
         out._kb, out._vb, out._ib = kc, vc, ikc
         out.offset = off
         self._attach_pending_deps_to_dense(out, eval_now=False)
-        mx.async_eval(out._kb, out._vb, out._ib)
+        if eval_now:
+            mx.async_eval(out._kb, out._vb, out._ib)
         return out
 
     def prefix_cache_snapshot(self) -> dict[str, Any]:
@@ -1260,15 +1282,18 @@ class PagedNemochonkAttnCache(PagedCacheBase, NemochonkAttnCache):
             for a in r._pending_dense_deps()
         ]
         dense_rows = [
-            r._detached_dense_copy()
+            r._detached_dense_copy(eval_now=False)
             if isinstance(r, PagedNemochonkAttnCache)
             else r
             for r in flat
         ]
         out_dense = BatchNemochonkAttnCache.merge(dense_rows)
         _attach_deps_to_dense_nemochonk_batch(
-            out_dense, (*merged_deps, *merged_extra_deps, *row_extra_deps)
+            out_dense,
+            (*merged_deps, *merged_extra_deps, *row_extra_deps),
+            eval_now=False,
         )
+        _eval_dense_nemochonk_arrays(out_dense)
         merge_template_flags(out_dense, *entries)
         return out_dense
 
@@ -1526,16 +1551,19 @@ class PagedBatchNemochonkAttnCache(PagedRowBatchBase, BatchNemochonkAttnCache):
 
     def extract(self, idx: int) -> NemochonkAttnCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy()
-        return self._attach_pending_deps_to_dense(out, row_idx=ri)
+        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
+        _eval_dense_nemochonk_arrays(out)
+        return out
 
     def to_dense_batch(self) -> BatchNemochonkAttnCache:
         out = self._finalize_dense_batch(
             BatchNemochonkAttnCache(
-                [r._detached_dense_copy() for r in self.rows]
+                [r._detached_dense_copy(eval_now=False) for r in self.rows]
             )
         )
         _attach_deps_to_dense_nemochonk_batch(
-            out, (*self._extra_deps, *self._batch_deps)
+            out, (*self._extra_deps, *self._batch_deps), eval_now=False
         )
+        _eval_dense_nemochonk_arrays(out)
         return out

@@ -2243,3 +2243,272 @@ def test_dense_batch_merge_and_spec_lift_preserve_all_policy_flags_and_requant_f
         assert qp.live_page_count() == 0
     finally:
         qp.close()
+
+
+def test_dense_copy_attaches_fences_before_async_eval_and_qsa_block_preprepare(
+    monkeypatch,
+):
+    """extract(), to_dense_batch(), and PagedWindowKVCache._detached_dense_copy()
+    attach pending write fences BEFORE submitting mx.async_eval;
+    append_batch_qsa(check_blocks=True) pre-prepares stream-3 CoW before
+    advancing row offsets; and PagedBatchQSAKVCache.merge respects wrapper
+    dense_lift while capture_exact_span_item preserves _pending_qsa_has_pos."""
+    import gmlx.cache.paged_kv as _pkv
+    import gmlx.cache.paged_latent as _plat
+    import gmlx.cache.paged_qsa as _pqsa
+    import gmlx.cache.paged_quant as _pquant
+    from gmlx.models.nemochonk.cache import BatchNemochonkAttnCache
+    from gmlx.models.qwen4_exp.model import BatchQSAKVCache
+
+    # 1. PagedBatchKVCache.extract / to_dense_batch and
+    # PagedWindowKVCache._detached_dense_copy submit async_eval only ONCE,
+    # AFTER attaching unadmitted _extra_deps onto dense keys.
+    dp = _make_pool_for("kv", num_layers=1)
+    try:
+        src = PagedKVCache.create(dp, dp.create_lease(), 0)
+        _append_single("kv", src, 8, seed=910)
+        mx.eval(*src.pool_eval_arrays())
+        sp = dp.capture_span(src.lease, 8, retire=False)
+        assert sp is not None
+        p_row = PagedKVCache.create(dp, dp.create_lease(), 0)
+        p_row.set_pending_span(sp, 8)
+        pb = PagedBatchKVCache(dp, 0, [p_row])
+        dep = mx.ones((1,), dtype=mx.float16)
+        pb.note_extra_deps([dep])
+
+        calls: list[int] = []
+        orig_kv_mx = _pkv.mx
+
+        class _CountEvalMx:
+            def __getattr__(self, name):
+                return getattr(orig_kv_mx, name)
+
+            def async_eval(self, *args):
+                calls.append(len(args))
+                return orig_kv_mx.async_eval(*args)
+
+        monkeypatch.setattr(_pkv, "mx", _CountEvalMx())
+        ex = pb.extract(0)
+        assert type(ex) is KVCache and ex.offset == 8
+        assert len(calls) == 1
+        calls.clear()
+        db = pb.to_dense_batch()
+        assert type(db) is BatchKVCache and db._idx == 8
+        assert len(calls) == 1
+        monkeypatch.setattr(_pkv, "mx", orig_kv_mx)
+
+        sp.release()
+        release_prompt_cache([src, pb])
+        dp.drain()
+    finally:
+        dp.close()
+
+    wp = _make_pool_for("window", num_layers=1)
+    try:
+        wsrc = PagedWindowKVCache.create(
+            wp, wp.create_lease(window_size=32), 0, max_size=32
+        )
+        _append_single("window", wsrc, 8, seed=911)
+        mx.eval(*wsrc.pool_eval_arrays())
+        wsp = wp.capture_span(wsrc.lease, 8, retire=False)
+        assert wsp is not None
+        pw = PagedWindowKVCache.create(
+            wp, wp.create_lease(window_size=32), 0, max_size=32
+        )
+        pw.set_pending_span(wsp, 8)
+        pw.note_extra_deps([mx.ones((1,), dtype=mx.float16)])
+
+        wcalls: list[int] = []
+        orig_kv_mx = _pkv.mx
+
+        class _CountWinMx:
+            def __getattr__(self, name):
+                return getattr(orig_kv_mx, name)
+
+            def async_eval(self, *args):
+                wcalls.append(len(args))
+                return orig_kv_mx.async_eval(*args)
+
+        monkeypatch.setattr(_pkv, "mx", _CountWinMx())
+        wd = pw._detached_dense_copy()
+        assert isinstance(wd, RotatingKVCache) and wd.offset == 8
+        assert len(wcalls) == 1
+        monkeypatch.setattr(_pkv, "mx", orig_kv_mx)
+
+        wsp.release()
+        release_prompt_cache([wsrc, pw])
+        wp.drain()
+    finally:
+        wp.close()
+
+    # 2. PagedBatchQuantizedKVCache.extract / to_dense_batch submit async_eval once.
+    q8p = _make_pool_for("quant", num_layers=1)
+    try:
+        qsrc = PagedQuantizedKVCache.create(
+            q8p, q8p.create_lease(), 0, group_size=64, bits=8
+        )
+        _append_single("quant", qsrc, 8, seed=912)
+        mx.eval(*qsrc.pool_eval_arrays())
+        qsp = q8p.capture_span(qsrc.lease, 8, retire=False)
+        assert qsp is not None
+        pq = PagedQuantizedKVCache.create(
+            q8p, q8p.create_lease(), 0, group_size=64, bits=8
+        )
+        pq.set_pending_span(qsp, 8)
+        pbq = PagedBatchQuantizedKVCache(q8p, 0, [pq], group_size=64, bits=8)
+        pbq.note_extra_deps([mx.ones((1,), dtype=mx.float16)])
+
+        qcalls: list[int] = []
+        orig_q_mx = _pquant.mx
+
+        class _CountQMx:
+            def __getattr__(self, name):
+                return getattr(orig_q_mx, name)
+
+            def async_eval(self, *args):
+                qcalls.append(len(args))
+                return orig_q_mx.async_eval(*args)
+
+        monkeypatch.setattr(_pquant, "mx", _CountQMx())
+        exq = pbq.extract(0)
+        assert type(exq) is QuantizedKVCache and exq.offset == 8
+        assert len(qcalls) == 1
+        qcalls.clear()
+        dbq = pbq.to_dense_batch()
+        assert type(dbq) is BatchQuantizedKVCache and dbq._idx == 8
+        assert len(qcalls) == 1
+        monkeypatch.setattr(_pquant, "mx", orig_q_mx)
+
+        qsp.release()
+        release_prompt_cache([qsrc, pbq])
+        q8p.drain()
+    finally:
+        q8p.close()
+
+    # 3. PagedBatchNemochonkAttnCache.extract / to_dense_batch submit async_eval once.
+    npool = _make_pool_for("nemochonk", num_layers=1)
+    try:
+        nsrc = PagedNemochonkAttnCache.create(npool, npool.create_lease(), 0)
+        _append_single("nemochonk", nsrc, 8, seed=913)
+        mx.eval(*nsrc.pool_eval_arrays())
+        nsp = npool.capture_span(nsrc.lease, 8, retire=False)
+        assert nsp is not None
+        pn = PagedNemochonkAttnCache.create(npool, npool.create_lease(), 0)
+        pn.set_pending_span(nsp, 8)
+        pbn = PagedBatchNemochonkAttnCache(npool, 0, [pn])
+        pbn.note_extra_deps([mx.ones((1,), dtype=mx.float16)])
+
+        ncalls: list[int] = []
+        orig_n_mx = _plat.mx
+
+        class _CountNMx:
+            def __getattr__(self, name):
+                return getattr(orig_n_mx, name)
+
+            def async_eval(self, *args):
+                ncalls.append(len(args))
+                return orig_n_mx.async_eval(*args)
+
+        monkeypatch.setattr(_plat, "mx", _CountNMx())
+        exn = pbn.extract(0)
+        assert type(exn) is NemochonkAttnCache and exn.offset == 8
+        assert len(ncalls) == 1
+        ncalls.clear()
+        dbn = pbn.to_dense_batch()
+        assert type(dbn) is BatchNemochonkAttnCache and dbn.rows[0].offset == 8
+        assert len(ncalls) == 1
+        monkeypatch.setattr(_plat, "mx", orig_n_mx)
+
+        nsp.release()
+        release_prompt_cache([nsrc, pbn])
+        npool.drain()
+    finally:
+        npool.close()
+
+    # 4. QSA: append_batch_qsa(check_blocks=True) pre-prepares stream-3 CoW
+    # before mutating offsets; wrapper-only dense_lift triggers lift in merge();
+    # extract/to_dense_batch submit async_eval once; capture_exact_span_item
+    # falls back to lease._pending_qsa_has_pos.
+    qpool = _make_pool_for("qsa", num_layers=1)
+    try:
+        q0 = PagedQSAKVCache.create(qpool, qpool.create_lease(), 0, ratio=4)
+        _append_single("qsa", q0, 7, seed=914)
+        mx.eval(*q0.pool_eval_arrays())
+        sp_q = qpool.capture_span(q0.lease, 7, retire=False)
+        assert sp_q is not None
+
+        # Pending span extract/to_dense_batch single async_eval.
+        q_pend = PagedQSAKVCache.create(qpool, qpool.create_lease(), 0, ratio=4)
+        q_pend.set_pending_span(sp_q, 7)
+        bq_p = PagedBatchQSAKVCache(qpool, 0, [q_pend])
+        bq_p.note_extra_deps([mx.ones((1,), dtype=mx.float16)])
+        qsa_calls: list[int] = []
+        orig_qs_mx = _pqsa.mx
+
+        class _CountQsaMx:
+            def __getattr__(self, name):
+                return getattr(orig_qs_mx, name)
+
+            def async_eval(self, *args):
+                qsa_calls.append(len(args))
+                return orig_qs_mx.async_eval(*args)
+
+        monkeypatch.setattr(_pqsa, "mx", _CountQsaMx())
+        ex_qs = bq_p.extract(0)
+        assert type(ex_qs) is QSAKVCache and ex_qs.offset == 7
+        assert len(qsa_calls) == 1
+        qsa_calls.clear()
+        db_qs = bq_p.to_dense_batch()
+        assert type(db_qs) is BatchQSAKVCache and db_qs.rows[0].offset == 7
+        assert len(qsa_calls) == 1
+        monkeypatch.setattr(_pqsa, "mx", orig_qs_mx)
+
+        # Wrapper-only dense_lift on 1-element PagedBatchQSAKVCache.merge lifts to BatchKVCache.
+        bq_p.dense_lift = True
+        lifted_qs = PagedBatchQSAKVCache.merge([bq_p])
+        assert type(lifted_qs) is BatchKVCache
+
+        # check_blocks=True on append_batch_qsa pre-prepares stream-3 CoW on OOM
+        # before advancing q0.offset.
+        bq_live = PagedBatchQSAKVCache(qpool, 0, [q0])
+        orig_ensure = qpool.ensure_capacity
+
+        def _oom_on_cow(*a, **kw):
+            if kw.get("force_move"):
+                raise PagePoolOutOfMemoryError("injected block cow oom")
+            return orig_ensure(*a, **kw)
+
+        monkeypatch.setattr(qpool, "ensure_capacity", _oom_on_cow)
+        k1 = mx.ones((1, 2, 1, 32), dtype=mx.float16)
+        v1 = mx.ones((1, 2, 1, 32), dtype=mx.float16)
+        ik1 = mx.ones((1, 1, 16), dtype=mx.float16)
+        with pytest.raises(PagePoolOutOfMemoryError, match="injected block cow oom"):
+            bq_live.append_batch_qsa(k1, v1, ik1, check_blocks=True)
+        assert q0.offset == 7
+        monkeypatch.setattr(qpool, "ensure_capacity", orig_ensure)
+
+        # capture_exact_span_item reads lease._pending_qsa_has_pos fallback.
+        q_pos = PagedQSAKVCache.create(qpool, qpool.create_lease(), 0, ratio=4)
+        q_pos.lease._pending_qsa_has_pos = True
+        cap_q = capture_exact_span_item(
+            q_pos, {id(qpool): sp_q}, clone_fn=lambda x: x, retire=False
+        )
+        assert isinstance(cap_q, LayerPageSpan) and cap_q.has_pos is True
+        cap_q.release()
+
+        sp_q.release()
+        release_prompt_cache([bq_p, bq_live, q_pos])
+        qpool.drain()
+        assert qpool.live_page_count() == 0
+    finally:
+        qpool.close()
+
+    # 5. is_block_tier_eligible rejects unregistered PagedKVCache subclasses
+    # declaring is_paged_window = True.
+    class _CustomPagedWindow(PagedKVCache):
+        is_paged_window = True
+
+    cw = types.SimpleNamespace(is_paged=True, is_paged_window=True)
+    assert is_block_tier_eligible(cw) is False
+    cw_sub = object.__new__(_CustomPagedWindow)
+    assert is_block_tier_eligible(cw_sub) is False

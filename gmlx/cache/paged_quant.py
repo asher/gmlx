@@ -423,7 +423,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             return None, None
         return _dequantize_uniform(kt, vt, off, self.group_size, self.bits)
 
-    def _detached_dense_copy(self) -> QuantizedKVCache:
+    def _detached_dense_copy(self, *, eval_now: bool = True) -> QuantizedKVCache:
         """Materialize a detached dense QuantizedKVCache, submitting the copy
         via mx.async_eval before any source lease release."""
         off = self.offset
@@ -431,15 +431,16 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
             QuantizedKVCache(group_size=self.group_size, bits=self.bits)
         )
         if off <= 0:
-            return self._attach_pending_deps_to_dense(out)
+            return self._attach_pending_deps_to_dense(out, eval_now=eval_now)
         kt, vt = self._read_kv_tuples()
         if kt is None or vt is None:
-            return self._attach_pending_deps_to_dense(out)
+            return self._attach_pending_deps_to_dense(out, eval_now=eval_now)
         out.keys = tuple(owned_copy(a[..., :off, :]) for a in kt)
         out.values = tuple(owned_copy(a[..., :off, :]) for a in vt)
         out.offset = off
         self._attach_pending_deps_to_dense(out, eval_now=False)
-        mx.async_eval(*out.keys, *out.values)
+        if eval_now:
+            mx.async_eval(*out.keys, *out.values)
         return out
 
     def restore_quantized_kv(
@@ -678,7 +679,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
                 if r.bits != self.bits or r.group_size != self.group_size or int(r.offset) != pl:
                     return None
                 extra_deps.extend(r._pending_dense_deps())
-                dc = r._detached_dense_copy()
+                dc = r._detached_dense_copy(eval_now=False)
             elif isinstance(r, QuantizedKVCache):
                 if r.bits != self.bits or r.group_size != self.group_size or int(r.offset) != pl:
                     return None
@@ -737,7 +738,7 @@ class PagedQuantizedKVCache(PagedCacheBase, QuantizedKVCache):
         for c in caches:
             if isinstance(c, PagedQuantizedKVCache):
                 extra_deps.extend(c._pending_dense_deps())
-                dense_rows.append(c._detached_dense_copy())
+                dense_rows.append(c._detached_dense_copy(eval_now=False))
             else:
                 dense_rows.append(c)
         batch_rows: list[BatchQuantizedKVCache] = []
@@ -1361,9 +1362,7 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         n_rows = len(self.rows)
         kept = [i if i >= 0 else n_rows + i for i in raw_kept]
         keep_set = set(kept)
-        for idx, row_c in enumerate(self.rows):
-            if idx not in keep_set:
-                row_c.release()
+        dropped = [row_c for idx, row_c in enumerate(self.rows) if idx not in keep_set]
         ends = (
             [self._row_ends[i] for i in kept]
             if self._row_ends is not None
@@ -1373,6 +1372,10 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         new_pads = [self._pads[i] for i in kept]
         new_qpad = [self._query_left_pad[i] for i in kept]
         object.__setattr__(self, "rows", new_rows)
+        if dropped:
+            from gmlx.cache.kv_cache import release_prompt_cache
+
+            release_prompt_cache(dropped, exclude=new_rows)
         object.__setattr__(self, "_query_left_pad", new_qpad)
         object.__setattr__(self, "_last_step_query_pads", None)
         object.__setattr__(self, "_last_step_query_right_pads", None)
@@ -1642,13 +1645,14 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
 
     def extract(self, idx: int) -> QuantizedKVCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy()
-        return self._attach_pending_deps_to_dense(out, row_idx=ri)
+        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
+        if out.keys is not None and out.values is not None:
+            mx.async_eval(*out.keys, *out.values)
+        return out
 
     def _row_view(self, idx: int) -> QuantizedKVCache:
-        ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy()
-        return self._attach_pending_deps_to_dense(out, row_idx=ri)
+        return self.extract(idx)
 
     def to_dense_batch(self) -> BatchQuantizedKVCache:
         if all(int(r.offset) == 0 for r in self.rows):
@@ -1678,7 +1682,7 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                 pads, group_size=self.group_size, bits=self.bits
             )
         )
-        kt, vt = self._materialize_padded_kv(custom_pads=pads)
+        kt, vt = self._materialize_padded_kv(custom_pads=pads, eval_now=False)
         dense.keys = kt
         dense.values = vt
         dense._idx = int(self._idx)
@@ -1688,13 +1692,17 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
         stamp = getattr(self, "_gmlx_cascade", None)
         if stamp is not None:
             dense._gmlx_cascade = stamp
-        return self._attach_pending_deps_to_dense(dense)
+        self._attach_pending_deps_to_dense(dense, eval_now=False)
+        if dense.keys is not None and dense.values is not None:
+            mx.async_eval(*dense.keys, *dense.values)
+        return dense
 
     def _materialize_padded_kv(
         self,
         *,
         left_align: bool = False,
         custom_pads: Sequence[int] | None = None,
+        eval_now: bool = True,
     ) -> tuple[
         tuple[mx.array, mx.array, mx.array] | None,
         tuple[mx.array, mx.array, mx.array] | None,
@@ -1741,7 +1749,8 @@ class PagedBatchQuantizedKVCache(PagedRowBatchBase, _BaseCache):
                     v_out[p_i][bi : bi + 1, :, pad:end, :] = rv[p_i][:, :, :take, :]
         kt = (k_out[0], k_out[1], k_out[2])
         vt = (v_out[0], v_out[1], v_out[2])
-        mx.async_eval(*kt, *vt)
+        if eval_now:
+            mx.async_eval(*kt, *vt)
         return kt, vt
 
     def dequantize_for_apc(self):

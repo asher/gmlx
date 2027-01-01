@@ -65,14 +65,40 @@ def _identity_pos_slab(start: int, count: int) -> mx.array:
 
 
 def _attach_deps_to_dense_qsa_batch(
-    batch: Any, deps: Sequence[mx.array]
+    batch: Any, deps: Sequence[mx.array], *, eval_now: bool = True
 ) -> None:
-    attach_or_eval_deps(batch, deps)
+    attach_or_eval_deps(batch, deps, eval_now=eval_now)
+
+
+def _eval_dense_qsa_arrays(cache: Any) -> None:
+    arrs: list[mx.array] = []
+    if isinstance(cache, BatchQSAKVCache):
+        for r in cache.rows:
+            for attr in ("_kb", "_vb", "_ib", "pos"):
+                a = getattr(r, attr, None)
+                if isinstance(a, mx.array):
+                    arrs.append(a)
+    elif isinstance(cache, QSAKVCache):
+        for attr in ("_kb", "_vb", "_ib", "pos"):
+            a = getattr(cache, attr, None)
+            if isinstance(a, mx.array):
+                arrs.append(a)
+    else:
+        k = getattr(cache, "keys", None)
+        v = getattr(cache, "values", None)
+        if isinstance(k, mx.array):
+            arrs.append(k)
+        if isinstance(v, mx.array) and int(v.shape[-1]) > 0:
+            arrs.append(v)
+    if arrs:
+        mx.async_eval(*arrs)
 
 
 def _merge_qsa_rows_to_batch_kv(
     dense_rows: Sequence[Any],
     prefill_left_pad: Sequence[int] | None = None,
+    *,
+    eval_now: bool = True,
 ) -> Any:
     """Merge detached dense QSA rows into a ``BatchKVCache`` while keeping
     per-row ``_prefill_left_pad`` on empty cold rows."""
@@ -80,7 +106,7 @@ def _merge_qsa_rows_to_batch_kv(
 
     row_list = list(dense_rows)
     out_kv = BatchKVCache.merge(row_list)
-    if out_kv.keys is not None and out_kv.values is not None:
+    if eval_now and out_kv.keys is not None and out_kv.values is not None:
         mx.async_eval(out_kv.keys, out_kv.values)
     if (
         prefill_left_pad is not None
@@ -952,11 +978,11 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             mx.async_eval(*eval_arrs)
         lease.committed = max(lease.committed, off)
 
-    def _detached_dense_copy(self) -> QSAKVCache:
+    def _detached_dense_copy(self, *, eval_now: bool = True) -> QSAKVCache:
         out = self._finalize_dense_copy(QSAKVCache(self.ratio))
         off = self.offset
         if off <= 0:
-            return self._attach_pending_deps_to_dense(out)
+            return self._attach_pending_deps_to_dense(out, eval_now=eval_now)
         lease: RowLease = self._lease
         if not lease.admitted:
             span = lease.pending_span
@@ -966,7 +992,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 or plen <= 0
                 or self._pool.layer_streams(self.layer_idx) is None
             ):
-                return self._attach_pending_deps_to_dense(out)
+                return self._attach_pending_deps_to_dense(out, eval_now=eval_now)
             has_pos = bool(
                 object.__getattribute__(self, "_has_pos")
                 or getattr(lease, "_pending_qsa_has_pos", False)
@@ -988,10 +1014,12 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             if has_pos:
                 dpos = _pos_from_slab(arrs[3], plen)
                 out.pos = dpos
-                mx.async_eval(out._kb, out._vb, out._ib, out.pos)
+                if eval_now:
+                    mx.async_eval(out._kb, out._vb, out._ib, out.pos)
             else:
                 out.pos = None
-                mx.async_eval(out._kb, out._vb, out._ib)
+                if eval_now:
+                    mx.async_eval(out._kb, out._vb, out._ib)
             return out
         with self._pool._lock:
             self._pool._flush_active_bound_sessions_locked()
@@ -1005,8 +1033,9 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         if p is not None:
             pc = owned_copy(p)
             out.pos = pc
-            mx.async_eval(out._kb, out._vb, out._ib, out.pos)
-        else:
+            if eval_now:
+                mx.async_eval(out._kb, out._vb, out._ib, out.pos)
+        elif eval_now:
             mx.async_eval(out._kb, out._vb, out._ib)
         return out
 
@@ -1044,6 +1073,7 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
         if (
             len(entries) == 1
             and type(entries[0]) is PagedBatchQSAKVCache
+            and not bool(getattr(entries[0], "dense_lift", False))
             and entries[0].all_rows_compatible()
             and entries[0].pool.supports_paged_view
             and kq_has_paged_qsa_ops(entries[0].pool._kq)
@@ -1082,15 +1112,20 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
                 for a in r._pending_dense_deps()
             ]
             dense_rows = [
-                r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
+                r._detached_dense_copy(eval_now=False)
+                if isinstance(r, PagedQSAKVCache)
+                else r
                 for r in flat
             ]
             out_kv = _merge_qsa_rows_to_batch_kv(
-                dense_rows, lpad if has_lpad else None
+                dense_rows, lpad if has_lpad else None, eval_now=False
             )
             _attach_deps_to_dense_qsa_batch(
-                out_kv, (*merged_deps, *merged_extra_deps, *row_extra_deps)
+                out_kv,
+                (*merged_deps, *merged_extra_deps, *row_extra_deps),
+                eval_now=False,
             )
+            _eval_dense_qsa_arrays(out_kv)
             merge_template_flags(out_kv, *entries)
             return out_kv
         if (
@@ -1124,15 +1159,20 @@ class PagedQSAKVCache(PagedCacheBase, QSAKVCache):
             for a in r._pending_dense_deps()
         ]
         dense_rows = [
-            r._detached_dense_copy() if isinstance(r, PagedQSAKVCache) else r
+            r._detached_dense_copy(eval_now=False)
+            if isinstance(r, PagedQSAKVCache)
+            else r
             for r in flat
         ]
         out_dense = BatchQSAKVCache(
             dense_rows, prefill_left_pad=lpad if has_lpad else None
         )
         _attach_deps_to_dense_qsa_batch(
-            out_dense, (*merged_deps, *merged_extra_deps, *row_extra_deps)
+            out_dense,
+            (*merged_deps, *merged_extra_deps, *row_extra_deps),
+            eval_now=False,
         )
+        _eval_dense_qsa_arrays(out_dense)
         merge_template_flags(out_dense, *entries)
         return out_dense
 
@@ -1170,6 +1210,7 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
         if (
             len(caches) == 1
             and type(caches[0]) is cls
+            and not bool(getattr(caches[0], "dense_lift", False))
             and caches[0].all_rows_compatible()
             and caches[0].pool.supports_paged_view
             and kq_has_paged_qsa_ops(caches[0].pool._kq)
@@ -1201,6 +1242,8 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
         keys: mx.array,
         values: mx.array,
         ik: mx.array,
+        *,
+        check_blocks: bool = False,
     ) -> bool:
         """Batch-append ``[B, H_kv, L, D]`` K/V and ``[B, L, D_idx]`` ik into
         all text-only paged rows via ONE ``kv_pool_append`` dispatch.
@@ -1232,6 +1275,7 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
                 values[b : b + 1],
                 ik[b : b + 1],
                 cur_stream,
+                check_blocks=check_blocks,
             )
         streams = self.pool.layer_streams(self.layer_idx)
         assert streams is not None and len(streams) == 5
@@ -1427,14 +1471,18 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
 
     def extract(self, idx: int) -> QSAKVCache:
         ri = int(idx)
-        out = self.rows[ri]._detached_dense_copy()
-        return self._attach_pending_deps_to_dense(out, row_idx=ri)
+        out = self.rows[ri]._detached_dense_copy(eval_now=False)
+        self._attach_pending_deps_to_dense(out, row_idx=ri, eval_now=False)
+        _eval_dense_qsa_arrays(out)
+        return out
 
     def to_dense_batch(self) -> Any:
-        dense_rows = [r._detached_dense_copy() for r in self.rows]
-        if any(getattr(r, "dense_lift", False) for r in self.rows):
+        dense_rows = [r._detached_dense_copy(eval_now=False) for r in self.rows]
+        if any(getattr(r, "dense_lift", False) for r in self.rows) or bool(
+            getattr(self, "dense_lift", False)
+        ):
             out = _merge_qsa_rows_to_batch_kv(
-                dense_rows, self._prefill_left_pad
+                dense_rows, self._prefill_left_pad, eval_now=False
             )
         else:
             out = BatchQSAKVCache(
@@ -1446,8 +1494,9 @@ class PagedBatchQSAKVCache(PagedRowBatchBase, BatchQSAKVCache):
                 ),
             )
         _attach_deps_to_dense_qsa_batch(
-            out, (*self._extra_deps, *self._batch_deps)
+            out, (*self._extra_deps, *self._batch_deps), eval_now=False
         )
+        _eval_dense_qsa_arrays(out)
         return self._finalize_dense_batch(out)
 
     def _batch_cursor_extra(self) -> dict[str, Any]:

@@ -4900,7 +4900,7 @@ class Attention(nn.Module):
             q_offs.append(int(r.offset))
         if len({id(r.lease) for r in rows}) != B:
             return None
-        if not cache.append_batch_qsa(k, v, ik):
+        if not cache.append_batch_qsa(k, v, ik, check_blocks=True):
             return None
         q_offs = [int(r.offset) - L for r in rows]
         offs = mx.array(q_offs, dtype=mx.int32)
