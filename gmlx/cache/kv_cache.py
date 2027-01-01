@@ -154,6 +154,27 @@ def is_truncatable_kv_layer(c: Any) -> bool:
     )
 
 
+_POLICY_FLAG_ATTRS = (
+    "kv_quant_unsupported",
+    "kv_policy_exempt",
+    "_kvarn_refused",
+    "preserve_auxiliary_kv_state",
+    "dense_lift",
+)
+
+
+def _copy_policy_flags(dst: Any, src: Any) -> Any:
+    """Copy truthy per-layer policy flags without polluting vars(dst) with
+    default-False entries."""
+    if dst is None or src is None:
+        return dst
+    dst_cls = type(dst)
+    for attr in _POLICY_FLAG_ATTRS:
+        if getattr(src, attr, False) and not getattr(dst_cls, attr, False):
+            object.__setattr__(dst, attr, True)
+    return dst
+
+
 def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
     if obj is None:
         return
@@ -162,15 +183,14 @@ def _collect_cache_ids(obj: Any, seen: set[int]) -> None:
         return
     if callable(getattr(obj, "release", None)):
         seen.add(oid)
-        if not getattr(obj, "_dense_fallback", False):
-            lease = getattr(obj, "_lease", None)
-            if lease is not None:
-                seen.add(id(lease))
-            leases = getattr(obj, "leases", None)
-            if isinstance(leases, (list, tuple)):
-                for ls in leases:
-                    if ls is not None:
-                        seen.add(id(ls))
+        lease = getattr(obj, "_lease", None)
+        if lease is not None:
+            seen.add(id(lease))
+        leases = getattr(obj, "leases", None)
+        if isinstance(leases, (list, tuple)):
+            for ls in leases:
+                if ls is not None:
+                    seen.add(id(ls))
         for attr in ("caches", "rows"):
             nested = getattr(obj, attr, None)
             if isinstance(nested, (list, tuple)):
@@ -205,25 +225,23 @@ def release_prompt_cache(
     rel = getattr(caches, "release", None)
     if callable(rel):
         cid = id(caches)
-        is_fb = bool(getattr(caches, "_dense_fallback", False))
-        lease = None if is_fb else getattr(caches, "_lease", None)
+        lease = getattr(caches, "_lease", None)
         lid = id(lease) if lease is not None else None
         leases = getattr(caches, "leases", None)
         if isinstance(leases, (list, tuple)) and seen is not None:
             if cid not in seen:
                 seen.add(cid)
-                if not is_fb:
-                    for ls in list(leases):
-                        if ls is not None:
-                            ls.unregister_batch_owner(caches)
-                            if id(ls) not in seen:
-                                seen.add(id(ls))
-                                ls.release()
-                    if isinstance(leases, list):
-                        leases.clear()
-                    inv = getattr(caches, "_invalidate_run_view", None)
-                    if callable(inv):
-                        inv()
+                for ls in list(leases):
+                    if ls is not None:
+                        ls.unregister_batch_owner(caches)
+                        if id(ls) not in seen:
+                            seen.add(id(ls))
+                            ls.release()
+                if isinstance(leases, list):
+                    leases.clear()
+                inv = getattr(caches, "_invalidate_run_view", None)
+                if callable(inv):
+                    inv()
             return
         rows = getattr(caches, "rows", None)
         if isinstance(rows, (list, tuple)) and seen is not None:
@@ -236,8 +254,7 @@ def release_prompt_cache(
                     if not callable(r_rel):
                         continue
                     rid = id(r)
-                    r_fb = bool(getattr(r, "_dense_fallback", False))
-                    r_lease = None if r_fb else getattr(r, "_lease", None)
+                    r_lease = getattr(r, "_lease", None)
                     rlid = id(r_lease) if r_lease is not None else None
                     if rid not in seen and (rlid is None or rlid not in seen):
                         seen.add(rid)
@@ -283,26 +300,24 @@ def release_prompt_cache(
                 seen = set()
                 seen.add(id(caches))
             cid = id(c)
-            c_fb = bool(getattr(c, "_dense_fallback", False))
-            lease = None if c_fb else getattr(c, "_lease", None)
+            lease = getattr(c, "_lease", None)
             lid = id(lease) if lease is not None else None
             leases = getattr(c, "leases", None)
             rows = getattr(c, "rows", None)
             if isinstance(leases, (list, tuple)):
                 if cid not in seen:
                     seen.add(cid)
-                    if not c_fb:
-                        for ls in list(leases):
-                            if ls is not None:
-                                ls.unregister_batch_owner(c)
-                                if id(ls) not in seen:
-                                    seen.add(id(ls))
-                                    ls.release()
-                        if isinstance(leases, list):
-                            leases.clear()
-                        inv = getattr(c, "_invalidate_run_view", None)
-                        if callable(inv):
-                            inv()
+                    for ls in list(leases):
+                        if ls is not None:
+                            ls.unregister_batch_owner(c)
+                            if id(ls) not in seen:
+                                seen.add(id(ls))
+                                ls.release()
+                    if isinstance(leases, list):
+                        leases.clear()
+                    inv = getattr(c, "_invalidate_run_view", None)
+                    if callable(inv):
+                        inv()
             elif isinstance(rows, (list, tuple)):
                 if cid not in seen:
                     seen.add(cid)
@@ -313,8 +328,7 @@ def release_prompt_cache(
                         if not callable(r_rel):
                             continue
                         rid = id(r)
-                        r_fb = bool(getattr(r, "_dense_fallback", False))
-                        r_lease = None if r_fb else getattr(r, "_lease", None)
+                        r_lease = getattr(r, "_lease", None)
                         rlid = id(r_lease) if r_lease is not None else None
                         if rid not in seen and (rlid is None or rlid not in seen):
                             seen.add(rid)
@@ -849,19 +863,14 @@ class QuantizedKVCache(_BaseCache):
         ):
             return None
 
-        has_paged_row = any(
-            getattr(r, "is_paged", False) and not getattr(r, "_dense_fallback", False)
-            for r in rows
-        )
+        has_paged_row = any(getattr(r, "is_paged", False) for r in rows)
         batch_rows = []
         for row in rows:
             batch = BatchQuantizedKVCache(
                 [0], group_size=self.group_size, bits=self.bits
             )
             if isinstance(row, QuantizedKVCache):
-                if getattr(row, "is_paged", False) and not getattr(
-                    row, "_dense_fallback", False
-                ):
+                if getattr(row, "is_paged", False):
                     if row.offset > 0:
                         dc = row._detached_dense_copy()
                         batch.keys = dc.keys
@@ -3273,11 +3282,7 @@ class BatchKVCache(_BaseCache):
     def _row_view(self, idx):
         """Row ``idx`` over views of this cache's buffers: what ``extract``
         copies, for a caller that makes its own copy of it."""
-        cache = KVCache()
-        if getattr(self, "kv_quant_unsupported", False):
-            cache.kv_quant_unsupported = True
-        if getattr(self, "kv_policy_exempt", False):
-            cache.kv_policy_exempt = True
+        cache = _copy_policy_flags(KVCache(), self)
         if self.keys is None or self.values is None:
             return cache
         padding = self.left_padding[idx].item()
@@ -4024,13 +4029,13 @@ class BatchRotatingKVCache(_BaseCache):
             cache.offset = int(offset)
             cache._idx = take
             cache.start_position = int(offset) - take
-            return cache
+            return _copy_policy_flags(cache, self)
         cache = RotatingKVCache(self.max_size)
         cache.keys = ek
         cache.values = ev
         cache.offset = offset
         cache._idx = take
-        return cache
+        return _copy_policy_flags(cache, self)
 
     @classmethod
     def merge(cls, caches):
@@ -4461,7 +4466,9 @@ class BatchQuantizedKVCache(_BaseCache):
 
     def extract(self, idx):
         """Extract one batch row as a single-sequence QuantizedKVCache."""
-        cache = QuantizedKVCache(group_size=self.group_size, bits=self.bits)
+        cache = _copy_policy_flags(
+            QuantizedKVCache(group_size=self.group_size, bits=self.bits), self
+        )
         if self.keys is None or self._idx == 0:
             return cache
         padding = int(self.left_padding[idx].item())

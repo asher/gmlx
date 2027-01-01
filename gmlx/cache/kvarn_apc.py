@@ -225,12 +225,10 @@ def install_kvarn_apc() -> None:
                 min_capacity_tokens=min_capacity_tokens,
                 eval_targets=eval_targets,
             )
+        from gmlx.cache.paged_base import copy_template_flags
+
         state = tuple(_copy(a) for a in c.state)
-        out = type(c).from_state(state, c.meta_state)
-        if getattr(c, "kv_quant_unsupported", False):
-            out.kv_quant_unsupported = True
-        if getattr(c, "kv_policy_exempt", False):
-            out.kv_policy_exempt = True
+        out = copy_template_flags(type(c).from_state(state, c.meta_state), c)
         eval_targets.extend(state)
         return out
 
@@ -243,9 +241,7 @@ def install_kvarn_apc() -> None:
                 return None
             e0 = entries[0]
             if isinstance(e0, PagedKVarNKVCache):
-                if not e0._dense_fallback:
-                    return PagedBatchKVarNKVCache.merge([e0])
-                return BatchKVarNKVCache.merge([e0._detached_dense_copy()])
+                return PagedBatchKVarNKVCache.merge([e0])
             return BatchKVarNKVCache.merge(list(entries))
         return stock_merge(entries, prefix_lens)
 

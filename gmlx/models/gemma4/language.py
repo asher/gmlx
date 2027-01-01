@@ -895,17 +895,7 @@ class Gemma4TextModel(nn.Module):
                 c_src = cache[src_idx]
                 if c_src is not None:
                     release_ring(c_src)
-                    if (
-                        getattr(c_src, "is_paged", False)
-                        and not getattr(c_src, "_dense_fallback", False)
-                        and not (
-                            getattr(c_src, "is_paged_batch", False)
-                            and all(
-                                getattr(r, "_dense_fallback", False)
-                                for r in getattr(c_src, "rows", ())
-                            )
-                        )
-                    ):
+                    if getattr(c_src, "is_paged", False):
                         paged_types.add(lt)
             detached_views: list[mx.array] = []
             for lt, pair in list(shared_kv_sink.items()):
@@ -1209,7 +1199,6 @@ class LanguageModel(nn.Module):
                     and not isinstance(c, BufferedRotatingKVCache)
                     and not getattr(c, "is_paged", False)
                     and not getattr(c, "is_paged_batch", False)
-                    and not getattr(c, "_dense_fallback", False)
                     and getattr(c, "_mtp_undo", None) is None
                 ):
                     total = (

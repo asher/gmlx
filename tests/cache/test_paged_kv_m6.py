@@ -624,12 +624,15 @@ class TestPagedLatentCoreAndGuards:
             v2 = mx.random.normal((1, 2, grow_n, 16)).astype(mx.float16)
             ik2 = mx.random.normal((1, 1, grow_n, 16)).astype(mx.float16)
             mx.eval(k2, v2, ik2)
-            ok, ov, oi = c_oom.update_and_fetch_msa(k2, v2, ik2)
-            assert c_oom._dense_fallback is True
-            assert c_oom.is_paged is True  # class-level identity never mutates
-            assert c_oom.is_active_paged is False
-            assert _max_abs_diff(ok, mx.concatenate([k1, k2], axis=2)) == 0.0
-            assert _max_abs_diff(oi, mx.concatenate([ik1, ik2], axis=2)) == 0.0
+            with pytest.raises(PagePoolOutOfMemoryError):
+                c_oom.update_and_fetch_msa(k2, v2, ik2)
+            assert c_oom.is_paged is True and c_oom.is_active_paged is True
+            assert c_oom.offset == 64
+            assert _max_abs_diff(c_oom.keys, k1) == 0.0
+            assert _max_abs_diff(c_oom.ik, ik1) == 0.0
+            release_prompt_cache([c_oom])
+            pool_oom.drain()
+            assert pool_oom.live_page_count() == 0
             assert pool_oom.pool_unclosed_leases == 0
         finally:
             pool_oom.close()
@@ -967,21 +970,16 @@ class TestPagedQsaModelParity:
                     PagePoolOutOfMemoryError("forced QSA OOM")
                 ),
             )
-            # Grow past lease capacity to trigger OOM fallback, then run sparse decode steps.
-            y_d2 = model(mx.array([grow_toks], dtype=mx.int32), cache=dc_o)[:, -1, :]
-            y_p2 = model(mx.array([grow_toks], dtype=mx.int32), cache=pc_o)[:, -1, :]
-            mx.eval(y_d2, y_p2)
-            assert _max_abs_diff(y_d2, y_p2) < 5e-2
-            assert qsa_o._dense_fallback is True
+            # Grow past lease capacity propagates PagePoolOutOfMemoryError cleanly
+            # while leaving prior QSA tokens intact and releasing without leaks.
+            with pytest.raises(PagePoolOutOfMemoryError):
+                model(mx.array([grow_toks], dtype=mx.int32), cache=pc_o)
             assert qsa_o.is_paged is True
-            assert qsa_o.is_active_paged is False
-            for tok in (5, 9, 13):
-                step = mx.array([[tok]], dtype=mx.int32)
-                yd = model(step, cache=dc_o)[:, -1, :]
-                yp = model(step, cache=pc_o)[:, -1, :]
-                mx.eval(yd, yp)
-                assert _max_abs_diff(yd, yp) < 5e-2
+            assert qsa_o.is_active_paged is True
+            assert qsa_o.offset == 64
             release_prompt_cache(pc_o)
+            pool_oom.drain()
+            assert pool_oom.live_page_count() == 0
             assert pool_oom.pool_unclosed_leases == 0
         finally:
             pool_oom.close()
@@ -2319,7 +2317,7 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             mx.eval(k_a, v_a, k_c, v_c)
             ca.update_and_fetch(k_a, v_a)
             cc.update_and_fetch(k_c, v_c)
-            assert not ca._dense_fallback and not cc._dense_fallback
+            assert ca.is_active_paged and cc.is_active_paged
             assert la.extent_id == 0
             assert lc.extent_id == 1
 
@@ -2798,9 +2796,9 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
         finally:
             wpool.close()
 
-    def test_row_kv_for_fallback_width0_window_dense_fallback(self):
+    def test_row_kv_for_fallback_width0_window(self):
         """_row_kv_for_fallback substitutes tv = tk for a 1-stream width-0 V
-        PagedWindowKVCache that fell back to dense RotatingKVCache."""
+        PagedWindowKVCache."""
         from gmlx.cache.paged_sdpa import _row_kv_for_fallback
 
         pool = PagePool(
@@ -2818,8 +2816,7 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             v0 = mx.zeros((1, 1, 10, 0), dtype=mx.float16)
             mx.eval(k, v0)
             wc.update_and_fetch(k, v0)
-            wc._switch_lease_to_dense()
-            assert wc._dense_fallback is True
+            assert wc.is_active_paged is True
             tk, tv = _row_kv_for_fallback(wc, q_len=1)
             assert tk.shape == (1, 1, 10, 32)
             assert tv.shape == (1, 1, 10, 32)
@@ -2832,8 +2829,8 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
         finally:
             pool.close()
 
-    def test_hy_v4_dense_fallback_join_and_hy_v4_flash_ingest_flags(self):
-        """Joining paged hy_v4 with a _dense_fallback row via _extend_cache
+    def test_hy_v4_dense_join_and_hy_v4_flash_ingest_flags(self):
+        """Joining paged hy_v4 with a dense row via _extend_cache
         preserves BatchHyV4KVCache without crashing; joining paged hy_v4_flash
         with dense HyV4FlashKVCache preserves PagedHyV4FlashKVCache and batch
         auxiliary flags."""
@@ -2841,7 +2838,7 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
         from gmlx.cache.paged_latent import PagedHyV4FlashKVCache
         from tests.cluster import tiny_families as tf
 
-        # 1. hy_v4: paged row + _dense_fallback row joined via _extend_cache.
+        # 1. hy_v4: paged row + real dense row joined via _extend_cache.
         m_v4 = tf.build("hy_v4")
         p_v4 = build_page_pool_for_model(
             m_v4, env={"GMLX_KV_PAGED": "latent"}, context_length=512
@@ -2860,17 +2857,9 @@ class TestPagedM6GuardsAndIntegrationEdgeCases:
             mx.eval(ref)
 
             c0 = make_prompt_cache(m_v4, kv_pool=p_v4)
-            c1 = make_prompt_cache(m_v4, kv_pool=p_v4)
+            c1 = make_prompt_cache(m_v4)
             mx.eval(m_v4(mx.array([p0], dtype=mx.int32), cache=c0))
             mx.eval(m_v4(mx.array([p1], dtype=mx.int32), cache=c1))
-            # Force c1 onto dense fallback across all paged leaves.
-            for item in c1:
-                leaves = item.caches if isinstance(item, CacheList) else (item,)
-                for leaf in leaves:
-                    if hasattr(leaf, "_switch_lease_to_dense") and not getattr(
-                        leaf, "_dense_fallback", False
-                    ):
-                        leaf._switch_lease_to_dense()
 
             joined = _ar._extend_cache(c0, c1)
             for item in joined:
@@ -4068,7 +4057,7 @@ class TestPagedM6LifecycleAndMergeRegressions:
         finally:
             p_err.close()
 
-        # (c) PagedQSAKVCache._switch_lease_to_dense flushes open bound session.
+        # (c) PagedQSAKVCache._detached_dense_copy flushes open bound session.
         events.clear()
         sess_c = _FakeSession(43)
         monkeypatch.setattr(vb, "current", lambda: sess_c)
@@ -4088,10 +4077,11 @@ class TestPagedM6LifecycleAndMergeRegressions:
                 mx.ones((1, 4, 16), dtype=mx.float16),
             )
             p_qsa.note_bound_session(43)
-            dense = rc._switch_lease_to_dense()
-            assert rc._dense_fallback and dense.offset == 4
+            dense = rc._detached_dense_copy()
+            assert dense.offset == 4
             assert events == ["flush:43"]
             assert not sess_c.open
+            release_prompt_cache([rc])
             assert p_qsa.pool_unclosed_leases == 0
         finally:
             p_qsa._bound_sessions.clear()
@@ -4456,7 +4446,7 @@ class TestPagedM6LifecycleAndMergeRegressions:
             with paged_no_grow([dst]):
                 with pytest.raises(RuntimeError, match="paged_no_grow"):
                     dst.kv_full()
-            assert not dst._dense_fallback
+            assert dst.is_active_paged is True
 
             # Dense-lift merge where dense_lift=True lives ONLY nested inside a
             # BatchQSAKVCache row (post-flatten check) unwraps cleanly.
@@ -4761,8 +4751,8 @@ class TestPagedM6LifecycleAndMergeRegressions:
 
 class TestPagedM6ReviewRegressions:
     def test_restore_dense_oom_preserves_msa_nemochonk_and_qsa(self, monkeypatch):
-        """Dense fallback inside restore_dense_* keeps all input tensors and
-        offset without mutating lease.committed on the released lease."""
+        """OOM inside restore_dense_* propagates PagePoolOutOfMemoryError cleanly
+        without mutating offset or lease.committed or leaking leases."""
         k = mx.random.normal((1, 2, 12, 32)).astype(mx.float16)
         v = mx.random.normal((1, 2, 12, 32)).astype(mx.float16)
         ik4 = mx.random.normal((1, 1, 12, 16)).astype(mx.float16)
@@ -4782,13 +4772,11 @@ class TestPagedM6ReviewRegressions:
             lm = pm.create_lease()
             cm = PagedMSAKVCache.create(pm, lm, 0)
             monkeypatch.setattr(pm, "admit_lease", _oom_admit)
-            cm.restore_dense_msa(k, v, ik4, 12)
-            assert cm._dense_fallback
-            assert cm.offset == 12
-            assert lm.committed == 0
-            assert _max_abs_diff(cm.keys, k) == 0.0
-            assert _max_abs_diff(cm.values, v) == 0.0
-            assert _max_abs_diff(cm.ik, ik4) == 0.0
+            with pytest.raises(PagePoolOutOfMemoryError):
+                cm.restore_dense_msa(k, v, ik4, 12)
+            assert cm.is_active_paged is True
+            assert cm.offset == 0 and lm.committed == 0
+            release_prompt_cache([cm])
             assert pm.pool_unclosed_leases == 0
         finally:
             pm.close()
@@ -4802,14 +4790,11 @@ class TestPagedM6ReviewRegressions:
             ln = pn.create_lease()
             cn = PagedNemochonkAttnCache.create(pn, ln, 0)
             monkeypatch.setattr(pn, "admit_lease", _oom_admit)
-            cn.restore_dense_nemochonk(k, v, ik3, 12)
-            assert cn._dense_fallback
-            assert cn.offset == 12
-            assert ln.committed == 0
-            nk, nv = cn.kv_full()
-            assert _max_abs_diff(nk, k) == 0.0
-            assert _max_abs_diff(nv, v) == 0.0
-            assert _max_abs_diff(cn.ik_full(), ik3) == 0.0
+            with pytest.raises(PagePoolOutOfMemoryError):
+                cn.restore_dense_nemochonk(k, v, ik3, 12)
+            assert cn.is_active_paged is True
+            assert cn.offset == 0 and ln.committed == 0
+            release_prompt_cache([cn])
             assert pn.pool_unclosed_leases == 0
         finally:
             pn.close()
@@ -4823,27 +4808,19 @@ class TestPagedM6ReviewRegressions:
             lq = pq.create_lease()
             cq = PagedQSAKVCache.create(pq, lq, 0, ratio=4)
             monkeypatch.setattr(pq, "admit_lease", _oom_admit)
-            cq.restore_dense_qsa(k, v, ik3, 12, pos=pos)
-            assert cq._dense_fallback
-            assert cq.offset == 12
-            assert lq.committed == 0
-            assert cq._dense.n_blocks == 0
-            qk, qv = cq.kv_full()
-            assert _max_abs_diff(qk, k) == 0.0
-            assert _max_abs_diff(qv, v) == 0.0
-            assert _max_abs_diff(cq.ik_full(), ik3) == 0.0
-            assert cq.pos is not None
-            assert _max_abs_diff(cq.pos[:, :, : cq.offset], pos) == 0.0
-            assert len(cq.state) == 4
-            assert _max_abs_diff(cq.state[3], pos) == 0.0
+            with pytest.raises(PagePoolOutOfMemoryError):
+                cq.restore_dense_qsa(k, v, ik3, 12, pos=pos)
+            assert cq.is_active_paged is True
+            assert cq.offset == 0 and lq.committed == 0
+            release_prompt_cache([cq])
             assert pq.pool_unclosed_leases == 0
         finally:
             pq.close()
 
         # Genuine full-pool 3-layer PagedMSAKVCache stack (no monkeypatch):
         # fill all MAX_EXTENTS slots with 1-page live leases so no free pages
-        # or extent slots remain, then verify all 3 layers fall back to dense
-        # and keep offset 12 with exact tensors.
+        # or extent slots remain, then verify restore_dense_msa raises
+        # PagePoolOutOfMemoryError cleanly with zero leaks on release.
         from gmlx.cache.page_pool import MAX_EXTENTS
 
         pm_full = PagePool(
@@ -4871,14 +4848,9 @@ class TestPagedM6ReviewRegressions:
 
             l_stack = pm_full.create_lease()
             stack = [PagedMSAKVCache.create(pm_full, l_stack, li) for li in range(3)]
-            for c_l in stack:
-                c_l.restore_dense_msa(k, v, ik4, 12)
-            assert [c_l.offset for c_l in stack] == [12, 12, 12]
-            assert all(c_l._dense_fallback for c_l in stack)
-            for c_l in stack:
-                assert _max_abs_diff(c_l.keys, k) == 0.0
-                assert _max_abs_diff(c_l.values, v) == 0.0
-                assert _max_abs_diff(c_l.ik, ik4) == 0.0
+            with pytest.raises(PagePoolOutOfMemoryError):
+                stack[0].restore_dense_msa(k, v, ik4, 12)
+            assert [c_l.offset for c_l in stack] == [0, 0, 0]
             assert l_stack.committed == 0
             release_prompt_cache([*holds, *stack])
             assert pm_full.pool_unclosed_leases == 0
@@ -5176,7 +5148,6 @@ class TestPagedM6ReviewRegressions:
             assert sp is not None
             lm2 = pm.create_lease()
             m2 = PagedMSAKVCache.create(pm, lm2, 0)
-            m2._fall_back_dense()
             m2.restore_l0_span(sp)
             assert m2.offset == 16
             assert _max_abs_diff(m2.ik, ik4) == 0.0
@@ -5198,7 +5169,6 @@ class TestPagedM6ReviewRegressions:
             assert spn is not None
             ln2 = pn.create_lease()
             n2 = PagedNemochonkAttnCache.create(pn, ln2, 0)
-            n2._fall_back_dense()
             n2.restore_l0_span(spn)
             assert n2.offset == 16
             assert _max_abs_diff(n2.ik_full(), ik3) == 0.0
@@ -5522,9 +5492,8 @@ class TestPagedM6ReviewRegressions:
             assert sp2 is not None
             assert id(sp2) not in pq._dedup_candidates
 
-            # Dense-fallback snapshot_cursor copies are isolated from mutation.
+            # Active paged QSA snapshot_cursor copies are isolated from mutation.
             q_fb = PagedQSAKVCache.create(pq, pq.create_lease(), 0, ratio=4)
-            q_fb._fall_back_dense()
             q_fb.append_qsa(k, v, ik)
             snap_fb = q_fb.snapshot_cursor()
             q_fb.append_qsa(
@@ -6500,9 +6469,10 @@ def test_restore_dense_kv_oom_leaves_committed_zero_and_mla_one_row_demote():
             holders.append(ch)
         l_oom = pool.create_lease()
         c_oom = PagedKVCache.create(pool, l_oom, 0)
-        c_oom.restore_dense_kv(k, v, 8)
-        assert c_oom._dense_fallback is True
-        assert c_oom.offset == 8
+        with pytest.raises(PagePoolOutOfMemoryError):
+            c_oom.restore_dense_kv(k, v, 8)
+        assert c_oom.is_active_paged is True
+        assert c_oom.offset == 0
         assert l_oom.committed == 0
         release_prompt_cache([c_oom, *holders])
         pool.drain()
@@ -6841,7 +6811,7 @@ def test_qsa_batch_append_pending_pos_and_oom_batch_deps():
         l_p.release()
         sp.release()
 
-        # Part B: preserve _batch_deps when row 0 falls back empty on OOM.
+        # Part B: preserve _batch_deps and _extra_deps when row prepare raises OOM.
         h = mx.ones((1, 2), dtype=mx.float32)
         l0 = pool.create_lease()
         l1 = pool.create_lease()
@@ -6851,53 +6821,19 @@ def test_qsa_batch_append_pending_pos_and_oom_batch_deps():
         bq_oom._batch_deps = [h]
 
         def _fail_empty(*_a, **_kw):
-            r0._fall_back_dense()
-            return False
+            raise PagePoolOutOfMemoryError("injected qsa batch oom")
 
         r0._prepare_row_for_append = _fail_empty  # type: ignore[method-assign]
-        assert (
+        with pytest.raises(PagePoolOutOfMemoryError):
             bq_oom.append_batch_qsa(
                 mx.ones((2, 2, 1, 16), dtype=mx.float16),
                 mx.ones((2, 2, 1, 16), dtype=mx.float16),
                 mx.ones((2, 1, 8), dtype=mx.float16),
             )
-            is False
-        )
-        assert bq_oom._batch_deps == []
-        assert any(a is h for a in object.__getattribute__(r0, "_extra_deps"))
-        assert any(a is h for a in object.__getattribute__(r1, "_extra_deps"))
+        assert any(a is h for a in bq_oom._batch_deps)
         assert any(a is h for a in bq_oom.pool_eval_arrays())
-
-        # When row 1 is admitted while row 0 falls back empty, deps move to both rows.
-        l0b = pool.create_lease()
-        l1b = pool.create_lease()
-        r0b = PagedQSAKVCache.create(pool, l0b, 0, ratio=4)
-        r1b = PagedQSAKVCache.create(pool, l1b, 0, ratio=4)
-        r1b.append_qsa(k[:, :, :4, :], v[:, :, :4, :], ik[:, :4, :])
-        mx.eval(*r1b.pool_eval_arrays())
-        bq_oom2 = PagedBatchQSAKVCache(pool, 0, [r0b, r1b])
-        bq_oom2._batch_deps = [h]
-
-        def _fail_empty_b(*_a, **_kw):
-            r0b._fall_back_dense()
-            return False
-
-        r0b._prepare_row_for_append = _fail_empty_b  # type: ignore[method-assign]
-        assert (
-            bq_oom2.append_batch_qsa(
-                mx.ones((2, 2, 1, 16), dtype=mx.float16),
-                mx.ones((2, 2, 1, 16), dtype=mx.float16),
-                mx.ones((2, 1, 8), dtype=mx.float16),
-            )
-            is False
-        )
-        assert bq_oom2._batch_deps == []
-        assert any(a is h for a in object.__getattribute__(r0b, "_extra_deps"))
-        assert any(a is h for a in object.__getattribute__(r1b, "_split_deps"))
-        l0.release()
-        l1.release()
-        l0b.release()
-        l1b.release()
+        bq_oom.release()
+        assert bq_oom._batch_deps == []
         pool.drain()
         pool.drop_empty_extents()
         assert pool.pool_unclosed_leases == 0
@@ -7039,13 +6975,13 @@ def test_paged_hy_v4_and_flash_not_plain_kv_and_refuse_prefix_cache_merge(
             PagedHyV4FlashKVCache.merge([f0, f1]), PagedBatchKVCache
         )
 
-        # Dense fallback retains non-plain-KV classification.
-        h0._switch_lease_to_dense()
-        f0._switch_lease_to_dense()
-        assert is_plain_kv_cache(h0) is False
-        assert is_plain_kv_cache(f0) is False
-        assert is_truncatable_kv_layer(h0) is True
-        assert is_truncatable_kv_layer(f0) is True
+        # Detached dense copies retain non-plain-KV classification.
+        h0_d = h0._detached_dense_copy()
+        f0_d = f0._detached_dense_copy()
+        assert type(h0_d) is HyV4KVCache and is_plain_kv_cache(h0_d) is False
+        assert type(f0_d) is HyV4FlashKVCache and is_plain_kv_cache(f0_d) is False
+        assert is_truncatable_kv_layer(h0_d) is True
+        assert is_truncatable_kv_layer(f0_d) is True
 
         # from_state() yields the dense Hy4 classes instead of plain KVCache.
         h_rt = PagedHyV4KVCache.from_state((k16, v16), "")
@@ -7133,34 +7069,32 @@ def test_sync_disk_exact_spill_paged_wrappers_and_buffered_window(
         k_q = mx.ones((1, 2, 16, 64), dtype=mx.float16)
         v_q = mx.ones((1, 2, 16, 64), dtype=mx.float16)
 
-        lh, lf = d_pool.create_lease(), d_pool.create_lease()
-        ch = PagedHyV4KVCache.create(d_pool, lh, 0)
-        cf = PagedHyV4FlashKVCache.create(d_pool, lf, 1)
+        ld = d_pool.create_lease()
+        ch = PagedHyV4KVCache.create(d_pool, ld, 0)
+        cf = PagedHyV4FlashKVCache.create(d_pool, ld, 1)
         ch.update_and_fetch(k_lat, v_lat)
         cf.update_and_fetch(k_lat, v_lat)
-        ch._switch_lease_to_dense()
-        cf._switch_lease_to_dense()
 
         lm = m_pool.create_lease()
         cm = PagedMSAKVCache.create(m_pool, lm, 0)
         cm.update_and_fetch_msa(k_m, v_m, ik_m)
-        cm._switch_lease_to_dense()
 
         lq = q_pool.create_lease()
         cq = PagedQuantizedKVCache.create(q_pool, lq, 0, group_size=64, bits=8)
         cq.update_and_fetch(k_q, v_q)
-        cq._switch_lease_to_dense()
 
         lk = kv_pool.create_lease()
         ck = PagedKVarNKVCache.create(
             kv_pool, lk, 0, k_bits=6, v_bits=6, tail_tokens=128, sink_tokens=128
         )
-        ck._switch_lease_to_dense()
         if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
             ck.update_and_fetch(
                 mx.ones((1, 2, 16, 128), dtype=mx.float16),
                 mx.ones((1, 2, 16, 128), dtype=mx.float16),
             )
+        else:
+            ck._alloc_side_buffers(2, 128)
+            ck.offset = 16
 
         toks = list(range(1, 17))
         entries = [ch, cf, cm, cq, ck]
@@ -7206,18 +7140,14 @@ def test_sync_disk_exact_spill_paged_wrappers_and_buffered_window(
         assert getattr(loaded_caches[1], "kv_quant_unsupported", False) is True
         assert getattr(loaded_caches[2], "kv_quant_unsupported", False) is True
 
-        # Full-window wrapped BufferedRotatingKVCache inside PagedWindowKVCache.
-        lw_full = w_pool.create_lease()
+        # Full-window wrapped active PagedWindowKVCache spills canonically.
+        lw_full = w_pool.create_lease(window_size=64)
         pw_full = PagedWindowKVCache.create(w_pool, lw_full, 0, max_size=64)
-        br_full = BufferedRotatingKVCache(max_size=64, keep=0, buffer_size=64)
-        br_full.update_and_fetch(
+        pw_full.update_and_fetch(
             mx.arange(72, dtype=mx.float16).reshape(1, 1, 72, 1)
             * mx.ones((1, 2, 72, 8), dtype=mx.float16),
             mx.ones((1, 2, 72, 8), dtype=mx.float16),
         )
-        assert int(br_full._idx) == 72 and int(br_full.offset) == 72
-        object.__setattr__(pw_full, "_dense", br_full)
-        object.__setattr__(pw_full, "_dense_fallback", True)
         toks_full = list(range(100, 172))
         assert mgr.store_exact_cache(toks_full, [pw_full], extra_hash=13) is True
         disk.flush()
@@ -7235,22 +7165,19 @@ def test_sync_disk_exact_spill_paged_wrappers_and_buffered_window(
         mx.eval(rk_f, rv_f)
         assert int(rot_full.offset) == 73
 
-        # Partial-window BufferedRotatingKVCache inside PagedWindowKVCache.
-        lw_part = w_pool.create_lease()
+        # Partial-window active PagedWindowKVCache detaches as BufferedRotatingKVCache
+        # and spills/reloads cleanly via exact disk cache.
+        lw_part = w_pool.create_lease(window_size=64)
         pw_part = PagedWindowKVCache.create(w_pool, lw_part, 0, max_size=64)
-        br_part = BufferedRotatingKVCache(max_size=64, keep=0, buffer_size=64)
-        cap = br_part._capacity_for(16)
-        br_part.keys = mx.zeros((1, 2, cap, 8), dtype=mx.float16)
-        br_part.values = mx.zeros((1, 2, cap, 8), dtype=mx.float16)
-        br_part.keys[..., :16, :] = mx.ones((1, 2, 16, 8), dtype=mx.float16)
-        br_part.values[..., :16, :] = mx.ones((1, 2, 16, 8), dtype=mx.float16)
-        br_part.offset = 100
-        br_part._idx = 16
-        br_part.start_position = 84
-        object.__setattr__(pw_part, "_dense", br_part)
-        object.__setattr__(pw_part, "_dense_fallback", True)
+        pw_part.restore_dense_kv(
+            mx.ones((1, 2, 16, 8), dtype=mx.float16),
+            mx.ones((1, 2, 16, 8), dtype=mx.float16),
+            offset=100,
+        )
+        br_part = pw_part._detached_dense_copy()
+        assert type(br_part) is BufferedRotatingKVCache
         toks_part = list(range(200, 300))
-        assert mgr.store_exact_cache(toks_part, [pw_part], extra_hash=17) is True
+        assert mgr.store_exact_cache(toks_part, [br_part], extra_hash=17) is True
         disk.flush()
         loaded_part = mgr.lookup_exact_cache(toks_part + [1], extra_hash=17)
         assert loaded_part is not None
@@ -7368,14 +7295,14 @@ def test_unadmitted_single_row_and_qsa_nemochonk_batch_extra_deps():
             assert any(a is h for a in object.__getattribute__(cache, "_extra_deps"))
             assert any(a is h for a in cache.pool_eval_arrays())
             write_fn(cache)
-            assert cache._dense_fallback is False
+            assert cache.is_active_paged is True
             assert object.__getattribute__(cache, "_extra_deps") == []
             arrs = cache.pool_eval_arrays()
             if arrs:
                 mx.eval(*arrs)
             cache.release()
 
-        # Verify OOM dense fallback drains _extra_deps cleanly as well.
+        # Verify OOM propagates cleanly and release() clears _extra_deps.
         h_oom = mx.add(
             mx.ones((1, 2), dtype=mx.float32),
             mx.ones((1, 2), dtype=mx.float32),
@@ -7389,12 +7316,13 @@ def test_unadmitted_single_row_and_qsa_nemochonk_batch_extra_deps():
         orig_admit = d_pool.admit_lease
         d_pool.admit_lease = _raise_oom  # type: ignore[method-assign]
         try:
-            ok_k, ok_v = c_oom.update_and_fetch(k8, v8)
+            with pytest.raises(PagePoolOutOfMemoryError):
+                c_oom.update_and_fetch(k8, v8)
         finally:
             d_pool.admit_lease = orig_admit  # type: ignore[method-assign]
-        assert c_oom._dense_fallback is True
+        assert c_oom.is_active_paged is True
+        c_oom.release()
         assert object.__getattribute__(c_oom, "_extra_deps") == []
-        mx.eval(ok_k, ok_v)
 
         # QSA and Nemochonk batch caches keep _extra_deps across non-empty filter().
         hq = mx.ones((1, 2), dtype=mx.float32)
@@ -7734,6 +7662,7 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
     """Verify multi-row fallback dependency fan-out on QSA/Nemochonk, L==0
     dep retention, and _batch_deps/_split_deps/_extra_deps transfer across
     batch extend() and PagedBatchKVarNKVCache.merge()."""
+    from gmlx.cache.kvarn_cache import KVarNKVCache
     from gmlx.cache.paged_kv import PagedBatchKVCache, PagedBatchWindowKVCache
     from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
     from gmlx.cache.paged_latent import PagedHyV4FlashKVCache
@@ -7769,7 +7698,7 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         num_layers=1, page_size=128, context_length=512, pool_kind="kvarn"
     )
     try:
-        # 1. PagedBatchQSAKVCache 3-row fallback fans deps to every row and L==0 keeps deps.
+        # 1. PagedBatchQSAKVCache OOM preserves deps on self and L==0 keeps deps.
         k4 = mx.ones((1, 2, 4, 16), dtype=mx.float16)
         v4 = mx.ones((1, 2, 4, 16), dtype=mx.float16)
         ik4 = mx.ones((1, 4, 8), dtype=mx.float16)
@@ -7785,48 +7714,18 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         mx.eval(*r2.pool_eval_arrays())
 
         def _fail_r1(*_a, **_kw):
-            r1._fall_back_dense()
-            return False
+            raise PagePoolOutOfMemoryError("injected r1 oom")
 
         r1._prepare_row_for_append = _fail_r1  # type: ignore[method-assign]
         bq = PagedBatchQSAKVCache(qs_pool, 0, [r0, r1, r2])
         bq._batch_deps = [h_q_b]
         bq._extra_deps = [h_q_e]
-        seen_r0_deps: list[mx.array] = []
-        orig_r0_note = r0.note_extra_deps
-
-        def _spy_r0_note(arrs):
-            seen_r0_deps.extend(arrs)
-            return orig_r0_note(arrs)
-
-        r0.note_extra_deps = _spy_r0_note  # type: ignore[method-assign]
-        assert (
+        with pytest.raises(PagePoolOutOfMemoryError):
             bq.append_batch_qsa(
                 mx.ones((3, 2, 1, 16), dtype=mx.float16),
                 mx.ones((3, 2, 1, 16), dtype=mx.float16),
                 mx.ones((3, 1, 8), dtype=mx.float16),
             )
-            is False
-        )
-        assert bq._batch_deps == []
-        assert bq._extra_deps == []
-        assert any(a is h_q_b for a in seen_r0_deps)
-        assert any(a is h_q_e for a in seen_r0_deps)
-        assert any(a is h_q_b for a in object.__getattribute__(r1, "_extra_deps"))
-        assert any(a is h_q_e for a in object.__getattribute__(r1, "_extra_deps"))
-        assert any(a is h_q_b for a in object.__getattribute__(r2, "_split_deps"))
-        assert any(a is h_q_e for a in object.__getattribute__(r2, "_split_deps"))
-        # Calling again with r1 now dense-fallback exits early without clearing deps.
-        bq._batch_deps = [h_q_b]
-        bq._extra_deps = [h_q_e]
-        assert (
-            bq.append_batch_qsa(
-                mx.ones((3, 2, 1, 16), dtype=mx.float16),
-                mx.ones((3, 2, 1, 16), dtype=mx.float16),
-                mx.ones((3, 1, 8), dtype=mx.float16),
-            )
-            is False
-        )
         assert any(a is h_q_b for a in bq._batch_deps)
         assert any(a is h_q_e for a in bq._extra_deps)
         bq.release()
@@ -7846,10 +7745,10 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         assert any(a is h_q_b for a in bq_ok._batch_deps)
         bq_ok.release()
 
-        # 2. PagedBatchNemochonkAttnCache mixed fallback attaches prev_deps to all rows and L==0 keeps deps.
+        # 2. PagedBatchNemochonkAttnCache per-row append path attaches prev_deps
+        # to keys via mx.depends and L==0 keeps deps.
         n0 = PagedNemochonkAttnCache.create(n_pool, n_pool.create_lease(), 0)
         n0.append(k4, v4, ik4)
-        n0._switch_lease_to_dense()
         n1 = PagedNemochonkAttnCache.create(n_pool, n_pool.create_lease(), 0)
         bn = PagedBatchNemochonkAttnCache(n_pool, 0, [n0, n1])
         h_n_b = mx.ones((1, 2), dtype=mx.float32)
@@ -7869,6 +7768,7 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         import gmlx.cache.paged_latent as _plat
 
         orig_plat_mx = _plat.mx
+        orig_has_batch = _plat.kq_has_paged_batch_ops
 
         class _SpyMx:
             def __getattr__(self, name):
@@ -7879,6 +7779,7 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
                 return orig_depends(x, deps)
 
         _plat.mx = _SpyMx()  # type: ignore[assignment]
+        _plat.kq_has_paged_batch_ops = lambda *_a, **_kw: False  # type: ignore[assignment]
         try:
             bn.append_batch(
                 mx.ones((2, 2, 1, 16), dtype=mx.float16),
@@ -7887,6 +7788,7 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
             )
         finally:
             _plat.mx = orig_plat_mx
+            _plat.kq_has_paged_batch_ops = orig_has_batch
         assert bn._batch_deps == []
         assert bn._extra_deps == []
         assert any(
@@ -8019,32 +7921,25 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
             assert kv_alloc._batch_deps == []
         kv_alloc.release()
 
-        # Empty dense-fallback merge preserves pending deps on BatchKVarNKVCache and BatchKVCache.
+        # Empty mixed dense merge preserves pending deps on BatchKVarNKVCache and BatchKVCache.
         h_kf = mx.ones((1, 2), dtype=mx.float32)
         kv_fb_a = PagedKVarNKVCache.create(
             kv_pool, kv_pool.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
         )
-        kv_fb_b = PagedKVarNKVCache.create(
-            kv_pool, kv_pool.create_lease(), 0, k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128
-        )
-        kv_fb_a._switch_lease_to_dense()
-        kv_fb_b._switch_lease_to_dense()
+        kv_fb_b = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=256, sink_tokens=128)
         kv_fb_a._extra_deps.append(h_kf)
         merged_kfb = PagedBatchKVarNKVCache.merge([kv_fb_a, kv_fb_b])
         assert any(a is h_kf for a in merged_kfb.__dict__.get("_extra_deps", ()))
         kv_fb_a.release()
-        kv_fb_b.release()
 
         h_hf = mx.ones((1, 2), dtype=mx.float32)
         fh_a = PagedHyV4FlashKVCache.create(n_pool, n_pool.create_lease(), 0)
-        fh_b = PagedHyV4FlashKVCache.create(n_pool, n_pool.create_lease(), 0)
-        fh_a._switch_lease_to_dense()
+        fh_b = HyV4FlashKVCache()
         pbf_e = PagedBatchKVCache(n_pool, 0, [fh_a])
         object.__setattr__(pbf_e, "_batch_deps", [h_hf])
         merged_hf = PagedHyV4FlashKVCache.merge([pbf_e, fh_b])
         assert any(a is h_hf for a in merged_hf.__dict__.get("_extra_deps", ()))
         pbf_e.release()
-        fh_b.release()
 
         for p in (qs_pool, n_pool, d_pool, w_pool, q_pool, kv_pool):
             p.drain()
@@ -8059,10 +7954,10 @@ def test_batch_qsa_and_nemochonk_multi_row_fallback_and_extend_deps():
         kv_pool.close()
 
 
-def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
+def test_empty_paged_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
     monkeypatch,
 ):
-    """Empty _dense_fallback paged caches queue depends_keys into _extra_deps
+    """Empty active paged caches queue depends_keys into _extra_deps
     or _batch_deps, wrap_*_prompt_cache unwinds leases on exceptions including
     peer kvarn_pool leases, and ingest_dense_stack_for_paged_batch keeps
     policy flags."""
@@ -8120,7 +8015,7 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         num_layers=2, page_size=128, context_length=512, pool_kind="kvarn"
     )
     try:
-        # 1. Empty _dense_fallback caches queue depends_keys (including inside CacheList).
+        # 1. Empty active paged caches queue depends_keys (including inside CacheList).
         h = mx.ones((1, 2), dtype=mx.float32)
         fb_cases = [
             (
@@ -8196,8 +8091,7 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
             ),
         ]
         for cache, attr, write_fn in fb_cases:
-            cache._switch_lease_to_dense()
-            assert cache._dense_fallback is True
+            assert cache.is_active_paged is True
             cl = CacheList(KVCache(), cache)
             depends_keys(cl, h)
             assert any(a is h for a in object.__getattribute__(cache, attr))
@@ -8215,6 +8109,7 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
                 assert any(a is h for a in object.__getattribute__(cache, attr))
             write_fn(cache)
             assert object.__getattribute__(cache, attr) == []
+            cache.release()
 
         pbk_fb = PagedBatchKVarNKVCache(
             kv_pool,
@@ -8226,7 +8121,6 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
             tail_tokens=256,
             sink_tokens=128,
         )
-        pbk_fb._switch_batch_to_dense()
         depends_keys(pbk_fb, h)
         assert any(a is h for a in pbk_fb._batch_deps)
         assert any(a is h for a in pbk_fb.pool_eval_arrays())
@@ -8235,6 +8129,7 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
             mx.ones((1, 2, 2, 128), dtype=mx.float16),
         )
         assert pbk_fb._batch_deps == []
+        pbk_fb.release()
 
         # Empty PagedBatchKVCache and PagedBatchKVarNKVCache report inactive.
         pb_empty = PagedBatchKVCache(d_pool, 0, [])
@@ -8255,9 +8150,14 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         pbk_rel.release()
         assert _entry_has_active_paged(pbk_rel) is False
 
-        # 2. wrap_prompt_cache & wrap_batch_prompt_cache unwind all leases on error.
-        with pytest.raises(ValueError):
-            qs_pool.wrap_prompt_cache([QSAKVCache(ratio=3), QSAKVCache(ratio=4)])
+        # 2. wrap_prompt_cache leaves statically incompatible QSA ratio dense
+        # up front and unwinds all leases on hard ValueError (including peers).
+        wrapped_qsa = qs_pool.wrap_prompt_cache(
+            [QSAKVCache(ratio=3), QSAKVCache(ratio=4)]
+        )
+        assert type(wrapped_qsa[0]) is QSAKVCache
+        assert isinstance(wrapped_qsa[1], PagedQSAKVCache)
+        release_prompt_cache(wrapped_qsa)
         assert qs_pool.pool_unclosed_leases == 0
 
         with pytest.raises(ValueError):
@@ -8368,10 +8268,10 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         pw0_s = PagedWindowKVCache.create(w_pool, lw_s, 0, max_size=32)
         pw1_s = PagedWindowKVCache.create(w_pool, lw_s, 1, max_size=64)
         pw0_s.kv_policy_exempt = True
-        k32 = mx.ones((1, 2, 32, 8), dtype=mx.float16)
-        v32 = mx.ones((1, 2, 32, 8), dtype=mx.float16)
-        k64 = mx.ones((1, 2, 64, 8), dtype=mx.float16)
-        v64 = mx.ones((1, 2, 64, 8), dtype=mx.float16)
+        k32 = mx.ones((1, 2, 32, 16), dtype=mx.float16)
+        v32 = mx.ones((1, 2, 32, 16), dtype=mx.float16)
+        k64 = mx.ones((1, 2, 64, 16), dtype=mx.float16)
+        v64 = mx.ones((1, 2, 64, 16), dtype=mx.float16)
         pw0_s.restore_dense_kv(k32, v32, 100)
         pw1_s.restore_dense_kv(k64, v64, 100)
         mx.eval(*pw0_s.pool_eval_arrays(), *pw1_s.pool_eval_arrays())
@@ -8387,13 +8287,13 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         assert int(bare_rot.start_position) == 68
         assert getattr(bare_rot, "kv_policy_exempt", False) is True
         rk_b1, rv_b1 = bare_rot.update_and_fetch(
-            mx.ones((1, 2, 1, 8), dtype=mx.float16),
-            mx.ones((1, 2, 1, 8), dtype=mx.float16),
+            mx.ones((1, 2, 1, 16), dtype=mx.float16),
+            mx.ones((1, 2, 1, 16), dtype=mx.float16),
         )
         mx.eval(rk_b1, rv_b1)
         rk_b4, rv_b4 = bare_rot.update_and_fetch(
-            mx.ones((1, 2, 4, 8), dtype=mx.float16),
-            mx.ones((1, 2, 4, 8), dtype=mx.float16),
+            mx.ones((1, 2, 4, 16), dtype=mx.float16),
+            mx.ones((1, 2, 4, 16), dtype=mx.float16),
         )
         mx.eval(rk_b4, rv_b4)
         assert int(bare_rot.offset) == 105
@@ -8402,10 +8302,12 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         pw_fb = PagedWindowKVCache.create(
             w_pool, w_pool.create_lease(window_size=64), 0, max_size=64
         )
-        pw_fb._switch_lease_to_dense()
         pw_fb.restore_l0_span(sp_win)
-        assert type(pw_fb._dense) is BufferedRotatingKVCache
-        assert getattr(pw_fb._dense, "kv_policy_exempt", False) is True
+        assert getattr(pw_fb, "kv_policy_exempt", False) is True
+        pw_fb_copy = pw_fb._detached_dense_copy()
+        assert type(pw_fb_copy) is BufferedRotatingKVCache
+        assert getattr(pw_fb_copy, "kv_policy_exempt", False) is True
+        pw_fb.release()
         sp_win.release()
 
         # 5. KVarNPageSpan and kvarn_apc.clone_entry preserve policy flags.
@@ -8450,25 +8352,33 @@ def test_empty_dense_fallback_extra_deps_and_wrap_lease_unwind_and_ingest_flags(
         kv_dst.release()
 
         # 6. Asymmetric hk != hv width-0 values in PagedBatchWindowKVCache.
-        lw_asym = w_pool.create_lease(window_size=64)
-        pw_asym = PagedWindowKVCache.create(w_pool, lw_asym, 0, max_size=64)
-        pbw_asym = PagedBatchWindowKVCache(w_pool, 0, [pw_asym], 64)
-        k_as = mx.ones((1, 1, 4, 16), dtype=mx.float16)
-        v_as = mx.zeros((1, 4, 4, 0), dtype=mx.float16)
-        kp_as, vp_as = pbw_asym._pad_step_kv([(0, k_as, v_as, 0)], 4)
-        assert tuple(kp_as.shape) == (1, 1, 4, 16)
-        assert tuple(vp_as.shape) == (1, 4, 4, 0)
-        pw_asym._switch_lease_to_dense()
-        pw_asym._dense.keys = k_as
-        pw_asym._dense.values = v_as
-        pw_asym._dense.offset = 4
-        pw_asym._dense._idx = 4
-        pw_asym.kv_policy_exempt = True
-        dense_asym = pbw_asym.to_dense_batch()
-        assert tuple(dense_asym.keys.shape) == (1, 1, 4, 16)
-        assert tuple(dense_asym.values.shape) == (1, 4, 4, 0)
-        assert getattr(dense_asym, "kv_policy_exempt", False) is True
-        pbw_asym.release()
+        w_asym = PagePool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            pool_kind="window",
+            allow_latent=True,
+        )
+        try:
+            lw_asym = w_asym.create_lease(window_size=64)
+            pw_asym = PagedWindowKVCache.create(w_asym, lw_asym, 0, max_size=64)
+            pbw_asym = PagedBatchWindowKVCache(w_asym, 0, [pw_asym], 64)
+            k_as = mx.ones((1, 1, 4, 16), dtype=mx.float16)
+            v_as = mx.zeros((1, 4, 4, 0), dtype=mx.float16)
+            kp_as, vp_as = pbw_asym._pad_step_kv([(0, k_as, v_as, 0)], 4)
+            assert tuple(kp_as.shape) == (1, 1, 4, 16)
+            assert tuple(vp_as.shape) == (1, 4, 4, 0)
+            pw_asym.update_and_fetch(k_as, v_as)
+            pw_asym.kv_policy_exempt = True
+            dense_asym = pbw_asym.to_dense_batch()
+            assert tuple(dense_asym.keys.shape) == (1, 1, 4, 16)
+            assert tuple(dense_asym.values.shape) == (1, 4, 4, 0)
+            assert getattr(dense_asym, "kv_policy_exempt", False) is True
+            pbw_asym.release()
+            w_asym.drain()
+            assert w_asym.pool_unclosed_leases == 0
+        finally:
+            w_asym.close()
 
         for p in (d_pool, w_pool, q_pool, m_pool, qs_pool, kv_pool):
             p.drain()

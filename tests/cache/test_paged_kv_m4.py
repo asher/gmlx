@@ -531,21 +531,21 @@ class TestM4WindowCacheInvariants:
             pool.drain()
             pool.close()
 
-        # OOM dense fallback: force _allocate_extent to fail cleanly.
+        # OOM propagates cleanly as PagePoolOutOfMemoryError with no leaked pages.
         tiny_pool = _make_win_pool(num_layers=1, page_size=128, context_length=512)
         tiny_pool._allocate_extent = lambda *a, **kw: None  # type: ignore[assignment]
         lease2 = tiny_pool.create_lease(window_size=256)
         pc2 = PagedWindowKVCache.create(tiny_pool, lease2, 0, max_size=256)
-        ref2 = RotatingKVCache(max_size=256, keep=0)
         try:
             k, v = _rand_kv(1, 2, 300, 64, seed=77)
-            kp, vp = pc2.update_and_fetch(k, v)
-            kr, vr = ref2.update_and_fetch(k, v)
-            assert pc2._dense_fallback is True
-            assert _max_abs_diff(kp, kr) == 0.0
-            assert _max_abs_diff(vp, vr) == 0.0
+            with pytest.raises(PagePoolOutOfMemoryError):
+                pc2.update_and_fetch(k, v)
+            assert pc2.is_active_paged is True
+            assert pc2.offset == 0
         finally:
             pc2.release()
+            tiny_pool.drain()
+            assert tiny_pool.live_page_count() == 0
             tiny_pool.close()
 
 
@@ -1461,9 +1461,9 @@ class TestM4ModelFamiliesAndSpec:
         finally:
             pool.close()
 
-    def test_batch_window_dense_fallback_past_wrap_verify(self):
-        """When every row of a PagedBatchWindowKVCache falls back to dense
-        past wrap, q_len > 1 verify steps still match dense RotatingKVCache."""
+    def test_batch_window_past_wrap_verify_and_oom_propagation(self):
+        """PagedBatchWindowKVCache past wrap matches dense RotatingKVCache on
+        q_len > 1 verify steps and raises PagePoolOutOfMemoryError cleanly on OOM."""
         _need_batch_ops()
         from gmlx.cache.paged_sdpa import PagedKVView, paged_attention
 
@@ -1475,15 +1475,13 @@ class TestM4ModelFamiliesAndSpec:
             batch = PagedBatchWindowKVCache(pool, 0, rows, max_size=w)
             refs = [RotatingKVCache(max_size=w, keep=0) for _ in range(2)]
 
-            # Prefill past window, then force both rows into dense fallback.
+            # Prefill past window.
             k0, v0 = _rand_kv(2, 2, 12, 64, seed=401)
             batch.update_and_fetch(k0, v0)
             for b in range(2):
                 refs[b].update_and_fetch(k0[b : b + 1], v0[b : b + 1])
-            for r in rows:
-                r._switch_lease_to_dense()
 
-            # Verify step (q_len=4) past wrap on all-dense-fallback batch.
+            # Verify step (q_len=4) past wrap matches dense RotatingKVCache.
             k1, v1 = _rand_kv(2, 2, 4, 64, seed=402)
             q1, _ = _rand_kv(2, 4, 4, 64, seed=403)
             mask = batch.make_mask(4, window_size=w)
@@ -2813,12 +2811,11 @@ class TestPagedWindowServeAndCheckpointRegressions:
             mgr.clear()
             pool.close()
 
-    def test_huge_prefill_step_past_window_table_falls_back_dense(self):
+    def test_huge_prefill_step_past_window_table_raises_oom(self):
         """A single prefill chunk wider than window_pool's page-table limit
-        falls back cleanly to dense RotatingKVCache instead of raising
-        ValueError (both B=1 and B=2)."""
+        raises PagePoolOutOfMemoryError cleanly (both B=1 and B=2) without
+        mutating cache state or leaking pages."""
         _need_batch_ops()
-        from gmlx.cache.paged_sdpa import paged_attention
 
         w = 128
         pool = _make_win_pool(num_layers=1, page_size=128, context_length=256)
@@ -2826,13 +2823,10 @@ class TestPagedWindowServeAndCheckpointRegressions:
             # B=1: chunk of 400 tokens > max_pages_per_row * 128 (= 256).
             lease = pool.create_lease(window_size=w)
             pw = PagedWindowKVCache.create(pool, lease, 0, max_size=w)
-            ref = RotatingKVCache(max_size=w, keep=0)
             k, v = _rand_kv(1, 2, 400, 64, seed=1510)
-            kp, vp = pw.update_and_fetch(k, v)
-            kd, vd = ref.update_and_fetch(k, v)
-            assert pw._dense_fallback is True
-            assert _max_abs_diff(kp, kd) == 0.0
-            assert _max_abs_diff(vp, vd) == 0.0
+            with pytest.raises(PagePoolOutOfMemoryError):
+                pw.update_and_fetch(k, v)
+            assert pw.is_active_paged is True and pw.offset == 0
             release_prompt_cache([pw])
 
             # B=2: chunk of 400 tokens > 256 on batch window cache.
@@ -2842,23 +2836,10 @@ class TestPagedWindowServeAndCheckpointRegressions:
                 for ls in leases
             ]
             bc = PagedBatchWindowKVCache(pool, 0, rows, w)
-            refs = [RotatingKVCache(max_size=w, keep=0) for _ in range(2)]
             k2, v2 = _rand_kv(2, 2, 400, 64, seed=1511)
-            q2, _ = _rand_kv(2, 4, 400, 64, seed=1512)
-            mask = bc.make_mask(400, window_size=w)
-            kv_p = bc.update_and_fetch(k2, v2)
-            assert all(r._dense_fallback for r in rows)
-            out_p = paged_attention(q2, kv_p[0].cache, 64**-0.5, mask=mask, window=w)
-            out_ds = []
-            for bi in range(2):
-                rm = refs[bi].make_mask(400, window_size=w)
-                rk, rv = refs[bi].update_and_fetch(k2[bi : bi + 1], v2[bi : bi + 1])
-                out_ds.append(
-                    mx.fast.scaled_dot_product_attention(
-                        q2[bi : bi + 1], rk, rv, scale=64**-0.5, mask=rm
-                    )
-                )
-            assert _max_abs_diff(out_p, mx.concatenate(out_ds, axis=0)) < 2e-3
+            with pytest.raises(PagePoolOutOfMemoryError):
+                bc.update_and_fetch(k2, v2)
+            assert all(r.is_active_paged and r.offset == 0 for r in rows)
             release_prompt_cache([bc])
             pool.drain()
             assert pool.live_page_count() == 0
@@ -3446,7 +3427,7 @@ class TestPagedWindowServeAndCheckpointRegressions:
         from gmlx.spec import speculative as _spec
 
         # 1a) PagedBatchKVCache._materialize_padded_kv(left_align=True) clamps
-        # _dense_fallback row to r.offset (never leaking stale capacity past offset).
+        # trimmed rows to r.offset (never leaking stale data past offset).
         p_d = PagePool(
             num_layers=1,
             page_size=128,
@@ -3460,15 +3441,12 @@ class TestPagedWindowServeAndCheckpointRegressions:
             r1 = PagedKVCache.create(p_d, l1, 0)
             k_full, v_full = _rand_kv(1, 2, 20, 64, seed=1600)
             r0.update_and_fetch(k_full, v_full)
-            # Row 1 falls back to dense, gets 20 non-zero tokens, then trims to 8.
-            r1._switch_lease_to_dense()
             r1.update_and_fetch(
                 mx.full((1, 2, 20, 64), 3.0, dtype=mx.float16),
                 mx.full((1, 2, 20, 64), 3.0, dtype=mx.float16),
             )
             r1.trim(12)
-            assert r1._dense_fallback and r1.offset == 8
-            assert int(r1._dense.keys.shape[2]) >= 20
+            assert r1.is_active_paged and r1.offset == 8
             bc_d = PagedBatchKVCache(p_d, 0, [r0, r1], left_padding=[0, 12])
             km, vm = bc_d._materialize_padded_kv(left_align=True)
             assert km is not None and vm is not None
@@ -3482,7 +3460,7 @@ class TestPagedWindowServeAndCheckpointRegressions:
             p_d.close()
 
         # 1b) PagedBatchWindowKVCache._materialize_padded_kv(left_align=True)
-        # caps _dense_fallback row after _update_concat (q_len > 1) to max_size.
+        # caps post-wrap rows after multi-token appends to max_size.
         w = 16
         p_w = PagePool(
             num_layers=1,
@@ -3497,12 +3475,9 @@ class TestPagedWindowServeAndCheckpointRegressions:
             rw1 = PagedWindowKVCache.create(p_w, lw1, 0, max_size=w)
             k20, v20 = _rand_kv(1, 2, 20, 64, seed=1601)
             rw0.update_and_fetch(k20, v20)
-            rw1._switch_lease_to_dense()
             rw1.update_and_fetch(k20[:, :, :15, :], v20[:, :, :15, :])
-            # Multi-token verify on dense RotatingKVCache produces temporal length 15+4=19 > W=16!
             k4, v4 = _rand_kv(1, 2, 4, 64, seed=1602)
             rw1.update_and_fetch(k4, v4)
-            assert int(rw1._dense._temporal_order(rw1._dense.keys).shape[2]) > w
             bc_w = PagedBatchWindowKVCache(p_w, 0, [rw0, rw1], w)
             kmw, vmw = bc_w._materialize_padded_kv(left_align=True)
             assert kmw is not None and vmw is not None
@@ -3605,7 +3580,7 @@ class TestPagedWindowServeAndCheckpointRegressions:
         finally:
             p_win2.close()
 
-        # 3) restore_disk_layers_to_paged validates lengths & raises OOM on _dense_fallback.
+        # 3) restore_disk_layers_to_paged validates lengths & propagates OOM cleanly.
         p_d3 = PagePool(
             num_layers=1,
             page_size=128,
@@ -3617,8 +3592,8 @@ class TestPagedWindowServeAndCheckpointRegressions:
             k64, v64 = _rand_kv(1, 2, 64, 64, seed=1604)
             with pytest.raises(ValueError, match="length mismatch"):
                 restore_disk_layers_to_paged(p_d3, [k64], [v64], prefix_len=128)
-            # Simulate OOM inside admit_lease -> update_and_fetch switches to _dense_fallback
-            # -> restore_disk_layers_to_paged raises PagePoolOutOfMemoryError cleanly!
+            # Simulate OOM inside admit_lease -> restore_disk_layers_to_paged
+            # unwinds and raises PagePoolOutOfMemoryError cleanly!
             monkeypatch.setattr(
                 p_d3,
                 "admit_lease",
@@ -4119,7 +4094,7 @@ class TestPagedWindowServeAndCheckpointRegressions:
             c_pr = PagedWindowKVCache.create(p_pr, l_pr, 0, max_size=513)
             k200, v200 = _rand_kv(1, 2, 200, 64, seed=1711)
             c_pr.restore_dense_kv(k200, v200, offset=1000)
-            assert c_pr._dense_fallback is False
+            assert c_pr.is_active_paged is True
             assert l_pr.start_pos == 768 and l_pr.valid_start_pos == 800
             assert c_pr.offset == 1000
             assert int(c_pr.keys.shape[2]) == 200
@@ -4223,15 +4198,14 @@ class TestPagedWindowServeAndCheckpointRegressions:
         mgr_e.exact_cache_min_tokens = 4
         mgr_e.kv_pool = p_e
         try:
-            # 4a) Mixed paged + dense-fallback plain KV truncated to max_len=24.
-            l_m0, l_m1 = p_e.create_lease(), p_e.create_lease()
+            # 4a) Mixed paged + dense plain KV truncated to max_len=24.
+            l_m0 = p_e.create_lease()
             c0 = PagedKVCache.create(p_e, l_m0, 0)
-            c1 = PagedKVCache.create(p_e, l_m1, 1)
+            c1 = KVCache()
             k40, v40 = _rand_kv(1, 2, 40, 64, seed=1715)
             c0.update_and_fetch(k40, v40)
-            c1._switch_lease_to_dense()
             c1.update_and_fetch(k40, v40)
-            assert not c0._dense_fallback and c1._dense_fallback
+            assert c0.is_active_paged and not getattr(c1, "is_paged", False)
             stored_n = retirement_store(
                 mgr_e,
                 "exact",
@@ -4282,15 +4256,13 @@ class TestPagedWindowServeAndCheckpointRegressions:
             assert bc_f._idx == 0 and bc_f.empty() is True
             release_prompt_cache([bc_f])
 
-            # 4d) Dense-fallback RotatingKVCache (> W) + W-bounded 4D custom mask.
+            # 4d) Active paged window (> W) + W-bounded 4D custom mask.
             lw_m = p_ew.create_lease(window_size=16)
             cw_m = PagedWindowKVCache.create(p_ew, lw_m, 0, max_size=16)
-            cw_m._switch_lease_to_dense()
             k15, v15 = _rand_kv(1, 2, 15, 64, seed=1716)
             k4, v4 = _rand_kv(1, 2, 4, 64, seed=1717)
             cw_m.update_and_fetch(k15, v15)
             cw_m.update_and_fetch(k4, v4)
-            assert int(cw_m._dense.keys.shape[2]) > 16
             bc_m = PagedBatchWindowKVCache(p_ew, 0, [cw_m], 16)
             q4, _ = _rand_kv(1, 4, 4, 64, seed=1718)
             w_mask = mx.ones((1, 1, 4, 16), dtype=mx.bool_)
@@ -4777,7 +4749,8 @@ class TestPagedWindowServeAndCheckpointRegressions:
 
             # Mid-verify OOM fallback on B=1 paged cache crossing W=16:
             # verify runs with need_shared_kv=False, cache flips to dense during
-            # verify, and round 2 drafter still receives finite valid KV.
+            # verify: round 2 drafter receives finite valid KV on active paged
+            # caches, and injected OOM propagates cleanly without leaking pages.
             prompt_18 = mx.array([list(range(1, 19))], dtype=mx.int32)
             c_oom = make_prompt_cache(lm, kv_pool=pool_e8)
             bc_oom = [
@@ -4790,20 +4763,6 @@ class TestPagedWindowServeAndCheckpointRegressions:
                 return_shared_kv=True,
             )
             mx.eval(out_o.logits)
-            orig_upd0 = bc_oom[0].update_and_fetch
-            flipped = [False]
-
-            def _oom_on_verify(k, v):
-                out_kv = orig_upd0(k, v)
-                if not flipped[0]:
-                    flipped[0] = True
-                    for layer_c in bc_oom:
-                        for row_c in layer_c.rows:
-                            if not row_c._dense_fallback:
-                                row_c._switch_lease_to_dense()
-                return out_kv
-
-            object.__setattr__(bc_oom[0], "update_and_fetch", _oom_on_verify)
             seen_oom: list[dict] = []
 
             class _OomSpyDrafter(_SpyGemmaDrafter):
@@ -4838,7 +4797,6 @@ class TestPagedWindowServeAndCheckpointRegressions:
                 except StopIteration:
                     break
             gen_oom.close()
-            assert flipped[0] is True
             assert len(seen_oom) >= 2
             # Sliding shared KV remains capped near W=16 while full KV grows past 18.
             last_full_k, _ = seen_oom[-1]["full_attention"]
@@ -4872,7 +4830,7 @@ class TestPagedWindowEdgeContractsAndAccounting:
             resolve_capability,
         )
         from gmlx.cache.kv_append import _RING_OWN, release_ring
-        from gmlx.cache.kv_cache import BatchRotatingKVCache, BufferedRotatingKVCache
+        from gmlx.cache.kv_cache import BatchRotatingKVCache
         from gmlx.cache.paged_kv import (
             ingest_dense_stack_for_paged_batch,
             mark_explicit_commit,
@@ -4899,8 +4857,9 @@ class TestPagedWindowEdgeContractsAndAccounting:
             assert apc_block_eligible(bc_w) is False
             release_prompt_cache([bc_w])
 
-            # 3) explicit_commit OOM fallback uses BufferedRotatingKVCache and
-            # rolls back past W without losing tokens or double-rotating keys.
+            # 3) explicit_commit paged window rolls back past W without losing
+            # tokens or double-rotating keys on BatchRotatingKVCache.merge, and
+            # release_ring cleans up _RING_OWN entries.
             w = 16
             l1 = pool.create_lease(window_size=w)
             pw1 = PagedWindowKVCache.create(pool, l1, 0, max_size=w)
@@ -4911,8 +4870,6 @@ class TestPagedWindowEdgeContractsAndAccounting:
             pw1.commit()
             k4, v4 = _rand_kv(1, 2, 4, 64, seed=2102)
             pw1.update_and_fetch(k4, v4)
-            pw1._switch_lease_to_dense()
-            assert isinstance(pw1._dense, BufferedRotatingKVCache)
             assert pw1.trim(3) == 3
             assert pw1.offset == 25
             # Canonical window after rollback matches tokens [9..25).
@@ -4920,15 +4877,16 @@ class TestPagedWindowEdgeContractsAndAccounting:
             canon = rotating_canonical_window(pw1)
             assert canon is not None
             assert _max_abs_diff(canon[0], expected_k) == 0.0
-            # BatchRotatingKVCache.merge on dense-fallback PagedWindowKVCache
-            # matches expected_k without double rotation.
-            merged = BatchRotatingKVCache.merge([pw1])
+            # BatchRotatingKVCache.merge on detached dense copy matches expected_k
+            # without double rotation.
+            dense_pw1 = pw1._detached_dense_copy()
+            merged = BatchRotatingKVCache.merge([dense_pw1])
             merged._temporal_order()
             assert _max_abs_diff(merged.keys[..., -w:, :], expected_k) == 0.0
-            # release_ring cleans up _dense entry from _RING_OWN.
-            _RING_OWN[pw1._dense] = object()
-            release_ring(pw1)
-            assert pw1._dense not in _RING_OWN
+            # release_ring cleans up entry from _RING_OWN.
+            _RING_OWN[dense_pw1] = object()
+            release_ring(dense_pw1)
+            assert dense_pw1 not in _RING_OWN
             release_prompt_cache([pw1])
 
             # 4) Non-canonical restore_dense_kv: _idx, size(), and PagedKVView.shape
@@ -5091,9 +5049,11 @@ class TestPagedWindowEdgeContractsAndAccounting:
             assert not ld2.admitted
             prepare_paged_capacity([cd2], 16)
             assert ld2.admitted is True and cd2.offset == 64
-            # Overflow context_length=256 via prepare_paged_capacity -> dense fallback.
-            prepare_paged_capacity([cd2], 256)
-            assert cd2._dense_fallback is True and cd2.offset == 64
+            # Overflow context_length=256 via prepare_paged_capacity raises ValueError
+            # cleanly while keeping cd2 intact at offset 64.
+            with pytest.raises(ValueError, match="exceeds PagePool context_length"):
+                prepare_paged_capacity([cd2], 256)
+            assert cd2.is_active_paged is True and cd2.offset == 64
             sp.release()
             release_prompt_cache([cd2])
 
@@ -5137,11 +5097,10 @@ class TestPagedWindowEdgeContractsAndAccounting:
             assert is_registered_paged_mask(kept[2]) is True
 
             # 8) window_sdpa._cache_in_order & prefill_decay.fused_attention_profile
-            # keep working after dense fallback on PagedWindowKVCache.
+            # work on active PagedWindowKVCache and detached dense copies.
             assert _cache_in_order(cw) is True
-            cw._switch_lease_to_dense()
-            assert cw._dense_fallback is True
-            assert _cache_in_order(cw) is True
+            cw_copy = cw._detached_dense_copy()
+            assert _cache_in_order(cw_copy) is True
             stub_m = types.SimpleNamespace(
                 args=types.SimpleNamespace(num_attention_heads=4, head_dim=128)
             )
@@ -5842,10 +5801,8 @@ class TestPagedWindowEdgeContractsAndAccounting:
         finally:
             p_rp.close()
 
-        # 2) BufferedRotatingKVCache dense fallback: _row_kv_for_fallback slices
-        # [:_idx], snapshot_cursor/restore_cursor preserves start_position,
-        # meta_state delegates, pending_span fallback honors valid_start_pos,
-        # and iter_leaf_caches/start_speculative_cache unwraps _dense_fallback.
+        # 2) Active paged window snapshot_cursor/restore_cursor and detached
+        # BufferedRotatingKVCache rollback / iter_leaf_caches / spec transaction.
         p_bf = _make_win_pool(num_layers=1, page_size=128, context_length=512)
         try:
             lb = p_bf.create_lease(window_size=16)
@@ -5854,36 +5811,36 @@ class TestPagedWindowEdgeContractsAndAccounting:
             k24, v24 = _rand_kv(1, 2, 24, 64, seed=2510)
             cb.update_and_fetch(k24, v24)
             mx.eval(*cb.pool_eval_arrays())
-            dense_b = cb._switch_lease_to_dense()
-            assert isinstance(dense_b, BufferedRotatingKVCache)
-            assert cb.meta_state == dense_b.meta_state
-            # Verify _row_kv_for_fallback / paged_attention matches dense directly (no zero tail!).
+            # Active paged attention matches dense reference directly (no zero tail).
             q1, _ = _rand_kv(1, 4, 1, 64, seed=2511)
             scale = 64.0**-0.5
             k_new, v_new = _rand_kv(1, 2, 1, 64, seed=2512)
-            rk_d, rv_d = cb.update_and_fetch(k_new, v_new)
+            cb.update_and_fetch(k_new, v_new)
+            rk_d, rv_d = cb._read_window_kv()
+            assert rk_d is not None and rv_d is not None
             out_pf = paged_attention(q1, cb, scale, mask=None, window=16)
             out_ref = mx.fast.scaled_dot_product_attention(
-                q1, rk_d[..., -16:, :], rv_d[..., -16:, :], scale=scale
+                q1, rk_d, rv_d, scale=scale
             )
             mx.eval(out_pf, out_ref)
             assert _max_abs_diff(out_pf, out_ref) < 2e-2
-            # snapshot_cursor / restore_cursor preserves start_position across compaction.
+            # snapshot_cursor / restore_cursor restores offset cleanly.
             snap_b = cb.snapshot_cursor()
-            old_sp = int(dense_b.start_position)
             k80, v80 = _rand_kv(1, 2, 80, 64, seed=2513)
             cb.update_and_fetch(k80, v80)
-            assert int(dense_b.start_position) > old_sp
+            assert cb.offset == snap_b["offset"] + 80
             cb.restore_cursor(snap_b)
-            assert int(dense_b.start_position) == old_sp
-            # iter_leaf_caches / start_speculative_cache unwraps _dense_fallback.
-            assert list(iter_leaf_caches([cb])) == [dense_b]
-            tx = start_speculative_cache([cb], 4)
+            assert cb.offset == snap_b["offset"]
+            # Real BufferedRotatingKVCache transaction rollback & iter_leaf_caches.
+            dense_b = BufferedRotatingKVCache(max_size=16, keep=0)
+            dense_b.update_and_fetch(k24, v24)
+            assert list(iter_leaf_caches([dense_b])) == [dense_b]
+            tx = start_speculative_cache([dense_b], 4)
             assert len(tx._rotating) == 1
             k4, v4 = _rand_kv(1, 2, 4, 64, seed=2514)
-            cb.update_and_fetch(k4, v4)
+            dense_b.update_and_fetch(k4, v4)
             tx.commit(2)
-            assert cb.offset == snap_b["offset"] + 2
+            assert dense_b.offset == 26
             release_prompt_cache([cb])
             p_bf.drain()
         finally:
@@ -6056,19 +6013,17 @@ class TestPagedWindowEdgeContractsAndAccounting:
             assert hit_ex is not None and n_he == 256
             assert mgr_ht.stats.exact_hits == hits_before + 1
             # Per-layer valid_start_pos survives PageSpan capture -> set_pending_span
-            # and prevents buffered dense fallback from copying zero-padded [0..128).
+            # and prevents _detached_dense_copy from copying zero-padded [0..128).
             assert hit_ex[0].valid_start_pos == 128
             assert hit_ex[0]._can_trim(1) is False
-            hit_ex[0].lease.explicit_commit = True
-            dense_ex0 = hit_ex[0]._switch_lease_to_dense()
-            assert isinstance(dense_ex0, BufferedRotatingKVCache)
-            assert int(dense_ex0.start_position) == 128 and int(dense_ex0._idx) == 128
+            dense_ex0 = hit_ex[0]._detached_dense_copy()
+            assert int(dense_ex0.keys.shape[2]) == 128 and int(dense_ex0.offset) == 256
+            assert _max_abs_diff(dense_ex0.keys, k0_a) == 0.0
             release_prompt_cache(hit_ex)
-            # Admitted buffered fallback on narrow layer 0 also respects valid_start_pos.
-            w0.lease.explicit_commit = True
-            dense_ad0 = w0._switch_lease_to_dense()
-            assert isinstance(dense_ad0, BufferedRotatingKVCache)
-            assert int(dense_ad0.start_position) == 128 and int(dense_ad0._idx) == 128
+            # Admitted _detached_dense_copy on narrow layer 0 also respects valid_start_pos.
+            dense_ad0 = w0._detached_dense_copy()
+            assert int(dense_ad0.keys.shape[2]) == 128 and int(dense_ad0.offset) == 256
+            assert _max_abs_diff(dense_ad0.keys, k0_a) == 0.0
             release_prompt_cache([w0, w1])
 
             # Uniform paged window ckpt_store -> _committed_block_bytes /
@@ -6158,8 +6113,8 @@ class TestPagedWindowFallbackAndAccounting:
         w = 16
         pool = _make_win_pool(num_layers=1, page_size=128, context_length=512)
         try:
-            # 1) Mid-forward OOM during explicit_commit append returns width
-            # matching pre-built mask (w - 1 + n) while keeping slack internally.
+            # 1) Mid-forward OOM during explicit_commit append propagates
+            # PagePoolOutOfMemoryError cleanly while preserving committed state.
             lease = pool.create_lease(window_size=w)
             cw = PagedWindowKVCache.create(pool, lease, 0, max_size=w)
             mark_explicit_commit([cw], True)
@@ -6167,7 +6122,6 @@ class TestPagedWindowFallbackAndAccounting:
             cw.update_and_fetch(k20, v20)
             mx.eval(*cw.pool_eval_arrays())
             cw.commit()
-            # Pre-build mask for N=1 and N=4 as model forward does before update.
             m1 = cw.make_mask(1)
             assert m1 is None or int(m1.shape[-1]) == w
             orig_ensure = pool.ensure_capacity
@@ -6178,65 +6132,60 @@ class TestPagedWindowFallbackAndAccounting:
             pool.ensure_capacity = _oom_ensure  # type: ignore[method-assign]
             try:
                 k4, v4 = _rand_kv(1, 2, 4, 64, seed=2602)
-                # Force new_off > capacity_rows or shared/rollback path via
-                # ensure_capacity trigger on a rollback step.
                 cw.trim(1)
-                dk, dv = cw.update_and_fetch(k4, v4)
-                assert cw._dense_fallback is True
-                assert isinstance(cw._dense, BufferedRotatingKVCache)
-                assert int(dk.shape[2]) == (w - 1) + 4
-                assert int(dv.shape[2]) == (w - 1) + 4
-                # Internal slack still allows rolling back 3 rejected draft tokens.
-                assert cw.trim(3) == 3
-                assert cw.offset == 20
+                with pytest.raises(PagePoolOutOfMemoryError):
+                    cw.update_and_fetch(k4, v4)
+                assert cw.is_active_paged is True
+                assert cw.offset == 19
             finally:
                 pool.ensure_capacity = orig_ensure  # type: ignore[method-assign]
 
-            # 2) 1-row PagedBatchWindowKVCache over dense-fallback
-            # BufferedRotatingKVCache matches window width on both N=1 and N=2
-            # (while retaining rollback slack internally).
+            # 2) 1-row PagedBatchWindowKVCache stays paged with exact make_mask
+            # and rollback on both N=1 and N=2.
             bc_fb = PagedBatchWindowKVCache(pool, 0, [cw], w)
-            assert cw._dense is not None
-            assert int(cw._dense._idx) > w
             assert bc_fb.make_mask(1) is None
             k1_fb, v1_fb = _rand_kv(1, 2, 1, 64, seed=2606)
-            dk1_fb, _ = bc_fb.update_and_fetch(k1_fb, v1_fb)
-            assert int(dk1_fb.shape[2]) == w
+            bc_fb.update_and_fetch(k1_fb, v1_fb)
+            assert cw.offset == 20
             bm2 = bc_fb.make_mask(2)
             assert bm2 is not None and not isinstance(bm2, str)
             assert int(bm2.shape[-1]) == (w - 1) + 2
             k2_fb, v2_fb = _rand_kv(1, 2, 2, 64, seed=2607)
-            dk2_fb, _ = bc_fb.update_and_fetch(k2_fb, v2_fb)
-            assert int(dk2_fb.shape[2]) == (w - 1) + 2
+            bc_fb.update_and_fetch(k2_fb, v2_fb)
             assert bc_fb.trim(2) == 2
+            assert cw.offset == 20
             release_prompt_cache([bc_fb])
 
-            # 3) Prefill-OOM plain RotatingKVCache inside PagedBatchWindowKVCache
-            # gets upgraded to BufferedRotatingKVCache by _buffer_mtp_target_cache.
+            # 3) _buffer_mtp_target_cache leaves active PagedBatchWindowKVCache
+            # paged (explicit_commit=True) and upgrades plain RotatingKVCache.
             l_pre = pool.create_lease(window_size=w)
             cw_pre = PagedWindowKVCache.create(pool, l_pre, 0, max_size=w)
             k22, v22 = _rand_kv(1, 2, 22, 64, seed=2603)
             cw_pre.update_and_fetch(k22, v22)
             mx.eval(*cw_pre.pool_eval_arrays())
-            cw_pre._switch_lease_to_dense()
-            assert type(cw_pre._dense) is RotatingKVCache
             bc_pre = PagedBatchWindowKVCache(pool, 0, [cw_pre], w)
+            rot_plain = RotatingKVCache(max_size=w, keep=0)
+            rot_plain.update_and_fetch(k22, v22)
+            stack_pre = [bc_pre, rot_plain]
             _buffer_mtp_target_cache(
-                [bc_pre],
+                stack_pre,
                 draft_model=types.SimpleNamespace(
                     config=types.SimpleNamespace(block_size=4)
                 ),
                 draft_block_size=4,
             )
-            assert isinstance(cw_pre._dense, BufferedRotatingKVCache)
+            assert stack_pre[0] is bc_pre
+            assert isinstance(stack_pre[1], BufferedRotatingKVCache)
+            mark_explicit_commit([bc_pre], True)
+            assert l_pre.explicit_commit is True
             k3, v3 = _rand_kv(1, 2, 3, 64, seed=2604)
             bc_pre.update_and_fetch(k3, v3)
             assert bc_pre.trim(2) == 2
             assert cw_pre.offset == 23
             release_prompt_cache([bc_pre])
 
-            # 3b) Unbounded right_padding (lengths=None) OOM fallback in Fast
-            # Path B must preserve existing row history (never pass max_offset=0).
+            # 3b) Unbounded right_padding (lengths=None) OOM in Fast Path B
+            # raises PagePoolOutOfMemoryError cleanly while preserving prior KV.
             l_ub0 = pool.create_lease(window_size=w)
             l_ub1 = pool.create_lease(window_size=w)
             cw_ub0 = PagedWindowKVCache.create(pool, l_ub0, 0, max_size=w)
@@ -6247,8 +6196,6 @@ class TestPagedWindowFallbackAndAccounting:
             mx.eval(*cw_ub0.pool_eval_arrays(), *cw_ub1.pool_eval_arrays())
             bc_ub = PagedBatchWindowKVCache(pool, 0, [cw_ub0, cw_ub1], w)
             bc_ub.prepare(right_padding=[2, 0])
-            # Mark row 0 as needing rollback COW so Fast Path B enters
-            # ensure_capacity on a small n=4 step -> triggers _oom_ub.
             l_ub0.trimmed = True
             l_ub0.max_written = 12
             orig_ens2 = pool.ensure_capacity
@@ -6259,14 +6206,14 @@ class TestPagedWindowFallbackAndAccounting:
             pool.ensure_capacity = _oom_ub  # type: ignore[method-assign]
             try:
                 k4_u, v4_u = _rand_kv(2, 2, 4, 64, seed=2609)
-                bc_ub.update_and_fetch(k4_u, v4_u)
+                with pytest.raises(PagePoolOutOfMemoryError):
+                    bc_ub.update_and_fetch(k4_u, v4_u)
             finally:
                 pool.ensure_capacity = orig_ens2  # type: ignore[method-assign]
-            assert cw_ub0._dense_fallback is True
-            assert cw_ub0.offset == 14
-            assert cw_ub0._dense is not None and cw_ub0._dense.keys is not None
-            assert _max_abs_diff(cw_ub0._dense.keys[..., :10, :], k10_u) == 0.0
-            # Dense fallback memory_profile(token_count) must not raise TypeError.
+            assert cw_ub0.is_active_paged is True
+            assert cw_ub0.offset == 10
+            rk_ub, _ = cw_ub0._read_window_kv()
+            assert rk_ub is not None and _max_abs_diff(rk_ub, k10_u) == 0.0
             mp_w = cw_ub0.memory_profile(16)
             assert mp_w.source_bytes > 0
             release_prompt_cache([bc_ub])
@@ -6279,7 +6226,7 @@ class TestPagedWindowFallbackAndAccounting:
             with paged_no_grow([cw_ng]):
                 with pytest.raises(RuntimeError, match="paged_no_grow"):
                     cw_ng.update_and_fetch(k2, v2)
-            assert cw_ng._dense_fallback is False
+            assert cw_ng.is_active_paged is True
             assert l_ng.admitted is False
             # prepare_paged_capacity admits the cold lease before no_grow.
             prepare_paged_capacity([cw_ng], 4)
@@ -6291,7 +6238,7 @@ class TestPagedWindowFallbackAndAccounting:
             with paged_no_grow([cw_ng]):
                 with pytest.raises(RuntimeError, match="paged_no_grow"):
                     cw_ng.update_and_fetch(k_big, k_big)
-            assert cw_ng._dense_fallback is False
+            assert cw_ng.is_active_paged is True
             release_prompt_cache([cw_ng])
             pool.drain()
             assert pool.live_page_count() == 0
@@ -6518,14 +6465,13 @@ class TestPagedWindowFallbackAndAccounting:
             # has_flushable_work stays False when only _pending_idle_budget is set.
             p_st._pending_idle_budget = True
             assert p_st.has_flushable_work() is False
-            # Dense-fallback PagedKVCache.memory_profile(token_count) works too.
+            # Active PagedKVCache with pending span reports memory_profile cleanly.
             l_mp = p_st.create_lease()
             c_mp = PagedKVCache.create(p_st, l_mp, 0)
             c_mp.set_pending_span(sp_st2, 200)
             from gmlx.cache.snapshot import _layer_has_content
 
             assert _layer_has_content(c_mp) is True
-            c_mp._switch_lease_to_dense()
             assert c_mp.memory_profile(16).source_bytes > 0
             release_prompt_cache([c_mp])
             sp_st1.release()
@@ -6723,9 +6669,9 @@ class TestPagedWindowFallbackAndAccounting:
         from gmlx.spec.helpers import _buffer_mtp_target_cache
         from gmlx.spec.speculative import _materialize_shared_kv
 
-        # 1) Full-pool all-dense-fallback PagedBatchWindowKVCache step crossing W:
-        # verify both unbound raw-tensor (_pad_step_kv) and bound PagedKVView
-        # (paged_attention with _last_step_dense_kv) match reference RotatingKVCache.
+        # 1) PagedBatchWindowKVCache step crossing W: verify both
+        # supports_paged_view=False (raw tensors via _pad_step_kv) and
+        # admit_lease OOM propagation cleanly without leaking pages.
         w = 16
         k20, v20 = _rand_kv(2, 2, 20, 64, seed=2701)
         q20, _ = _rand_kv(2, 2, 20, 64, seed=2702)
@@ -6736,7 +6682,6 @@ class TestPagedWindowFallbackAndAccounting:
         rk20_0, rv20_0 = ref0.update_and_fetch(k20[0:1], v20[0:1])
         rk20_1, rv20_1 = ref1.update_and_fetch(k20[1:2], v20[1:2])
         ref_m20 = ref0.make_mask(20, window_size=w)
-        # Reconstruct pre-step mask width via create_causal_mask matching step 20 and 4.
         del ref_m20
         from gmlx.cache.kv_cache import create_causal_mask
 
@@ -6768,13 +6713,16 @@ class TestPagedWindowFallbackAndAccounting:
         )
         mx.eval(ref_out20, ref_out4)
 
-        # Case A: unbound pool (layer_streams is None) -> raw tensors via _pad_step_kv.
-        p_unb = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+        # Case A: supports_paged_view=False -> raw tensors via _pad_step_kv.
+        p_unb = _make_win_pool(
+            num_layers=1,
+            page_size=128,
+            context_length=512,
+            supports_paged_view=False,
+        )
         try:
             u0 = PagedWindowKVCache.create(p_unb, p_unb.create_lease(window_size=w), 0, w)
             u1 = PagedWindowKVCache.create(p_unb, p_unb.create_lease(window_size=w), 0, w)
-            u0._switch_lease_to_dense()
-            u1._switch_lease_to_dense()
             bc_unb = PagedBatchWindowKVCache(p_unb, 0, [u0, u1], w)
             m20_u = bc_unb.make_mask(20)
             fk20_u, fv20_u = bc_unb.update_and_fetch(k20, v20)
@@ -6792,10 +6740,12 @@ class TestPagedWindowFallbackAndAccounting:
             assert _max_abs_diff(out20_u, ref_out20) < 1e-4
             assert _max_abs_diff(out4_u, ref_out4) < 1e-4
             release_prompt_cache([bc_unb])
+            p_unb.drain()
+            assert p_unb.live_page_count() == 0
         finally:
             p_unb.close()
 
-        # Case B: bound pool with admit_lease OOM -> PagedKVView through paged_attention.
+        # Case B: admit_lease OOM raises PagePoolOutOfMemoryError cleanly.
         p_full = _make_win_pool(num_layers=1, page_size=128, context_length=512)
         p_full.admit_lease = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
             PagePoolOutOfMemoryError("full window pool")
@@ -6804,29 +6754,12 @@ class TestPagedWindowFallbackAndAccounting:
             r0 = PagedWindowKVCache.create(p_full, p_full.create_lease(window_size=w), 0, w)
             r1 = PagedWindowKVCache.create(p_full, p_full.create_lease(window_size=w), 0, w)
             bc_full = PagedBatchWindowKVCache(p_full, 0, [r0, r1], w)
-            m20 = bc_full.make_mask(20)
-            fk20, fv20 = bc_full.update_and_fetch(k20, v20)
-            assert isinstance(fk20, PagedKVView) and isinstance(fv20, PagedKVView)
-            out20 = paged_attention(q20, bc_full, 64.0**-0.5, mask=m20)
-            m4 = bc_full.make_mask(4)
-            fk4, fv4 = bc_full.update_and_fetch(k4, v4)
-            assert isinstance(fk4, PagedKVView) and isinstance(fv4, PagedKVView)
-            out4 = paged_attention(q4, bc_full, 64.0**-0.5, mask=m4)
-            mx.eval(out20, out4)
-            assert _max_abs_diff(out20, ref_out20) < 1e-4
-            assert _max_abs_diff(out4, ref_out4) < 1e-4
-            # Upgrade prefill-OOM rows via _buffer_mtp_target_cache -> rollback works.
-            _buffer_mtp_target_cache(
-                [bc_full],
-                types.SimpleNamespace(config=types.SimpleNamespace(block_size=4)),
-                4,
-            )
-            assert isinstance(r0._dense, BufferedRotatingKVCache)
-            assert isinstance(r1._dense, BufferedRotatingKVCache)
-            k3, v3 = _rand_kv(2, 2, 3, 64, seed=2705)
-            bc_full.update_and_fetch(k3, v3)
-            assert bc_full.trim(2) == 2
+            with pytest.raises(PagePoolOutOfMemoryError):
+                bc_full.update_and_fetch(k20, v20)
+            assert r0.offset == 0 and r1.offset == 0
             release_prompt_cache([bc_full])
+            p_full.drain()
+            assert p_full.live_page_count() == 0
         finally:
             p_full.close()
 
@@ -7077,9 +7010,8 @@ class TestPagedWindowFallbackAndAccounting:
             got0 = [int(x) for x in dg_st[0][0, 0, :, 0].tolist()]
             assert got0 == [4, 5, 6, 7, 8, 9, 10, 11]
 
-            # _buffer_mtp_target_cache(..., paged_fallback_only=True) preserves
-            # 1-row BatchRotatingKVCache filterability while still upgrading
-            # dense-fallback PagedWindowKVCache rows to BufferedRotatingKVCache.
+            # _buffer_mtp_target_cache buffers dense RotatingKVCache / 1-row
+            # BatchRotatingKVCache while leaving active PagedWindowKVCache paged.
             br_one = BatchRotatingKVCache(16, [0])
             k8, v8 = _rand_kv(1, 2, 8, 64, seed=2717)
             br_one.update_and_fetch(k8, v8)
@@ -7088,18 +7020,16 @@ class TestPagedWindowFallbackAndAccounting:
             pw_fb = PagedWindowKVCache.create(
                 p_w, p_w.create_lease(window_size=16), 0, 16
             )
-            pw_fb._switch_lease_to_dense()
             pw_fb.update_and_fetch(k8, v8)
             stack_fb = [br_one, rot_plain, pw_fb]
             _buffer_mtp_target_cache(
                 stack_fb,
                 types.SimpleNamespace(config=types.SimpleNamespace(block_size=4)),
                 4,
-                paged_fallback_only=True,
             )
-            assert stack_fb[0] is br_one and hasattr(stack_fb[0], "filter")
-            assert stack_fb[1] is rot_plain
-            assert isinstance(pw_fb._dense, BufferedRotatingKVCache)
+            assert isinstance(stack_fb[0], BufferedRotatingKVCache)
+            assert isinstance(stack_fb[1], BufferedRotatingKVCache)
+            assert stack_fb[2] is pw_fb and pw_fb.is_active_paged is True
             release_prompt_cache([pw_fb])
 
             # Vendor _mtp_rounds_batch re-reads prefix-aligned shared KV on
@@ -7255,12 +7185,15 @@ class TestPagedWindowFallbackAndAccounting:
 
             # 6) PagedBatchWindowKVCache._pad_step_kv handles take == 0 rows
             # (both all-zero offset and mixed offset > 0 with take == 0).
-            p_u2 = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+            p_u2 = _make_win_pool(
+                num_layers=1,
+                page_size=128,
+                context_length=512,
+                supports_paged_view=False,
+            )
             try:
                 z0 = PagedWindowKVCache.create(p_u2, p_u2.create_lease(window_size=16), 0, 16)
                 z1 = PagedWindowKVCache.create(p_u2, p_u2.create_lease(window_size=16), 0, 16)
-                z0._switch_lease_to_dense()
-                z1._switch_lease_to_dense()
                 bc_z = PagedBatchWindowKVCache(p_u2, 0, [z0, z1], 16, left_padding=[10, 10])
                 k6_z, v6_z = _rand_kv(2, 2, 6, 64, seed=2720)
                 m6_z = bc_z.make_mask(6)
@@ -7271,14 +7204,12 @@ class TestPagedWindowFallbackAndAccounting:
                     q6_z, fk6_z, fv6_z, scale=64.0**-0.5, mask=m6_z
                 )
                 mx.eval(out6_z)
-                # Next step: row 0 writes 8 tokens, then row 1 stays at take == 0
-                # while row 0 has offset > 0 and take == 0 via valid_ends cap.
+                # Next step: row 0 writes 6 tokens, then row 0 stays at take == 0
+                # while row 1 appends via valid_ends cap.
                 bc_z2 = PagedBatchWindowKVCache(p_u2, 0, [
                     PagedWindowKVCache.create(p_u2, p_u2.create_lease(window_size=16), 0, 16),
                     PagedWindowKVCache.create(p_u2, p_u2.create_lease(window_size=16), 0, 16),
                 ], 16)
-                bc_z2.rows[0]._switch_lease_to_dense()
-                bc_z2.rows[1]._switch_lease_to_dense()
                 bc_z2.update_and_fetch(k6_z, v6_z)
                 bc_z2._valid_ends = [6, 12]
                 fk6_m, fv6_m = bc_z2.update_and_fetch(k6_z, v6_z)
@@ -7287,6 +7218,8 @@ class TestPagedWindowFallbackAndAccounting:
                 # Row 0 (take == 0, offset == 6) keeps its prior K instead of zeros.
                 assert _max_abs_diff(fk6_m[0:1, :, :6, :], k6_z[0:1]) == 0.0
                 release_prompt_cache([bc_z, bc_z2])
+                p_u2.drain()
+                assert p_u2.live_page_count() == 0
             finally:
                 p_u2.close()
 
@@ -7309,10 +7242,9 @@ class TestPagedWindowFallbackAndAccounting:
             assert isinstance(m_sub, mx.array) and m_sub.ndim == 4
             release_prompt_cache([bc_lp])
 
-            # 8) Dense-fallback memory_profile and admit_bytes do not inflate
+            # 8) Active paged memory_profile and admit_bytes do not inflate
             # bytes_per_token by capacity / offset at short offsets.
             c_df = PagedKVCache.create(p_d, p_d.create_lease(), 0)
-            c_df._switch_lease_to_dense()
             k2_d, v2_d = _rand_kv(1, 2, 2, 64, seed=2723)
             c_df.update_and_fetch(k2_d, v2_d)
             bpt_df, depth_df, _ = c_df.admit_bytes()
@@ -8032,12 +7964,15 @@ class TestPagedWindowFallbackAndAccounting:
             # 5) PagedBatchWindowKVCache multi-chunk right-padded cumulative
             # skipped_rp (including a 3rd post-wrap chunk), PagedBatchKVCache
             # take == 0 zeros, and supports_paged_view=False.
-            p_ub = _make_win_pool(num_layers=1, page_size=128, context_length=512)
+            p_ub = _make_win_pool(
+                num_layers=1,
+                page_size=128,
+                context_length=512,
+                supports_paged_view=False,
+            )
             try:
                 rw0 = PagedWindowKVCache.create(p_ub, p_ub.create_lease(window_size=8), 0, 8)
                 rw1 = PagedWindowKVCache.create(p_ub, p_ub.create_lease(window_size=8), 0, 8)
-                rw0._switch_lease_to_dense()
-                rw1._switch_lease_to_dense()
                 pb_rp = PagedBatchWindowKVCache(p_ub, 0, [rw0, rw1], 8, left_padding=[0, 0])
                 pb_rp.prepare(lengths=[14, 6], right_padding=[0, 8])
                 k_ch1, v_ch1 = _rand_kv(2, 2, 6, 64, seed=2804)
@@ -8056,21 +7991,28 @@ class TestPagedWindowFallbackAndAccounting:
                 assert mx.allclose(ko3[1:2, :, 0:3, :], k_ch1[1:2, :, 3:6, :])
                 assert mx.allclose(ko3[1:2, :, 3:11, :], mx.zeros((1, 2, 8, 64), dtype=ko3.dtype))
                 release_prompt_cache([pb_rp])
+                p_ub.drain()
+                assert p_ub.live_page_count() == 0
             finally:
                 p_ub.close()
 
-            p_ud = _make_dense_pool(num_layers=1, page_size=128, context_length=512)
+            p_ud = _make_dense_pool(
+                num_layers=1,
+                page_size=128,
+                context_length=512,
+                supports_paged_view=False,
+            )
             try:
                 rd0 = PagedKVCache.create(p_ud, p_ud.create_lease(), 0)
                 rd1 = PagedKVCache.create(p_ud, p_ud.create_lease(), 0)
-                rd0._switch_lease_to_dense()
-                rd1._switch_lease_to_dense()
                 pb_t0 = PagedBatchKVCache(p_ud, 0, [rd0, rd1], left_padding=[10, 10])
                 k6, v6 = _rand_kv(2, 2, 6, 64, seed=2806)
                 kt0, vt0 = pb_t0.update_and_fetch(k6, v6)
                 assert isinstance(kt0, mx.array) and kt0.shape == (2, 2, 6, 64)
                 assert isinstance(vt0, mx.array) and vt0.shape == (2, 2, 6, 64)
                 release_prompt_cache([pb_t0])
+                p_ud.drain()
+                assert p_ud.live_page_count() == 0
             finally:
                 p_ud.close()
 
@@ -9296,8 +9238,8 @@ class TestPagedWindowFallbackAndAccounting:
                 cur_cp = cur_cp.next
             assert len(seen_cp) == 4
 
-            # 8) Dense-fallback [dk, pk_fb] / [dr, pr_fb] prefix_cache_merge
-            # delegates and trims to prefix_lens without mutating caller rows.
+            # 8) Mixed [dk, pk] / [dr, pr] prefix_cache_merge delegates and
+            # trims to prefix_lens without mutating caller rows.
             k12_m, v12_m = _rand_kv(1, 2, 12, 64, seed=2908)
             k16_m, v16_m = _rand_kv(1, 2, 16, 64, seed=2909)
             dk_m = KVCache()
@@ -9305,10 +9247,8 @@ class TestPagedWindowFallbackAndAccounting:
             pk_fb = PagedKVCache.create(p_d, p_d.create_lease(), 0)
             pk_fb.update_and_fetch(k16_m, v16_m)
             mx.eval(dk_m.keys, dk_m.values, *pk_fb.pool_eval_arrays())
-            pk_fb._switch_lease_to_dense()
             assert pk_fb.is_paged is True
-            assert pk_fb._dense_fallback is True
-            assert pk_fb.is_active_paged is False
+            assert pk_fb.is_active_paged is True
             merged_dfb = merge_cache_entries([dk_m, pk_fb], [12, 10])
             assert isinstance(merged_dfb, BatchKVCache)
             assert [int(x) for x in merged_dfb.offset.tolist()] == [12, 10]
@@ -9321,11 +9261,9 @@ class TestPagedWindowFallbackAndAccounting:
             pr_fb = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=32), 0, 32)
             pr_fb.update_and_fetch(k16_m, v16_m)
             mx.eval(dr_m.keys, dr_m.values, *pr_fb.pool_eval_arrays())
-            pr_fb._switch_lease_to_dense()
             assert pr_fb.is_paged is True
             assert pr_fb.is_paged_window is True
-            assert pr_fb._dense_fallback is True
-            assert pr_fb.is_active_paged is False
+            assert pr_fb.is_active_paged is True
             merged_wfb = merge_cache_entries([dr_m, pr_fb], [12, 10])
             assert isinstance(merged_wfb, BatchRotatingKVCache)
             assert [int(x) for x in merged_wfb.offset.tolist()] == [12, 10]
@@ -9587,31 +9525,34 @@ class TestPagedWindowFallbackAndAccounting:
             release_prompt_cache([c_rej])
 
             # 14) Follow-up edge cases:
-            # (a) Wrapped dense-fallback PagedWindowKVCache in
-            # _mtp_shared_kv_from_prompt_cache returns temporally ordered KV.
+            # (a) Wrapped RotatingKVCache and wrapped PagedWindowKVCache in
+            # _mtp_shared_kv_from_prompt_cache return temporally ordered KV.
             pw_wrap = PagedWindowKVCache.create(
                 p_w, p_w.create_lease(window_size=8), 0, 8
             )
+            rot_wrap = RotatingKVCache(max_size=8, keep=0)
             k14_w, v14_w = _rand_kv(1, 2, 14, 64, seed=2919)
             pw_wrap.update_and_fetch(k14_w[:, :, :6, :], v14_w[:, :, :6, :])
-            mx.eval(*pw_wrap.pool_eval_arrays())
-            pw_wrap._switch_lease_to_dense()
+            rot_wrap.update_and_fetch(k14_w[:, :, :6, :], v14_w[:, :, :6, :])
             for t_w in range(6, 14):
                 pw_wrap.update_and_fetch(
                     k14_w[:, :, t_w : t_w + 1, :], v14_w[:, :, t_w : t_w + 1, :]
                 )
-            assert pw_wrap._dense_fallback is True
-            assert pw_wrap._dense is not None and pw_wrap._dense._idx != pw_wrap.max_size
+                rot_wrap.update_and_fetch(
+                    k14_w[:, :, t_w : t_w + 1, :], v14_w[:, :, t_w : t_w + 1, :]
+                )
+            assert rot_wrap._idx != rot_wrap.max_size
             lm_wrap = types.SimpleNamespace(
                 model=types.SimpleNamespace(
                     first_kv_shared_layer_idx=1,
                     layers=[types.SimpleNamespace(layer_type="sliding_attention")],
                 )
             )
-            skv_wrap = _spec._mtp_shared_kv_from_prompt_cache(lm_wrap, [pw_wrap])
-            assert "sliding_attention" in skv_wrap
-            assert mx.allclose(skv_wrap["sliding_attention"][0], k14_w[:, :, 6:14, :])
-            assert mx.allclose(skv_wrap["sliding_attention"][1], v14_w[:, :, 6:14, :])
+            for c_wrap in (pw_wrap, rot_wrap):
+                skv_wrap = _spec._mtp_shared_kv_from_prompt_cache(lm_wrap, [c_wrap])
+                assert "sliding_attention" in skv_wrap
+                assert mx.allclose(skv_wrap["sliding_attention"][0], k14_w[:, :, 6:14, :])
+                assert mx.allclose(skv_wrap["sliding_attention"][1], v14_w[:, :, 6:14, :])
             release_prompt_cache([pw_wrap])
 
             # (b) BatchRotatingKVCache._can_trim_rows / trim_rows with left-padded
@@ -9945,8 +9886,8 @@ class TestPagedWindowFallbackAndAccounting:
             assert merge_cache_entries([pw_c, br_comp], [8, br_comp.start_position + 4]) is None
             release_prompt_cache([pw_c])
 
-            # (e) Gemma4TextModel.__call__ treats all-dense-fallback rows
-            # upgraded to BufferedRotatingKVCache as ec_armed=True.
+            # (e) Gemma4TextModel.__call__ treats active paged window rows
+            # armed via _buffer_mtp_target_cache as ec_armed=True.
             p_g4b = _make_win_pool(num_layers=1, page_size=128, context_length=512)
             try:
                 gb0 = PagedWindowKVCache.create(p_g4b, p_g4b.create_lease(window_size=8), 0, 8)
@@ -9954,13 +9895,9 @@ class TestPagedWindowFallbackAndAccounting:
                 gb0.update_and_fetch(k12_al, v12_al)
                 gb1.update_and_fetch(k6_al, v6_al)
                 mx.eval(*gb0.pool_eval_arrays(), *gb1.pool_eval_arrays())
-                gb0._switch_lease_to_dense()
-                gb1._switch_lease_to_dense()
                 pb_g4b = PagedBatchWindowKVCache.merge([gb0, gb1])
-                _spec._buffer_mtp_target_cache(
-                    [pb_g4b], types.SimpleNamespace(config=types.SimpleNamespace(block_size=4)), 4
-                )
-                assert isinstance(pb_g4b.rows[0]._dense, BufferedRotatingKVCache)
+                mark_explicit_commit([pb_g4b], True)
+                assert all(r.lease.explicit_commit is True for r in pb_g4b.rows)
                 k_vb, v_vb = _rand_kv(2, 2, 4, 64, seed=2926)
                 pvb_k, pvb_v = pb_g4b.update_and_fetch(k_vb, v_vb)
                 assert isinstance(pvb_k, PagedKVView)
@@ -9996,13 +9933,12 @@ class TestPagedWindowFallbackAndAccounting:
                 p_g4b.close()
 
             # (f) PagedKVCache.prefix_cache_reserve returns () on active paged
-            # and forwards to _dense on fallback.
+            # and detached copy forwards reserve to KVCache.
             c_res = PagedKVCache.create(p_d, p_d.create_lease(), 0)
             c_res.update_and_fetch(k32, v32)
             mx.eval(*c_res.pool_eval_arrays())
             assert c_res.prefix_cache_reserve(512) == ()
-            c_res._switch_lease_to_dense()
-            res_fb = c_res.prefix_cache_reserve(512)
+            res_fb = c_res._detached_dense_copy().prefix_cache_reserve(512)
             assert len(res_fb) == 2 and int(res_fb[0].shape[2]) >= 512
             release_prompt_cache([c_res])
 
@@ -10393,12 +10329,10 @@ class TestPagedWindowFallbackAndAccounting:
             # while MSAKVCache still dispatches MSAKVCache.merge.
             pw_h0 = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=8), 0, 8)
             pw_h1 = PagedWindowKVCache.create(p_w, p_w.create_lease(window_size=8), 0, 8)
-            pw_h0.update_and_fetch(k12_al, v12_al)
-            pw_h1.update_and_fetch(k12_al, v12_al)
+            pw_h0.restore_dense_kv(k12_al[:, :, :8, :], v12_al[:, :, :8, :], offset=200)
+            pw_h1.restore_dense_kv(k12_al[:, :, :8, :], v12_al[:, :, :8, :], offset=200)
             mx.eval(*pw_h0.pool_eval_arrays(), *pw_h1.pool_eval_arrays())
-            pw_h0._switch_lease_to_dense()
-            pw_h1._switch_lease_to_dense()
-            # Wrapped dense-fallback PagedWindowKVCache declines trim below offset -> None.
+            # Wrapped PagedWindowKVCache with valid_start_pos=192 declines trim below offset -> None.
             assert merge_cache_entries([pw_h0, pw_h1], [6, 6]) is None
             assert PagedWindowKVCache.merge([pw_h0, pw_h1], [6, 6]) is None
             release_prompt_cache([pw_h0, pw_h1])

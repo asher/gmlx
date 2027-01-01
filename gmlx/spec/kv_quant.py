@@ -30,7 +30,7 @@ def dequantize_lift_cache(c):
     lifted = BatchKVCache([0])
     if c.offset:
         lifted.update_and_fetch(*_dequantized_kv(c))
-        if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+        if getattr(c, "is_paged", False):
             mx.async_eval(lifted.keys, lifted.values)
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
@@ -93,15 +93,12 @@ def dequantize_exact_row(row):
             for m in entry.caches:
                 _collect_quant_leases(m)
             return
-        if getattr(entry, "_dense_fallback", False):
-            return
         if getattr(entry, "is_paged_quant", False):
             if getattr(entry, "is_paged_batch", False):
                 for r in getattr(entry, "rows", ()):
-                    if not getattr(r, "_dense_fallback", False):
-                        ls = getattr(r, "_lease", None)
-                        if ls is not None:
-                            quant_lease_ids.add(id(ls))
+                    ls = getattr(r, "_lease", None)
+                    if ls is not None:
+                        quant_lease_ids.add(id(ls))
             else:
                 ls = getattr(entry, "_lease", None)
                 if ls is not None:
@@ -115,16 +112,13 @@ def dequantize_exact_row(row):
             out = KVCache()
             if c.offset:
                 out.update_and_fetch(*_dequantized_kv(c))
-                if getattr(c, "is_paged", False) and not getattr(
-                    c, "_dense_fallback", False
-                ):
+                if getattr(c, "is_paged", False):
                     mx.async_eval(out.keys, out.values)
             return out
         if (
             quant_lease_ids
             and getattr(c, "is_paged", False)
             and not getattr(c, "is_paged_batch", False)
-            and not getattr(c, "_dense_fallback", False)
             and id(getattr(c, "_lease", None)) in quant_lease_ids
             and hasattr(c, "_detached_dense_copy")
         ):
@@ -139,11 +133,9 @@ def dequantize_exact_row(row):
         if (
             quant_lease_ids
             and getattr(c, "is_paged_batch", False)
-            and not getattr(c, "_dense_fallback", False)
             and hasattr(c, "to_dense_batch")
             and any(
-                not getattr(r, "_dense_fallback", False)
-                and id(getattr(r, "_lease", None)) in quant_lease_ids
+                id(getattr(r, "_lease", None)) in quant_lease_ids
                 for r in getattr(c, "rows", ())
             )
         ):
@@ -174,7 +166,7 @@ def kvarn_lift_cache(c):
     if c.offset:
         keys, values = c._raw_single()
         lifted.update_and_fetch(keys, values)
-        if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+        if getattr(c, "is_paged", False):
             mx.async_eval(lifted.keys, lifted.values)
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
@@ -221,14 +213,9 @@ def lift_single_cache(c):
         if not kvarn_row_ends_ok():
             return kvarn_lift_cache(c)
         if getattr(c, "is_paged_kvarn", False):
-            if not getattr(c, "_dense_fallback", False):
-                from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache
+            from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache
 
-                lifted = PagedBatchKVarNKVCache.merge([c])
-            else:
-                from gmlx.cache.kvarn_cache import BatchKVarNKVCache
-
-                lifted = BatchKVarNKVCache.merge([c._detached_dense_copy()])
+            lifted = PagedBatchKVarNKVCache.merge([c])
         else:
             from gmlx.cache.kvarn_cache import BatchKVarNKVCache
 
@@ -261,7 +248,6 @@ def lift_host_cache_stack(caches) -> list:
         if (
             getattr(entry, "is_paged_quant", False)
             and not getattr(entry, "is_paged_batch", False)
-            and not getattr(entry, "_dense_fallback", False)
             and getattr(entry, "_lease", None) is not None
         ):
             quant_lease_ids.add(id(entry._lease))
@@ -289,7 +275,6 @@ def lift_host_cache_stack(caches) -> list:
             and getattr(c, "is_paged", False)
             and not getattr(c, "is_paged_batch", False)
             and not getattr(c, "is_paged_quant", False)
-            and not getattr(c, "_dense_fallback", False)
             and id(getattr(c, "_lease", None)) in quant_lease_ids
             and hasattr(c, "_detached_dense_copy")
         ):

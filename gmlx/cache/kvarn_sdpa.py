@@ -870,7 +870,6 @@ def _fused_ok(q, cache, *, is_batch: bool = False) -> bool:
         return False
     is_paged_active = bool(
         getattr(cache, "is_paged_kvarn", False)
-        and not getattr(cache, "_dense_fallback", False)
         and getattr(cache, "n_sealed", 0) > 0
     )
     is_split_single_paged = bool(
@@ -927,9 +926,7 @@ def _lse_merge(out_a, lse_a, out_b, lse_b):
 
 
 def _decode(q, cache, scale):
-    if getattr(cache, "is_paged_kvarn", False) and not getattr(
-        cache, "_dense_fallback", False
-    ):
+    if getattr(cache, "is_paged_kvarn", False):
         return _decode_paged_single(q, cache, scale)
     if _fa_route(q, cache):
         return _decode_fa(q, cache, scale)
@@ -1407,9 +1404,7 @@ def _decode_vector_one(q, cache, scale):
 
 
 def _decode_batch(q, cache, scale, starts, ends):
-    if getattr(cache, "is_paged_kvarn", False) and not getattr(
-        cache, "_dense_fallback", False
-    ):
+    if getattr(cache, "is_paged_kvarn", False):
         return _decode_batch_pool(q, cache, scale, starts, ends)
     kvh = cache.stage_k.shape[1]
     n = _vector_chunks(
@@ -1669,12 +1664,6 @@ def kvarn_attention(q, cache, scale, mask, sinks=None, starts=None, ends=None):
             "[kvarn] attention sinks reached the kvarn route; this arch "
             "should have been declined at cache build time."
         )
-    if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
-        if starts is not None and starts is getattr(cache, "starts_mx", None):
-            starts = cache._dense.starts_mx
-        if ends is not None and ends is getattr(cache, "ends_mx", None):
-            ends = cache._dense.ends_mx
-        cache = cache._dense
     if isinstance(cache, BatchKVarNKVCache):
         qL = q.shape[2]
         if starts is None:

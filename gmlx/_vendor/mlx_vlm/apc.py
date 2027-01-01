@@ -5304,9 +5304,7 @@ def make_warm_batch_kv_cache_multi(
                 c_p = wc_p[layer_idx]
                 if getattr(c_p, "kv_quant_unsupported", False):
                     layer_has_unsup = True
-                if getattr(c_p, "is_paged", False) and not getattr(
-                    c_p, "_dense_fallback", False
-                ):
+                if getattr(c_p, "is_paged", False):
                     layer_has_paged_warm = True
             warm_k, warm_v = (
                 (sample_k, sample_v)
@@ -5548,9 +5546,7 @@ def extract_prompt_cache_from_batch(
             row_cache = getattr(c, "row_cache", None)
             if callable(row_cache):
                 rc = row_cache(batch_idx)
-                if getattr(rc, "is_paged", False) and not getattr(
-                    rc, "_dense_fallback", False
-                ):
+                if getattr(rc, "is_paged", False):
                     return rc
                 # gmlx: also borrow CacheList row views holding active paged
                 # children (e.g. BatchHyV4KVCache full+indexer layers).
@@ -5717,23 +5713,14 @@ def harvest_blocks_from_batch_cache(
     (continuous-batching prefill). With ``batch_idx`` unset, harvests a
     single-request cache. Either way, adds the new prefix to APC.
     """
-    # gmlx: sliding-window, kvarn, composite, and custom auxiliary caches
-    # (QSA/MSA/HyV4/Nemochonk) are not prefix-causal block-tier caches and must
-    # never be harvested into block-mode APC.
-    from .models.cache import BatchRotatingKVCache, CacheList, RotatingKVCache
+    # gmlx: check block-tier eligibility via family_registry so all sliding-
+    # window, kvarn, composite, and custom auxiliary caches are excluded uniformly.
+    from gmlx.cache.family_registry import (
+        is_block_harvest_eligible,
+        is_block_tier_eligible,
+    )
 
-    if any(
-        getattr(c, "is_paged_window", False)
-        or getattr(c, "is_paged_kvarn", False)
-        or getattr(c, "is_paged_qsa", False)
-        or getattr(c, "is_paged_msa", False)
-        or getattr(c, "is_paged_hy_v4", False)
-        or getattr(c, "is_paged_hy_v4_flash", False)
-        or getattr(c, "is_paged_nemochonk", False)
-        or getattr(c, "preserve_auxiliary_kv_state", False)
-        or isinstance(c, (RotatingKVCache, BatchRotatingKVCache, CacheList))
-        for c in (batch_caches or ())
-    ):
+    if any(not is_block_harvest_eligible(c) for c in (batch_caches or ())):
         return []
     # gmlx: zero-copy paged block harvest directly into PagedBlockHandles
     # (for lone paged stacks or PagedBatch* row views via c.row_cache(row)).
@@ -5744,9 +5731,6 @@ def harvest_blocks_from_batch_cache(
             and all(
                 getattr(c, "is_paged", False)
                 and not getattr(c, "is_paged_batch", False)
-                and not getattr(c, "is_paged_window", False)
-                and not getattr(c, "is_paged_kvarn", False)
-                and not getattr(c, "_dense_fallback", False)
                 and hasattr(c, "pool")
                 and hasattr(c, "lease")
                 for c in batch_caches
@@ -5759,8 +5743,6 @@ def harvest_blocks_from_batch_cache(
             row = 0 if batch_idx is None else int(batch_idx)
             if all(
                 getattr(c, "is_paged_batch", False)
-                and not getattr(c, "is_paged_window", False)
-                and not getattr(c, "is_paged_kvarn", False)
                 and 0 <= row < len(getattr(c, "rows", ()))
                 for c in batch_caches
             ):
@@ -5768,9 +5750,7 @@ def harvest_blocks_from_batch_cache(
                 if (
                     all(
                         getattr(r, "is_paged", False)
-                        and not getattr(r, "is_paged_window", False)
-                        and not getattr(r, "is_paged_kvarn", False)
-                        and not getattr(r, "_dense_fallback", False)
+                        and is_block_tier_eligible(r)
                         for r in rc
                     )
                     and len({id(r.pool) for r in rc}) == 1

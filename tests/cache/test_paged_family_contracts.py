@@ -1,0 +1,1022 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Asher Feldman
+"""Parametrized lifecycle and dispatch contract tests across all paged KV families.
+
+Verifies the single-mode paged cache contract, CacheFamilySpec registry
+invariants, write-fence dependency propagation, LayerCacheMeta policy flag
+preservation, boundary OOM containment, and APC block-tier harvest gating
+across every paged single-row and batched cache family.
+"""
+
+from __future__ import annotations
+
+import types
+from typing import Any
+
+import mlx.core as mx
+import pytest
+
+from gmlx.cache.family_registry import (
+    all_family_specs,
+    apc_capability_for,
+    capture_exact_span_item,
+    ckpt_layout_tag,
+    copied_bytes_for_cache,
+    demote_paged_to_dense,
+    family_spec_for,
+    is_block_tier_eligible,
+    materialize_span_to_dense,
+    non_paged_bytes_for_cache,
+    paged_family_specs,
+    promote_single_to_batch,
+    restore_exact_span_item,
+)
+from gmlx.cache.kv_append import depends_keys
+from gmlx.cache.kv_cache import (
+    ArraysCache,
+    BatchKVCache,
+    BatchQuantizedKVCache,
+    BatchRotatingKVCache,
+    BufferedRotatingKVCache,
+    CacheList,
+    KVCache,
+    QuantizedKVCache,
+    RotatingKVCache,
+    release_prompt_cache,
+)
+from gmlx.cache.kvarn_cache import BatchKVarNKVCache, KVarNKVCache
+from gmlx.cache.page_pool import (
+    LayerPageSpan,
+    PagePool,
+    PagePoolOutOfMemoryError,
+)
+from gmlx.cache.paged_base import LayerCacheMeta
+from gmlx.cache.paged_kv import (
+    PagedBatchKVCache,
+    PagedBatchWindowKVCache,
+    PagedKVCache,
+    PagedWindowKVCache,
+    ingest_dense_stack_for_paged_batch,
+    kq_has_paged_batch_ops,
+    kq_has_paged_kvarn_ops,
+    mark_explicit_commit,
+)
+from gmlx.cache.paged_kvarn import (
+    PagedBatchKVarNKVCache,
+    PagedKVarNKVCache,
+)
+from gmlx.cache.paged_latent import (
+    PagedBatchNemochonkAttnCache,
+    PagedHyV4FlashKVCache,
+    PagedHyV4KVCache,
+    PagedMSAKVCache,
+    PagedNemochonkAttnCache,
+)
+from gmlx.cache.paged_qsa import (
+    PagedBatchQSAKVCache,
+    PagedQSAKVCache,
+    kq_has_paged_qsa_ops,
+)
+from gmlx.cache.paged_quant import (
+    PagedBatchQuantizedKVCache,
+    PagedQuantizedKVCache,
+)
+from gmlx.models.hy_v4.model import HyV4KVCache
+from gmlx.models.hy_v4_flash.model import HyV4FlashKVCache
+from gmlx.models.minimax_m3 import MSAKVCache
+from gmlx.models.nemochonk.cache import NemochonkAttnCache
+from gmlx.models.qwen4_exp.model import QSAKVCache
+from gmlx.serve.tick_guard import is_allocator_refusal, is_memory_error
+
+ALL_PAGED_FAMILIES: tuple[str, ...] = (
+    "kv",
+    "window",
+    "quant",
+    "kvarn",
+    "hy_v4",
+    "hy_v4_flash",
+    "msa",
+    "nemochonk",
+    "qsa",
+)
+
+ALL_PAGED_BATCH_FAMILIES: tuple[str, ...] = (
+    "kv",
+    "window",
+    "quant",
+    "kvarn",
+    "nemochonk",
+    "qsa",
+)
+
+_REMOVED_FALLBACK_ATTRS: tuple[str, ...] = (
+    "_dense_fallback",
+    "_dense",
+    "_switch_lease_to_dense",
+    "_switch_batch_to_dense",
+    "_fall_back_dense",
+    "_last_step_dense_kv",
+    "_new_dense_fallback",
+)
+
+
+def _skip_if_unavailable(family: str) -> None:
+    if family == "kvarn":
+        if (
+            mx.default_device().type != mx.DeviceType.gpu
+            or not mx.metal.is_available()
+            or not kq_has_paged_kvarn_ops()
+        ):
+            pytest.skip("KVarN paged ops require Metal GPU")
+    if family == "qsa" and not kq_has_paged_qsa_ops():
+        pytest.skip("QSA paged ops unavailable")
+
+
+def _make_pool_for(family: str, *, num_layers: int = 2) -> PagePool:
+    if family == "kv":
+        return PagePool(
+            num_layers=num_layers,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=32 << 20,
+            pool_kind="dense",
+        )
+    if family == "window":
+        return PagePool(
+            num_layers=num_layers,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=32 << 20,
+            pool_kind="window",
+        )
+    if family == "quant":
+        return PagePool(
+            num_layers=num_layers,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=32 << 20,
+            pool_kind="dense",
+            kv_quant_config={"scheme": "uniform", "bits": 8, "group_size": 64},
+        )
+    if family == "kvarn":
+        return PagePool(
+            num_layers=num_layers,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=64 << 20,
+            pool_kind="kvarn",
+        )
+    if family in ("hy_v4", "hy_v4_flash", "msa", "nemochonk"):
+        return PagePool(
+            num_layers=num_layers,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=32 << 20,
+            pool_kind="dense",
+            allow_latent=True,
+        )
+    if family == "qsa":
+        return PagePool(
+            num_layers=num_layers,
+            page_size=128,
+            context_length=1024,
+            budget_bytes=32 << 20,
+            pool_kind="qsa",
+        )
+    raise ValueError(f"unknown family {family!r}")
+
+
+def _make_single(
+    family: str,
+    pool: PagePool,
+    *,
+    lease: Any = None,
+    layer_idx: int = 0,
+    template: Any = None,
+) -> Any:
+    if lease is None:
+        lease = (
+            pool.create_lease(window_size=64)
+            if family == "window"
+            else pool.create_lease()
+        )
+    if family == "kv":
+        return PagedKVCache.create(pool, lease, layer_idx, template=template)
+    if family == "window":
+        return PagedWindowKVCache.create(
+            pool, lease, layer_idx, max_size=64, template=template
+        )
+    if family == "quant":
+        return PagedQuantizedKVCache.create(
+            pool, lease, layer_idx, group_size=64, bits=8, template=template
+        )
+    if family == "kvarn":
+        return PagedKVarNKVCache.create(
+            pool,
+            lease,
+            layer_idx,
+            k_bits=6,
+            v_bits=6,
+            tail_tokens=128,
+            sink_tokens=128,
+            template=template,
+        )
+    if family == "hy_v4":
+        return PagedHyV4KVCache.create(pool, lease, layer_idx, template=template)
+    if family == "hy_v4_flash":
+        return PagedHyV4FlashKVCache.create(
+            pool, lease, layer_idx, template=template
+        )
+    if family == "msa":
+        return PagedMSAKVCache.create(pool, lease, layer_idx, template=template)
+    if family == "nemochonk":
+        return PagedNemochonkAttnCache.create(
+            pool, lease, layer_idx, template=template
+        )
+    if family == "qsa":
+        return PagedQSAKVCache.create(
+            pool, lease, layer_idx, ratio=4, template=template
+        )
+    raise ValueError(f"unknown family {family!r}")
+
+
+def _make_dense_template(family: str) -> Any:
+    if family == "kv":
+        return KVCache()
+    if family == "window":
+        return RotatingKVCache(max_size=64, keep=0)
+    if family == "quant":
+        return QuantizedKVCache(group_size=64, bits=8)
+    if family == "kvarn":
+        return KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128, sink_tokens=128)
+    if family == "hy_v4":
+        return HyV4KVCache()
+    if family == "hy_v4_flash":
+        return HyV4FlashKVCache()
+    if family == "msa":
+        return MSAKVCache()
+    if family == "nemochonk":
+        return NemochonkAttnCache()
+    if family == "qsa":
+        return QSAKVCache(ratio=4)
+    raise ValueError(f"unknown family {family!r}")
+
+
+def _append_single(family: str, cache: Any, n: int, *, seed: int = 1) -> None:
+    mx.random.seed(seed)
+    if family in ("hy_v4", "hy_v4_flash"):
+        k = mx.random.normal((1, 1, n, 32)).astype(mx.float16)
+        v = mx.zeros((1, 1, n, 0), dtype=mx.float16)
+        mx.eval(k, v)
+        cache.update_and_fetch(k, v)
+        return
+    if family == "msa":
+        k = mx.random.normal((1, 2, n, 32)).astype(mx.float16)
+        v = mx.random.normal((1, 2, n, 32)).astype(mx.float16)
+        ik = mx.random.normal((1, 1, n, 16)).astype(mx.float16)
+        mx.eval(k, v, ik)
+        cache.update_and_fetch_msa(k, v, ik)
+        return
+    if family == "nemochonk":
+        k = mx.random.normal((1, 2, n, 32)).astype(mx.float16)
+        v = mx.random.normal((1, 2, n, 32)).astype(mx.float16)
+        ik = mx.random.normal((1, n, 16)).astype(mx.float16)
+        mx.eval(k, v, ik)
+        cache.append(k, v, ik)
+        return
+    if family == "qsa":
+        k = mx.random.normal((1, 2, n, 32)).astype(mx.float16)
+        v = mx.random.normal((1, 2, n, 32)).astype(mx.float16)
+        ik = mx.random.normal((1, n, 16)).astype(mx.float16)
+        mx.eval(k, v, ik)
+        cache.append_qsa(k, v, ik)
+        return
+    dim = 128 if family == "kvarn" else 64
+    k = mx.random.normal((1, 2, n, dim)).astype(mx.float16)
+    v = mx.random.normal((1, 2, n, dim)).astype(mx.float16)
+    mx.eval(k, v)
+    cache.update_and_fetch(k, v)
+
+
+def _initial_len(family: str) -> int:
+    return 300 if family == "kvarn" else 16
+
+
+def _make_batch(
+    family: str, pool: PagePool, n_rows: int = 2, *, layer_idx: int = 0
+) -> Any:
+    if family == "kvarn":
+        leases = [pool.create_lease() for _ in range(n_rows)]
+        return PagedBatchKVarNKVCache(
+            pool,
+            layer_idx,
+            leases,
+            [0] * n_rows,
+            k_bits=6,
+            v_bits=6,
+            tail_tokens=128,
+            sink_tokens=128,
+        )
+    rows = [_make_single(family, pool, layer_idx=layer_idx) for _ in range(n_rows)]
+    if family == "kv":
+        return PagedBatchKVCache(pool, layer_idx, rows)
+    if family == "window":
+        return PagedBatchWindowKVCache(pool, layer_idx, rows, max_size=64)
+    if family == "quant":
+        return PagedBatchQuantizedKVCache(
+            pool, layer_idx, rows, group_size=64, bits=8
+        )
+    if family == "nemochonk":
+        return PagedBatchNemochonkAttnCache(pool, layer_idx, rows)
+    if family == "qsa":
+        return PagedBatchQSAKVCache(pool, layer_idx, rows)
+    raise ValueError(f"unknown batch family {family!r}")
+
+
+def _append_batch(family: str, batch: Any, n: int, *, seed: int = 7) -> None:
+    mx.random.seed(seed)
+    b = len(batch.leases) if family == "kvarn" else len(batch.rows)
+    if family == "nemochonk":
+        k = mx.random.normal((b, 2, n, 32)).astype(mx.float16)
+        v = mx.random.normal((b, 2, n, 32)).astype(mx.float16)
+        ik = mx.random.normal((b, n, 16)).astype(mx.float16)
+        mx.eval(k, v, ik)
+        batch.append_batch(k, v, ik)
+        return
+    if family == "qsa":
+        k = mx.random.normal((b, 2, n, 32)).astype(mx.float16)
+        v = mx.random.normal((b, 2, n, 32)).astype(mx.float16)
+        ik = mx.random.normal((b, n, 16)).astype(mx.float16)
+        mx.eval(k, v, ik)
+        ok = batch.append_batch_qsa(k, v, ik)
+        assert ok is True
+        return
+    dim = 128 if family == "kvarn" else 64
+    k = mx.random.normal((b, 2, n, dim)).astype(mx.float16)
+    v = mx.random.normal((b, 2, n, dim)).astype(mx.float16)
+    mx.eval(k, v)
+    batch.update_and_fetch(k, v)
+
+
+# ---- 1. Single-mode invariant and OOM propagation --------------------------
+
+
+@pytest.mark.parametrize("family", ALL_PAGED_FAMILIES)
+def test_single_mode_invariant_and_oom_propagation(family: str, monkeypatch):
+    """Every paged family is strictly single-mode: zero fallback proxy attrs,
+    post-eviction pool OOM propagates PagePoolOutOfMemoryError recognized by
+    tick_guard, prior tokens stay intact, and teardown leaks zero pages."""
+    _skip_if_unavailable(family)
+    pool = _make_pool_for(family, num_layers=1)
+    try:
+        cache = _make_single(family, pool)
+        assert cache.is_paged is True
+        assert cache.is_active_paged is True
+        assert cache.is_pooled is True
+        for attr in _REMOVED_FALLBACK_ATTRS:
+            assert not hasattr(cache, attr), f"{type(cache).__name__} still has {attr}"
+
+        n0 = _initial_len(family)
+        _append_single(family, cache, n0, seed=101)
+        arrs = cache.pool_eval_arrays()
+        if arrs:
+            mx.eval(*arrs)
+        assert int(cache.offset) == n0
+        assert cache.lease.admitted is True
+
+        # Force post-eviction OOM on growth beyond current reservation.
+        monkeypatch.setattr(
+            pool,
+            "ensure_capacity",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                PagePoolOutOfMemoryError("forced pool oom")
+            ),
+        )
+        cap = int(cache.lease.capacity_rows)
+        grow_n = (
+            max(128, cap - int(cache.n_sealed) * 128 + 128)
+            if family == "kvarn"
+            else max(16, cap - n0 + 16)
+        )
+        with pytest.raises(PagePoolOutOfMemoryError) as exc_info:
+            _append_single(family, cache, grow_n, seed=102)
+        assert is_memory_error(exc_info.value) is True
+        assert is_allocator_refusal(exc_info.value) is True
+        assert cache.is_active_paged is True
+        assert int(cache.offset) == n0
+
+        release_prompt_cache([cache])
+        pool.drain()
+        assert pool.live_page_count() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+
+# ---- 2. CacheFamilySpec registry consistency and zero-alloc copied_bytes ---
+
+
+@pytest.mark.parametrize("family", ALL_PAGED_FAMILIES)
+def test_family_registry_dispatch_and_accounting(family: str):
+    """CacheFamilySpec resolves every paged and dense family consistently,
+    and non_paged_bytes_for_cache / demote_paged_to_dense agree with the spec."""
+    _skip_if_unavailable(family)
+    pool = _make_pool_for(family, num_layers=1)
+    try:
+        cache = _make_single(family, pool)
+        dense_tmpl = _make_dense_template(family)
+        spec_p = family_spec_for(cache)
+        spec_d = family_spec_for(dense_tmpl)
+        assert spec_p is not None and spec_p.family == family
+        assert spec_d is spec_p
+        assert spec_p in paged_family_specs()
+        assert spec_p in all_family_specs()
+        assert apc_capability_for(cache) == spec_p.apc_capability
+        assert is_block_tier_eligible(cache) is spec_p.block_eligible
+
+        n0 = _initial_len(family)
+        _append_single(family, cache, n0, seed=201)
+        arrs = cache.pool_eval_arrays()
+        if arrs:
+            mx.eval(*arrs)
+
+        np_bytes = non_paged_bytes_for_cache(cache)
+        if family == "kvarn":
+            assert np_bytes == float(cache.side_nbytes)
+            assert np_bytes > 0.0
+        else:
+            assert np_bytes == 0.0
+
+        tag = ckpt_layout_tag(cache)
+        if spec_p.supports_ckpt_tier:
+            assert tag is not None
+        else:
+            assert tag is None
+
+        demoted = demote_paged_to_dense(cache)
+        assert not getattr(demoted, "is_paged", False)
+        assert type(demoted) is type(dense_tmpl)
+        assert int(demoted.offset) == n0
+
+        release_prompt_cache([cache])
+        pool.drain()
+        assert pool.live_page_count() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+
+def test_copied_bytes_for_cache_matches_clone_and_rejects_custom_override():
+    """Zero-alloc copied_bytes_for_cache matches actual clone byte counts for
+    registered dense families and returns None on custom snapshot overrides."""
+    from gmlx._vendor.mlx_vlm.apc_adapters import clone_cache_entry
+
+    def _arr_bytes(obj: Any) -> int:
+        if isinstance(obj, mx.array):
+            return int(obj.nbytes)
+        if isinstance(obj, (list, tuple)):
+            return sum(_arr_bytes(x) for x in obj)
+        if isinstance(obj, dict):
+            return sum(_arr_bytes(v) for v in obj.values())
+        return 0
+
+    def _cache_bytes(c: Any) -> int:
+        if isinstance(c, CacheList):
+            return sum(_cache_bytes(x) for x in c.caches)
+        if isinstance(c, ArraysCache):
+            return _arr_bytes((c.cache, c.left_padding, c.lengths))
+        if isinstance(c, MSAKVCache):
+            return _arr_bytes((c.keys, c.values, c.ik))
+        return _arr_bytes((getattr(c, "keys", None), getattr(c, "values", None)))
+
+    k = mx.ones((1, 2, 16, 64), dtype=mx.float16)
+    v = mx.ones((1, 2, 16, 64), dtype=mx.float16)
+    ik = mx.ones((1, 1, 16, 16), dtype=mx.float16)
+    k_lat = mx.ones((1, 1, 16, 32), dtype=mx.float16)
+    v_lat = mx.zeros((1, 1, 16, 0), dtype=mx.float16)
+    mx.eval(k, v, ik, k_lat, v_lat)
+
+    kv = KVCache()
+    kv.update_and_fetch(k, v)
+    rot = RotatingKVCache(max_size=32, keep=0)
+    rot.update_and_fetch(k, v)
+    buf = BufferedRotatingKVCache(max_size=32, keep=0)
+    buf.update_and_fetch(k, v)
+    qc = QuantizedKVCache(group_size=64, bits=8)
+    qc.update_and_fetch(k, v)
+    arr = ArraysCache(size=1)
+    arr.cache[0] = mx.ones((1, 8), dtype=mx.float16)
+    h4 = HyV4KVCache()
+    h4.update_and_fetch(k_lat, v_lat)
+    h4f = HyV4FlashKVCache()
+    h4f.update_and_fetch(k_lat, v_lat)
+    msa = MSAKVCache()
+    msa.update_and_fetch_msa(k, v, ik)
+    bkv = BatchKVCache([0])
+    bkv.update_and_fetch(k, v)
+    brot = BatchRotatingKVCache(max_size=32, left_padding=[0])
+    brot.update_and_fetch(k, v)
+    bq = BatchQuantizedKVCache([0], group_size=64, bits=8)
+    bq.update_and_fetch(k, v)
+    cl = CacheList(kv, arr)
+
+    for c in (kv, rot, buf, qc, arr, h4, h4f, msa, bkv, brot, bq, cl):
+        booked = copied_bytes_for_cache(c)
+        assert booked is not None and booked > 0, type(c).__name__
+        evals: list[Any] = []
+        cloned = clone_cache_entry(c, min_capacity_tokens=None, eval_targets=evals)
+        if evals:
+            mx.eval(*evals)
+        assert cloned is not None, type(c).__name__
+        assert booked == _cache_bytes(cloned), type(c).__name__
+
+    class _CustomKV(KVCache):
+        def prefix_cache_snapshot(self):
+            return super().prefix_cache_snapshot()
+
+    custom = _CustomKV()
+    custom.update_and_fetch(k, v)
+    assert copied_bytes_for_cache(custom) is None
+
+
+# ---- 3. Single-row lifecycle: trim, rollback CoW, cursor, split-run deps ---
+
+
+@pytest.mark.parametrize("family", ALL_PAGED_FAMILIES)
+def test_single_row_lifecycle_trim_rollback_cursor_and_split_deps(
+    family: str, monkeypatch
+):
+    """Append, commit, snapshot/restore cursor (single-run and split-run),
+    rollback CoW preserving captured spans, and clean zero-leak teardown."""
+    _skip_if_unavailable(family)
+    monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
+    pool = _make_pool_for(family, num_layers=1)
+    try:
+        cache = _make_single(family, pool)
+        mark_explicit_commit([cache], True)
+        n0 = _initial_len(family)
+        _append_single(family, cache, n0, seed=301)
+        arrs = cache.pool_eval_arrays()
+        if arrs:
+            mx.eval(*arrs)
+        cache.commit()
+
+        # Single-run cursor snapshot + restore + trim + CoW append.
+        snap = cache.snapshot_cursor()
+        _append_single(family, cache, 4, seed=302)
+        assert int(cache.offset) == n0 + 4
+        cache.restore_cursor(snap)
+        assert int(cache.offset) == n0
+
+        # Capture span before trim + re-append; span must stay untouched and NaN-free.
+        span_len = int(cache.n_sealed) * 128 if family == "kvarn" else n0
+        span = pool.capture_span(cache.lease, span_len, retire=False)
+        assert span is not None
+        trim_n = 160 if family == "kvarn" else 4
+        assert int(cache.trim(trim_n)) == trim_n
+        assert int(cache.offset) == n0 - trim_n
+        _append_single(family, cache, trim_n, seed=303)
+        assert int(cache.offset) == n0
+        arrs2 = cache.pool_eval_arrays()
+        if arrs2:
+            mx.eval(*arrs2)
+
+        # Split-run snapshot_cursor + note_extra_deps + restore_cursor cleans
+        # aborted _last_write_deps without leaving stale entries.
+        lease = cache.lease
+        lease.single_run = False
+        lease.extent_id = -1
+        snap_sp = cache.snapshot_cursor()
+        dep = mx.add(mx.ones((1, 2), dtype=mx.float32), mx.ones((1, 2), dtype=mx.float32))
+        cache.note_extra_deps([dep])
+        cache.restore_cursor(snap_sp)
+        hk = lease._holder_key
+        for bucket in pool._last_write_deps.values():
+            assert hk not in bucket or all(a is not dep for a in bucket[hk])
+
+        span.release()
+        release_prompt_cache([cache])
+        pool.drain()
+        assert pool.live_page_count() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+
+# ---- 4. Batch write fences, extend, filter, merge, and QSA direct replay ---
+
+
+@pytest.mark.parametrize("family", ALL_PAGED_BATCH_FAMILIES)
+def test_batch_write_fences_extend_filter_and_dense_merge(family: str):
+    """Write fences flow through depends_keys -> pool_eval_arrays -> extend ->
+    non-empty filter, clear on empty filter, and dense fallback merge leaves
+    caller leases intact until caller releases them."""
+    _skip_if_unavailable(family)
+    if not kq_has_paged_batch_ops():
+        pytest.skip("paged batch ops unavailable")
+    pool = _make_pool_for(family, num_layers=1)
+    try:
+        h = mx.ones((1, 2), dtype=mx.float32)
+        b_a = _make_batch(family, pool, n_rows=1)
+        b_b = _make_batch(family, pool, n_rows=1)
+        depends_keys(b_b, h)
+        assert any(a is h for a in b_b.pool_eval_arrays())
+
+        b_a.extend(b_b)
+        assert any(a is h for a in b_a.pool_eval_arrays())
+
+        # Non-empty filter keeps queued dep on unallocated survivor; empty clears.
+        b_a.filter([0])
+        assert any(a is h for a in b_a.pool_eval_arrays())
+        b_a.filter([])
+        assert not any(a is h for a in b_a.pool_eval_arrays())
+        release_prompt_cache([b_a])
+
+        # Dense fallback merge (paged row + dense row) preserves pending dep
+        # without releasing caller's paged lease.
+        h_m = mx.ones((1, 2), dtype=mx.float32)
+        r_p = _make_single(family, pool)
+        r_d = _make_dense_template(family)
+        depends_keys(r_p, h_m)
+        lease_p = r_p.lease
+        merged = type(r_p).merge([r_p, r_d])
+        assert not getattr(merged, "is_paged", False)
+        assert lease_p.released is False
+        release_prompt_cache([r_p])
+        assert lease_p.released is True
+
+        # Active batch append + release leaks zero pages.
+        b_live = _make_batch(family, pool, n_rows=2)
+        _append_batch(family, b_live, 8, seed=401)
+        ev = b_live.pool_eval_arrays()
+        if ev:
+            mx.eval(*ev)
+        release_prompt_cache([b_live])
+        pool.drain()
+        assert pool.live_page_count() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+
+def test_qsa_whole_paged_state_declines_direct_replay_with_extra_deps():
+    """qsa_whole.paged_state declines direct replay while _extra_deps is non-empty
+    so pending write fences are never bypassed."""
+    _skip_if_unavailable("qsa")
+    from gmlx.models.qwen4_exp.qsa_whole import paged_state
+
+    pool = PagePool(
+        num_layers=1,
+        page_size=128,
+        context_length=4096,
+        budget_bytes=32 << 20,
+        pool_kind="qsa",
+    )
+    attn_stub = types.SimpleNamespace(
+        ratio=4,
+        indexer=types.SimpleNamespace(block_topk=512),
+    )
+    try:
+        qc = PagedQSAKVCache.create(pool, pool.create_lease(), 0, ratio=4)
+        k = mx.ones((1, 1, 2060, 8), dtype=mx.float16)
+        v = mx.ones((1, 1, 2060, 8), dtype=mx.float16)
+        ik = mx.ones((1, 2060, 4), dtype=mx.float16)
+        mx.eval(k, v, ik)
+        qc.append_qsa(k, v, ik)
+        qc._n_blocks = 2060 // 4
+        mx.eval(*qc.pool_eval_arrays())
+        assert paged_state(attn_stub, qc, 1) is not None
+
+        h = mx.ones((1, 2), dtype=mx.float32)
+        object.__getattribute__(qc, "_extra_deps").append(h)
+        assert paged_state(attn_stub, qc, 1) is None
+
+        # Next append drains _extra_deps, restoring direct replay eligibility.
+        qc.append_qsa(k[:, :, :4, :], v[:, :, :4, :], ik[:, :4, :])
+        qc._n_blocks = 2064 // 4
+        mx.eval(*qc.pool_eval_arrays())
+        assert object.__getattribute__(qc, "_extra_deps") == []
+        assert paged_state(attn_stub, qc, 1) is not None
+
+        release_prompt_cache([qc])
+        pool.drain()
+        assert pool.live_page_count() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+
+# ---- 5. LayerCacheMeta policy flag propagation and zero vars() pollution ---
+
+
+@pytest.mark.parametrize("family", ALL_PAGED_FAMILIES)
+def test_policy_flags_survive_lifecycle_transitions(family: str):
+    """Per-layer policy flags propagate across wrap, batch promotion,
+    detached dense copy, exact span capture/restore/materialize, and
+    default-False metadata never pollutes plain dense cache vars()."""
+    _skip_if_unavailable(family)
+    pool = _make_pool_for(family, num_layers=1)
+    try:
+        tmpl = _make_dense_template(family)
+        tmpl.kv_quant_unsupported = True
+        tmpl.kv_policy_exempt = True
+
+        wrapped = pool.wrap_prompt_cache([tmpl])
+        c = wrapped[0]
+        assert getattr(c, "is_paged", False) is True
+        assert getattr(c, "kv_quant_unsupported", False) is True
+        assert getattr(c, "kv_policy_exempt", False) is True
+
+        n0 = _initial_len(family)
+        _append_single(family, c, n0, seed=501)
+        arrs = c.pool_eval_arrays()
+        if arrs:
+            mx.eval(*arrs)
+
+        # Detached dense copy keeps policy flags.
+        dense_cp = c._detached_dense_copy()
+        assert getattr(dense_cp, "kv_quant_unsupported", False) is True
+        assert getattr(dense_cp, "kv_policy_exempt", False) is True
+
+        # Exact span capture -> materialize_span_to_dense & restore_exact_span_item.
+        span_len = int(c.n_sealed) * 128 if family == "kvarn" else n0
+        sp = pool.capture_span(c.lease, span_len, retire=False)
+        assert sp is not None
+        captured = capture_exact_span_item(
+            c,
+            {id(pool): sp},
+            clone_fn=lambda x: x,
+            retire=False,
+            target_len=n0,
+        )
+        assert captured is not None
+        mat_dense, mat_evals = materialize_span_to_dense(captured, eval_copy=True)
+        if mat_evals:
+            mx.eval(*mat_evals)
+        assert getattr(mat_dense, "kv_quant_unsupported", False) is True
+        assert getattr(mat_dense, "kv_policy_exempt", False) is True
+
+        restored_leases: list[Any] = []
+
+        def _lease_for(p: PagePool, _s: Any, w_sz: int) -> Any:
+            ls = p.create_lease(window_size=w_sz)
+            restored_leases.append(ls)
+            return ls
+
+        restored = restore_exact_span_item(
+            captured,
+            _lease_for,
+            target_len=n0,
+            clone_fn=lambda x: x,
+        )
+        assert restored is not None
+        assert getattr(restored, "kv_quant_unsupported", False) is True
+        assert getattr(restored, "kv_policy_exempt", False) is True
+
+        # Promote single -> 1-row batch -> extract / to_dense_batch.
+        batched = promote_single_to_batch(c)
+        assert getattr(batched, "kv_quant_unsupported", False) is True
+        assert getattr(batched, "kv_policy_exempt", False) is True
+        if hasattr(batched, "to_dense_batch"):
+            db = batched.to_dense_batch()
+            assert getattr(db, "kv_quant_unsupported", False) is True
+            assert getattr(db, "kv_policy_exempt", False) is True
+        if hasattr(batched, "extract"):
+            ex0 = batched.extract(0)
+            assert getattr(ex0, "kv_quant_unsupported", False) is True
+            assert getattr(ex0, "kv_policy_exempt", False) is True
+
+        if isinstance(captured, LayerPageSpan) or getattr(
+            captured, "is_kvarn_span", False
+        ):
+            captured.release()
+        sp.release()
+        release_prompt_cache([batched, c, restored])
+        pool.drain()
+        assert pool.live_page_count() == 0
+        assert pool.pool_unclosed_leases == 0
+    finally:
+        pool.close()
+
+
+def test_dense_extract_to_batch_cache_and_zero_vars_pollution():
+    """Dense Batch* extract/_row_view, ar._make_cache (to_batch_cache), and
+    kvarn_convert_batch_stack preserve policy flags, while default-False
+    LayerCacheMeta leaves stock dense vars() untouched."""
+    from gmlx._vendor.mlx_vlm.generate.ar import _make_cache
+    from gmlx.cache.kvarn_serve import kvarn_convert_batch_stack
+
+    k = mx.ones((2, 2, 8, 64), dtype=mx.float16)
+    v = mx.ones((2, 2, 8, 64), dtype=mx.float16)
+    mx.eval(k, v)
+
+    # 1. Default-False meta adds zero keys to stock dense caches.
+    for cls, args in (
+        (KVCache, ()),
+        (RotatingKVCache, (32,)),
+        (QuantizedKVCache, (64, 8)),
+    ):
+        fresh = cls(*args)
+        before_keys = set(vars(fresh).keys())
+        LayerCacheMeta.from_cache(fresh).apply_to(fresh)
+        assert set(vars(fresh).keys()) == before_keys
+
+    # 2. Dense batch extract / _row_view preserve policy flags.
+    bk = BatchKVCache([0, 0])
+    bk.update_and_fetch(k, v)
+    bk.kv_policy_exempt = True
+    bk.kv_quant_unsupported = True
+    rv0 = bk._row_view(0)
+    assert getattr(rv0, "kv_policy_exempt", False) is True
+    assert getattr(rv0, "kv_quant_unsupported", False) is True
+
+    br = BatchRotatingKVCache(32, [0, 0])
+    br.update_and_fetch(k, v)
+    br.kv_policy_exempt = True
+    ex_r = br.extract(0)
+    assert getattr(ex_r, "kv_policy_exempt", False) is True
+
+    bq = BatchQuantizedKVCache([0, 0], group_size=64, bits=8)
+    bq.update_and_fetch(k, v)
+    bq.kv_policy_exempt = True
+    ex_q = bq.extract(0)
+    assert getattr(ex_q, "kv_policy_exempt", False) is True
+
+    # 3. ar._make_cache (to_batch_cache) preserves policy flags on KVCache / RotatingKVCache.
+    def _make_stub_stack():
+        sk = KVCache()
+        sk.kv_policy_exempt = True
+        sk.kv_quant_unsupported = True
+        sr = RotatingKVCache(max_size=32, keep=0)
+        sr.kv_policy_exempt = True
+        return [sk, sr]
+
+    stub_model = types.SimpleNamespace(make_cache=_make_stub_stack)
+    bc_list = _make_cache(stub_model, [0, 4])
+    assert getattr(bc_list[0], "kv_policy_exempt", False) is True
+    assert getattr(bc_list[0], "kv_quant_unsupported", False) is True
+    assert getattr(bc_list[1], "kv_policy_exempt", False) is True
+
+    # 4. kvarn_convert_batch_stack preserves policy flags on untouched & converted layers.
+    bk_plain = BatchKVCache([0])
+    bk_plain.kv_policy_exempt = True
+    bk_refused = BatchKVCache([0])
+    bk_refused.kv_quant_unsupported = True
+    policy = types.SimpleNamespace(
+        per_layer=(
+            types.SimpleNamespace(quantize=True),
+            types.SimpleNamespace(quantize=False),
+        )
+    )
+    conv = [bk_plain, bk_refused]
+    n_conv = kvarn_convert_batch_stack(conv, policy, [0], 6, 6, 128)
+    assert n_conv == 1
+    assert isinstance(conv[0], BatchKVarNKVCache)
+    assert getattr(conv[0], "kv_policy_exempt", False) is True
+    assert conv[1] is bk_refused
+    assert getattr(conv[1], "kv_quant_unsupported", False) is True
+
+
+# ---- 6. Boundary OOM returns real dense caches -----------------------------
+
+
+def test_boundary_oom_returns_real_dense_caches(monkeypatch):
+    """Disk restore and dense-batch ingest catch PagePoolOutOfMemoryError at
+    boundaries and return real dense caches (or None for ingest) with zero
+    leaked leases or pages."""
+    from gmlx._vendor.mlx_vlm.apc import make_warm_kv_cache_from_layers
+
+    dp = _make_pool_for("kv", num_layers=1)
+    try:
+        k = mx.ones((1, 2, 16, 64), dtype=mx.float16)
+        v = mx.ones((1, 2, 16, 64), dtype=mx.float16)
+        mx.eval(k, v)
+
+        # Disk restore OOM returns real dense KVCache.
+        monkeypatch.setattr(
+            dp,
+            "admit_lease",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                PagePoolOutOfMemoryError("disk boundary oom")
+            ),
+        )
+        warm = make_warm_kv_cache_from_layers([k], [v], 16, kv_pool=dp)
+        assert len(warm) == 1
+        assert type(warm[0]) is KVCache
+        assert not getattr(warm[0], "is_paged", False)
+        assert warm[0].offset == 16
+        dp.drain()
+        assert dp.live_page_count() == 0
+        assert dp.pool_unclosed_leases == 0
+
+        # ingest_dense_stack_for_paged_batch OOM returns None cleanly.
+        tmpl = PagedBatchKVCache(dp, 0, [PagedKVCache.create(dp, dp.create_lease(), 0)])
+        dense_b = BatchKVCache([0])
+        dense_b.update_and_fetch(k, v)
+        ing = ingest_dense_stack_for_paged_batch([tmpl], [dense_b])
+        assert ing is None
+        release_prompt_cache([tmpl])
+        dp.drain()
+        assert dp.live_page_count() == 0
+        assert dp.pool_unclosed_leases == 0
+    finally:
+        dp.close()
+
+    # Up-front static incompatibility keeps real dense caches without leaking leases.
+    wp = _make_pool_for("window", num_layers=2)
+    try:
+        w_keep = RotatingKVCache(max_size=64, keep=4)
+        w_ok = RotatingKVCache(max_size=64, keep=0)
+        wrapped = wp.wrap_prompt_cache([w_keep, w_ok])
+        assert wrapped[0] is w_keep and type(wrapped[0]) is RotatingKVCache
+        assert isinstance(wrapped[1], PagedWindowKVCache)
+        release_prompt_cache(wrapped)
+        wp.drain()
+        assert wp.pool_unclosed_leases == 0
+    finally:
+        wp.close()
+
+
+# ---- 7. APC lone harvest rejects every non-block-eligible family -----------
+
+
+def test_lone_harvest_rejects_all_non_block_eligible_families(monkeypatch):
+    """install_apc_lone_harvest uses is_block_tier_eligible and rejects
+    window, qsa, msa, hy_v4, hy_v4_flash, nemochonk, kvarn, CacheList, and
+    preserve_auxiliary_kv_state caches while accepting plain/quantized KV."""
+    from gmlx._vendor.mlx_vlm import apc as _apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+    from gmlx.serve.patches.apc import install_apc_lone_harvest
+
+    monkeypatch.setattr(
+        _apc,
+        "harvest_blocks_from_batch_cache",
+        _apc.harvest_blocks_from_batch_cache,
+    )
+    monkeypatch.setattr(
+        _apc,
+        "_kq_lone_harvest",
+        getattr(_apc, "_kq_lone_harvest", False),
+        raising=False,
+    )
+    install_apc_lone_harvest()
+
+    mgr = GmlxAPCManager(num_blocks=16, block_size=16)
+    toks = list(range(1, 17))
+    k = mx.ones((1, 2, 16, 64), dtype=mx.float16)
+    v = mx.ones((1, 2, 16, 64), dtype=mx.float16)
+    ik4 = mx.ones((1, 1, 16, 16), dtype=mx.float16)
+    ik3 = mx.ones((1, 16, 16), dtype=mx.float16)
+    k_lat = mx.ones((1, 1, 16, 32), dtype=mx.float16)
+    v_lat = mx.zeros((1, 1, 16, 0), dtype=mx.float16)
+    mx.eval(k, v, ik4, ik3, k_lat, v_lat)
+
+    # Non-block-eligible caches must all return [] without error.
+    non_eligible: list[Any] = []
+    rot = RotatingKVCache(max_size=32, keep=0)
+    rot.update_and_fetch(k, v)
+    non_eligible.append(rot)
+
+    qsa = QSAKVCache(ratio=4)
+    qsa.append_qsa(k[:, :, :, :32], v[:, :, :, :32], ik3)
+    non_eligible.append(qsa)
+
+    msa = MSAKVCache()
+    msa.update_and_fetch_msa(k[:, :, :, :32], v[:, :, :, :32], ik4)
+    non_eligible.append(msa)
+
+    h4 = HyV4KVCache()
+    h4.update_and_fetch(k_lat, v_lat)
+    non_eligible.append(h4)
+
+    h4f = HyV4FlashKVCache()
+    h4f.update_and_fetch(k_lat, v_lat)
+    non_eligible.append(h4f)
+
+    nc = NemochonkAttnCache()
+    nc.append(k[:, :, :, :32], v[:, :, :, :32], ik3)
+    non_eligible.append(nc)
+
+    kv_aux = KVCache()
+    kv_aux.update_and_fetch(k, v)
+    kv_aux.preserve_auxiliary_kv_state = True
+    non_eligible.append(kv_aux)
+
+    kv_plain = KVCache()
+    kv_plain.update_and_fetch(k, v)
+    non_eligible.append(CacheList(kv_plain, ArraysCache(size=1)))
+
+    non_eligible.append(KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128))
+
+    for entry in non_eligible:
+        assert is_block_tier_eligible(entry) is False, type(entry).__name__
+        assert (
+            _apc.harvest_blocks_from_batch_cache(mgr, [entry], toks) == []
+        ), type(entry).__name__
+
+    # Plain KVCache IS block-tier eligible and harvests 1 block.
+    assert is_block_tier_eligible(kv_plain) is True
+    blks = _apc.harvest_blocks_from_batch_cache(mgr, [kv_plain], toks)
+    assert len(blks) == 1
+    mgr.release(blks)
+    mgr.clear()

@@ -642,8 +642,6 @@ def _buffer_mtp_target_cache(
     prompt_cache: List[Any],
     draft_model: nn.Module,
     draft_block_size: Optional[int],
-    *,
-    paged_fallback_only: bool = False,
 ) -> None:
     configured = int(getattr(draft_model.config, "block_size", draft_block_size or 1))
     requested = int(draft_block_size or configured)
@@ -653,32 +651,8 @@ def _buffer_mtp_target_cache(
         if isinstance(entry, cache.CacheList):
             entry.caches = tuple(buffer_entry(child) for child in entry.caches)
             return entry
-        # gmlx: paged window caches trim in O(1) without replacing the entry,
-        # and upgrade any prefill-OOM dense fallback RotatingKVCache in place.
+        # gmlx: paged window caches trim in O(1) without replacing the entry.
         if getattr(entry, "is_paged_window", False):
-            targets = (
-                getattr(entry, "rows", ())
-                if getattr(entry, "is_paged_batch", False)
-                else (entry,)
-            )
-            for row_c in targets:
-                if getattr(row_c, "_dense_fallback", False):
-                    d_r = getattr(row_c, "_dense", None)
-                    if isinstance(d_r, cache.BufferedRotatingKVCache):
-                        d_r.buffer_size = max(d_r.buffer_size, buffer_size)
-                    elif (
-                        isinstance(d_r, cache.RotatingKVCache)
-                        and getattr(d_r, "keep", 0) == 0
-                    ):
-                        object.__setattr__(
-                            row_c,
-                            "_dense",
-                            cache.BufferedRotatingKVCache.from_cache(
-                                d_r, buffer_size=buffer_size
-                            ),
-                        )
-            return entry
-        if paged_fallback_only:
             return entry
         if isinstance(entry, cache.BufferedRotatingKVCache):
             entry.buffer_size = max(entry.buffer_size, buffer_size)

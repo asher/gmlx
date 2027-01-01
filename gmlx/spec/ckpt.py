@@ -1928,12 +1928,7 @@ def _install_plain_ckpt_decode() -> None:
                                 )
                                 if getattr(c, "is_paged_batch", False) and 0 <= i < bsz:
                                     rc = c.row_cache(i)
-                                    if getattr(rc, "is_paged", False) and not getattr(
-                                        rc, "_dense_fallback", False
-                                    ):
-                                        paged_rows.append(rc)
-                                        continue
-                                    if getattr(c, "is_paged_kvarn", False) and rc is not None:
+                                    if getattr(rc, "is_paged", False):
                                         paged_rows.append(rc)
                                         continue
                                 one = _row_snapshot([c], i, lazy=True)

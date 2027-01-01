@@ -1738,12 +1738,23 @@ class BatchKVarNKVCache(_KVarNStorage):
         """Append ``other``'s rows: the buffers concatenate as they are (a
         row keeps its physical geometry) and only the shadow right-aligns
         to the larger _idx."""
-        if (
-            getattr(other, "is_paged_kvarn", False)
-            and getattr(other, "_dense_fallback", False)
-            and getattr(other, "_dense", None) is not None
-        ):
-            other = other._dense
+        if getattr(other, "is_paged_kvarn", False):
+            if (
+                self.k_bits,
+                self.v_bits,
+                self.sink_cap,
+                self.tail_cap,
+            ) != (other.k_bits, other.v_bits, other.sink_cap, other.tail_cap):
+                raise ValueError(
+                    f"[kvarn] cannot extend with {type(other).__name__} "
+                    "(mismatched class or kvarn parameters)."
+                )
+            if getattr(other, "is_paged_batch", False) and hasattr(
+                other, "to_dense_batch"
+            ):
+                other = other.to_dense_batch()
+            elif hasattr(other, "_detached_dense_copy"):
+                other = BatchKVarNKVCache.merge([other._detached_dense_copy()])
         if not self._compatible(other):
             raise ValueError(
                 f"[kvarn] cannot extend with {type(other).__name__} "
@@ -2036,13 +2047,13 @@ def kvarn_batch_row(batch, cache, *, lease=None):
     admission into ``batch``. A single-stream kvarn cache with the same
     parameters adopts its buffers/lease bit-exactly; an fp16 row or a kvarn row
     at other widths ingests its recovered K/V into a fresh row."""
+    from gmlx.cache.page_pool import PagePoolOutOfMemoryError
     from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache, PagedKVarNKVCache
 
-    if isinstance(batch, PagedBatchKVarNKVCache) and not batch._dense_fallback:
+    if isinstance(batch, PagedBatchKVarNKVCache):
         if isinstance(cache, PagedBatchKVarNKVCache) and cache.batch_size == 1:
             if (
-                not cache._dense_fallback
-                and cache.pool is batch.pool
+                cache.pool is batch.pool
                 and cache.layer_idx == batch.layer_idx
                 and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
                 == (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
@@ -2050,7 +2061,6 @@ def kvarn_batch_row(batch, cache, *, lease=None):
                 return cache
         if (
             isinstance(cache, PagedKVarNKVCache)
-            and not cache._dense_fallback
             and cache.pool is batch.pool
             and cache.layer_idx == batch.layer_idx
             and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
@@ -2061,6 +2071,7 @@ def kvarn_batch_row(batch, cache, *, lease=None):
             cache = cache.extract(0)
         params = (batch.k_bits, batch.v_bits, batch.sink_cap, batch.tail_cap)
         if lease is not None or batch.pool.num_layers <= 1:
+            own_lease = lease is None
             row_lease = lease if lease is not None else batch.pool.create_lease()
             row_lease.set_hit_route("batch")
             row = PagedKVarNKVCache.create(
@@ -2071,34 +2082,36 @@ def kvarn_batch_row(batch, cache, *, lease=None):
                 v_bits=batch.v_bits,
                 tail_tokens=batch.tail_cap,
                 sink_tokens=batch.sink_cap,
+                template=cache,
             )
-            if (
-                isinstance(cache, KVarNKVCache)
-                and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
-                == params
-            ):
-                row.restore_dense_kvarn(
-                    cache._detached_dense_copy()
-                    if isinstance(cache, PagedKVarNKVCache)
-                    else cache
-                )
-                if row._dense_fallback:
-                    return BatchKVarNKVCache.merge([row._detached_dense_copy()])
-                return PagedBatchKVarNKVCache.merge([row])
-            if isinstance(cache, KVarNKVCache):
-                keys, values = cache._raw_single()
-            else:
-                off = int(getattr(cache, "offset", 0) or 0)
-                if off > 0:
-                    keys, values = cache.state[:2]
-                    keys, values = keys[:, :, :off], values[:, :, :off]
+            try:
+                if (
+                    isinstance(cache, KVarNKVCache)
+                    and (cache.k_bits, cache.v_bits, cache.sink_cap, cache.tail_cap)
+                    == params
+                ):
+                    row.restore_dense_kvarn(
+                        cache._detached_dense_copy()
+                        if isinstance(cache, PagedKVarNKVCache)
+                        else cache
+                    )
+                    return PagedBatchKVarNKVCache.merge([row])
+                if isinstance(cache, KVarNKVCache):
+                    keys, values = cache._raw_single()
                 else:
-                    keys = values = None
-            if keys is not None and keys.shape[2]:
-                row.update_and_fetch(keys, values)
-            if row._dense_fallback:
-                return BatchKVarNKVCache.merge([row._detached_dense_copy()])
-            return PagedBatchKVarNKVCache.merge([row])
+                    off = int(getattr(cache, "offset", 0) or 0)
+                    if off > 0:
+                        keys, values = cache.state[:2]
+                        keys, values = keys[:, :, :off], values[:, :, :off]
+                    else:
+                        keys = values = None
+                if keys is not None and keys.shape[2]:
+                    row.update_and_fetch(keys, values)
+                return PagedBatchKVarNKVCache.merge([row])
+            except PagePoolOutOfMemoryError:
+                if not own_lease:
+                    raise
+                row_lease.release()
 
     if callable(getattr(cache, "extract", None)) and hasattr(cache, "left_padding"):
         cache = cache.extract(0)

@@ -1258,21 +1258,21 @@ class TestGovernorServeAndSeam:
             finally:
                 pool.close()
 
-        # Top-level MLA latent (kimi_k3 / deepseek_v3: 1 head, K width != V width) refuses cleanly.
+        # Top-level MLA latent (kimi_k3 / deepseek_v3: 1 head, K width != V width)
+        # raises ValueError directly when allow_latent=False; explicitly refused
+        # layers stay plain KVCache on subsequent wraps.
         mla_pool = PagePool(num_layers=1, page_size=128, budget_bytes=1 << 24)
         try:
             mla_caches = mla_pool.wrap_prompt_cache([KVCache()])
             assert isinstance(mla_caches[0], PagedKVCache)
             k_mla = mx.ones((1, 1, 8, 576), dtype=mx.float16)
             v_mla = mx.ones((1, 1, 8, 512), dtype=mx.float16)
-            rk, rv = mla_caches[0].update_and_fetch(k_mla, v_mla)
-            mx.eval(rk, rv)
-            assert mla_pool.pool_bind_refusals == 1
+            with pytest.raises(ValueError, match="incompatible"):
+                mla_caches[0].update_and_fetch(k_mla, v_mla)
             assert mla_caches[0].is_paged is True
-            assert mla_caches[0]._dense_fallback is True
-            assert mla_caches[0].is_active_paged is False
-            assert mx.array_equal(rk, k_mla) and mx.array_equal(rv, v_mla)
-            # Subsequent wrap leaves the refused layer as plain KVCache.
+            assert mla_caches[0].is_active_paged is True
+            assert mla_caches[0].offset == 0
+            mla_pool.refuse_layer(0)
             next_caches = mla_pool.wrap_prompt_cache([KVCache()])
             assert type(next_caches[0]) is KVCache
             release_prompt_cache(mla_caches)
@@ -2214,9 +2214,8 @@ class TestReviewRegressionFixes:
         finally:
             p2.close()
 
-        # Exceeding max_pages_per_row raises ValueError on direct ensure_capacity
-        # (no silent clamping) while PagedKVCache.update_and_fetch falls back
-        # cleanly to dense KVCache preserving all rows.
+        # Exceeding max_pages_per_row raises ValueError on both direct
+        # ensure_capacity and PagedKVCache.update_and_fetch (preserving [0, 256)).
         small = _make_pool(n_layers=1, page_size=128, context_length=256, budget_pages=8)
         try:
             c = _wrap_stack(small, 1)
@@ -2226,12 +2225,12 @@ class TestReviewRegressionFixes:
             with pytest.raises(ValueError, match="exceeds PagePool context_length"):
                 small.ensure_capacity(c[0].lease, 257)
             k1, v1 = _rand_kv(1, seed=4302)
-            out_k, out_v = c[0].update_and_fetch(k1, v1)
-            mx.eval(out_k, out_v)
-            assert c[0]._dense_fallback is True
-            assert c[0].offset == 257
-            assert mx.array_equal(out_k, mx.concatenate([k, k1], axis=2))
-            assert mx.array_equal(out_v, mx.concatenate([v, v1], axis=2))
+            with pytest.raises(ValueError, match="exceeds PagePool context_length"):
+                c[0].update_and_fetch(k1, v1)
+            assert c[0].is_active_paged is True
+            assert c[0].offset == 256
+            assert mx.array_equal(c[0].keys, k)
+            assert mx.array_equal(c[0].values, v)
             release_prompt_cache(c)
         finally:
             small.close()
@@ -2321,82 +2320,52 @@ class TestReviewRegressionFixes:
             assert is_allocator_refusal(exc_info.value) is True
             release_prompt_cache(extra_direct)
 
-            # 17th chat through PagedKVCache falls back cleanly to dense KVCache!
+            # 17th chat through PagedKVCache propagates PagePoolOutOfMemoryError
+            # without refusing layers or leaking pages!
             c17 = _wrap_stack(pool2, 2)
             k17, v17 = _rand_kv(64, seed=4490)
-            for li in range(2):
-                rk, rv = c17[li].update_and_fetch(k17, v17)
-                mx.eval(rk, rv)
-                assert mx.array_equal(rk, k17)
-                assert mx.array_equal(rv, v17)
-                assert c17[li]._dense_fallback is True
-            # Layer was NOT permanently refused on the pool!
+            with pytest.raises(PagePoolOutOfMemoryError) as exc_17:
+                c17[0].update_and_fetch(k17, v17)
+            assert is_memory_error(exc_17.value) is True
+            assert is_allocator_refusal(exc_17.value) is True
+            assert c17[0].is_active_paged is True
+            assert c17[0].offset == 0
             assert not pool2.is_layer_refused(0)
             assert not pool2.is_layer_refused(1)
             release_prompt_cache(c17)
 
             # Existing live row growing past 1 page while all 16 extents are full
-            # also falls back cleanly to dense KVCache preserving its [0, 64) rows!
+            # also raises PagePoolOutOfMemoryError while preserving [0, 64) rows!
             grow_c = held[0]
             k_orig0 = mx.contiguous(grow_c[0].keys)
             v_orig0 = mx.contiguous(grow_c[0].values)
             mx.eval(k_orig0, v_orig0)
             k_more, v_more = _rand_kv(128, seed=4491)
-            for li in range(2):
-                rk, rv = grow_c[li].update_and_fetch(k_more, v_more)
-                mx.eval(rk, rv)
-                assert rk.shape[2] == 192
-                assert grow_c[li]._dense_fallback is True
+            with pytest.raises(PagePoolOutOfMemoryError) as exc_grow:
+                grow_c[0].update_and_fetch(k_more, v_more)
+            assert is_memory_error(exc_grow.value) is True
+            assert grow_c[0].is_active_paged is True
+            assert grow_c[0].offset == 64
             assert mx.array_equal(grow_c[0].keys[..., :64, :], k_orig0)
             assert mx.array_equal(grow_c[0].values[..., :64, :], v_orig0)
-            assert mx.array_equal(grow_c[0].keys[..., 64:192, :], k_more)
 
-            # Re-fill freed slot 0 so all 16 extents are full again, then verify
-            # prepare_paged_capacity() and _read_kv_pair() on a pending span both
-            # fall back cleanly to dense KVCache instead of raising!
-            pool2.drain()
-            pool2.drop_empty_extents()
-            ext_refill = pool2._allocate_extent(1, allow_floor=False)
-            assert ext_refill is not None
-            refill_c = _wrap_stack(pool2, 2)
-            rpids = pool2._claim_run(ext_refill.extent_id, 0, 1)
-            pool2._bind_lease_pages(refill_c[0].lease, rpids, True, offset=0, committed=0)
-            for li in range(2):
-                refill_c[li].update_and_fetch(k17, v17)
-            mx.eval(*(a for x in refill_c for a in x.pool_eval_arrays()))
-            held.append(refill_c)
-
-            # prepare_paged_capacity on held[1] (offset=64, cap=128) needing +128 rows.
+            # prepare_paged_capacity on held[1] (offset=64, cap=128) needing +128 rows
+            # propagates PagePoolOutOfMemoryError cleanly.
             prep_c = held[1]
-            prepare_paged_capacity(prep_c, 128)
-            assert prep_c[0]._dense_fallback is True
+            with pytest.raises(PagePoolOutOfMemoryError):
+                prepare_paged_capacity(prep_c, 128)
+            assert prep_c[0].is_active_paged is True
             assert prep_c[0].offset == 64
 
-            # Re-fill slot 1 again, then test _read_kv_pair on a pending span hit.
-            pool2.drain()
-            pool2.drop_empty_extents()
-            ext_refill2 = pool2._allocate_extent(1, allow_floor=False)
-            assert ext_refill2 is not None
-            refill_c2 = _wrap_stack(pool2, 2)
-            rpids2 = pool2._claim_run(ext_refill2.extent_id, 0, 1)
-            pool2._bind_lease_pages(refill_c2[0].lease, rpids2, True, offset=0, committed=0)
-            for li in range(2):
-                refill_c2[li].update_and_fetch(k17, v17)
-            mx.eval(*(a for x in refill_c2 for a in x.pool_eval_arrays()))
-            held.append(refill_c2)
-
-            sp_warm = pool2.capture_span(refill_c2[0].lease, 64, retire=False)
+            # Pending-span read under full pool also propagates PagePoolOutOfMemoryError.
+            sp_warm = pool2.capture_span(held[2][0].lease, 64, retire=False)
             assert sp_warm is not None
             warm_read = _wrap_stack(pool2, 2)
             for li in range(2):
                 warm_read[li].set_pending_span(sp_warm, 64)
-            # All 16 extents are full and refill_c2 still owns its page (can't adopt),
-            # so reading warm_read[0].keys triggers dense fallback cleanly!
-            wk = warm_read[0].keys
-            assert wk is not None and wk.shape[2] == 64
-            assert warm_read[0]._dense_fallback is True
-            mx.eval(wk)
-            assert mx.array_equal(wk, k17)
+            with pytest.raises(PagePoolOutOfMemoryError):
+                _ = warm_read[0].keys
+            assert warm_read[0].is_active_paged is True
             release_prompt_cache(warm_read)
             sp_warm.release()
         finally:

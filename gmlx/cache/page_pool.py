@@ -69,8 +69,8 @@ SMALL_ADMIT_FRAC = 0.25
 
 class PagePoolOutOfMemoryError(RuntimeError):
     """Raised when PagePool cannot allocate pages (all 16 extents full or
-    Metal allocation refused). Recognized by tick_guard.is_memory_error and
-    triggers per-request dense fallback in PagedKVCache."""
+    allocation refused). Recognized by tick_guard.is_memory_error and
+    is_allocator_refusal for clean request containment and rebuild."""
 
 
 def paged_kv_modes(env: dict[str, Any] | None = None) -> frozenset[str]:
@@ -671,6 +671,8 @@ class LayerPageSpan:
         "v_heads",
         "kv_quant_unsupported",
         "kv_policy_exempt",
+        "kvarn_refused",
+        "dense_lift",
         "_released",
     )
 
@@ -690,6 +692,8 @@ class LayerPageSpan:
         v_heads: int | None = None,
         kv_quant_unsupported: bool = False,
         kv_policy_exempt: bool = False,
+        kvarn_refused: bool = False,
+        dense_lift: bool = False,
     ) -> None:
         self.span = span
         self.layer_idx = int(layer_idx)
@@ -704,6 +708,8 @@ class LayerPageSpan:
         self.v_heads = int(v_heads) if v_heads is not None else None
         self.kv_quant_unsupported = bool(kv_quant_unsupported)
         self.kv_policy_exempt = bool(kv_policy_exempt)
+        self.kvarn_refused = bool(kvarn_refused)
+        self.dense_lift = bool(dense_lift)
         self._released = False
 
     @property
@@ -771,6 +777,7 @@ class KVarNPageSpan:
         "pool",
         "kv_quant_unsupported",
         "kv_policy_exempt",
+        "kvarn_refused",
         "_released",
         "_pins",
         "_pending_release",
@@ -791,6 +798,7 @@ class KVarNPageSpan:
         pool: "PagePool | None" = None,
         kv_quant_unsupported: bool = False,
         kv_policy_exempt: bool = False,
+        kvarn_refused: bool = False,
     ) -> None:
         self.span = span
         self.pool = span.pool if span is not None else pool
@@ -804,6 +812,7 @@ class KVarNPageSpan:
         self.meta_state = tuple(str(x) for x in meta_state)
         self.kv_quant_unsupported = bool(kv_quant_unsupported)
         self.kv_policy_exempt = bool(kv_policy_exempt)
+        self.kvarn_refused = bool(kvarn_refused)
         self._released = False
         self._pins = 0
         self._pending_release = False
@@ -1217,7 +1226,7 @@ class RowLease:
         caller_li = getattr(caller, "layer_idx", None)
         caller_li_i = int(caller_li) if caller_li is not None else None
         for owner in self.live_batch_owners():
-            if owner is caller or getattr(owner, "_dense_fallback", False):
+            if owner is caller:
                 continue
             owner_li = getattr(owner, "layer_idx", None)
             if (
@@ -1251,7 +1260,6 @@ class RowLease:
                 for r in rows:
                     if (
                         getattr(r, "_lease", None) is self
-                        and not getattr(r, "_dense_fallback", False)
                         and int(getattr(r, "offset", 0)) > 0
                     ):
                         return True
@@ -1264,7 +1272,7 @@ class RowLease:
         self, bi: int, ref: Any, kind: int, expected: int
     ) -> bool:
         obj = ref()
-        if obj is None or getattr(obj, "_dense_fallback", False):
+        if obj is None:
             return False
         if kind == 0:
             return int(getattr(obj, "_offset", 0)) == expected
@@ -1292,8 +1300,6 @@ class RowLease:
         kvarn_group = 128
         batch_kvarn_layers: set[int] = set()
         for owner in self.live_batch_owners():
-            if getattr(owner, "_dense_fallback", False):
-                continue
             leases = getattr(owner, "leases", None)
             if isinstance(leases, (list, tuple)):
                 ns_fn = getattr(owner, "n_sealed_row", None)
@@ -1324,10 +1330,7 @@ class RowLease:
             rows = getattr(owner, "rows", None)
             if isinstance(rows, (list, tuple)):
                 for r in rows:
-                    if (
-                        getattr(r, "_lease", None) is self
-                        and not getattr(r, "_dense_fallback", False)
-                    ):
+                    if getattr(r, "_lease", None) is self:
                         val = int(getattr(r, "_offset", 0))
                         if val > best:
                             best = val
@@ -1336,7 +1339,7 @@ class RowLease:
                             holders[(id(r), -1)] = (weakref.ref(r), 0)
         for ref in list(self._layers):
             sib = ref()
-            if sib is None or getattr(sib, "_dense_fallback", False):
+            if sib is None:
                 continue
             if hasattr(sib, "n_sealed"):
                 sib_li = getattr(sib, "layer_idx", None)
@@ -1359,18 +1362,16 @@ class RowLease:
 
     def max_live_sibling_offset(self) -> int:
         """Highest live offset (or sealed-record token count for KVarN) across
-        active non-fallback layers and batch owners sharing this lease."""
+        active layers and batch owners sharing this lease."""
         return self._scan_max_live_sibling_offset()[0]
 
     def min_live_sibling_offset(self) -> int | None:
         """Lowest live offset (or sealed-record token count for KVarN) across
-        active non-fallback layers and batch owners sharing this lease."""
+        active layers and batch owners sharing this lease."""
         vals: list[int] = []
         kvarn_group = 128
         batch_kvarn_layers: set[int] = set()
         for owner in self.live_batch_owners():
-            if getattr(owner, "_dense_fallback", False):
-                continue
             leases = getattr(owner, "leases", None)
             if isinstance(leases, (list, tuple)):
                 ns_fn = getattr(owner, "n_sealed_row", None)
@@ -1392,14 +1393,11 @@ class RowLease:
             rows = getattr(owner, "rows", None)
             if isinstance(rows, (list, tuple)):
                 for r in rows:
-                    if (
-                        getattr(r, "_lease", None) is self
-                        and not getattr(r, "_dense_fallback", False)
-                    ):
+                    if getattr(r, "_lease", None) is self:
                         vals.append(int(getattr(r, "_offset", 0)))
         for ref in list(self._layers):
             sib = ref()
-            if sib is None or getattr(sib, "_dense_fallback", False):
+            if sib is None:
                 continue
             if hasattr(sib, "n_sealed"):
                 sib_li = getattr(sib, "layer_idx", None)
@@ -1936,7 +1934,7 @@ class PagePool:
                     if ext is not None and ext.slabs[li] is None:
                         self._alloc_extent_layer_slab(ext, li)
                         allocated_exts.append(ext)
-            except (RuntimeError, MemoryError):
+            except (RuntimeError, MemoryError) as exc:
                 for ext in allocated_exts:
                     ext.total_bytes = max(0, ext.total_bytes - ext.slab_bytes[li])
                     ext.slabs[li] = None
@@ -1945,6 +1943,10 @@ class PagePool:
                 self._layer_streams[li] = None
                 self._refresh_bound_flag()
                 mx.clear_cache()
+                if isinstance(exc, MemoryError):
+                    raise PagePoolOutOfMemoryError(
+                        f"layer {li} slab allocation failed: {exc}"
+                    ) from exc
                 raise
 
     def layer_streams(self, layer_idx: int) -> list[Any] | None:
@@ -4288,7 +4290,6 @@ class PagePool:
                     sib = ref()
                     if (
                         sib is not None
-                        and not getattr(sib, "_dense_fallback", False)
                         and not getattr(sib, "is_paged_kvarn", False)
                         and sib.layer_idx not in pre_attached
                         and sib.layer_idx not in pre_touched
@@ -4336,7 +4337,6 @@ class PagePool:
                     sib = ref()
                     if (
                         sib is not None
-                        and not getattr(sib, "_dense_fallback", False)
                         and not getattr(sib, "is_paged_kvarn", False)
                         and sib.layer_idx not in pre_attached
                         and sib.layer_idx not in pre_touched
@@ -7181,6 +7181,15 @@ class PagePool:
                         if self.is_layer_refused(paged_li):
                             continue
                         orig = _get_cache_at_path(out, path)
+                        ratio_i = int(getattr(orig, "ratio", 0) or 0)
+                        if ratio_i <= 0 or self.page_size % ratio_i != 0:
+                            continue
+                        existing_st = self.layer_streams(paged_li)
+                        if existing_st is not None and (
+                            len(existing_st) != 5
+                            or int(existing_st[3].tokens_per_row) != ratio_i
+                        ):
+                            continue
                         _set_cache_at_path(
                             out,
                             path,
@@ -7188,7 +7197,7 @@ class PagePool:
                                 self,
                                 lease,
                                 paged_li,
-                                ratio=int(orig.ratio),
+                                ratio=ratio_i,
                                 template=orig,
                             ),
                         )
@@ -7624,6 +7633,19 @@ class PagePool:
                         if self.is_layer_refused(paged_li):
                             continue
                         orig = _get_cache_at_path(out, path)
+                        ratio_i = (
+                            int(orig.ratio)
+                            if hasattr(orig, "ratio")
+                            else int(orig.rows[0].ratio)
+                        )
+                        if ratio_i <= 0 or self.page_size % ratio_i != 0:
+                            continue
+                        existing_st = self.layer_streams(paged_li)
+                        if existing_st is not None and (
+                            len(existing_st) != 5
+                            or int(existing_st[3].tokens_per_row) != ratio_i
+                        ):
+                            continue
                         if type(orig).__name__ == "QSAKVCache":
                             _set_cache_at_path(
                                 out,
@@ -7632,16 +7654,11 @@ class PagePool:
                                     self,
                                     leases[0],
                                     paged_li,
-                                    ratio=int(orig.ratio),
+                                    ratio=ratio_i,
                                     template=orig,
                                 ),
                             )
                         else:
-                            ratio_i = (
-                                int(orig.ratio)
-                                if hasattr(orig, "ratio")
-                                else int(orig.rows[0].ratio)
-                            )
                             plp = getattr(orig, "_prefill_left_pad", None)
                             eff_pads = list(plp) if plp is not None else list(pads)
                             q_rows = [

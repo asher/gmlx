@@ -1935,19 +1935,21 @@ class TestM3ExternalReviewRegressions:
             grow = cap - 120 + 8
             k1 = _rand_tensor((2, 2, grow, 64), seed=5502)
             v1 = _rand_tensor((2, 2, grow, 64), seed=5503)
-            pb[0].update_and_fetch(k1, v1)
-            db[0].update_and_fetch(k1, v1)
-            assert pb[0].rows[0]._dense_fallback is True
-            assert pb[0].rows[1]._dense_fallback is False
+            with pytest.raises(PagePoolOutOfMemoryError, match="forced row0 oom"):
+                pb[0].update_and_fetch(k1, v1)
+            assert pb[0].rows[0].is_active_paged is True
+            assert pb[0].rows[1].is_active_paged is True
+            assert pb[0].rows[0].offset == 120
+            assert pb[0].rows[1].offset == 120
 
-            total_len = 120 + grow
+            # Existing [0, 120) history remains intact and matches dense parity.
             q = _rand_tensor((2, 4, 1, 64), seed=5504)
             scale = 64.0**-0.5
             out_p = paged_attention(q, pb[0], scale, mask=None)
             out_d = mx.fast.scaled_dot_product_attention(
                 q,
-                db[0].keys[..., :total_len, :],
-                db[0].values[..., :total_len, :],
+                db[0].keys[..., :120, :],
+                db[0].values[..., :120, :],
                 scale=scale,
                 mask=None,
             )

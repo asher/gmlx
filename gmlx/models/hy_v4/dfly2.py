@@ -82,7 +82,6 @@ def target_rows(entry, idx: mx.array, rank: int):
     if (
         getattr(cache, "is_paged", False)
         and not getattr(cache, "is_paged_batch", False)
-        and not getattr(cache, "_dense_fallback", False)
         and cache.lease.admitted
         and not cache.lease.single_run
         and hasattr(cache.pool, "gather_rows_layer")

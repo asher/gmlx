@@ -1169,10 +1169,9 @@ def _extend_cache(cache_a, cache_b):
         rows_c = getattr(c_obj, "rows", None)
         if isinstance(rows_c, (list, tuple)):
             return len(rows_c)
-        if not getattr(c_obj, "_dense_fallback", False):
-            leases_c = getattr(c_obj, "leases", None)
-            if isinstance(leases_c, (list, tuple)):
-                return len(leases_c)
+        leases_c = getattr(c_obj, "leases", None)
+        if isinstance(leases_c, (list, tuple)):
+            return len(leases_c)
         ends_c = getattr(c_obj, "ends", None)
         if isinstance(ends_c, (list, tuple)):
             return len(ends_c)
@@ -1209,43 +1208,20 @@ def _extend_cache(cache_a, cache_b):
         rows_m = getattr(c_obj, "rows", None)
         if isinstance(rows_m, (list, tuple)):
             out.extend(rows_m[prev_b:])
-        if not getattr(c_obj, "_dense_fallback", False):
-            leases_m = getattr(c_obj, "leases", None)
-            if isinstance(leases_m, (list, tuple)):
-                out.extend(leases_m[prev_b:])
+        leases_m = getattr(c_obj, "leases", None)
+        if isinstance(leases_m, (list, tuple)):
+            out.extend(leases_m[prev_b:])
+
+    from gmlx.cache.family_registry import promote_single_to_batch  # gmlx: unified batch promotion
 
     try:
         for ca, cb, cb_orig in zip(cache_a, src_b, cache_b):
             ca_orig = ca
             cb_in = cb
             if not _is_batch_cache_entry(ca):
-                if hasattr(ca.__class__, "merge"):
-                    ca = ca.__class__.merge([ca])
-                elif type(ca) is cache.QuantizedKVCache:
-                    # gmlx: lift single-row dense QuantizedKVCache to a 1-row batch cache.
-                    b_ca = cache.BatchQuantizedKVCache(
-                        [0], group_size=int(ca.group_size), bits=int(ca.bits)
-                    )
-                    if ca.keys is not None and int(ca.offset) > 0:
-                        b_ca.keys = ca.keys
-                        b_ca.values = ca.values
-                        b_ca._idx = int(ca.offset)
-                        b_ca.offset = mx.array([int(ca.offset)])
-                    ca = b_ca
+                ca = promote_single_to_batch(ca)
             if not _is_batch_cache_entry(cb):
-                if hasattr(cb.__class__, "merge"):
-                    cb = cb.__class__.merge([cb])
-                elif type(cb) is cache.QuantizedKVCache:
-                    # gmlx: lift single-row dense QuantizedKVCache to a 1-row batch cache.
-                    b_cb = cache.BatchQuantizedKVCache(
-                        [0], group_size=int(cb.group_size), bits=int(cb.bits)
-                    )
-                    if cb.keys is not None and int(cb.offset) > 0:
-                        b_cb.keys = cb.keys
-                        b_cb.values = cb.values
-                        b_cb._idx = int(cb.offset)
-                        b_cb.offset = mx.array([int(cb.offset)])
-                    cb = b_cb
+                cb = promote_single_to_batch(cb)
             for entry in (ca, cb):
                 if not callable(getattr(entry, "extend", None)):
                     raise ValueError(f"{type(entry)} does not yet support batching")
@@ -1402,46 +1378,54 @@ def _make_cache(
     def to_batch_cache(c, quantize=True):
         # Caches that ship their own batch-conversion (e.g. MiniMax M3 sparse
         # index-key side cache) know how to build the correct batch cache.
-        if hasattr(c, "to_batch"):
-            if kv_bits is not None and quantize:
-                raise NotImplementedError(
-                    f"{type(c).__name__} does not support quantized continuous "
-                    "batching with model-specific cache state; "
-                    "disable KV quantization for continuous batching"
-                )
-            return c.to_batch(left_padding)
-        if isinstance(c, cache.KVCache):
-            if kv_bits is not None and quantize:
-                return _make_quant_cache(left_padding)
-            return cache.BatchKVCache(left_padding)
-        elif isinstance(c, cache.ChunkedKVCache):
-            if kv_bits is not None and quantize:
-                return _make_quant_cache(left_padding)
-            return cache.BatchKVCache(left_padding)
-        elif isinstance(c, cache.SimpleKVCache):
-            if kv_bits is not None and quantize:
-                return _make_quant_cache(left_padding)
-            return cache.BatchKVCache(left_padding)
-        elif isinstance(c, cache.ArraysCache):
-            c.left_padding = mx.array(left_padding)
-            return c
-        elif isinstance(c, cache.PoolingCache):
-            return cache.BatchPoolingCache(c.ratio, left_padding)
-        elif isinstance(c, cache.RotatingKVCache):
-            if c.keep > 0:
-                raise ValueError("RotatingKVCache with keep tokens is not supported.")
-            return cache.BatchRotatingKVCache(c.max_size, left_padding)
-        # gmlx: members take the layer's flag, so a list the KV policy holds
-        # fp16 (a member opts out) builds no quantized member. One row of a
-        # list whose member keeps its own rows stays whole, as the single-row
-        # path builds it: a member built alone would split the layer's rows.
-        elif isinstance(c, (cache.CacheList, tuple)):
-            subs = c.caches if isinstance(c, cache.CacheList) else c
-            if one_row and any(_keeps_own_rows(m) for m in subs):
+        from gmlx.cache.paged_base import copy_template_flags  # gmlx: preserve layer flags
+
+        def _build():
+            if hasattr(c, "to_batch"):
+                if kv_bits is not None and quantize:
+                    raise NotImplementedError(
+                        f"{type(c).__name__} does not support quantized continuous "
+                        "batching with model-specific cache state; "
+                        "disable KV quantization for continuous batching"
+                    )
+                return c.to_batch(left_padding)
+            if isinstance(c, cache.KVCache):
+                if kv_bits is not None and quantize:
+                    return _make_quant_cache(left_padding)
+                return cache.BatchKVCache(left_padding)
+            elif isinstance(c, cache.ChunkedKVCache):
+                if kv_bits is not None and quantize:
+                    return _make_quant_cache(left_padding)
+                return cache.BatchKVCache(left_padding)
+            elif isinstance(c, cache.SimpleKVCache):
+                if kv_bits is not None and quantize:
+                    return _make_quant_cache(left_padding)
+                return cache.BatchKVCache(left_padding)
+            elif isinstance(c, cache.ArraysCache):
+                c.left_padding = mx.array(left_padding)
                 return c
-            return cache.CacheList(*(to_batch_cache(m, quantize) for m in subs))
-        else:
-            raise ValueError(f"{type(c)} does not yet support batching")
+            elif isinstance(c, cache.PoolingCache):
+                return cache.BatchPoolingCache(c.ratio, left_padding)
+            elif isinstance(c, cache.RotatingKVCache):
+                if c.keep > 0:
+                    raise ValueError("RotatingKVCache with keep tokens is not supported.")
+                return cache.BatchRotatingKVCache(c.max_size, left_padding)
+            # gmlx: members take the layer's flag, so a list the KV policy holds
+            # fp16 (a member opts out) builds no quantized member. One row of a
+            # list whose member keeps its own rows stays whole, as the single-row
+            # path builds it: a member built alone would split the layer's rows.
+            elif isinstance(c, (cache.CacheList, tuple)):
+                subs = c.caches if isinstance(c, cache.CacheList) else c
+                if one_row and any(_keeps_own_rows(m) for m in subs):
+                    return c
+                return cache.CacheList(*(to_batch_cache(m, quantize) for m in subs))
+            else:
+                raise ValueError(f"{type(c)} does not yet support batching")
+
+        out_b = _build()
+        if out_b is not c:
+            copy_template_flags(out_b, c)
+        return out_b
 
     if hasattr(model, "make_cache"):
         model_cache = model.make_cache()
@@ -4377,9 +4361,7 @@ class BatchGenerator:
                 or _apc._prompt_cache_is_batch_shaped(warm)):
             return None
         if self.kv_bits is not None and not any(
-            getattr(c, "is_paged_quant", False)
-            and not getattr(c, "_dense_fallback", False)
-            for c in warm
+            getattr(c, "is_paged_quant", False) for c in warm
         ):
             # gmlx: dense QuantizedKVCache warm hits (e.g. disk fallback) stay on
             # the batch-cache path rather than entering the lone-row fast path.
@@ -4501,7 +4483,7 @@ class BatchGenerator:
             if any(len(s) != n_layers for s in row_stacks):
                 return None
             if not any(
-                getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
+                getattr(c, "is_paged", False)
                 for s in row_stacks
                 for c in s
             ):
@@ -4509,11 +4491,7 @@ class BatchGenerator:
             out: List[Any] = []
             for li in range(n_layers):
                 col = [s[li] for s in row_stacks]
-                if all(
-                    getattr(c, "is_paged", False)
-                    and not getattr(c, "_dense_fallback", False)
-                    for c in col
-                ):
+                if all(getattr(c, "is_paged", False) for c in col):
                     merged = col[0].prefix_cache_merge(col, prefix_lens)
                 else:
                     merged = _apc._merge_exact_cache_entries(col, prefix_lens)

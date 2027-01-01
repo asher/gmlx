@@ -131,16 +131,21 @@ def kvarn_convert_batch_stack(caches, policy, left_padding, k_bits, v_bits,
     fp16). Returns the number of layers converted."""
     from .kv_cache import BatchKVCache
     from .kvarn_cache import BatchKVarNKVCache, ensure_registered
+    from .paged_base import copy_template_flags
 
     ensure_registered()
     n = 0
     for i, plan in enumerate(policy.per_layer):
         if plan.quantize and type(caches[i]) is BatchKVCache:
-            caches[i] = BatchKVarNKVCache(
-                left_padding,
-                k_bits=k_bits,
-                v_bits=v_bits,
-                tail_tokens=tail,
+            old_c = caches[i]
+            caches[i] = copy_template_flags(
+                BatchKVarNKVCache(
+                    left_padding,
+                    k_bits=k_bits,
+                    v_bits=v_bits,
+                    tail_tokens=tail,
+                ),
+                old_c,
             )
             n += 1
     if n and kv_pool is not None:

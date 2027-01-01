@@ -747,7 +747,6 @@ class NemochonkIndexer(nn.Module):
                 and score_dec_pool is not None
                 and iq.dtype in (mx.bfloat16, mx.float16)
                 and getattr(cache, "is_paged_nemochonk", False)
-                and not getattr(cache, "_dense_fallback", False)
                 and cache.lease.admitted
                 and not cache.lease.single_run
                 and (streams_c := cache.pool.layer_streams(cache.layer_idx))
@@ -817,9 +816,7 @@ class NemochonkIndexer(nn.Module):
             and self.top_k in (512, 2048)
             and rows
             and all(
-                getattr(r, "is_paged_nemochonk", False)
-                and not getattr(r, "_dense_fallback", False)
-                and r.lease.admitted
+                getattr(r, "is_paged_nemochonk", False) and r.lease.admitted
                 for r in rows
             )
             and len({id(r.pool) for r in rows}) == 1
@@ -950,9 +947,7 @@ class NemochonkSparseMQA(nn.Module):
             and self.head_dim <= 256
             and self.head_dim % 32 == 0
             and all(
-                getattr(r, "is_paged_nemochonk", False)
-                and not getattr(r, "_dense_fallback", False)
-                and r.lease.admitted
+                getattr(r, "is_paged_nemochonk", False) and r.lease.admitted
                 for r in rows
             )
             and len({id(r.pool) for r in rows}) == 1
@@ -1067,9 +1062,7 @@ class NemochonkSparseMQA(nn.Module):
             and self.head_dim <= 256
             and self.head_dim % 32 == 0
             and all(
-                getattr(r, "is_paged_nemochonk", False)
-                and not getattr(r, "_dense_fallback", False)
-                and r.lease.admitted
+                getattr(r, "is_paged_nemochonk", False) and r.lease.admitted
                 for r in rows
             )
             and len({id(r.pool) for r in rows}) == 1
@@ -1325,7 +1318,6 @@ class NemochonkSparseMQA(nn.Module):
             if cache.offset <= top_k:
                 is_split_paged = (
                     getattr(cache, "is_paged_nemochonk", False)
-                    and not getattr(cache, "_dense_fallback", False)
                     and cache.lease.admitted
                     and not cache.lease.single_run
                 )
@@ -2407,9 +2399,7 @@ def _sparse_prefill_half_precision(model, prompt_cache) -> bool:
 
     for c in prefill_decay._walk_caches(prompt_cache):
         if isinstance(c, NemochonkAttnCache):
-            if getattr(c, "is_paged_nemochonk", False) and not getattr(
-                c, "_dense_fallback", False
-            ):
+            if getattr(c, "is_paged_nemochonk", False):
                 streams = c.pool.layer_streams(c.layer_idx)
                 if streams is not None and any(
                     st.dtype not in _HALF_DTYPES for st in streams

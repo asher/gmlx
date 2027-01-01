@@ -317,23 +317,18 @@ def resolve_capability(
         return overrides[t]
     if t in _CAPABILITY:
         return _CAPABILITY[t]
-    # gmlx: paged window caches are WINDOWED, paged kvarn and custom auxiliary
-    # paged caches (QSA/MSA/HyV4/Nemochonk) are CHECKPOINT, and plain KV /
-    # paged affine / paged batch caches keep PAGEABLE capability.
-    if getattr(cache, "is_paged_window", False):
-        return Capability.WINDOWED
-    if (
-        getattr(cache, "is_paged_kvarn", False)
-        or getattr(cache, "is_paged_qsa", False)
-        or getattr(cache, "is_paged_msa", False)
-        or getattr(cache, "is_paged_hy_v4", False)
-        or getattr(cache, "is_paged_hy_v4_flash", False)
-        or getattr(cache, "is_paged_nemochonk", False)
-        or getattr(cache, "preserve_auxiliary_kv_state", False)
-    ):
-        return Capability.CHECKPOINT
-    if getattr(cache, "is_paged_quant", False):
-        return Capability.PAGEABLE
+    # gmlx: resolve registered gmlx/paged cache families via family_registry.
+    from gmlx.cache.family_registry import apc_capability_for
+
+    cap_name = apc_capability_for(cache)
+    if cap_name is not None:
+        return {
+            "pageable": Capability.PAGEABLE,
+            "windowed": Capability.WINDOWED,
+            "checkpoint": Capability.CHECKPOINT,
+            "composite": Capability.COMPOSITE,
+            "unsupported": Capability.UNSUPPORTED,
+        }[cap_name]
     from .models.cache import is_plain_kv_cache
 
     if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
@@ -378,28 +373,10 @@ def _apc_type_tables():
 
 def apc_block_eligible(cache: Any) -> bool:
     """True if ``cache`` supports block-level (pageable KV) APC reuse."""
-    if hasattr(cache, "dequantize_for_apc"):
-        return True
-    # gmlx: paged window, kvarn, and custom auxiliary caches (QSA/MSA/HyV4/
-    # Nemochonk) are not block-eligible; plain KV subclasses and other paged
-    # batch caches are block-eligible.
-    if (
-        getattr(cache, "is_paged_window", False)
-        or getattr(cache, "is_paged_kvarn", False)
-        or getattr(cache, "is_paged_qsa", False)
-        or getattr(cache, "is_paged_msa", False)
-        or getattr(cache, "is_paged_hy_v4", False)
-        or getattr(cache, "is_paged_hy_v4_flash", False)
-        or getattr(cache, "is_paged_nemochonk", False)
-        or getattr(cache, "preserve_auxiliary_kv_state", False)
-    ):
-        return False
-    from .models.cache import is_plain_kv_cache
+    # gmlx: delegate block-tier eligibility to the central family registry.
+    from gmlx.cache.family_registry import is_block_tier_eligible
 
-    if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
-        return True
-    _, block_types = _apc_type_tables()
-    return type(cache) in block_types
+    return is_block_tier_eligible(cache)
 
 
 def apc_exact_eligible(cache: Any) -> bool:

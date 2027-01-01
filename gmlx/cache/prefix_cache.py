@@ -282,11 +282,11 @@ def _restore_entry(c: Any, snap: Any) -> None:
             restore_span(span)
             return
 
+        from gmlx.cache.family_registry import family_spec_for_span
+        from gmlx.cache.paged_base import LayerCacheMeta
+
         def _copy_span_flags(dst: Any) -> None:
-            if getattr(span, "kv_quant_unsupported", False):
-                dst.kv_quant_unsupported = True
-            if getattr(span, "kv_policy_exempt", False):
-                dst.kv_policy_exempt = True
+            LayerCacheMeta.from_cache(span).apply_to(dst)
 
         to_dense_kv = getattr(span, "to_dense_kvarn", None)
         if callable(to_dense_kv):
@@ -295,14 +295,15 @@ def _restore_entry(c: Any, snap: Any) -> None:
             c.meta_state = dense.meta_state
             _copy_span_flags(c)
             return
-        span_kind = getattr(span, "kind", "")
-        if span_kind in ("qsa", "msa", "nemochonk") and hasattr(
+        spec = family_spec_for_span(span)
+        span_fam = spec.family if spec is not None else ""
+        if span_fam in ("qsa", "msa", "nemochonk") and hasattr(
             span, "materialize_streams"
         ):
             has_pos = bool(getattr(span, "has_pos", False))
             s_idx = (
                 (0, 1, 2, 4)
-                if (span_kind == "qsa" and has_pos)
+                if (span_fam == "qsa" and has_pos)
                 else (0, 1, 2)
             )
             arrs, off = span.materialize_streams(stream_indices=s_idx)
@@ -313,10 +314,10 @@ def _restore_entry(c: Any, snap: Any) -> None:
             k_m, v_m = arrs[0], arrs[1]
             ik_m = (
                 arrs[2]
-                if span_kind == "msa"
+                if span_fam == "msa"
                 else arrs[2].reshape(1, int(off), -1)
             )
-            if span_kind == "qsa":
+            if span_fam == "qsa":
                 if has_pos and len(arrs) >= 4:
                     pos_m = arrs[3][0, :, : int(off), 0][:, None, :]
                     mx.async_eval(k_m, v_m, ik_m, pos_m)

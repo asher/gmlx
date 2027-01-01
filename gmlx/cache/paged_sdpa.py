@@ -133,7 +133,6 @@ class PagedKVView:
             vsp = (
                 int(getattr(c, "valid_start_pos", c.lease.valid_start_pos))
                 if getattr(c, "is_paged_window", False)
-                and not getattr(c, "_dense_fallback", False)
                 else 0
             )
             t = max(0, int(c.offset) - vsp)
@@ -220,20 +219,6 @@ def _row_kv_for_fallback(
     if isinstance(row_cache, PagedWindowKVCache) or getattr(
         row_cache, "is_paged_window", False
     ):
-        if getattr(row_cache, "_dense_fallback", False):
-            d = row_cache._dense
-            if d.keys is None or d.values is None:
-                raise RuntimeError("dense fallback RotatingKVCache has no keys")
-            tk, tv = d._temporal_order(d.keys), d._temporal_order(d.values)
-            if int(tv.shape[-1]) == 0:
-                tv = tk
-            w_cap = int(getattr(row_cache, "max_size", 0) or 0)
-            if w_cap > 0:
-                need_cap = max(0, w_cap - 1) + max(1, int(q_len))
-                if int(tk.shape[2]) > need_cap:
-                    tk = tk[..., -need_cap:, :]
-                    tv = tv[..., -need_cap:, :]
-            return tk, tv
         lease = row_cache.lease
         loc = int(row_cache.local_len)
         w = int(row_cache.max_size)
@@ -259,38 +244,29 @@ def _row_kv_for_fallback(
         from gmlx.cache.kv_cache import _dequantize_uniform
 
         off = int(row_cache.offset)
-        if getattr(row_cache, "_dense_fallback", False):
-            kt, vt = row_cache._dense.keys, row_cache._dense.values
+        lease = row_cache.lease
+        if lease.single_run:
+            views = row_cache._ensure_run_views()
+            kt = (
+                views[0][..., :off, :],
+                views[1][..., :off, :],
+                views[2][..., :off, :],
+            )
+            vt = (
+                views[3][..., :off, :],
+                views[4][..., :off, :],
+                views[5][..., :off, :],
+            )
         else:
-            lease = row_cache.lease
-            if lease.single_run:
-                views = row_cache._ensure_run_views()
-                kt = (
-                    views[0][..., :off, :],
-                    views[1][..., :off, :],
-                    views[2][..., :off, :],
-                )
-                vt = (
-                    views[3][..., :off, :],
-                    views[4][..., :off, :],
-                    views[5][..., :off, :],
-                )
-            else:
-                parts = row_cache.pool.gather_lease_layer(
-                    lease, row_cache.layer_idx, 0, off
-                )
-                kt = (parts[0], parts[1], parts[2])
-                vt = (parts[3], parts[4], parts[5])
+            parts = row_cache.pool.gather_lease_layer(
+                lease, row_cache.layer_idx, 0, off
+            )
+            kt = (parts[0], parts[1], parts[2])
+            vt = (parts[3], parts[4], parts[5])
         return _dequantize_uniform(
             kt, vt, off, int(row_cache.group_size), int(row_cache.bits)
         )
     off = int(row_cache.offset)
-    if getattr(row_cache, "_dense_fallback", False):
-        rk = row_cache.keys[..., :off, :]
-        rv = row_cache.values[..., :off, :]
-        if int(rv.shape[-1]) == 0:
-            rv = rk
-        return rk, rv
     lease = row_cache.lease
     if lease.single_run:
         views = row_cache._ensure_run_views()
@@ -418,9 +394,6 @@ def _per_row_fallback_attention(
         and q_len == 1
     )
     is_std_mask = _is_standard_causal_mask(mask, q_len, cache)
-    last_step_dense_kv = (
-        getattr(cache, "_last_step_dense_kv", None) if is_batch else None
-    )
     outs: list[mx.array] = []
     for b in range(b_size):
         row_c = rows[b]
@@ -437,22 +410,7 @@ def _per_row_fallback_attention(
         if row_off <= 0 or real_q <= 0:
             outs.append(mx.zeros((1, queries.shape[1], q_len, queries.shape[3]), dtype=queries.dtype))
             continue
-        if (
-            getattr(row_c, "_dense_fallback", False)
-            and last_step_dense_kv is not None
-            and b in last_step_dense_kv
-        ):
-            k_b, v_b = last_step_dense_kv[b]
-            if int(v_b.shape[-1]) == 0:
-                v_b = k_b
-            w_cap = int(getattr(row_c, "max_size", 0) or 0)
-            if w_cap > 0:
-                need_cap = max(0, w_cap - 1) + max(1, int(real_q))
-                if int(k_b.shape[2]) > need_cap:
-                    k_b = k_b[..., -need_cap:, :]
-                    v_b = v_b[..., -need_cap:, :]
-        else:
-            k_b, v_b = _row_kv_for_fallback(row_c, real_q)
+        k_b, v_b = _row_kv_for_fallback(row_c, real_q)
         row_len = int(k_b.shape[2])
         if k_b.dtype != queries.dtype:
             k_b = k_b.astype(queries.dtype)
@@ -476,10 +434,10 @@ def _per_row_fallback_attention(
             if (
                 isinstance(row_mask, mx.array)
                 and int(row_mask.shape[-1]) < row_len
-                and (rpad > 0 or getattr(row_c, "_dense_fallback", False))
+                and (rpad > 0 or bool(getattr(cache, "is_paged_window", False)))
             ):
-                # Align trailing key width when right-padding or dense fallback
-                # produced a wider key slice than the custom mask.
+                # Align trailing key width when right-padding or a window-bounded
+                # custom mask produced a narrower mask than the row key slice.
                 mw = int(row_mask.shape[-1])
                 k_b = k_b[..., row_len - mw :, :]
                 v_b = v_b[..., row_len - mw :, :]
@@ -836,12 +794,11 @@ def paged_attention(
     has_qpad = bool(query_pads and any(p > 0 for p in query_pads))
     has_qrpad = bool(query_rpads and any(r > 0 for r in query_rpads))
 
-    # Any dense-fallback row, active query left/right-padding, or unmasked
-    # page-alignment zero-pad ([start_pos, valid_start_pos)) uses exact
-    # per-row fallback (which clips every row at valid_start_pos).
+    # Active query left/right-padding or unmasked page-alignment zero-pad
+    # ([start_pos, valid_start_pos)) uses exact per-row fallback (which clips
+    # every row at valid_start_pos).
     has_unmasked_pad = any(
-        not getattr(r, "_dense_fallback", False)
-        and int(getattr(r, "valid_start_pos", r.lease.valid_start_pos))
+        int(getattr(r, "valid_start_pos", r.lease.valid_start_pos))
         > int(r.lease.start_pos)
         and (
             window <= 0
@@ -854,13 +811,7 @@ def paged_attention(
         )
         for r in rows
     )
-    if (
-        len(rows) != b_size
-        or has_qpad
-        or has_qrpad
-        or has_unmasked_pad
-        or any(getattr(r, "_dense_fallback", False) for r in rows)
-    ):
+    if len(rows) != b_size or has_qpad or has_qrpad or has_unmasked_pad:
         return _per_row_fallback_attention(
             queries, rows, cache, scale, mask, sinks, query_pads, window, query_rpads
         )

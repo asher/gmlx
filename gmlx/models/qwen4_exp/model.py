@@ -3606,7 +3606,7 @@ class BatchQSAKVCache(_BaseCache):
         what the batch evaluates before it changes."""
         return [
             tuple(r.pool_eval_arrays())
-            if getattr(r, "is_paged", False) and not getattr(r, "_dense_fallback", False)
+            if getattr(r, "is_paged", False)
             else tuple(a for a in (r._kb, r._vb, r._ib, r._kt, r._vt, r._it,
                                    r.blocks, r._bt, r.pos) if a is not None)
             for r in self.rows
@@ -3810,36 +3810,34 @@ class QSAIndexer(nn.Module):
         half = (mx.float16, mx.bfloat16)
         kq_shape = topk is not None and k == 512 and n_blocks >= k
         if (cache is not None and getattr(cache, "is_paged_qsa", False)
-                and not getattr(cache, "_dense_fallback", False)
                 and cache.lease.admitted
                 and not cache.lease.single_run
                 and L <= 8 and B == 1 and kq_shape
                 and _kq_score_fits(self.n_heads, self.head_dim)):
             cache.ensure_blocks_finished(n_blocks, finish)
-            if not getattr(cache, "_dense_fallback", False):
-                import mlx_kquant as _kq_m
-                score_pool = getattr(_kq_m, "dsa_indexer_score_decode_pool", None)
-                streams = cache.pool.layer_streams(cache.layer_idx)
-                if (score_pool is not None and streams is not None
-                        and len(streams) == 5 and streams[3].dtype in half):
-                    sdt_p = streams[3].dtype
-                    q_p = (self._fused_queries(x, offset, sdt_p, qp)
-                           if cos is None else None)
-                    if q_p is None:
-                        q_p = self._queries(x, offset, cos, sin, qp).astype(sdt_p)
-                    w_p = _kq_score_weights(B, L, self.n_heads, self.head_dim, sdt_p)
-                    pool_ref, max_kv = cache.pool.make_sdpa_pool_ref(
-                        [cache.lease],
-                        cache.layer_idx,
-                        [n_blocks * r],
-                        stream_indices=(3,),
-                    )
-                    s16 = score_pool(
-                        q_p, pool_ref, w_p, offset, r, stream_idx=0,
-                        max_kv_len=max_kv,
-                    )
-                    sel = mx.stop_gradient(topk(s16, k, True)[:, 0].view(mx.int32))
-                    return sel, complete
+            import mlx_kquant as _kq_m
+            score_pool = getattr(_kq_m, "dsa_indexer_score_decode_pool", None)
+            streams = cache.pool.layer_streams(cache.layer_idx)
+            if (score_pool is not None and streams is not None
+                    and len(streams) == 5 and streams[3].dtype in half):
+                sdt_p = streams[3].dtype
+                q_p = (self._fused_queries(x, offset, sdt_p, qp)
+                       if cos is None else None)
+                if q_p is None:
+                    q_p = self._queries(x, offset, cos, sin, qp).astype(sdt_p)
+                w_p = _kq_score_weights(B, L, self.n_heads, self.head_dim, sdt_p)
+                pool_ref, max_kv = cache.pool.make_sdpa_pool_ref(
+                    [cache.lease],
+                    cache.layer_idx,
+                    [n_blocks * r],
+                    stream_indices=(3,),
+                )
+                s16 = score_pool(
+                    q_p, pool_ref, w_p, offset, r, stream_idx=0,
+                    max_kv_len=max_kv,
+                )
+                sel = mx.stop_gradient(topk(s16, k, True)[:, 0].view(mx.int32))
+                return sel, complete
         btail = None
         if cache is not None:
             blocks, btail = cache.block_segments(n_blocks, finish)
@@ -3957,9 +3955,7 @@ def _rows_cache_dtypes(rows, k, v, ik):
     at the append (a narrowing either way)."""
     k_dts, v_dts, i_dts = set(), set(), set()
     for r in rows:
-        if getattr(r, "is_paged_qsa", False) and not getattr(
-            r, "_dense_fallback", False
-        ):
+        if getattr(r, "is_paged_qsa", False):
             streams = r.pool.layer_streams(r.layer_idx)
             if streams is not None and len(streams) >= 3:
                 k_dts.add(streams[0].dtype)
@@ -4821,7 +4817,6 @@ class Attention(nn.Module):
             return None
         for r in rows:
             if (not getattr(r, "is_paged_qsa", False)
-                    or getattr(r, "_dense_fallback", False)
                     or getattr(r, "_has_pos", False)
                     or getattr(getattr(r, "lease", None), "_pending_qsa_has_pos", False)
                     or r.pool is not cache.pool
@@ -4894,7 +4889,6 @@ class Attention(nn.Module):
         q_offs = []
         for r in rows:
             if (not getattr(r, "is_paged_qsa", False)
-                    or getattr(r, "_dense_fallback", False)
                     or getattr(r, "_has_pos", False)
                     or getattr(getattr(r, "lease", None), "_pending_qsa_has_pos", False)
                     or r.pool is not cache.pool
@@ -4967,6 +4961,15 @@ class Attention(nn.Module):
         if lpad is not None and any(p > 0 for p in lpad):
             # Left-padded batched prefill: each row attends only its own real
             # tokens starting at RoPE offset 0 so zero padding enters QSAKVCache.
+            if getattr(cache, "is_paged_qsa", False) and any(p < L for p in lpad):
+                prev_deps = [
+                    *(getattr(cache, "_extra_deps", ()) or ()),
+                    *(getattr(cache, "_batch_deps", ()) or ()),
+                ]
+                if prev_deps:
+                    cache._extra_deps = []
+                    cache._batch_deps = []
+                    k = mx.depends(k, prev_deps)
             H, D = self.num_attention_heads, self.head_dim
             outs = []
             for i, row in enumerate(rows):
@@ -5029,6 +5032,15 @@ class Attention(nn.Module):
                 or (r.offset + L) // self.ratio > self.indexer.block_topk
                 for r in rows)))
         iq = _indexer_proj_rows(self.indexer.q_proj, x) if need_iq else None
+        if getattr(cache, "is_paged_qsa", False) and L > 0:
+            prev_deps = [
+                *(getattr(cache, "_extra_deps", ()) or ()),
+                *(getattr(cache, "_batch_deps", ()) or ()),
+            ]
+            if prev_deps:
+                cache._extra_deps = []
+                cache._batch_deps = []
+                k = mx.depends(k, prev_deps)
         outs = []
         for i, row in enumerate(rows):
             s = slice(i, i + 1)
@@ -5063,8 +5075,7 @@ class Attention(nn.Module):
             k = self._rope(k, offset)
         if L <= 16 and q.dtype == mx.float32 and _attn_q16():
             kb_dt = None
-            if (cache is not None and getattr(cache, "is_paged_qsa", False)
-                    and not getattr(cache, "_dense_fallback", False)):
+            if cache is not None and getattr(cache, "is_paged_qsa", False):
                 streams = cache.pool.layer_streams(cache.layer_idx)
                 if streams is not None and len(streams) >= 1:
                     kb_dt = streams[0].dtype
@@ -5090,7 +5101,6 @@ class Attention(nn.Module):
                 split_paged = (
                     not seg
                     and getattr(cache, "is_paged_qsa", False)
-                    and not getattr(cache, "_dense_fallback", False)
                     and not cache.lease.single_run
                     and B == 1
                     and L <= 8
@@ -5100,8 +5110,7 @@ class Attention(nn.Module):
                     t0 = _prof_mark(
                         "a.cache", self._li,
                         cache.pool_eval_arrays()
-                        if (getattr(cache, "is_paged_qsa", False)
-                            and not getattr(cache, "_dense_fallback", False))
+                        if getattr(cache, "is_paged_qsa", False)
                         else ((cache._kt, cache._vt, cache._it) if seg
                               else (cache._kb, cache._vb, cache._ib)), t0)
                 if not seg and not split_paged:
@@ -5182,7 +5191,6 @@ class Attention(nn.Module):
                 out = attend(q, self.scale)
             if (out is None and split_paged and not self.training
                     and cache is not None
-                    and not getattr(cache, "_dense_fallback", False)
                     and D <= 256 and D % 32 == 0 and H % Hkv == 0):
                 import mlx_kquant as _kq_m
                 attend_dp = getattr(_kq_m, "qsa_batch_dense_attend_pool", None)
@@ -5211,7 +5219,6 @@ class Attention(nn.Module):
             kern = not (self.training and cache is None)
             out_sp = None
             if (split_paged and kern and all_sparse and cache is not None
-                    and not getattr(cache, "_dense_fallback", False)
                     and D <= 256 and D % 32 == 0 and H % Hkv == 0):
                 import mlx_kquant as _kq_m
                 attend_sp = getattr(_kq_m, "qsa_batch_sparse_attend_pool", None)
@@ -6805,11 +6812,8 @@ def _fused_qsa_whole(layer, h, c, mask, positions, table, *,
         _vb.note(layer, "positions" if positions is not None else "mask")
         return None
     if getattr(c, "is_paged_qsa", False):
-        if getattr(c, "_dense_fallback", False):
-            c = c._dense
-        else:
-            return _fused_qsa_whole_paged(
-                layer, h, c, table, pend=pend, kq_fold=kq_fold)
+        return _fused_qsa_whole_paged(
+            layer, h, c, table, pend=pend, kq_fold=kq_fold)
     L = h_arr.shape[1]
     W.cut_base(c)
     st = W.state(layer.self_attn, c, L)

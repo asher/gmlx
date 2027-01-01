@@ -164,9 +164,7 @@ def _keep_writes(kv_cache, idx_cache) -> None:
     it chains to the step-block eval."""
     if idx_cache is None:
         return
-    if getattr(idx_cache, "is_paged", False) and not getattr(
-        idx_cache, "_dense_fallback", False
-    ):
+    if getattr(idx_cache, "is_paged", False):
         arrs = idx_cache.pool_eval_arrays()
         if arrs:
             depends_keys(kv_cache, arrs)
@@ -882,7 +880,6 @@ class HyV4Attention(nn.Module):
             if (
                 getattr(c, "is_paged", False)
                 and not getattr(c, "is_paged_batch", False)
-                and not getattr(c, "_dense_fallback", False)
                 and c.lease.admitted
                 and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
                 and len(streams_c) >= 1

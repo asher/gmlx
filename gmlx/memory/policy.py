@@ -62,30 +62,19 @@ _LIVE_KV: dict[int, tuple] = {}
 
 
 def _non_paged_cache_nbytes(prompt_cache) -> float:
-    """Bytes held by non-paged layers (and dense-fallback paged rows) in a
-    prompt cache stack. Active paged rows are already owned by kv_pool."""
+    """Bytes held by non-paged layers (and KVarN fixed side buffers) in a
+    prompt cache stack. Paged slab bytes are already owned by kv_pool."""
     if not prompt_cache:
         return 0.0
+    from gmlx.cache.family_registry import non_paged_bytes_for_cache
     from gmlx.serve.memtrace import _leaf_caches
 
     total = 0.0
     for c in _leaf_caches(prompt_cache):
         if getattr(c, "cluster_remote", False):
             continue
-        if getattr(c, "is_paged_kvarn", False):
-            if getattr(c, "_dense_fallback", False):
-                total += float(getattr(c, "nbytes", 0.0) or 0.0)
-            else:
-                total += float(getattr(c, "side_nbytes", 0.0) or 0.0)
-            continue
-        if getattr(c, "is_paged_batch", False):
-            for r in getattr(c, "rows", ()):
-                if getattr(r, "_dense_fallback", False):
-                    total += float(getattr(r, "nbytes", 0.0) or 0.0)
-            continue
         if getattr(c, "is_paged", False):
-            if getattr(c, "_dense_fallback", False):
-                total += float(getattr(c, "nbytes", 0.0) or 0.0)
+            total += non_paged_bytes_for_cache(c)
             continue
         acct: Any = getattr(c, "admit_bytes", None)
         if callable(acct):

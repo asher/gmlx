@@ -473,7 +473,6 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
         kv_c = hy.split_cache(entry)[0]
         if sel is not None and not (
             getattr(kv_c, "is_paged", False)
-            and not getattr(kv_c, "_dense_fallback", False)
             and not kv_c.lease.single_run
         ):
             keys = kv_c.keys
