@@ -1729,149 +1729,15 @@ def _clone_bytes(caches) -> int:
     return total
 
 
-def _slice_axis2_bytes(tree, n_tokens: int) -> int:
-    """Bytes of MLX arrays in ``tree`` sliced to ``n_tokens`` along axis 2,
-    computed from shapes without slicing or allocating."""
-    import mlx.core as mx
-
-    if tree is None:
-        return 0
-    if isinstance(tree, mx.array):
-        if tree.ndim >= 3 and tree.shape[2] > 0:
-            keep = max(0, min(int(n_tokens), int(tree.shape[2])))
-            return (int(tree.nbytes) // int(tree.shape[2])) * keep
-        return int(tree.nbytes)
-    if isinstance(tree, (list, tuple)):
-        return sum(_slice_axis2_bytes(v, n_tokens) for v in tree)
-    return 0
-
-
-def _quantized_deq_bytes(c, n_tokens: int) -> int | None:
-    """Float bytes a uniform-quantized cache would dequantize to for ``n_tokens``,
-    computed from packed shapes without calling ``dequantize_for_apc()``."""
-    bits = getattr(c, "bits", None)
-    if not isinstance(bits, int) or bits <= 0 or 32 % bits != 0:
-        return None
-    pack = 32 // bits
-    total = 0
-    for side in (getattr(c, "keys", None), getattr(c, "values", None)):
-        if not isinstance(side, (tuple, list)) or len(side) < 2:
-            return None
-        q, scales = side[0], side[1]
-        if q is None or scales is None or q.ndim < 4:
-            return None
-        toks = max(0, min(int(n_tokens), int(q.shape[2])))
-        elems = int(q.shape[0]) * int(q.shape[1]) * toks * int(q.shape[3]) * pack
-        total += elems * int(scales.dtype.size)
-    return total
-
-
 def _copied_bytes(c) -> int | None:
     """The bytes ``apc_adapters.clone_cache_entry`` copies for layer
     ``c``, computed from shapes and metadata with no allocations or side
     effects (no ``extract(0)``, ``prefix_cache_snapshot()``, or
     ``dequantize_for_apc()`` before ``_book()`` runs). None falls back to
     source bytes in ``_clone_bytes``."""
-    from gmlx.cache import kv_cache as kc
+    from gmlx.cache.family_registry import copied_bytes_for_cache
 
-    if callable(getattr(c, "extract", None)) and callable(
-            getattr(c, "is_single_row", None)):
-        if not c.is_single_row():
-            return None
-        if c.empty():
-            return 0
-        if getattr(c, "holds_row_caches", False):
-            rows = getattr(c, "rows", None)
-            return _copied_bytes(rows[0]) if rows else 0
-        if isinstance(c, kc.BatchKVCache) and (
-                type(c).extract is kc.BatchKVCache.extract):
-            pad = int(kc.host_row(c, "left_padding")[0])
-            end = c._idx if c._row_ends is None else c._row_ends[0]
-            end_i = int(end) if isinstance(end, (int, float)) else 0
-            toks = max(0, end_i - pad)
-            return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
-        if isinstance(c, kc.BatchRotatingKVCache) and (
-                type(c).extract is kc.BatchRotatingKVCache.extract):
-            pad = max(0, kc.host_row(c, "left_padding")[0])
-            end = c.max_size if c.rotated else c._idx
-            end_i = int(end) if isinstance(end, (int, float)) else 0
-            toks = max(0, end_i - pad)
-            return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
-        if isinstance(c, kc.BatchQuantizedKVCache) and (
-                type(c).extract is kc.BatchQuantizedKVCache.extract):
-            pad = int(kc.host_row(c, "left_padding")[0])
-            end = c._idx
-            end_i = int(end) if isinstance(end, (int, float)) else 0
-            toks = max(0, end_i - pad)
-            return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
-        return None
-    if isinstance(c, (kc.CacheList, tuple)):
-        parts = [_copied_bytes(s) for s in (c.caches if isinstance(c, kc.CacheList) else c)]
-        if any(p is None for p in parts):
-            return None
-        return sum(p for p in parts if p is not None)
-    if isinstance(c, kc.ArraysCache) and (
-            type(c).prefix_cache_snapshot is kc.ArraysCache.prefix_cache_snapshot):
-        if c._slots is not None and c._pool is not None:
-            rows = len(c._slots)
-            total = 0
-            for p in c._pool:
-                if p is not None and p.shape[0] > 0:
-                    total += (int(p.nbytes) // int(p.shape[0])) * rows
-            if len(c.cache) > len(c._pool):
-                total += _array_bytes(c.cache[len(c._pool):])
-        else:
-            total = _array_bytes(c.cache)
-        return total + _array_bytes(c.left_padding) + _array_bytes(c.lengths)
-    if isinstance(c, kc.BufferedRotatingKVCache) and (
-            type(c).prefix_cache_snapshot in (
-                kc.BufferedRotatingKVCache.prefix_cache_snapshot,
-                kc.RotatingKVCache.prefix_cache_snapshot,
-            )
-            and int(getattr(c, "keep", 0) or 0) == 0):
-        if int(getattr(c, "offset", 0) or 0) <= 0 or int(getattr(c, "_idx", 0) or 0) <= 0:
-            return 0
-        return _slice_axis2_bytes(c.keys, c._idx) + _slice_axis2_bytes(c.values, c._idx)
-    if isinstance(c, kc.RotatingKVCache) and (
-            type(c).prefix_cache_snapshot in (
-                kc.BufferedRotatingKVCache.prefix_cache_snapshot,
-                kc.RotatingKVCache.prefix_cache_snapshot,
-            )):
-        return _array_bytes((c.keys, c.values))
-    if isinstance(c, kc.ChunkedKVCache) and (
-            type(c).prefix_cache_snapshot is kc.ChunkedKVCache.prefix_cache_snapshot):
-        return _array_bytes((c.keys, c.values))
-    if isinstance(c, kc.QuantizedKVCache) and (
-            type(c).prefix_cache_snapshot is kc.QuantizedKVCache.prefix_cache_snapshot):
-        return _slice_axis2_bytes(c.keys, c.offset) + _slice_axis2_bytes(c.values, c.offset)
-    if isinstance(c, kc.KVCache) and (
-            type(c).prefix_cache_snapshot is kc.KVCache.prefix_cache_snapshot):
-        total = _slice_axis2_bytes(c.keys, c.offset) + _slice_axis2_bytes(c.values, c.offset)
-        ik = getattr(c, "ik", None)
-        if ik is not None:
-            total += _slice_axis2_bytes(ik, c.offset)
-        return total
-    if isinstance(c, kc.PoolingCache) and (
-            type(c).prefix_cache_snapshot is kc.PoolingCache.prefix_cache_snapshot):
-        return _array_bytes((c.buf_kv, c.buf_gate, c.pooled))
-    if callable(getattr(c, "dequantize_for_apc", None)):
-        n_toks = int(getattr(c, "offset", getattr(c, "_idx", 0)) or 0)
-        return _quantized_deq_bytes(c, n_toks)
-    return None
-
-
-def _array_bytes(tree) -> int:
-    """The bytes of each MLX array in ``tree``, once per place it sits, as
-    the clone copies each."""
-    import mlx.core as mx
-
-    if isinstance(tree, mx.array):
-        return int(tree.nbytes)
-    if isinstance(tree, dict):
-        return sum(_array_bytes(v) for v in tree.values())
-    if isinstance(tree, (list, tuple)):
-        return sum(_array_bytes(v) for v in tree)
-    return 0
+    return copied_bytes_for_cache(c)
 
 
 def _reply(caches, nbytes: int) -> dict:

@@ -60,6 +60,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Speculative decode prompt checkpoints now key against committed target
   tokens rather than including the final unforwarded bonus token, so
   follow-up turns can reuse them.
+- Single-row prompt-cache block harvest now skips latent, indexer, and QSA
+  caches instead of treating them as plain full-attention KV caches.
 
 ## [0.6.0] - 2026-12-25
 

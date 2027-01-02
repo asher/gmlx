@@ -1057,7 +1057,6 @@ class Glm5NextMLAAttention(nn.Module):
                 if (
                     indexed_pool is not None
                     and getattr(row_c, "is_paged", False)
-                    and not getattr(row_c, "_dense_fallback", False)
                     and row_c.lease.admitted
                     and (streams_c := row_c.pool.layer_streams(row_c.layer_idx))
                     is not None

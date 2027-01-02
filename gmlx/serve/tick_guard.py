@@ -123,6 +123,87 @@ def _paged_pool_out_of_memory(e: BaseException) -> bool:
     return err_cls is not None and isinstance(e, err_cls)
 
 
+def _is_paged_context_limit(e: BaseException) -> bool:
+    """A paged KV row exceeded PagePool's static context_length limit."""
+    pp = sys.modules.get("gmlx.cache.page_pool")
+    if pp is None:
+        return False
+    err_cls = getattr(pp, "PagePoolContextLimitError", None)
+    return err_cls is not None and isinstance(e, err_cls)
+
+
+def _is_paged_capacity_limit(e: BaseException) -> bool:
+    """A paged KV request hit a fixed PagePool structural limit
+    (context_length, MAX_EXTENTS slots, or max_rows table rows) rather than a
+    Metal/host allocator refusal."""
+    pp = sys.modules.get("gmlx.cache.page_pool")
+    if pp is None:
+        return False
+    err_cls = getattr(pp, "PagePoolCapacityLimitError", None)
+    return err_cls is not None and isinstance(e, err_cls)
+
+
+def _dense_only_uids(gen) -> set:
+    uids = getattr(gen, "_kq_dense_only_uids", None)
+    if uids is None:
+        uids = set()
+        gen._kq_dense_only_uids = uids
+    return uids
+
+
+def _mark_dense_only(gen, uids) -> set:
+    """Mark uids to replay with dense caches; return newly marked uids."""
+    dense_only = _dense_only_uids(gen)
+    added = set()
+    for u in uids:
+        if u not in dense_only:
+            dense_only.add(u)
+            added.add(u)
+    return added
+
+
+def _clear_dense_only(gen, uid) -> None:
+    dense_only = getattr(gen, "_kq_dense_only_uids", None)
+    if dense_only:
+        dense_only.discard(uid)
+
+
+def _pool_max_non_window_rows(kv_pool) -> int:
+    if kv_pool is None:
+        return 0
+    pp = sys.modules.get("gmlx.cache.page_pool")
+    iter_pools = getattr(pp, "iter_pools", None) if pp is not None else None
+    pools = list(iter_pools(kv_pool)) if callable(iter_pools) else [kv_pool]
+    limits = []
+    for p in pools:
+        if getattr(p, "pool_kind", "dense") == "window":
+            continue
+        mr = int(getattr(p, "max_pages_per_row", 0) or 0) * int(
+            getattr(p, "page_size", 0) or 0
+        )
+        if mr > 0:
+            limits.append(mr)
+    return min(limits) if limits else 0
+
+
+def _pick_context_limit_uids(gen, st: _TickState, cands) -> list:
+    uids = list(dict.fromkeys(cands))
+    if not uids:
+        return []
+    dense_only = getattr(gen, "_kq_dense_only_uids", None) or ()
+    cands_eff = [u for u in uids if u not in dense_only] or uids
+    max_rows = _pool_max_non_window_rows(getattr(gen, "kv_pool", None))
+    if max_rows > 0:
+        over = []
+        for u in cands_eff:
+            row = st.ledger.get(u)
+            if row is not None and (len(row.prompt_ids) + len(row.committed)) >= max_rows:
+                over.append(u)
+        if over:
+            return over
+    return [_largest(st, cands_eff)]
+
+
 def is_memory_error(e: BaseException) -> bool:
     """The allocator refused, Metal reported it ran out of memory, the
     prefill chunk guard stopped a prompt, or a split model's follower did."""
@@ -305,6 +386,9 @@ def forget_engine(gen) -> None:
     """Drop all paused tracking for an engine that closed or was collected."""
     if gen is None:
         return
+    dense_only = getattr(gen, "_kq_dense_only_uids", None)
+    if dense_only:
+        dense_only.clear()
     gid = id(gen)
     with _PAUSED_LOCK:
         _PAUSED_BY_GEN.pop(gid, None)
@@ -411,6 +495,7 @@ def forget(gen, uid) -> None:
             st.paused = kept
             _pause_unmark(gen, uid)
     _set_model_step_cap(gen, uid, None)
+    _clear_dense_only(gen, uid)
 
 
 def drop_prompt_batch(gen) -> None:
@@ -707,14 +792,14 @@ def _close_speech(gen, uid) -> None:
 
 
 def _take_out_or_drop(gen, st: _TickState, uid, *, keep_out: bool,
-                      carry: BaseException | None = None, also=()):
+                      carry: BaseException | None = None, also=(), leave=()):
     """``_take_out``, with a command buffer failure inside the removal sent
     to the command buffer recovery: nothing the engine holds is valid, so
-    it is dropped and every row requeues, except ``uid`` when ``keep_out``.
-    ``carry`` is the error being contained, whose prefill rows go too,
-    and ``also`` rows the caller took out already. A fault that is not a
-    memory error counts toward the guard's one contained fault. Returns
-    ``(_DROPPED, [])`` then."""
+    it is dropped and every row requeues, except ``uid`` when ``keep_out``
+    and any rows in ``leave``. ``carry`` is the error being contained, whose
+    prefill rows go too, and ``also`` rows the caller took out already. A
+    fault that is not a memory error counts toward the guard's one contained
+    fault. Returns ``(_DROPPED, [])`` then."""
     from gmlx.eval_guard import drain_for
 
     try:
@@ -734,10 +819,13 @@ def _take_out_or_drop(gen, st: _TickState, uid, *, keep_out: bool,
         drain_for("engine-remove")
         mx.clear_cache()
         # The filter can have taken the row out before the failure.
-        if keep_out:
-            _drop_engine(gen, st, err, leave=(uid,), also=also)
-        else:
-            _drop_engine(gen, st, err, also=[*also, uid])
+        leave_uids = (
+            tuple(dict.fromkeys((*leave, uid)))
+            if keep_out
+            else tuple(dict.fromkeys(leave))
+        )
+        also_uids = list(also) if keep_out else [*also, uid]
+        _drop_engine(gen, st, err, leave=leave_uids, also=also_uids)
         if keep_out:
             _close_speech(gen, uid)
     # Out here the error's frames, which hold the dropped batch, are gone.
@@ -795,6 +883,7 @@ def _fail_row_permanently(gen, st: _TickState, uid, err: str, *,
             st.paused = kept
             _pause_unmark(gen, uid)
     _set_model_step_cap(gen, uid, None)
+    _clear_dense_only(gen, uid)
     _requeue_rows(gen, st, swept)
     # A spoken reply's record closes on every path that ends its row.
     from . import speech_rows
@@ -870,6 +959,7 @@ def _build_pause_entry(gen, st: _TickState, uid):
             st.ledger.pop(uid, None)
             st.prefill_step_caps.pop(uid, None)
             _set_model_step_cap(gen, uid, None)
+            _clear_dense_only(gen, uid)
             return None
     kwargs = _replay_kwargs(gen, uid, row)
     rewind = getattr(row.tc, "rewind", None)
@@ -1090,6 +1180,7 @@ def _requeue(gen, st: _TickState, uids, *, mark_rebuilt: bool = True) -> list:
                 st.ledger.pop(uid, None)
                 st.prefill_step_caps.pop(uid, None)
                 _set_model_step_cap(gen, uid, None)
+                _clear_dense_only(gen, uid)
                 continue
         try:
             if speaks(gen, uid):
@@ -1204,19 +1295,22 @@ def _largest(st: _TickState, uids):
     return rows[0][1]
 
 
-def _rebuild_group(gen, st: _TickState, uids, err: str) -> list:
+def _rebuild_group(
+    gen, st: _TickState, uids, err: str, *, mark_rebuilt: bool = True
+) -> list:
     """Requeue rows the caller took out of the engine together. When some
     were rebuilt before, the largest of those fails for good and the rest
     requeue, so each repeat failure sheds one row. Returns the uids
     requeued."""
     uids = list(dict.fromkeys(uids))
-    again = [u for u in uids if u in st.rebuilt]
-    if again:
-        victim = _largest(st, again)
-        st.last_victim = victim
-        _fail_row_permanently(gen, st, victim, err, remove=False)
-        uids.remove(victim)
-    return _requeue(gen, st, uids)
+    if mark_rebuilt:
+        again = [u for u in uids if u in st.rebuilt]
+        if again:
+            victim = _largest(st, again)
+            st.last_victim = victim
+            _fail_row_permanently(gen, st, victim, err, remove=False)
+            uids.remove(victim)
+    return _requeue(gen, st, uids, mark_rebuilt=mark_rebuilt)
 
 
 def _drop_prompt_batch(gen, e: BaseException) -> None:
@@ -1248,10 +1342,18 @@ def _drop_prompt_batch(gen, e: BaseException) -> None:
                                  exc_info=True)
 
 
-def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
+def _rebuild_broken(
+    gen,
+    st: _TickState,
+    e: BaseException,
+    *,
+    mark_rebuilt: bool = True,
+    fail_victim=None,
+) -> bool:
     """Rebuild the rows the failed tick marked broken: decode rows whose
     state a retry would reuse wrongly, and the rows of the prefill arm.
-    Returns True when the tick marked any."""
+    When ``fail_victim`` is set, fail that row permanently instead of
+    requeueing it. Returns True when the tick marked any."""
     decode = list(getattr(e, "_kq_broken", ()))
     prefill = getattr(e, "_kq_prefill_broken", None)
     if not decode and prefill is None:
@@ -1264,10 +1366,42 @@ def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
         # marked; drop it whole.
         gen._kq_empty_generation_batch()
     else:
-        for i, uid in enumerate(decode):
-            removed, out = _take_out_or_drop(gen, st, uid, keep_out=False,
-                                             carry=e, also=decode[:i])
+        from gmlx.cache.snapshot import retirement_blocked
+
+        decode_order = list(decode)
+        if fail_victim is not None and fail_victim in decode_order:
+            decode_order.remove(fail_victim)
+            decode_order.insert(0, fail_victim)
+        leave_victim = (fail_victim,) if fail_victim is not None else ()
+        for i, uid in enumerate(decode_order):
+            is_victim = fail_victim is not None and uid == fail_victim
+            prior = [u for u in decode_order[:i] if u != fail_victim]
+            if is_victim:
+                with retirement_blocked():
+                    removed, out = _take_out_or_drop(
+                        gen,
+                        st,
+                        uid,
+                        keep_out=True,
+                        carry=e,
+                        also=prior,
+                        leave=leave_victim,
+                    )
+            else:
+                removed, out = _take_out_or_drop(
+                    gen,
+                    st,
+                    uid,
+                    keep_out=False,
+                    carry=e,
+                    also=prior,
+                    leave=leave_victim,
+                )
             if removed is _DROPPED:
+                if fail_victim is not None:
+                    _fail_row_permanently(
+                        gen, st, fail_victim, str(e), remove=False
+                    )
                 return True  # every row requeued with the engine
             if removed is _STAYS:
                 # Refused through every retry: the row and every marked
@@ -1276,7 +1410,7 @@ def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
             if out:
                 # The batch went whole; the marked rows still in it are
                 # rebuilt with the group, the rest requeue as themselves.
-                swept = [u for u in out if u not in decode]
+                swept = [u for u in out if u not in decode_order]
                 break
     if prefill is not None:
         # Explicit prefill-guard failure (already at min step with no real
@@ -1480,7 +1614,13 @@ def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
                          len(done), next_step)
             return True
         _drop_prompt_batch(gen, e)
-    done = _rebuild_group(gen, st, decode + list(prefill or ()), str(e))
+    group = list(dict.fromkeys(decode + list(prefill or ())))
+    if fail_victim is not None and fail_victim in group:
+        group.remove(fail_victim)
+        _fail_row_permanently(gen, st, fail_victim, str(e), remove=False)
+    done = _rebuild_group(
+        gen, st, group, str(e), mark_rebuilt=mark_rebuilt
+    )
     _requeue_rows(gen, st, swept)
     _log.warning("[tick-guard] rebuilt %d row(s) whose engine state cannot "
                  "resume", len(done))
@@ -1605,7 +1745,13 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
     _log.warning("[tick-guard] engine tick memory error (streak %d): %s",
                  st.fail_streak, str(e).splitlines()[0][:200])
     drain_for("engine-tick")
-    if not getattr(e, "_kq_prefill_fail", False) and not _is_prefill_no_room(e):
+    ctx_limit = _is_paged_context_limit(e)
+    cap_limit = _is_paged_capacity_limit(e)
+    if (
+        not cap_limit
+        and not getattr(e, "_kq_prefill_fail", False)
+        and not _is_prefill_no_room(e)
+    ):
         try:
             from gmlx.memory.policy import on_oom as _mem_on_oom
 
@@ -1618,6 +1764,105 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
     if is_command_buffer_failure(e):
         _drop_engine(gen, st, e)
         return  # every row is requeued; no victim on this strike
+    if cap_limit:
+        decode_b = list(getattr(e, "_kq_broken", ()) or ())
+        prefill_b = list(getattr(e, "_kq_prefill_broken", ()) or ())
+        cands = list(dict.fromkeys([*prefill_b, *decode_b]))
+        limit_kind = "context" if ctx_limit else "capacity"
+        if cands:
+            if ctx_limit:
+                culprits = _pick_context_limit_uids(gen, st, cands)
+            else:
+                dense_only = getattr(gen, "_kq_dense_only_uids", None) or ()
+                prefill_eff = [
+                    u for u in dict.fromkeys(prefill_b) if u not in dense_only
+                ]
+                pick_pool = (
+                    prefill_eff
+                    if prefill_eff
+                    else [u for u in cands if u not in dense_only]
+                    or list(dict.fromkeys(prefill_b))
+                    or cands
+                )
+                culprits = [_largest(st, pick_pool)]
+            newly_dense = _mark_dense_only(gen, culprits)
+            if newly_dense:
+                st.fail_streak = 0
+                _log.warning(
+                    "[tick-guard] paged %s limit hit; switching %s to "
+                    "dense cache on replay",
+                    limit_kind,
+                    sorted(newly_dense),
+                )
+                _rebuild_broken(gen, st, e, mark_rebuilt=False)
+                return
+            victim = _largest(st, culprits)
+            st.last_victim = victim
+            _rebuild_broken(
+                gen, st, e, mark_rebuilt=False, fail_victim=victim
+            )
+            return
+        live_uids = [u for u, _nt in _live_decode_rows(gen)]
+        if ctx_limit:
+            culprits = _pick_context_limit_uids(gen, st, live_uids)
+        else:
+            dense_only = getattr(gen, "_kq_dense_only_uids", None) or ()
+            live_eff = [
+                u for u in dict.fromkeys(live_uids) if u not in dense_only
+            ] or list(dict.fromkeys(live_uids))
+            culprits = [_largest(st, live_eff)] if live_eff else []
+        if not culprits:
+            victim = _pick_victim(gen, st)
+            culprits = [victim] if victim is not None else []
+        if not culprits:
+            _log.error(
+                "[tick-guard] paged %s limit with no removable row", limit_kind
+            )
+            return
+        newly_dense = _mark_dense_only(gen, culprits)
+        if not newly_dense:
+            victim = _largest(st, culprits)
+            st.last_victim = victim
+            _fail_row_permanently(gen, st, victim, str(e), strike=True)
+            return
+        st.fail_streak = 0
+        _log.warning(
+            "[tick-guard] paged %s limit hit; isolating %s for dense "
+            "replay",
+            limit_kind,
+            sorted(newly_dense),
+        )
+        swept_all: list = []
+        removed_uids: list = []
+        for uid in culprits:
+            if uid in swept_all:
+                continue
+            removed, swept = _take_out_or_drop(
+                gen,
+                st,
+                uid,
+                keep_out=False,
+                also=removed_uids + swept_all,
+            )
+            if removed is _DROPPED:
+                return
+            if removed is _STAYS:
+                rest = [u for u in _drop_decode_batch(gen) if u != uid]
+                _requeue(
+                    gen,
+                    st,
+                    list(
+                        dict.fromkeys([*removed_uids, *swept_all, uid, *rest])
+                    ),
+                    mark_rebuilt=False,
+                )
+                return
+            removed_uids.append(uid)
+            swept_all.extend(swept)
+        requeue_uids = list(dict.fromkeys(removed_uids + swept_all))
+        if requeue_uids:
+            _requeue(gen, st, requeue_uids, mark_rebuilt=False)
+        return
     if _rebuild_broken(gen, st, e):
         return  # those rows' memory is freed; no victim on this strike
     if st.fail_streak < 2:
@@ -1659,6 +1904,7 @@ def _harvest_responses(st: _TickState, generation_responses, gen=None) -> None:
                     _pause_unmark(gen, r.uid)
             if gen is not None:
                 _set_model_step_cap(gen, r.uid, None)
+                _clear_dense_only(gen, r.uid)
 
 
 def _install_store_owner(cls) -> None:

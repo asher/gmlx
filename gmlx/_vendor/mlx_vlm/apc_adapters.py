@@ -317,23 +317,18 @@ def resolve_capability(
         return overrides[t]
     if t in _CAPABILITY:
         return _CAPABILITY[t]
-    # gmlx: paged window caches are WINDOWED, paged kvarn and custom auxiliary
-    # paged caches (QSA/MSA/HyV4/Nemochonk) are CHECKPOINT, and plain KV /
-    # paged affine / paged batch caches keep PAGEABLE capability.
-    if getattr(cache, "is_paged_window", False):
-        return Capability.WINDOWED
-    if (
-        getattr(cache, "is_paged_kvarn", False)
-        or getattr(cache, "is_paged_qsa", False)
-        or getattr(cache, "is_paged_msa", False)
-        or getattr(cache, "is_paged_hy_v4", False)
-        or getattr(cache, "is_paged_hy_v4_flash", False)
-        or getattr(cache, "is_paged_nemochonk", False)
-        or getattr(cache, "preserve_auxiliary_kv_state", False)
-    ):
-        return Capability.CHECKPOINT
-    if getattr(cache, "is_paged_quant", False):
-        return Capability.PAGEABLE
+    # gmlx: resolve registered gmlx/paged cache families via family_registry.
+    from gmlx.cache.family_registry import apc_capability_for
+
+    cap_name = apc_capability_for(cache)
+    if cap_name is not None:
+        return {
+            "pageable": Capability.PAGEABLE,
+            "windowed": Capability.WINDOWED,
+            "checkpoint": Capability.CHECKPOINT,
+            "composite": Capability.COMPOSITE,
+            "unsupported": Capability.UNSUPPORTED,
+        }[cap_name]
     from .models.cache import is_plain_kv_cache
 
     if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
@@ -378,28 +373,10 @@ def _apc_type_tables():
 
 def apc_block_eligible(cache: Any) -> bool:
     """True if ``cache`` supports block-level (pageable KV) APC reuse."""
-    if hasattr(cache, "dequantize_for_apc"):
-        return True
-    # gmlx: paged window, kvarn, and custom auxiliary caches (QSA/MSA/HyV4/
-    # Nemochonk) are not block-eligible; plain KV subclasses and other paged
-    # batch caches are block-eligible.
-    if (
-        getattr(cache, "is_paged_window", False)
-        or getattr(cache, "is_paged_kvarn", False)
-        or getattr(cache, "is_paged_qsa", False)
-        or getattr(cache, "is_paged_msa", False)
-        or getattr(cache, "is_paged_hy_v4", False)
-        or getattr(cache, "is_paged_hy_v4_flash", False)
-        or getattr(cache, "is_paged_nemochonk", False)
-        or getattr(cache, "preserve_auxiliary_kv_state", False)
-    ):
-        return False
-    from .models.cache import is_plain_kv_cache
+    # gmlx: delegate block-tier eligibility to the central family registry.
+    from gmlx.cache.family_registry import is_block_tier_eligible
 
-    if is_plain_kv_cache(cache) or getattr(cache, "is_paged_batch", False):
-        return True
-    _, block_types = _apc_type_tables()
-    return type(cache) in block_types
+    return is_block_tier_eligible(cache)
 
 
 def apc_exact_eligible(cache: Any) -> bool:
@@ -518,14 +495,59 @@ def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens):
     return out
 
 
+# gmlx: policy flags preserved across exact-cache clones, extracts, and disk shards.
+_KV_POLICY_FLAGS = (
+    "kv_quant_unsupported",
+    "kv_policy_exempt",
+    "_kvarn_refused",
+    "preserve_auxiliary_kv_state",
+    "dense_lift",
+)
+
+
 def _copy_kv_markers(src, dst):
-    # gmlx: preserve kv policy markers across recursive CacheList / tuple / row clones.
+    # gmlx: preserve kv policy markers across recursive CacheList / tuple / row clones,
+    # keeping aux-only flags off plain/rotating/quantized KV targets.
     if dst is not None and not isinstance(dst, tuple):
-        if getattr(src, "kv_quant_unsupported", False):
-            setattr(dst, "kv_quant_unsupported", True)
-        if getattr(src, "kv_policy_exempt", False):
-            setattr(dst, "kv_policy_exempt", True)
+        from gmlx.cache.kv_cache import (
+            _AUX_ONLY_POLICY_FLAGS,
+            _is_plain_kv_or_quant_target,
+        )
+
+        skip_aux = _is_plain_kv_or_quant_target(dst)
+        dst_cls = type(dst)
+        for _flag in _KV_POLICY_FLAGS:
+            if skip_aux and _flag in _AUX_ONLY_POLICY_FLAGS:
+                continue
+            if getattr(src, _flag, False) and not getattr(dst_cls, _flag, False):
+                setattr(dst, _flag, True)
     return dst
+
+
+def _save_kv_markers(src, metadata, prefix):
+    # gmlx: persist kv policy markers into exact-shard metadata.
+    for _flag in _KV_POLICY_FLAGS:
+        if getattr(src, _flag, False):
+            metadata[f"{prefix}_{_flag}"] = "1"
+
+
+def _load_kv_markers(dst, metadata, prefix):
+    # gmlx: restore kv policy markers from exact-shard metadata,
+    # keeping aux-only flags off plain/rotating/quantized KV targets.
+    from gmlx.cache.kv_cache import (
+        _AUX_ONLY_POLICY_FLAGS,
+        _is_plain_kv_or_quant_target,
+    )
+
+    skip_aux = _is_plain_kv_or_quant_target(dst)
+    dst_cls = type(dst)
+    for _flag in _KV_POLICY_FLAGS:
+        if skip_aux and _flag in _AUX_ONLY_POLICY_FLAGS:
+            continue
+        if metadata.get(f"{prefix}_{_flag}") == "1" and not getattr(
+            dst_cls, _flag, False
+        ):
+            setattr(dst, _flag, True)
 
 
 def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):

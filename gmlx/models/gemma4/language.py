@@ -895,17 +895,7 @@ class Gemma4TextModel(nn.Module):
                 c_src = cache[src_idx]
                 if c_src is not None:
                     release_ring(c_src)
-                    if (
-                        getattr(c_src, "is_paged", False)
-                        and not getattr(c_src, "_dense_fallback", False)
-                        and not (
-                            getattr(c_src, "is_paged_batch", False)
-                            and all(
-                                getattr(r, "_dense_fallback", False)
-                                for r in getattr(c_src, "rows", ())
-                            )
-                        )
-                    ):
+                    if getattr(c_src, "is_paged", False):
                         paged_types.add(lt)
             detached_views: list[mx.array] = []
             for lt, pair in list(shared_kv_sink.items()):
@@ -921,14 +911,9 @@ class Gemma4TextModel(nn.Module):
                     step_n = int(getattr(k_cache, "_last_step_len", 0) or 0)
                     extra_tail = max(0, step_n - 1)
                     is_win_cache = getattr(k_cache, "max_size", None) is not None
-                    from gmlx.cache.kv_cache import BufferedRotatingKVCache
-
                     if getattr(k_cache, "is_paged_batch", False):
                         ec_armed = any(
                             getattr(getattr(r, "lease", None), "explicit_commit", False)
-                            or isinstance(
-                                getattr(r, "_dense", None), BufferedRotatingKVCache
-                            )
                             for r in getattr(k_cache, "rows", ())
                         )
                     else:
@@ -937,10 +922,6 @@ class Gemma4TextModel(nn.Module):
                                 getattr(k_cache, "lease", None),
                                 "explicit_commit",
                                 False,
-                            )
-                            or isinstance(
-                                getattr(k_cache, "_dense", None),
-                                BufferedRotatingKVCache,
                             )
                         )
                     if is_win_cache and ec_armed and extra_tail > 0:
@@ -1209,7 +1190,6 @@ class LanguageModel(nn.Module):
                     and not isinstance(c, BufferedRotatingKVCache)
                     and not getattr(c, "is_paged", False)
                     and not getattr(c, "is_paged_batch", False)
-                    and not getattr(c, "_dense_fallback", False)
                     and getattr(c, "_mtp_undo", None) is None
                 ):
                     total = (

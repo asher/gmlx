@@ -26,15 +26,22 @@ def dequantize_lift_cache(c):
     copy. Without this every kv-bits MTP preemption declined into a
     drain-wait and queued rows stalled behind the live generation."""
     from gmlx.cache.kv_cache import BatchKVCache
+    from gmlx.cache.paged_base import copy_template_flags
 
-    lifted = BatchKVCache([0])
+    lifted = copy_template_flags(BatchKVCache([0]), c)
     if c.offset:
         lifted.update_and_fetch(*_dequantized_kv(c))
-        if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+    if getattr(c, "is_paged", False):
+        attach = getattr(c, "_attach_pending_deps_to_dense", None)
+        if callable(attach):
+            attach(lifted, eval_now=False)
+        if lifted.keys is not None and lifted.values is not None:
             mx.async_eval(lifted.keys, lifted.values)
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
+    if getattr(c, "_kq_force_dense", False):
+        setattr(lifted, "_kq_force_dense", True)
     return lifted
 
 
@@ -55,8 +62,11 @@ def _dequantized_batch(c):
     """A BatchQuantizedKVCache as a BatchKVCache with the same rows,
     padding and write index."""
     from gmlx.cache.kv_cache import BatchKVCache
+    from gmlx.cache.paged_base import copy_template_flags
 
-    out = BatchKVCache([0] * int(c.left_padding.shape[0]))
+    out = copy_template_flags(
+        BatchKVCache([0] * int(c.left_padding.shape[0])), c
+    )
     out.left_padding = c.left_padding
     out.offset = c.offset
     out._right_padding = getattr(c, "_right_padding", None)
@@ -93,15 +103,12 @@ def dequantize_exact_row(row):
             for m in entry.caches:
                 _collect_quant_leases(m)
             return
-        if getattr(entry, "_dense_fallback", False):
-            return
         if getattr(entry, "is_paged_quant", False):
             if getattr(entry, "is_paged_batch", False):
                 for r in getattr(entry, "rows", ()):
-                    if not getattr(r, "_dense_fallback", False):
-                        ls = getattr(r, "_lease", None)
-                        if ls is not None:
-                            quant_lease_ids.add(id(ls))
+                    ls = getattr(r, "_lease", None)
+                    if ls is not None:
+                        quant_lease_ids.add(id(ls))
             else:
                 ls = getattr(entry, "_lease", None)
                 if ls is not None:
@@ -111,20 +118,26 @@ def dequantize_exact_row(row):
         _collect_quant_leases(c)
 
     def recover(c):
+        from gmlx.cache.paged_base import copy_template_flags
+
         if isinstance(c, QuantizedKVCache):
-            out = KVCache()
+            out = copy_template_flags(KVCache(), c)
             if c.offset:
                 out.update_and_fetch(*_dequantized_kv(c))
-                if getattr(c, "is_paged", False) and not getattr(
-                    c, "_dense_fallback", False
-                ):
+            if getattr(c, "is_paged", False):
+                attach = getattr(c, "_attach_pending_deps_to_dense", None)
+                if callable(attach):
+                    attach(out, eval_now=False)
+                if out.keys is not None and out.values is not None:
                     mx.async_eval(out.keys, out.values)
+            stamp = getattr(c, "_gmlx_cascade", None)
+            if stamp is not None:
+                setattr(out, "_gmlx_cascade", stamp)
             return out
         if (
             quant_lease_ids
             and getattr(c, "is_paged", False)
             and not getattr(c, "is_paged_batch", False)
-            and not getattr(c, "_dense_fallback", False)
             and id(getattr(c, "_lease", None)) in quant_lease_ids
             and hasattr(c, "_detached_dense_copy")
         ):
@@ -133,17 +146,18 @@ def dequantize_exact_row(row):
             c, "is_paged_batch", False
         ):
             out = _dequantized_batch(c.to_dense_batch())
+            attach = getattr(c, "_attach_pending_deps_to_dense", None)
+            if callable(attach):
+                attach(out, eval_now=False)
             if out.keys is not None and out.values is not None:
                 mx.async_eval(out.keys, out.values)
             return out
         if (
             quant_lease_ids
             and getattr(c, "is_paged_batch", False)
-            and not getattr(c, "_dense_fallback", False)
             and hasattr(c, "to_dense_batch")
             and any(
-                not getattr(r, "_dense_fallback", False)
-                and id(getattr(r, "_lease", None)) in quant_lease_ids
+                id(getattr(r, "_lease", None)) in quant_lease_ids
                 for r in getattr(c, "rows", ())
             )
         ):
@@ -153,7 +167,11 @@ def dequantize_exact_row(row):
         if isinstance(c, CacheList):
             members = tuple(recover(m) for m in c.caches)
             if any(m is not o for m, o in zip(members, c.caches)):
-                return type(c)(*members)
+                rebuilt = copy_template_flags(type(c)(*members), c)
+                stamp = getattr(c, "_gmlx_cascade", None)
+                if stamp is not None:
+                    setattr(rebuilt, "_gmlx_cascade", stamp)
+                return rebuilt
         return c
 
     return [recover(c) for c in row]
@@ -169,16 +187,23 @@ def kvarn_lift_cache(c):
     query -- no crash, just wrong logits on every preempted row.
     _raw_single is the original-domain accessor."""
     from gmlx.cache.kv_cache import BatchKVCache
+    from gmlx.cache.paged_base import copy_template_flags
 
-    lifted = BatchKVCache([0])
+    lifted = copy_template_flags(BatchKVCache([0]), c)
     if c.offset:
         keys, values = c._raw_single()
         lifted.update_and_fetch(keys, values)
-        if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+    if getattr(c, "is_paged", False):
+        attach = getattr(c, "_attach_pending_deps_to_dense", None)
+        if callable(attach):
+            attach(lifted, eval_now=False)
+        if lifted.keys is not None and lifted.values is not None:
             mx.async_eval(lifted.keys, lifted.values)
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
+    if getattr(c, "_kq_force_dense", False):
+        setattr(lifted, "_kq_force_dense", True)
     return lifted
 
 
@@ -221,14 +246,9 @@ def lift_single_cache(c):
         if not kvarn_row_ends_ok():
             return kvarn_lift_cache(c)
         if getattr(c, "is_paged_kvarn", False):
-            if not getattr(c, "_dense_fallback", False):
-                from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache
+            from gmlx.cache.paged_kvarn import PagedBatchKVarNKVCache
 
-                lifted = PagedBatchKVarNKVCache.merge([c])
-            else:
-                from gmlx.cache.kvarn_cache import BatchKVarNKVCache
-
-                lifted = BatchKVarNKVCache.merge([c._detached_dense_copy()])
+            lifted = PagedBatchKVarNKVCache.merge([c])
         else:
             from gmlx.cache.kvarn_cache import BatchKVarNKVCache
 
@@ -236,11 +256,15 @@ def lift_single_cache(c):
         stamp = getattr(c, "_gmlx_cascade", None)
         if stamp is not None:
             setattr(lifted, "_gmlx_cascade", stamp)
+        if getattr(c, "_kq_force_dense", False):
+            setattr(lifted, "_kq_force_dense", True)
         return lifted
     lifted = type(c).merge([c])
     stamp = getattr(c, "_gmlx_cascade", None)
     if stamp is not None:
         setattr(lifted, "_gmlx_cascade", stamp)
+    if getattr(c, "_kq_force_dense", False):
+        setattr(lifted, "_kq_force_dense", True)
     return lifted
 
 
@@ -261,7 +285,6 @@ def lift_host_cache_stack(caches) -> list:
         if (
             getattr(entry, "is_paged_quant", False)
             and not getattr(entry, "is_paged_batch", False)
-            and not getattr(entry, "_dense_fallback", False)
             and getattr(entry, "_lease", None) is not None
         ):
             quant_lease_ids.add(id(entry._lease))
@@ -277,11 +300,17 @@ def lift_host_cache_stack(caches) -> list:
             ):
                 lifted = type(c).merge([c])
                 carry_stamp(c, lifted)
+                if getattr(c, "_kq_force_dense", False):
+                    setattr(lifted, "_kq_force_dense", True)
                 return lifted
             members = tuple(_lift_one(m) for m in c.caches)
             if any(m is not o for m, o in zip(members, c.caches)):
-                lifted = type(c)(*members)
+                from gmlx.cache.paged_base import copy_template_flags
+
+                lifted = copy_template_flags(type(c)(*members), c)
                 carry_stamp(c, lifted)
+                if getattr(c, "_kq_force_dense", False):
+                    setattr(lifted, "_kq_force_dense", True)
                 return lifted
             return c
         if (
@@ -289,13 +318,16 @@ def lift_host_cache_stack(caches) -> list:
             and getattr(c, "is_paged", False)
             and not getattr(c, "is_paged_batch", False)
             and not getattr(c, "is_paged_quant", False)
-            and not getattr(c, "_dense_fallback", False)
             and id(getattr(c, "_lease", None)) in quant_lease_ids
             and hasattr(c, "_detached_dense_copy")
         ):
+            from gmlx.cache.paged_base import copy_template_flags
+
             dc = c._detached_dense_copy()
-            lifted = BatchKVCache.merge([dc])
+            lifted = copy_template_flags(BatchKVCache.merge([dc]), c)
             carry_stamp(c, lifted)
+            if getattr(c, "_kq_force_dense", False):
+                setattr(lifted, "_kq_force_dense", True)
             return lifted
         if hasattr(c, "filter") and hasattr(c, "extend"):
             return c

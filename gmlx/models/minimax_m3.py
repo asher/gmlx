@@ -451,9 +451,7 @@ class MiniMaxM3Attention(nn.Module):
 
         queries = self.rope(queries, offset=offset)
         keys = self.rope(keys, offset=offset)
-        if getattr(cache, "is_paged_msa", False) and not getattr(
-            cache, "_dense_fallback", False
-        ):
+        if getattr(cache, "is_paged_msa", False):
             K, V, IK = cache.update_and_fetch_msa_views(keys, values, ik)
             S = int(cache.offset)
         else:

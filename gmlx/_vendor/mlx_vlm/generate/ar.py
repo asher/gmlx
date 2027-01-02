@@ -1169,10 +1169,9 @@ def _extend_cache(cache_a, cache_b):
         rows_c = getattr(c_obj, "rows", None)
         if isinstance(rows_c, (list, tuple)):
             return len(rows_c)
-        if not getattr(c_obj, "_dense_fallback", False):
-            leases_c = getattr(c_obj, "leases", None)
-            if isinstance(leases_c, (list, tuple)):
-                return len(leases_c)
+        leases_c = getattr(c_obj, "leases", None)
+        if isinstance(leases_c, (list, tuple)):
+            return len(leases_c)
         ends_c = getattr(c_obj, "ends", None)
         if isinstance(ends_c, (list, tuple)):
             return len(ends_c)
@@ -1209,43 +1208,20 @@ def _extend_cache(cache_a, cache_b):
         rows_m = getattr(c_obj, "rows", None)
         if isinstance(rows_m, (list, tuple)):
             out.extend(rows_m[prev_b:])
-        if not getattr(c_obj, "_dense_fallback", False):
-            leases_m = getattr(c_obj, "leases", None)
-            if isinstance(leases_m, (list, tuple)):
-                out.extend(leases_m[prev_b:])
+        leases_m = getattr(c_obj, "leases", None)
+        if isinstance(leases_m, (list, tuple)):
+            out.extend(leases_m[prev_b:])
+
+    from gmlx.cache.family_registry import promote_single_to_batch  # gmlx: unified batch promotion
 
     try:
         for ca, cb, cb_orig in zip(cache_a, src_b, cache_b):
             ca_orig = ca
             cb_in = cb
             if not _is_batch_cache_entry(ca):
-                if hasattr(ca.__class__, "merge"):
-                    ca = ca.__class__.merge([ca])
-                elif type(ca) is cache.QuantizedKVCache:
-                    # gmlx: lift single-row dense QuantizedKVCache to a 1-row batch cache.
-                    b_ca = cache.BatchQuantizedKVCache(
-                        [0], group_size=int(ca.group_size), bits=int(ca.bits)
-                    )
-                    if ca.keys is not None and int(ca.offset) > 0:
-                        b_ca.keys = ca.keys
-                        b_ca.values = ca.values
-                        b_ca._idx = int(ca.offset)
-                        b_ca.offset = mx.array([int(ca.offset)])
-                    ca = b_ca
+                ca = promote_single_to_batch(ca)
             if not _is_batch_cache_entry(cb):
-                if hasattr(cb.__class__, "merge"):
-                    cb = cb.__class__.merge([cb])
-                elif type(cb) is cache.QuantizedKVCache:
-                    # gmlx: lift single-row dense QuantizedKVCache to a 1-row batch cache.
-                    b_cb = cache.BatchQuantizedKVCache(
-                        [0], group_size=int(cb.group_size), bits=int(cb.bits)
-                    )
-                    if cb.keys is not None and int(cb.offset) > 0:
-                        b_cb.keys = cb.keys
-                        b_cb.values = cb.values
-                        b_cb._idx = int(cb.offset)
-                        b_cb.offset = mx.array([int(cb.offset)])
-                    cb = b_cb
+                cb = promote_single_to_batch(cb)
             for entry in (ca, cb):
                 if not callable(getattr(entry, "extend", None)):
                     raise ValueError(f"{type(entry)} does not yet support batching")
@@ -1402,46 +1378,54 @@ def _make_cache(
     def to_batch_cache(c, quantize=True):
         # Caches that ship their own batch-conversion (e.g. MiniMax M3 sparse
         # index-key side cache) know how to build the correct batch cache.
-        if hasattr(c, "to_batch"):
-            if kv_bits is not None and quantize:
-                raise NotImplementedError(
-                    f"{type(c).__name__} does not support quantized continuous "
-                    "batching with model-specific cache state; "
-                    "disable KV quantization for continuous batching"
-                )
-            return c.to_batch(left_padding)
-        if isinstance(c, cache.KVCache):
-            if kv_bits is not None and quantize:
-                return _make_quant_cache(left_padding)
-            return cache.BatchKVCache(left_padding)
-        elif isinstance(c, cache.ChunkedKVCache):
-            if kv_bits is not None and quantize:
-                return _make_quant_cache(left_padding)
-            return cache.BatchKVCache(left_padding)
-        elif isinstance(c, cache.SimpleKVCache):
-            if kv_bits is not None and quantize:
-                return _make_quant_cache(left_padding)
-            return cache.BatchKVCache(left_padding)
-        elif isinstance(c, cache.ArraysCache):
-            c.left_padding = mx.array(left_padding)
-            return c
-        elif isinstance(c, cache.PoolingCache):
-            return cache.BatchPoolingCache(c.ratio, left_padding)
-        elif isinstance(c, cache.RotatingKVCache):
-            if c.keep > 0:
-                raise ValueError("RotatingKVCache with keep tokens is not supported.")
-            return cache.BatchRotatingKVCache(c.max_size, left_padding)
-        # gmlx: members take the layer's flag, so a list the KV policy holds
-        # fp16 (a member opts out) builds no quantized member. One row of a
-        # list whose member keeps its own rows stays whole, as the single-row
-        # path builds it: a member built alone would split the layer's rows.
-        elif isinstance(c, (cache.CacheList, tuple)):
-            subs = c.caches if isinstance(c, cache.CacheList) else c
-            if one_row and any(_keeps_own_rows(m) for m in subs):
+        from gmlx.cache.paged_base import copy_template_flags  # gmlx: preserve layer flags
+
+        def _build():
+            if hasattr(c, "to_batch"):
+                if kv_bits is not None and quantize:
+                    raise NotImplementedError(
+                        f"{type(c).__name__} does not support quantized continuous "
+                        "batching with model-specific cache state; "
+                        "disable KV quantization for continuous batching"
+                    )
+                return c.to_batch(left_padding)
+            if isinstance(c, cache.KVCache):
+                if kv_bits is not None and quantize:
+                    return _make_quant_cache(left_padding)
+                return cache.BatchKVCache(left_padding)
+            elif isinstance(c, cache.ChunkedKVCache):
+                if kv_bits is not None and quantize:
+                    return _make_quant_cache(left_padding)
+                return cache.BatchKVCache(left_padding)
+            elif isinstance(c, cache.SimpleKVCache):
+                if kv_bits is not None and quantize:
+                    return _make_quant_cache(left_padding)
+                return cache.BatchKVCache(left_padding)
+            elif isinstance(c, cache.ArraysCache):
+                c.left_padding = mx.array(left_padding)
                 return c
-            return cache.CacheList(*(to_batch_cache(m, quantize) for m in subs))
-        else:
-            raise ValueError(f"{type(c)} does not yet support batching")
+            elif isinstance(c, cache.PoolingCache):
+                return cache.BatchPoolingCache(c.ratio, left_padding)
+            elif isinstance(c, cache.RotatingKVCache):
+                if c.keep > 0:
+                    raise ValueError("RotatingKVCache with keep tokens is not supported.")
+                return cache.BatchRotatingKVCache(c.max_size, left_padding)
+            # gmlx: members take the layer's flag, so a list the KV policy holds
+            # fp16 (a member opts out) builds no quantized member. One row of a
+            # list whose member keeps its own rows stays whole, as the single-row
+            # path builds it: a member built alone would split the layer's rows.
+            elif isinstance(c, (cache.CacheList, tuple)):
+                subs = c.caches if isinstance(c, cache.CacheList) else c
+                if one_row and any(_keeps_own_rows(m) for m in subs):
+                    return c
+                return cache.CacheList(*(to_batch_cache(m, quantize) for m in subs))
+            else:
+                raise ValueError(f"{type(c)} does not yet support batching")
+
+        out_b = _build()
+        if out_b is not c:
+            copy_template_flags(out_b, c)
+        return out_b
 
     if hasattr(model, "make_cache"):
         model_cache = model.make_cache()
@@ -3067,6 +3051,120 @@ def _keeps_last_logits(model) -> bool:
     return bool(getattr(language_model, "supports_logits_to_keep", False))
 
 
+def _pool_allows_prompt_lens(
+    kv_pool, prompt_lens, max_tokens_list=None
+) -> bool:
+    # gmlx: route prompts that exceed a non-window PagePool's static table
+    # limit (including the first decode step when generating > 1 token) onto
+    # dense caches up front.
+    if kv_pool is None or not prompt_lens:
+        return True
+    from gmlx.cache.page_pool import iter_pools
+
+    for p in iter_pools(kv_pool):
+        if getattr(p, "pool_kind", "dense") == "window":
+            continue
+        max_rows = int(getattr(p, "max_pages_per_row", 0) or 0) * int(
+            getattr(p, "page_size", 0) or 0
+        )
+        if max_rows <= 0:
+            continue
+        for i, ln in enumerate(prompt_lens):
+            mt = (
+                max_tokens_list[i]
+                if max_tokens_list is not None and i < len(max_tokens_list)
+                else None
+            )
+            need = int(ln) + (1 if (mt is None or int(mt) > 1) else 0)
+            if need > max_rows:
+                return False
+    return True
+
+
+def _has_paged_cache_entry(caches) -> bool:
+    # gmlx: recursive check for paged caches inside lists, CacheList, and
+    # holds_row_caches containers.
+    if caches is None:
+        return False
+    if isinstance(caches, (list, tuple)):
+        return any(_has_paged_cache_entry(c) for c in caches)
+    if getattr(caches, "is_paged", False) or getattr(
+        caches, "is_paged_batch", False
+    ):
+        return True
+    subs = getattr(caches, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        return any(_has_paged_cache_entry(s) for s in subs)
+    if getattr(caches, "holds_row_caches", False):
+        rows = getattr(caches, "rows", None)
+        if isinstance(rows, (list, tuple)):
+            return any(_has_paged_cache_entry(r) for r in rows)
+    return False
+
+
+def _detach_paged_cache_entry(c):
+    # gmlx: recursively detach paged caches (single-row, batch, nested
+    # CacheList, or holds_row_caches containers) into real dense caches.
+    if getattr(c, "is_paged_batch", False):
+        return c.to_dense_batch()
+    if getattr(c, "is_paged", False):
+        sync = getattr(c, "sync_pending_offset", None)
+        if callable(sync):
+            sync()
+        return c._detached_dense_copy()
+    subs = getattr(c, "caches", None)
+    if isinstance(subs, (list, tuple)) and _has_paged_cache_entry(subs):
+        from gmlx.cache.kv_cache import _copy_policy_flags
+
+        out = cache.CacheList(*(_detach_paged_cache_entry(s) for s in subs))
+        _copy_policy_flags(out, c)
+        stamp = getattr(c, "_gmlx_cascade", None)
+        if stamp is not None:
+            out._gmlx_cascade = stamp
+        return out
+    if getattr(c, "holds_row_caches", False):
+        rows = getattr(c, "rows", None)
+        if isinstance(rows, (list, tuple)) and _has_paged_cache_entry(rows):
+            from gmlx.cache.kv_cache import _copy_policy_flags
+
+            new_rows = [_detach_paged_cache_entry(r) for r in rows]
+            lpad = getattr(c, "_prefill_left_pad", None)
+            if lpad is not None:
+                out = type(c)(new_rows, prefill_left_pad=list(lpad))
+            else:
+                out = type(c)(new_rows)
+            _copy_policy_flags(out, c)
+            stamp = getattr(c, "_gmlx_cascade", None)
+            if stamp is not None:
+                out._gmlx_cascade = stamp
+            return out
+    return c
+
+
+def _mark_force_dense(caches) -> None:
+    # gmlx: stamp dense-only caches recursively so later joins do not re-ingest
+    # over-length or dense-replayed rows into a paged batch.
+    if caches is None:
+        return
+    if isinstance(caches, (list, tuple)):
+        for c in caches:
+            _mark_force_dense(c)
+        return
+    try:
+        setattr(caches, "_kq_force_dense", True)
+    except (AttributeError, TypeError):
+        pass
+    subs = getattr(caches, "caches", None)
+    if isinstance(subs, (list, tuple)):
+        for s in subs:
+            _mark_force_dense(s)
+    if getattr(caches, "holds_row_caches", False):
+        rows = getattr(caches, "rows", None)
+        if isinstance(rows, (list, tuple)):
+            for r in rows:
+                _mark_force_dense(r)
+
+
 class PromptProcessingBatch:
     """
     Handles VLM prompt processing with inputs_embeds and chunked prefill.
@@ -3109,6 +3207,7 @@ class PromptProcessingBatch:
         draft_block_size: Optional[int] = None,
         greedy_sampling: bool = False,
         kv_pool: Optional[Any] = None,  # gmlx: explicit page pool seam
+        force_dense: bool = False,  # gmlx: force dense caches for over-length/replay
     ):
         self.model = model
         self.uids = uids
@@ -3120,7 +3219,8 @@ class PromptProcessingBatch:
         self.draft_kind = draft_kind
         self.draft_block_size = draft_block_size
         self.greedy_sampling = greedy_sampling
-        self._kv_pool = kv_pool  # gmlx: target-only pool for lone rows
+        self._kv_pool = None  # gmlx: populated from active_kv_pool below
+        self._kq_force_dense = bool(force_dense)  # gmlx: dense-only flag
 
         lengths = [len(ids) for ids in input_ids]
         max_length = max(lengths)
@@ -3203,11 +3303,21 @@ class PromptProcessingBatch:
         active_kv_pool = (
             kv_pool
             if kv_pool is not None
+            and not force_dense
+            and _pool_allows_prompt_lens(
+                kv_pool, self._prompt_tokens_per_row, max_tokens
+            )
             and not use_turbo_ppb
             and kv_key_bits is None
             and kv_value_bits is None
             and (draft_model is None or draft_kind is None or draft_kind == "mtp")
             else None
+        )
+        # gmlx: store gated pool so downstream init hooks respect over-length
+        # and dense-only decisions.
+        self._kv_pool = active_kv_pool
+        self._kq_force_dense = bool(
+            force_dense or (kv_pool is not None and active_kv_pool is None)
         )
         if warm_cache is not None:
             self.prompt_cache = warm_cache
@@ -3325,10 +3435,19 @@ class PromptProcessingBatch:
                 prefill_length=max_length,
                 kv_pool=active_kv_pool,
             )
-        self._stamp_paged_hint(self.prompt_cache)
-
         # gmlx: release self.prompt_cache if any post-build init step raises.
         try:
+            if self._kq_force_dense:  # gmlx: detach any paged warm_cache and stamp dense-only
+                if _has_paged_cache_entry(self.prompt_cache):
+                    old_pc = self.prompt_cache
+                    dense_pc: List[Any] = [
+                        _detach_paged_cache_entry(c) for c in old_pc
+                    ]
+                    cache.release_prompt_cache(old_pc, exclude=dense_pc)
+                    self.prompt_cache = dense_pc
+                _mark_force_dense(self.prompt_cache)
+            self._stamp_paged_hint(self.prompt_cache)
+
             # Declare per-row right-padding on each cache so finalize() can roll
             # it into left-padding once the prefill forward pass is complete.
             if right_pad_per_row is not None and any(right_pad_per_row):
@@ -3388,6 +3507,18 @@ class PromptProcessingBatch:
     # stamping the batch's (prompt_tokens, max_tokens) hint onto any
     # unadmitted paged lease in new_caches.
     def set_prompt_cache(self, new_caches: List[Any]) -> None:
+        if getattr(self, "_kq_force_dense", False) and new_caches:
+            if _has_paged_cache_entry(new_caches):
+                old_new = new_caches
+                try:
+                    new_caches = [
+                        _detach_paged_cache_entry(c) for c in old_new
+                    ]
+                except BaseException:
+                    cache.release_prompt_cache(old_new)
+                    raise
+                cache.release_prompt_cache(old_new, exclude=new_caches)
+            _mark_force_dense(new_caches)
         old = getattr(self, "prompt_cache", None)
         if old is not None and old is not new_caches:
             cache.release_prompt_cache(old, exclude=new_caches)
@@ -4377,9 +4508,7 @@ class BatchGenerator:
                 or _apc._prompt_cache_is_batch_shaped(warm)):
             return None
         if self.kv_bits is not None and not any(
-            getattr(c, "is_paged_quant", False)
-            and not getattr(c, "_dense_fallback", False)
-            for c in warm
+            getattr(c, "is_paged_quant", False) for c in warm
         ):
             # gmlx: dense QuantizedKVCache warm hits (e.g. disk fallback) stay on
             # the batch-cache path rather than entering the lone-row fast path.
@@ -4501,7 +4630,7 @@ class BatchGenerator:
             if any(len(s) != n_layers for s in row_stacks):
                 return None
             if not any(
-                getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
+                getattr(c, "is_paged", False)
                 for s in row_stacks
                 for c in s
             ):
@@ -4509,11 +4638,7 @@ class BatchGenerator:
             out: List[Any] = []
             for li in range(n_layers):
                 col = [s[li] for s in row_stacks]
-                if all(
-                    getattr(c, "is_paged", False)
-                    and not getattr(c, "_dense_fallback", False)
-                    for c in col
-                ):
+                if all(getattr(c, "is_paged", False) for c in col):
                     merged = col[0].prefix_cache_merge(col, prefix_lens)
                 else:
                     merged = _apc._merge_exact_cache_entries(col, prefix_lens)
@@ -4774,23 +4899,31 @@ class BatchGenerator:
                         if pw is not None and pw is not warm_cache:
                             cache.release_prompt_cache(pw, exclude=warm_cache)
                 picks_warm_released = True
-            # gmlx: stock non-MTP speculative loops (eagle3/dflash) do not commit
-            # paged leases, so detach any paged warm layers to dense caches.
-            if (
+            # gmlx: detach paged warm caches to real dense caches when using a
+            # non-MTP speculative drafter, a dense-only replayed uid, or a
+            # prompt exceeding the pool's static row table limit.
+            _dense_only_w = getattr(self, "_kq_dense_only_uids", None)
+            _warm_force_dense = bool(
+                _dense_only_w and any(u in _dense_only_w for u in uids)
+            ) or not _pool_allows_prompt_lens(
+                getattr(self, "kv_pool", None),
+                [len(ids) for ids in full_ids],
+                max_tokens_list,
+            )
+            _non_mtp_spec = (
                 getattr(self, "draft_model", None) is not None
                 and getattr(self, "draft_kind", None) not in (None, "mtp")
-                and any(getattr(c, "is_paged", False) for c in warm_cache)
+            )
+            if (_warm_force_dense or _non_mtp_spec) and _has_paged_cache_entry(
+                warm_cache
             ):
                 old_warm = warm_cache
-                dense_warm: List[Any] = []
-                for c in old_warm:
-                    if getattr(c, "is_paged_batch", False):
-                        dense_warm.append(c.to_dense_batch())
-                    elif getattr(c, "is_paged", False):
-                        dense_warm.append(c._detached_dense_copy())
-                    else:
-                        dense_warm.append(c)
+                dense_warm: List[Any] = [
+                    _detach_paged_cache_entry(c) for c in old_warm
+                ]
                 cache.release_prompt_cache(old_warm, exclude=dense_warm)
+                if lone is not None:
+                    picks_warm_released = True
                 warm_cache = dense_warm
 
             apc_meta = [
@@ -4847,7 +4980,12 @@ class BatchGenerator:
                 draft_kind=getattr(self, "draft_kind", None),
                 draft_block_size=getattr(self, "draft_block_size", None),
                 greedy_sampling=getattr(self, "greedy_sampling", False),
-                kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
+                kv_pool=(
+                    None
+                    if _warm_force_dense
+                    else getattr(self, "kv_pool", None)
+                ),  # gmlx: explicit pool seam
+                force_dense=bool(_warm_force_dense),  # gmlx: keep forced-dense rows dense
             )
             batch_built = True
             return pb_out
@@ -5406,6 +5544,14 @@ class BatchGenerator:
             prompt_batch_cls = _generate_module_override(
                 "PromptProcessingBatch", PromptProcessingBatch
             )
+            _dense_only_c = getattr(self, "_kq_dense_only_uids", None)
+            _cold_force_dense = bool(
+                _dense_only_c and any(u in _dense_only_c for u in uids)
+            ) or not _pool_allows_prompt_lens(
+                getattr(self, "kv_pool", None),
+                [len(ids) for ids in input_ids],
+                max_tokens_list,
+            )
             self._prompt_batch = prompt_batch_cls(
                 model=self.model,
                 uids=uids,
@@ -5434,7 +5580,12 @@ class BatchGenerator:
                 draft_kind=getattr(self, "draft_kind", None),
                 draft_block_size=getattr(self, "draft_block_size", None),
                 greedy_sampling=getattr(self, "greedy_sampling", False),
-                kv_pool=getattr(self, "kv_pool", None),  # gmlx: explicit pool seam
+                kv_pool=(
+                    None
+                    if _cold_force_dense
+                    else getattr(self, "kv_pool", None)
+                ),  # gmlx: explicit pool seam
+                force_dense=bool(_cold_force_dense),  # gmlx: keep forced-dense rows dense
             )
             # gmlx: tag concurrent or joining prefill rows (including ckpt/L1
             # restores installed inside PromptProcessingBatch.__init__) for

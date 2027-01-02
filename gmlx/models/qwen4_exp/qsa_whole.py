@@ -658,9 +658,9 @@ def dense_commit(cache, outs, L: int, *, pend: bool = False):
 def paged_state(attn, cache, L: int):
     """Parameter values for a single-run PagedQSAKVCache sparse step of ``L``
     rows, or None when the paged direct-replay record does not cover it."""
-    if not getattr(cache, "is_paged_qsa", False) or getattr(
-        cache, "_dense_fallback", False
-    ):
+    if not getattr(cache, "is_paged_qsa", False):
+        return None
+    if getattr(cache, "_extra_deps", None) or getattr(cache, "_split_deps", None):
         return None
     if getattr(cache, "_has_pos", False) or not 1 <= L <= 8:
         return None

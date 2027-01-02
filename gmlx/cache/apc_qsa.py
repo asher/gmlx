@@ -54,10 +54,11 @@ def install_qsa_apc_support() -> None:
         metadata[f"{prefix}_kind"] = "kq_qsa"
         metadata[f"{prefix}_ratio"] = str(int(c.ratio))
         metadata[f"{prefix}_offset"] = str(off)
-        if getattr(c, "kv_quant_unsupported", False):
-            metadata[f"{prefix}_kv_quant_unsupported"] = "1"
-        if getattr(c, "kv_policy_exempt", False):
-            metadata[f"{prefix}_kv_policy_exempt"] = "1"
+        from gmlx.cache.paged_base import TEMPLATE_POLICY_FLAGS
+
+        for _flag in TEMPLATE_POLICY_FLAGS:
+            if getattr(c, _flag, False):
+                metadata[f"{prefix}_{_flag}"] = "1"
         if c.ik is None or off <= 0:
             metadata[f"{prefix}_empty"] = "1"
             return True
@@ -104,11 +105,14 @@ def install_qsa_apc_support() -> None:
             ratio = int(metadata[f"{prefix}_ratio"])
         except (KeyError, TypeError, ValueError):
             return None
+        from gmlx.cache.paged_base import TEMPLATE_POLICY_FLAGS
+
         out = _qsa_cls()(ratio)
-        if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
-            out.kv_quant_unsupported = True
-        if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
-            out.kv_policy_exempt = True
+        for _flag in TEMPLATE_POLICY_FLAGS:
+            if metadata.get(f"{prefix}_{_flag}") == "1" and not getattr(
+                type(out), _flag, False
+            ):
+                setattr(out, _flag, True)
         if metadata.get(f"{prefix}_empty") == "1":
             return out
         ik_ent = tensor_entries.get(f"{prefix}_ik")

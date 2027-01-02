@@ -282,8 +282,6 @@ def _buffer_mtp_target_cache(
     prompt_cache: list[Any],
     draft_model: nn.Module,
     draft_block_size: int | None,
-    *,
-    paged_fallback_only: bool = False,
 ) -> None:
     configured = int(getattr(draft_model.config, "block_size", draft_block_size or 1))
     requested = int(draft_block_size or configured)
@@ -296,32 +294,7 @@ def _buffer_mtp_target_cache(
         if getattr(entry, "is_paged_window", False):
             # Paged window caches trim in O(1) without BufferedRotatingKVCache
             # copies, and decode loops arm explicit_commit=True after prefill so
-            # prefill chunks still slide front pages normally. If any row fell
-            # back to plain RotatingKVCache during prefill OOM, upgrade that
-            # dense fallback to BufferedRotatingKVCache for rollback support.
-            targets = (
-                getattr(entry, "rows", ())
-                if getattr(entry, "is_paged_batch", False)
-                else (entry,)
-            )
-            for row_c in targets:
-                if getattr(row_c, "_dense_fallback", False):
-                    d_r = getattr(row_c, "_dense", None)
-                    if isinstance(d_r, BufferedRotatingKVCache):
-                        d_r.buffer_size = max(d_r.buffer_size, buffer_size)
-                    elif (
-                        isinstance(d_r, RotatingKVCache)
-                        and getattr(d_r, "keep", 0) == 0
-                    ):
-                        object.__setattr__(
-                            row_c,
-                            "_dense",
-                            BufferedRotatingKVCache.from_cache(
-                                d_r, buffer_size=buffer_size
-                            ),
-                        )
-            return entry
-        if paged_fallback_only:
+            # prefill chunks still slide front pages normally.
             return entry
         if (isinstance(entry, BatchRotatingKVCache) and entry.keys is not None
                 and int(entry.keys.shape[0]) == 1):
@@ -942,7 +915,7 @@ def _mtp_shared_kv_from_prompt_cache(
         release_ring(layer_cache)
         if getattr(layer_cache, "is_paged_batch", False):
             rows = layer_cache.rows
-            if len(rows) == 1 and not getattr(rows[0], "_dense_fallback", False):
+            if len(rows) == 1:
                 st0 = rows[0].state
                 keys, values = (
                     st0[:2] if st0 is not None and len(st0) >= 2 else (None, None)
@@ -974,10 +947,7 @@ def _mtp_shared_kv_from_prompt_cache(
         if (
             isinstance(layer_cache, RotatingKVCache)
             and not isinstance(layer_cache, BufferedRotatingKVCache)
-            and not (
-                getattr(layer_cache, "is_paged_window", False)
-                and not getattr(layer_cache, "_dense_fallback", False)
-            )
+            and not getattr(layer_cache, "is_paged_window", False)
             and hasattr(layer_cache, "_temporal_order")
         ):
             keys = layer_cache._temporal_order(keys)

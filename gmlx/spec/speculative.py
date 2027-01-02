@@ -4950,6 +4950,8 @@ def _lift_injected_cache(cache, other):
         stamp = getattr(other, "_gmlx_cascade", None)
         if stamp is not None:
             lifted._gmlx_cascade = stamp
+        if getattr(other, "_kq_force_dense", False):
+            lifted._kq_force_dense = True
         return lifted
     return other
 
@@ -5077,7 +5079,6 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
         for ca in prompt_cache
         if getattr(ca, "is_paged_quant", False)
         and not getattr(ca, "is_paged_batch", False)
-        and not getattr(ca, "_dense_fallback", False)
         and getattr(ca, "_lease", None) is not None
     }
     ingest_targets = [
@@ -5112,7 +5113,6 @@ def _join_injected_caches(prompt_cache: list, inj_cache: list) -> None:
                 quant_lift_leases
                 and getattr(cache, "is_paged", False)
                 and not getattr(cache, "is_paged_batch", False)
-                and not getattr(cache, "_dense_fallback", False)
                 and not getattr(cache, "is_paged_quant", False)
                 and id(getattr(cache, "_lease", None)) in quant_lift_leases
                 and hasattr(cache, "_detached_dense_copy")
@@ -6618,9 +6618,6 @@ def _owned_decode_rounds_batch_body(
                 inj_ctx = _pop_retire_ctx(inj_cache) if B_new == 1 else None
                 _pop_drafter_warm(inj_cache)
                 inj_hook = _pop_thinking_hook(inj_cache)
-                _buffer_mtp_target_cache(
-                    inj_cache, drafter, draft_block_size, paged_fallback_only=True
-                )
                 inj_skv = inj.get("shared_kv_states")
                 inj_has_paged = has_paged_layers(inj_cache)
                 inj_offs = (
@@ -6690,9 +6687,6 @@ def _owned_decode_rounds_batch_body(
                     row_deltas, len(active_idx),
                     _row_deltas(inj.get("rope_deltas"), B_new), B_new)
                 _join_injected_caches(prompt_cache, inj_cache)
-                _buffer_mtp_target_cache(
-                    prompt_cache, drafter, draft_block_size, paged_fallback_only=True
-                )
                 if ring is not None and ring.cap is not None:
                     # A row joining a parked batch: its prompt's trailing
                     # positions start its ring.

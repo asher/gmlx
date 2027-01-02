@@ -48,7 +48,7 @@ def _layer_has_content(snap: Any) -> bool:
         return snap.size() > 0 or getattr(snap, "remainder", 0) > 0
     if getattr(snap, "kv_quant_scheme", None) == "kvarn":  # no `keys` either
         return snap.size() > 0
-    if getattr(snap, "is_paged", False) and not getattr(snap, "_dense_fallback", False):
+    if getattr(snap, "is_paged", False):
         off = int(getattr(snap, "offset", 0) or 0)
         lease = getattr(snap, "lease", None)
         return off > 0 and (
@@ -811,8 +811,6 @@ def rotating_canonical_window(cache):
     from .kv_cache import BufferedRotatingKVCache
 
     release_ring(cache)
-    if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
-        cache = cache._dense
     keys, values = cache.keys, cache.values
     if keys is None:
         return None
@@ -1058,34 +1056,16 @@ def ckpt_layout(prompt_cache, block_size: int = 16):
     the concrete single-stream class only: the rotating subclass loses
     window geometry under the plain tag, and batch classes belong to the
     batch engine -- both decline until dedicated support lands."""
-    from .kv_cache import ArraysCache, KVCache, RotatingKVCache
-    from .kvarn_cache import KVarNKVCache
-    from .paged_kvarn import PagedKVarNKVCache
+    from .family_registry import ckpt_layout_tag
 
     if not prompt_cache:
         return None
     tags = []
     for c in prompt_cache:
-        qsa = _qsa_tag(c)
-        if isinstance(c, RotatingKVCache):
-            tags.append(_rot_tag(c))
-        elif qsa is not None:
-            tags.append(qsa)
-        elif (
-            hasattr(c, "update_and_fetch_msa")
-            or getattr(c, "is_paged_hy_v4", False)
-            or getattr(c, "is_paged_hy_v4_flash", False)
-            or type(c).__name__ in ("HyV4KVCache", "HyV4FlashKVCache")
-        ):
+        tag = ckpt_layout_tag(c)
+        if tag is None:
             return None
-        elif isinstance(c, KVCache):
-            tags.append("kv")
-        elif isinstance(c, ArraysCache):
-            tags.append("arr")
-        elif type(c) in (KVarNKVCache, PagedKVarNKVCache):
-            tags.append(_kvarn_tag(c))
-        else:
-            return None
+        tags.append(tag)
     has_rot = any(_is_rot(t) for t in tags)
     has_kvarn = any(_is_kvarn(t) for t in tags)
     if not has_rot and "arr" not in tags:
@@ -1394,6 +1374,8 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                             s.span is not None and pinned_kvarn_span is None
                         ):
                             return False
+                        from gmlx.cache.paged_base import LayerCacheMeta
+
                         cloned_states.append(
                             KVarNPageSpan(
                                 pinned_kvarn_span if s.span is not None else None,
@@ -1406,12 +1388,7 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                                 tail_v=s.tail_v,
                                 meta_state=s.meta_state,
                                 pool=s.pool,
-                                kv_quant_unsupported=bool(
-                                    getattr(s, "kv_quant_unsupported", False)
-                                ),
-                                kv_policy_exempt=bool(
-                                    getattr(s, "kv_policy_exempt", False)
-                                ),
+                                **LayerCacheMeta.from_cache(s).span_kwargs(),
                             )
                         )
                     else:
@@ -2503,11 +2480,7 @@ def ckpt_store(
                                      if isinstance(c, RotatingKVCache)]
         all_paged_rot = (
             bool(rot_caches_pre)
-            and all(
-                getattr(c, "is_paged_window", False)
-                and not getattr(c, "_dense_fallback", False)
-                for c in rot_caches_pre
-            )
+            and all(getattr(c, "is_paged_window", False) for c in rot_caches_pre)
             and len({id(c.pool) for c in rot_caches_pre}) == 1
             and len({id(c.lease) for c in rot_caches_pre}) == 1
         )
@@ -2586,22 +2559,14 @@ def ckpt_store(
         all_paged_qsa = (
             bool(kv_caches)
             and has_qsa_kv
-            and all(
-                getattr(c, "is_paged_qsa", False)
-                and not getattr(c, "_dense_fallback", False)
-                for c in kv_caches
-            )
+            and all(getattr(c, "is_paged_qsa", False) for c in kv_caches)
             and len({id(c.pool) for c in kv_caches}) == 1
             and len({id(c.lease) for c in kv_caches}) == 1
         )
         all_paged_kv = all_paged_qsa or (
             bool(kv_caches)
             and not has_qsa_kv
-            and all(
-                getattr(c, "is_paged", False)
-                and not getattr(c, "_dense_fallback", False)
-                for c in kv_caches
-            )
+            and all(getattr(c, "is_paged", False) for c in kv_caches)
             and len({id(c.pool) for c in kv_caches}) == 1
             and len({id(c.lease) for c in kv_caches}) == 1
         )
@@ -2990,10 +2955,7 @@ def ckpt_store(
         # its gate keeps to ArraysCache layers. Active PagedKVarNKVCache layers
         # share one zero-copy kvarn_span across layers on their kvarn_pool.
         paged_kvarn_inlines = [
-            c
-            for c in inline_caches
-            if getattr(c, "is_paged_kvarn", False)
-            and not getattr(c, "_dense_fallback", False)
+            c for c in inline_caches if getattr(c, "is_paged_kvarn", False)
         ]
         if (
             paged_kvarn_inlines
@@ -3056,7 +3018,6 @@ def ckpt_store(
         for c in inline_caches:
             if (
                 getattr(c, "is_paged_kvarn", False)
-                and not getattr(c, "_dense_fallback", False)
                 and c in paged_kvarn_inlines
             ):
                 ksp = c.capture_kvarn_span(
@@ -3597,7 +3558,7 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                 warm.append(clone)
                 arr_i += 1
         for c in warm:
-            if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+            if getattr(c, "is_paged", False):
                 continue
             if getattr(c, "keys", None) is not None:
                 targets.extend([c.keys, c.values])
@@ -4171,10 +4132,6 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                                 qsa_pool, qlease_d, li_q, ratio=ratio_q
                             )
                             pq.restore_dense_qsa(kq_a, vq_a, ik_a, p, pos=pos_a)
-                            if pq._dense_fallback:
-                                raise PagePoolOutOfMemoryError(
-                                    "qsa PagePool exhausted during disk restore"
-                                )
                             built_q.append(pq)
                         eval_q = [
                             a for pq in built_q for a in pq.pool_eval_arrays()
@@ -4296,12 +4253,9 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                                     v_bits=int(ke.v_bits),
                                     tail_tokens=int(ke.tail_cap),
                                     sink_tokens=int(ke.sink_cap),
+                                    template=ke,
                                 )
                                 pkv.restore_dense_kvarn(ke)
-                                if pkv._dense_fallback:
-                                    raise PagePoolOutOfMemoryError(
-                                        "kvarn PagePool exhausted during disk restore"
-                                    )
                                 built_k.append(pkv)
                             eval_k = [
                                 a
@@ -4449,7 +4403,7 @@ def _ckpt_disk_lookup(manager, ids, *, extra_hash, min_prefix_tokens,
                         warm[slot_i] = kc
             targets = []
             for c in warm:
-                if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+                if getattr(c, "is_paged", False):
                     continue
                 if getattr(c, "keys", None) is not None:
                     targets.extend([c.keys, c.values])
@@ -4904,9 +4858,7 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
             for c in prompt_cache:
                 # Paged KVarN layers (single-row or batched) capture zero-copy
                 # KVarNPageSpans sharing one kvarn_pool PageSpan per lease.
-                if getattr(c, "is_paged_kvarn", False) and not getattr(
-                    c, "_dense_fallback", False
-                ):
+                if getattr(c, "is_paged_kvarn", False):
                     c_src_k = (
                         c.row_cache(0 if row is None else row)
                         if getattr(c, "is_paged_batch", False)
@@ -4915,7 +4867,6 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
                     if (
                         c_src_k is None
                         or not getattr(c_src_k, "is_paged_kvarn", False)
-                        or getattr(c_src_k, "_dense_fallback", False)
                     ):
                         clone = _clone_single_row(
                             c_src_k if c_src_k is not None else c, pending
@@ -4953,17 +4904,14 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
                 # Plain KV is sliced from the row at retirement. Paged window
                 # layers (single-row or batched) capture a zero-copy PageSpan
                 # instead of cloning window buffers.
-                if getattr(c, "is_paged_window", False) and not getattr(
-                    c, "_dense_fallback", False
-                ):
+                if getattr(c, "is_paged_window", False):
                     c_src = (
                         c.row_cache(0 if row is None else row)
                         if getattr(c, "is_paged_batch", False)
                         else c
                     )
-                    if c_src is None or getattr(c_src, "_dense_fallback", False):
-                        c_dense = c_src if c_src is not None else c
-                        clone = _clone_single_row(c_dense, pending)
+                    if c_src is None:
+                        clone = _clone_single_row(c, pending)
                         if clone is None:
                             stash["snap_ok"] = False
                             return
@@ -4981,19 +4929,17 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
                         tick_spans[lid] = sp
                     else:
                         sp.add_holder_ref()
+                    from gmlx.cache.paged_base import LayerCacheMeta
+
+                    c_meta = LayerCacheMeta.from_cache(c_src)
                     states.append(
                         LayerPageSpan(
                             sp,
                             c_src.layer_idx,
                             max_size=int(getattr(c_src, "max_size", 0) or 0),
-                            v_dtype=getattr(c_src, "_v_dtype", None),
-                            v_heads=getattr(c_src, "_v_heads", None),
-                            kv_quant_unsupported=bool(
-                                getattr(c_src, "kv_quant_unsupported", False)
-                            ),
-                            kv_policy_exempt=bool(
-                                getattr(c_src, "kv_policy_exempt", False)
-                            ),
+                            v_dtype=c_meta.v_dtype,
+                            v_heads=c_meta.v_heads,
+                            **c_meta.span_kwargs(),
                         )
                     )
                     continue
@@ -5086,10 +5032,7 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
             ):
                 # A batched QSA row: the tick took no snapshot of it.
                 return None
-            if (
-                getattr(c, "is_paged_qsa", False)
-                and not getattr(c, "_dense_fallback", False)
-            ):
+            if getattr(c, "is_paged_qsa", False):
                 if int(c.offset) < p:
                     return None
                 from .paged_qsa import PagedQSAKVCache
@@ -5135,12 +5078,10 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                 q._ib = st[2][:, :p]
                 q.pos = None if len(st) == 3 else st[3][:, :, :p]
                 q.offset = p
+                _copy_template_flags(q, c)
                 out.append(q)
                 continue
-            if (
-                getattr(c, "is_paged_msa", False)
-                and not getattr(c, "_dense_fallback", False)
-            ):
+            if getattr(c, "is_paged_msa", False):
                 if int(c.offset) < p:
                     return None
                 from .paged_latent import PagedMSAKVCache
@@ -5187,10 +5128,7 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                 mc.offset = p
                 out.append(mc)
                 continue
-            if (
-                isinstance(c, PagedKVCache)
-                and not getattr(c, "_dense_fallback", False)
-            ):
+            if isinstance(c, PagedKVCache):
                 if int(c.offset) < p:
                     return None
                 lid = id(c.lease)
@@ -5219,14 +5157,7 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                 out.append(pk)
                 continue
             if isinstance(c, KVCache) and not isinstance(c, RotatingKVCache):
-                c_eff = (
-                    object.__getattribute__(c, "_dense")
-                    if (
-                        isinstance(c, PagedKVCache)
-                        and getattr(c, "_dense_fallback", False)
-                    )
-                    else c
-                )
+                c_eff = c
                 if (
                     c_eff.keys is None
                     or int(getattr(c_eff, "offset", 0) or 0) < p
@@ -5330,23 +5261,16 @@ def _snap_assemble(prompt_cache: list[Any], states: list[Any],
                         or getattr(c_tmpl, "max_size", 0)
                         or sp.window_size
                     )
+                    from gmlx.cache.paged_base import LayerCacheMeta
+
                     pw = PagedWindowKVCache.create(
                         sp.pool, lease, item.layer_idx, w_c, template=c_tmpl
                     )
-                    v_dt_w = getattr(item, "v_dtype", None)
-                    if v_dt_w is None:
-                        v_dt_w = getattr(c_tmpl, "_v_dtype", None)
-                    if v_dt_w is not None:
-                        object.__setattr__(pw, "_v_dtype", v_dt_w)
-                    v_h_w = getattr(item, "v_heads", None)
-                    if v_h_w is None:
-                        v_h_w = getattr(c_tmpl, "_v_heads", None)
-                    if v_h_w is not None:
-                        object.__setattr__(pw, "_v_heads", int(v_h_w))
-                    if getattr(item, "kv_quant_unsupported", False):
-                        object.__setattr__(pw, "kv_quant_unsupported", True)
-                    if getattr(item, "kv_policy_exempt", False):
-                        object.__setattr__(pw, "kv_policy_exempt", True)
+                    merged_meta = LayerCacheMeta.merge(
+                        item, object.__getattribute__(pw, "_layer_meta")
+                    )
+                    object.__setattr__(pw, "_layer_meta", merged_meta)
+                    merged_meta.apply_to(pw)
                     pw.set_pending_span(sp, p)
                     out.append(pw)
                 else:
@@ -5637,7 +5561,9 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
                 if not ok:
                     return None, False
                 subs.append(got)
-            return CacheList(*subs), True
+            from .paged_base import copy_template_flags
+
+            return copy_template_flags(CacheList(*subs), entry), True
         if getattr(entry, "is_paged_batch", False) or getattr(
             entry, "holds_row_caches", False
         ):
@@ -5649,18 +5575,15 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
             if not (0 <= row_idx < bsz_c):
                 return None, False
             rc = entry.row_cache(row_idx)
-            if (
-                getattr(rc, "is_paged", False)
-                and not getattr(rc, "_dense_fallback", False)
-            ) or (isinstance(rc, CacheList) and _entry_has_active_paged(rc)):
+            if getattr(rc, "is_paged", False) or (
+                isinstance(rc, CacheList) and _entry_has_active_paged(rc)
+            ):
                 return rc, True
             one = _row_snapshot([entry], row_idx, lazy=True)
             if one is None or len(one) != 1:
                 return None, False
             return one[0], True
-        if getattr(entry, "is_paged", False) and not getattr(
-            entry, "_dense_fallback", False
-        ):
+        if getattr(entry, "is_paged", False):
             if row_idx != 0:
                 return None, False
             return entry, True

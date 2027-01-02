@@ -201,22 +201,16 @@ def install_kvarn_apc() -> None:
     def clone_entry(c, *, min_capacity_tokens, eval_targets):
         # min_capacity_tokens is a K/V-padding hint; kvarn grows its own
         # region buffers, so it is ignored here.
+        from gmlx.cache.paged_base import copy_template_flags
+
         if isinstance(c, BatchKVarNKVCache):
             if c.left_padding.shape[0] != 1:
                 return None
-            out = c.extract(0)
-            if getattr(c, "kv_quant_unsupported", False):
-                out.kv_quant_unsupported = True
-            if getattr(c, "kv_policy_exempt", False):
-                out.kv_policy_exempt = True
+            out = copy_template_flags(c.extract(0), c)
             eval_targets.extend(out.state)
             return out
         if isinstance(c, PagedKVarNKVCache):
-            out = c._detached_dense_copy()
-            if getattr(c, "kv_quant_unsupported", False):
-                out.kv_quant_unsupported = True
-            if getattr(c, "kv_policy_exempt", False):
-                out.kv_policy_exempt = True
+            out = copy_template_flags(c._detached_dense_copy(), c)
             eval_targets.extend(out.state)
             return out
         if not isinstance(c, KVarNKVCache):
@@ -226,11 +220,7 @@ def install_kvarn_apc() -> None:
                 eval_targets=eval_targets,
             )
         state = tuple(_copy(a) for a in c.state)
-        out = type(c).from_state(state, c.meta_state)
-        if getattr(c, "kv_quant_unsupported", False):
-            out.kv_quant_unsupported = True
-        if getattr(c, "kv_policy_exempt", False):
-            out.kv_policy_exempt = True
+        out = copy_template_flags(type(c).from_state(state, c.meta_state), c)
         eval_targets.extend(state)
         return out
 
@@ -243,9 +233,7 @@ def install_kvarn_apc() -> None:
                 return None
             e0 = entries[0]
             if isinstance(e0, PagedKVarNKVCache):
-                if not e0._dense_fallback:
-                    return PagedBatchKVarNKVCache.merge([e0])
-                return BatchKVarNKVCache.merge([e0._detached_dense_copy()])
+                return PagedBatchKVarNKVCache.merge([e0])
             return BatchKVarNKVCache.merge(list(entries))
         return stock_merge(entries, prefix_lens)
 
@@ -284,10 +272,11 @@ def install_kvarn_apc() -> None:
             return stock_snap(self, c, prefix, arrays, metadata)
         metadata[f"{prefix}_kind"] = "kq_kvarn"
         metadata[f"{prefix}_meta"] = ",".join(c.meta_state)
-        if getattr(c, "kv_quant_unsupported", False):
-            metadata[f"{prefix}_kv_quant_unsupported"] = "1"
-        if getattr(c, "kv_policy_exempt", False):
-            metadata[f"{prefix}_kv_policy_exempt"] = "1"
+        from gmlx.cache.paged_base import TEMPLATE_POLICY_FLAGS
+
+        for _flag in TEMPLATE_POLICY_FLAGS:
+            if getattr(c, _flag, False):
+                metadata[f"{prefix}_{_flag}"] = "1"
         for j, a in enumerate(c.state):
             arrays[f"{prefix}_s{j}"] = a
         return True
@@ -333,10 +322,14 @@ def install_kvarn_apc() -> None:
         except (KeyError, TypeError, ValueError):
             # Unknown layout or version: a clean cold miss, never a crash.
             return None
-        if metadata.get(f"{prefix}_kv_quant_unsupported") == "1":
-            out.kv_quant_unsupported = True
-        if metadata.get(f"{prefix}_kv_policy_exempt") == "1":
-            out.kv_policy_exempt = True
+        from gmlx.cache.paged_base import TEMPLATE_POLICY_FLAGS
+
+        for _flag in TEMPLATE_POLICY_FLAGS:
+            if (
+                metadata.get(f"{prefix}_{_flag}") == "1"
+                and not getattr(type(out), _flag, False)
+            ):
+                setattr(out, _flag, True)
         eval_targets.extend(state)
         return out
 

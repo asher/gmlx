@@ -1288,7 +1288,6 @@ class HyV4FlashAttention(nn.Module):
                 and getattr(c, "is_paged", False)
                 and not getattr(c, "is_paged_batch", False)
                 and not getattr(c, "is_paged_window", False)
-                and not getattr(c, "_dense_fallback", False)
                 and c.lease.admitted
                 and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
                 and len(streams_c) >= 1
@@ -1412,7 +1411,6 @@ class HyV4FlashAttention(nn.Module):
                 and kv_new is not None
                 and getattr(c, "is_paged", False)
                 and not getattr(c, "is_paged_batch", False)
-                and not getattr(c, "_dense_fallback", False)
                 and c.lease.admitted
                 and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
                 and len(streams_c) >= 1
@@ -1716,9 +1714,7 @@ class HyV4FlashAttention(nn.Module):
             )
             if (
                 pool_kernel is not None
-                and all(
-                    not r._dense_fallback and r.lease.admitted for r in p_rows
-                )
+                and all(r.lease.admitted for r in p_rows)
                 and streams_c is not None
                 and len(streams_c) >= 1
                 and streams_c[0].dtype in (mx.float16, mx.bfloat16)

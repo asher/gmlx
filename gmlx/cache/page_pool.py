@@ -52,6 +52,35 @@ REGION_MAX_ELEMS = (1 << 31) - 1
 # 8-byte uint64 slab element divisibility).
 REGION_ALIGN_BYTES = 64
 
+# Synchronous allocator-refusal RuntimeError markers from MLX / Metal.
+# Command-buffer execution errors (timeouts, page faults, or async
+# kIOGPUCommandBufferCallbackErrorOutOfMemory) spoil prior queued GPU work
+# and must propagate unchanged to tick_guard rather than being swallowed or
+# reclassified as a synchronous allocator refusal.
+_METAL_OOM_MARKS = (
+    "metal::malloc",
+    "Insufficient Memory",
+    "Attempting to allocate",
+)
+
+_GPU_FAULT_MARKS = (
+    "Command buffer execution failed",
+    "kIOGPUCommand",
+)
+
+
+def _is_allocator_oom(exc: BaseException) -> bool:
+    """True only for synchronous memory-allocation refusals, never for
+    command-buffer execution faults or command-buffer OOMs."""
+    if isinstance(exc, MemoryError):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc)
+    if any(m in msg for m in _GPU_FAULT_MARKS):
+        return False
+    return any(m in msg for m in _METAL_OOM_MARKS)
+
 # Page states.
 PAGE_FREE = 0
 PAGE_LIVE = 1
@@ -68,9 +97,26 @@ SMALL_ADMIT_FRAC = 0.25
 
 
 class PagePoolOutOfMemoryError(RuntimeError):
-    """Raised when PagePool cannot allocate pages (all 16 extents full or
-    Metal allocation refused). Recognized by tick_guard.is_memory_error and
-    triggers per-request dense fallback in PagedKVCache."""
+    """Raised when PagePool cannot allocate pages (real Metal/host allocator
+    refusal or structural pool capacity limit). Recognized by
+    tick_guard.is_memory_error and is_allocator_refusal."""
+
+
+class PagePoolCapacityLimitError(PagePoolOutOfMemoryError):
+    """Raised when a PagePool hits a fixed structural slot limit while host RAM
+    is not exhausted: all MAX_EXTENTS extent slots occupied, all max_rows table
+    rows occupied, or a row exceeding max_pages_per_row (context_length).
+
+    Subclasses PagePoolOutOfMemoryError so existing OOM callers still catch it,
+    while allowing tick_guard to isolate the affected row(s) onto dense replay
+    instead of treating a structural pool-table cap as a fatal RAM OOM."""
+
+
+class PagePoolContextLimitError(PagePoolCapacityLimitError, ValueError):
+    """Raised when a row exceeds a PagePool's fixed page-table width
+    (``max_pages_per_row * page_size``). Subclasses both
+    ``PagePoolCapacityLimitError`` (so ``tick_guard`` isolates and requeues the
+    row dense without crashing sibling requests) and ``ValueError``."""
 
 
 def paged_kv_modes(env: dict[str, Any] | None = None) -> frozenset[str]:
@@ -671,6 +717,9 @@ class LayerPageSpan:
         "v_heads",
         "kv_quant_unsupported",
         "kv_policy_exempt",
+        "kvarn_refused",
+        "preserve_auxiliary_kv_state",
+        "dense_lift",
         "_released",
     )
 
@@ -690,6 +739,9 @@ class LayerPageSpan:
         v_heads: int | None = None,
         kv_quant_unsupported: bool = False,
         kv_policy_exempt: bool = False,
+        kvarn_refused: bool = False,
+        preserve_auxiliary_kv_state: bool = False,
+        dense_lift: bool = False,
     ) -> None:
         self.span = span
         self.layer_idx = int(layer_idx)
@@ -704,6 +756,9 @@ class LayerPageSpan:
         self.v_heads = int(v_heads) if v_heads is not None else None
         self.kv_quant_unsupported = bool(kv_quant_unsupported)
         self.kv_policy_exempt = bool(kv_policy_exempt)
+        self.kvarn_refused = bool(kvarn_refused)
+        self.preserve_auxiliary_kv_state = bool(preserve_auxiliary_kv_state)
+        self.dense_lift = bool(dense_lift)
         self._released = False
 
     @property
@@ -771,6 +826,9 @@ class KVarNPageSpan:
         "pool",
         "kv_quant_unsupported",
         "kv_policy_exempt",
+        "kvarn_refused",
+        "preserve_auxiliary_kv_state",
+        "dense_lift",
         "_released",
         "_pins",
         "_pending_release",
@@ -791,6 +849,9 @@ class KVarNPageSpan:
         pool: "PagePool | None" = None,
         kv_quant_unsupported: bool = False,
         kv_policy_exempt: bool = False,
+        kvarn_refused: bool = False,
+        preserve_auxiliary_kv_state: bool = False,
+        dense_lift: bool = False,
     ) -> None:
         self.span = span
         self.pool = span.pool if span is not None else pool
@@ -804,6 +865,9 @@ class KVarNPageSpan:
         self.meta_state = tuple(str(x) for x in meta_state)
         self.kv_quant_unsupported = bool(kv_quant_unsupported)
         self.kv_policy_exempt = bool(kv_policy_exempt)
+        self.kvarn_refused = bool(kvarn_refused)
+        self.preserve_auxiliary_kv_state = bool(preserve_auxiliary_kv_state)
+        self.dense_lift = bool(dense_lift)
         self._released = False
         self._pins = 0
         self._pending_release = False
@@ -903,6 +967,7 @@ class KVarNPageSpan:
         """Materialize a standalone dense KVarNKVCache (wire-compatible with
         existing kind='kq_kvarn' disk shards and dense fallback restores)."""
         from gmlx.cache.kvarn_cache import GROUP, KVarNKVCache
+        from gmlx.cache.paged_base import LayerCacheMeta
 
         if self._released:
             raise RuntimeError("cannot materialize a released KVarNPageSpan")
@@ -927,11 +992,7 @@ class KVarNPageSpan:
                 tail_tokens=tail_cap,
                 sink_tokens=sink_cap,
             )
-            if self.kv_quant_unsupported:
-                out_empty.kv_quant_unsupported = True
-            if self.kv_policy_exempt:
-                out_empty.kv_policy_exempt = True
-            return out_empty
+            return LayerCacheMeta.from_cache(self).apply_to(out_empty)
         h = int(self.stage_k.shape[1])
         d = int(self.stage_k.shape[3])
         slices = d // GROUP
@@ -962,11 +1023,7 @@ class KVarNPageSpan:
         if eval_arrays:
             mx.async_eval(*state)
         out = KVarNKVCache.from_state(state, meta)
-        if self.kv_quant_unsupported:
-            out.kv_quant_unsupported = True
-        if self.kv_policy_exempt:
-            out.kv_policy_exempt = True
-        return out
+        return LayerCacheMeta.from_cache(self).apply_to(out)
 
 
 class PagedBlockHandle:
@@ -1217,7 +1274,7 @@ class RowLease:
         caller_li = getattr(caller, "layer_idx", None)
         caller_li_i = int(caller_li) if caller_li is not None else None
         for owner in self.live_batch_owners():
-            if owner is caller or getattr(owner, "_dense_fallback", False):
+            if owner is caller:
                 continue
             owner_li = getattr(owner, "layer_idx", None)
             if (
@@ -1251,7 +1308,6 @@ class RowLease:
                 for r in rows:
                     if (
                         getattr(r, "_lease", None) is self
-                        and not getattr(r, "_dense_fallback", False)
                         and int(getattr(r, "offset", 0)) > 0
                     ):
                         return True
@@ -1264,7 +1320,7 @@ class RowLease:
         self, bi: int, ref: Any, kind: int, expected: int
     ) -> bool:
         obj = ref()
-        if obj is None or getattr(obj, "_dense_fallback", False):
+        if obj is None:
             return False
         if kind == 0:
             return int(getattr(obj, "_offset", 0)) == expected
@@ -1292,8 +1348,6 @@ class RowLease:
         kvarn_group = 128
         batch_kvarn_layers: set[int] = set()
         for owner in self.live_batch_owners():
-            if getattr(owner, "_dense_fallback", False):
-                continue
             leases = getattr(owner, "leases", None)
             if isinstance(leases, (list, tuple)):
                 ns_fn = getattr(owner, "n_sealed_row", None)
@@ -1324,10 +1378,7 @@ class RowLease:
             rows = getattr(owner, "rows", None)
             if isinstance(rows, (list, tuple)):
                 for r in rows:
-                    if (
-                        getattr(r, "_lease", None) is self
-                        and not getattr(r, "_dense_fallback", False)
-                    ):
+                    if getattr(r, "_lease", None) is self:
                         val = int(getattr(r, "_offset", 0))
                         if val > best:
                             best = val
@@ -1336,7 +1387,7 @@ class RowLease:
                             holders[(id(r), -1)] = (weakref.ref(r), 0)
         for ref in list(self._layers):
             sib = ref()
-            if sib is None or getattr(sib, "_dense_fallback", False):
+            if sib is None:
                 continue
             if hasattr(sib, "n_sealed"):
                 sib_li = getattr(sib, "layer_idx", None)
@@ -1359,18 +1410,16 @@ class RowLease:
 
     def max_live_sibling_offset(self) -> int:
         """Highest live offset (or sealed-record token count for KVarN) across
-        active non-fallback layers and batch owners sharing this lease."""
+        active layers and batch owners sharing this lease."""
         return self._scan_max_live_sibling_offset()[0]
 
     def min_live_sibling_offset(self) -> int | None:
         """Lowest live offset (or sealed-record token count for KVarN) across
-        active non-fallback layers and batch owners sharing this lease."""
+        active layers and batch owners sharing this lease."""
         vals: list[int] = []
         kvarn_group = 128
         batch_kvarn_layers: set[int] = set()
         for owner in self.live_batch_owners():
-            if getattr(owner, "_dense_fallback", False):
-                continue
             leases = getattr(owner, "leases", None)
             if isinstance(leases, (list, tuple)):
                 ns_fn = getattr(owner, "n_sealed_row", None)
@@ -1392,14 +1441,11 @@ class RowLease:
             rows = getattr(owner, "rows", None)
             if isinstance(rows, (list, tuple)):
                 for r in rows:
-                    if (
-                        getattr(r, "_lease", None) is self
-                        and not getattr(r, "_dense_fallback", False)
-                    ):
+                    if getattr(r, "_lease", None) is self:
                         vals.append(int(getattr(r, "_offset", 0)))
         for ref in list(self._layers):
             sib = ref()
-            if sib is None or getattr(sib, "_dense_fallback", False):
+            if sib is None:
                 continue
             if hasattr(sib, "n_sealed"):
                 sib_li = getattr(sib, "layer_idx", None)
@@ -1885,10 +1931,11 @@ class PagePool:
 
     def refuse_layer(self, layer_idx: int) -> None:
         li = int(layer_idx)
-        if li not in self._refused_layers:
-            self._refused_layers.add(li)
-            self.pool_bind_refusals += 1
-        self._refresh_bound_flag()
+        with self._lock:
+            if li not in self._refused_layers:
+                self._refused_layers.add(li)
+                self.pool_bind_refusals += 1
+            self._refresh_bound_flag()
 
     def _refresh_bound_flag(self) -> None:
         if self.num_layers == 0:
@@ -1936,7 +1983,7 @@ class PagePool:
                     if ext is not None and ext.slabs[li] is None:
                         self._alloc_extent_layer_slab(ext, li)
                         allocated_exts.append(ext)
-            except (RuntimeError, MemoryError):
+            except (RuntimeError, MemoryError) as exc:
                 for ext in allocated_exts:
                     ext.total_bytes = max(0, ext.total_bytes - ext.slab_bytes[li])
                     ext.slabs[li] = None
@@ -1945,6 +1992,10 @@ class PagePool:
                 self._layer_streams[li] = None
                 self._refresh_bound_flag()
                 mx.clear_cache()
+                if _is_allocator_oom(exc):
+                    raise PagePoolOutOfMemoryError(
+                        f"layer {li} slab allocation failed: {exc}"
+                    ) from exc
                 raise
 
     def layer_streams(self, layer_idx: int) -> list[Any] | None:
@@ -2174,6 +2225,10 @@ class PagePool:
         free_eid = next(
             (i for i in range(MAX_EXTENTS) if self._extents[i] is None), None
         )
+        if free_eid is None and self.drop_empty_extents() > 0:
+            free_eid = next(
+                (i for i in range(MAX_EXTENTS) if self._extents[i] is None), None
+            )
         if free_eid is None:
             return None
         sched = self.extent_schedule()
@@ -2227,12 +2282,18 @@ class PagePool:
                 self._extents[free_eid] = ext
                 self._hole_slabs.clear()
                 return ext
-            except (RuntimeError, MemoryError):
+            except (RuntimeError, MemoryError) as exc:
                 # Partial-allocation rollback: discard every slab allocated so
                 # far and clear MLX's cache before falling back or failing.
                 ext.slabs = [None] * self.num_layers
                 ext.total_bytes = 0
                 mx.clear_cache()
+                # Non-allocator command-buffer failures (timeouts, page faults,
+                # or async command-buffer OOMs) must propagate unchanged so
+                # callers never swallow, evict, or misclassify them as a
+                # synchronous allocator refusal.
+                if not _is_allocator_oom(exc):
+                    raise
                 if attempt <= 1:
                     return None
                 attempt = max(1, attempt // 2)
@@ -4005,7 +4066,7 @@ class PagePool:
         if not self._free_rows:
             self._drain_locked()
         if not self._free_rows:
-            raise PagePoolOutOfMemoryError(
+            raise PagePoolCapacityLimitError(
                 f"PagePool exhausted all {self.max_rows} table rows"
             )
         return self._free_rows.popleft()
@@ -4213,11 +4274,21 @@ class PagePool:
                     if rem == 0:
                         return picked
             if not found_any:
-                ext = self._allocate_extent(rem, allow_floor=True)
+                try:
+                    ext = self._allocate_extent(rem, allow_floor=True)
+                except BaseException:
+                    for pid in picked:
+                        self._quarantine_page(pid)
+                    raise
                 if ext is None:
                     # Roll back partial split allocation cleanly.
                     for pid in picked:
                         self._quarantine_page(pid)
+                    if all(e is not None for e in self._extents):
+                        raise PagePoolCapacityLimitError(
+                            f"PagePool exhausted all {MAX_EXTENTS} extent slots "
+                            f"(cannot allocate {need} pages, only {len(picked)} available)"
+                        )
                     raise PagePoolOutOfMemoryError(
                         f"PagePool out of memory: cannot allocate {need} pages "
                         f"(only {len(picked)} available)"
@@ -4255,6 +4326,23 @@ class PagePool:
             return
         if lease.released:
             raise RuntimeError("cannot admit a released RowLease")
+        p = self.page_size
+        base_start = (
+            max(lease.start_pos, int(lease.pending_span.window_start_pos))
+            if lease.pending_span is not None
+            else lease.start_pos
+        )
+        need_local_admit = max(0, int(need_rows) - base_start)
+        need_pages_admit = max(1, math.ceil(max(1, need_local_admit) / p))
+        if need_pages_admit > self.max_pages_per_row:
+            msg = (
+                f"row needs {need_pages_admit} pages ({need_local_admit} local tokens), "
+                f"exceeds PagePool context_length={self.context_length} "
+                f"({self.max_pages_per_row} pages)"
+            )
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(f"paged_no_grow violation: {msg}")
+            raise PagePoolContextLimitError(msg)
         if lease.no_grow > 0:
             raise RuntimeError(
                 "paged_no_grow violation: cannot admit RowLease inside droppable graph build"
@@ -4263,7 +4351,6 @@ class PagePool:
         cur_stream = (
             stream if stream is not None else mx.default_stream(mx.default_device())
         )
-        p = self.page_size
 
         # Pending warm hit path (span or block handles): keep pending_span /
         # pending_blocks attached until admission succeeds so dense fallback on
@@ -4288,7 +4375,6 @@ class PagePool:
                     sib = ref()
                     if (
                         sib is not None
-                        and not getattr(sib, "_dense_fallback", False)
                         and not getattr(sib, "is_paged_kvarn", False)
                         and sib.layer_idx not in pre_attached
                         and sib.layer_idx not in pre_touched
@@ -4336,7 +4422,6 @@ class PagePool:
                     sib = ref()
                     if (
                         sib is not None
-                        and not getattr(sib, "_dense_fallback", False)
                         and not getattr(sib, "is_paged_kvarn", False)
                         and sib.layer_idx not in pre_attached
                         and sib.layer_idx not in pre_touched
@@ -4360,7 +4445,7 @@ class PagePool:
             prompt_toks = max(int(need_rows), min(lease.prompt_tokens_hint, lease.window_size + p))
         prompt_pages = max(1, math.ceil(prompt_toks / p))
         if prompt_pages > self.max_pages_per_row:
-            raise ValueError(
+            raise PagePoolContextLimitError(
                 f"row needs {prompt_pages} pages ({prompt_toks} tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
@@ -4485,7 +4570,7 @@ class PagePool:
         need_local = max(match_local, total_need - sp_start)
         need_pages = max(1, math.ceil(max(1, need_local) / p))
         if need_pages > self.max_pages_per_row:
-            raise ValueError(
+            raise PagePoolContextLimitError(
                 f"row needs {need_pages} pages ({need_local} local tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
@@ -4785,7 +4870,7 @@ class PagePool:
         total_need = max(match_len, int(need_rows), lease.prompt_tokens_hint)
         need_pages = max(1, math.ceil(total_need / p))
         if need_pages > self.max_pages_per_row:
-            raise ValueError(
+            raise PagePoolContextLimitError(
                 f"row needs {need_pages} pages ({total_need} tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
@@ -5196,8 +5281,8 @@ class PagePool:
         (extending in place or moving to a larger run if needed).
 
         Raises RuntimeError if a move or pool mutation is attempted inside
-        ``paged_no_grow``. Raises ValueError if local rows exceed the pool's
-        ``max_pages_per_row``.
+        ``paged_no_grow``. Raises PagePoolContextLimitError (a ValueError
+        subclass) if local rows exceed the pool's ``max_pages_per_row``.
         """
         with self._lock:
             self._bind_owner_thread()
@@ -5219,19 +5304,22 @@ class PagePool:
             need_local = max(need_local, lease.local_len, sib_local)
         if not must_move and need_local <= lease.capacity_rows:
             return
-        if lease.no_grow > 0:
-            raise RuntimeError(
-                f"paged_no_grow violation: row growth ({lease.capacity_rows} -> "
-                f"{need_local}) attempted inside guarded droppable build"
-            )
         p = self.page_size
         cur_pages = len(lease.pages)
         need_pages = max(1, math.ceil(max(1, need_local) / p))
         if need_pages > self.max_pages_per_row:
-            raise ValueError(
+            msg = (
                 f"row needs {need_pages} pages ({need_local} local tokens), "
                 f"exceeds PagePool context_length={self.context_length} "
                 f"({self.max_pages_per_row} pages)"
+            )
+            if lease.no_grow > 0:
+                raise PagePoolContextLimitError(f"paged_no_grow violation: {msg}")
+            raise PagePoolContextLimitError(msg)
+        if lease.no_grow > 0:
+            raise RuntimeError(
+                f"paged_no_grow violation: row growth ({lease.capacity_rows} -> "
+                f"{need_local}) attempted inside guarded droppable build"
             )
         if must_move:
             target_pages = max(cur_pages, need_pages)
@@ -7181,6 +7269,15 @@ class PagePool:
                         if self.is_layer_refused(paged_li):
                             continue
                         orig = _get_cache_at_path(out, path)
+                        ratio_i = int(getattr(orig, "ratio", 0) or 0)
+                        if ratio_i <= 0 or self.page_size % ratio_i != 0:
+                            continue
+                        existing_st = self.layer_streams(paged_li)
+                        if existing_st is not None and (
+                            len(existing_st) != 5
+                            or int(existing_st[3].tokens_per_row) != ratio_i
+                        ):
+                            continue
                         _set_cache_at_path(
                             out,
                             path,
@@ -7188,7 +7285,7 @@ class PagePool:
                                 self,
                                 lease,
                                 paged_li,
-                                ratio=int(orig.ratio),
+                                ratio=ratio_i,
                                 template=orig,
                             ),
                         )
@@ -7624,6 +7721,19 @@ class PagePool:
                         if self.is_layer_refused(paged_li):
                             continue
                         orig = _get_cache_at_path(out, path)
+                        ratio_i = (
+                            int(orig.ratio)
+                            if hasattr(orig, "ratio")
+                            else int(orig.rows[0].ratio)
+                        )
+                        if ratio_i <= 0 or self.page_size % ratio_i != 0:
+                            continue
+                        existing_st = self.layer_streams(paged_li)
+                        if existing_st is not None and (
+                            len(existing_st) != 5
+                            or int(existing_st[3].tokens_per_row) != ratio_i
+                        ):
+                            continue
                         if type(orig).__name__ == "QSAKVCache":
                             _set_cache_at_path(
                                 out,
@@ -7632,27 +7742,27 @@ class PagePool:
                                     self,
                                     leases[0],
                                     paged_li,
-                                    ratio=int(orig.ratio),
+                                    ratio=ratio_i,
                                     template=orig,
                                 ),
                             )
                         else:
-                            ratio_i = (
-                                int(orig.ratio)
-                                if hasattr(orig, "ratio")
-                                else int(orig.rows[0].ratio)
-                            )
+                            from gmlx.cache.paged_base import copy_template_flags
+
                             plp = getattr(orig, "_prefill_left_pad", None)
                             eff_pads = list(plp) if plp is not None else list(pads)
                             q_rows = [
-                                PagedQSAKVCache.create(
-                                    self,
-                                    lease,
-                                    paged_li,
-                                    ratio=ratio_i,
-                                    template=orig.rows[bi]
-                                    if bi < len(orig.rows)
-                                    else None,
+                                copy_template_flags(
+                                    PagedQSAKVCache.create(
+                                        self,
+                                        lease,
+                                        paged_li,
+                                        ratio=ratio_i,
+                                        template=orig.rows[bi]
+                                        if bi < len(orig.rows)
+                                        else orig,
+                                    ),
+                                    orig,
                                 )
                                 for bi, lease in enumerate(leases)
                             ]
@@ -7664,6 +7774,7 @@ class PagePool:
                                     paged_li,
                                     q_rows,
                                     prefill_left_pad=eff_pads,
+                                    template=orig,
                                 ),
                             )
                         wrapped_any_q = True
@@ -7809,6 +7920,7 @@ class PagePool:
                             v_bits=int(orig.v_bits),
                             tail_tokens=int(orig.tail_cap),
                             sink_tokens=int(orig.sink_cap),
+                            template=orig,
                         )
                         wrapped_any = True
                 except BaseException:
@@ -8097,27 +8209,36 @@ class PagePool:
                                 )
                                 wrapped_any = True
                             elif type(orig).__name__ == "BatchMSAKVCache":
+                                from gmlx.cache.paged_base import copy_template_flags
                                 from gmlx.models.minimax_m3 import BatchMSAKVCache
 
                                 _set_cache_at_path(
                                     out,
                                     path,
-                                    BatchMSAKVCache(
-                                        [
-                                            latent_mod_b.PagedMSAKVCache.create(
-                                                self,
-                                                lease,
-                                                paged_li,
-                                                template=orig.rows[bi]
-                                                if bi < len(orig.rows)
-                                                else None,
-                                            )
-                                            for bi, lease in enumerate(leases)
-                                        ]
+                                    copy_template_flags(
+                                        BatchMSAKVCache(
+                                            [
+                                                copy_template_flags(
+                                                    latent_mod_b.PagedMSAKVCache.create(
+                                                        self,
+                                                        lease,
+                                                        paged_li,
+                                                        template=orig.rows[bi]
+                                                        if bi < len(orig.rows)
+                                                        else orig,
+                                                    ),
+                                                    orig,
+                                                )
+                                                for bi, lease in enumerate(leases)
+                                            ]
+                                        ),
+                                        orig,
                                     ),
                                 )
                                 wrapped_any = True
                             elif type(orig).__name__ == "BatchNemochonkAttnCache":
+                                from gmlx.cache.paged_base import copy_template_flags
+
                                 _set_cache_at_path(
                                     out,
                                     path,
@@ -8125,20 +8246,25 @@ class PagePool:
                                         self,
                                         paged_li,
                                         [
-                                            latent_mod_b.PagedNemochonkAttnCache.create(
-                                                self,
-                                                lease,
-                                                paged_li,
-                                                template=orig.rows[bi]
-                                                if bi < len(orig.rows)
-                                                else None,
+                                            copy_template_flags(
+                                                latent_mod_b.PagedNemochonkAttnCache.create(
+                                                    self,
+                                                    lease,
+                                                    paged_li,
+                                                    template=orig.rows[bi]
+                                                    if bi < len(orig.rows)
+                                                    else orig,
+                                                ),
+                                                orig,
                                             )
                                             for bi, lease in enumerate(leases)
                                         ],
+                                        template=orig,
                                     ),
                                 )
                                 wrapped_any = True
                             elif type(orig).__name__ == "BatchHyV4KVCache":
+                                from gmlx.cache.paged_base import copy_template_flags
                                 from gmlx.models.hy_v4.model import (
                                     BatchHyV4KVCache,
                                 )
@@ -8146,18 +8272,24 @@ class PagePool:
                                 _set_cache_at_path(
                                     out,
                                     path,
-                                    BatchHyV4KVCache(
-                                        [
-                                            latent_mod_b.PagedHyV4KVCache.create(
-                                                self,
-                                                lease,
-                                                paged_li,
-                                                template=orig.rows[bi]
-                                                if bi < len(orig.rows)
-                                                else None,
-                                            )
-                                            for bi, lease in enumerate(leases)
-                                        ]
+                                    copy_template_flags(
+                                        BatchHyV4KVCache(
+                                            [
+                                                copy_template_flags(
+                                                    latent_mod_b.PagedHyV4KVCache.create(
+                                                        self,
+                                                        lease,
+                                                        paged_li,
+                                                        template=orig.rows[bi]
+                                                        if bi < len(orig.rows)
+                                                        else orig,
+                                                    ),
+                                                    orig,
+                                                )
+                                                for bi, lease in enumerate(leases)
+                                            ]
+                                        ),
+                                        orig,
                                     ),
                                 )
                                 wrapped_any = True

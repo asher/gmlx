@@ -600,23 +600,6 @@ def _is_batched_cache(c) -> bool:
     return hasattr(c, "left_padding")
 
 
-def _kvarn_batch_merge(c):
-    """The batch merge for a single-stream kvarn cache, or None.
-
-    Kvarn keeps merge on the batch class alone, so a scalar
-    KVarNKVCache -- which the ckpt tier installs into a B=1 batch --
-    answers no to the ``type(c).merge`` probe and reaches ``extend``
-    unlifted. A second concurrent request then kills every row in
-    flight with AttributeError. The rotating subclass is excluded by
-    exact type, as the merge itself is.
-    """
-    try:
-        from .kvarn_cache import BatchKVarNKVCache, KVarNKVCache
-    except Exception:
-        return None
-    return BatchKVarNKVCache.merge if type(c) is KVarNKVCache else None
-
-
 def install_batched_cachelist_admission() -> None:
     """Stop re-merging an already-batched CacheList on admission.
 
@@ -646,24 +629,9 @@ def install_batched_cachelist_admission() -> None:
     def _promote(c):
         if _is_batched_cache(c):
             return c
-        merge = getattr(type(c), "merge", None) or _kvarn_batch_merge(c)
-        if merge is not None:
-            return merge([c])
-        from .kv_cache import BatchQuantizedKVCache, QuantizedKVCache
+        from .family_registry import promote_single_to_batch
 
-        if type(c) is QuantizedKVCache:
-            import mlx.core as mx
-
-            b = BatchQuantizedKVCache(
-                [0], group_size=int(c.group_size), bits=int(c.bits)
-            )
-            if c.keys is not None and int(c.offset) > 0:
-                b.keys = c.keys
-                b.values = c.values
-                b._idx = int(c.offset)
-                b.offset = mx.array([int(c.offset)])
-            return b
-        return c
+        return promote_single_to_batch(c)
 
     def _extend_cache(cache_a, cache_b):
         if not cache_a:
@@ -726,10 +694,9 @@ def install_batched_cachelist_admission() -> None:
             rows_c = getattr(c_obj, "rows", None)
             if isinstance(rows_c, (list, tuple)):
                 return len(rows_c)
-            if not getattr(c_obj, "_dense_fallback", False):
-                leases_c = getattr(c_obj, "leases", None)
-                if isinstance(leases_c, (list, tuple)):
-                    return len(leases_c)
+            leases_c = getattr(c_obj, "leases", None)
+            if isinstance(leases_c, (list, tuple)):
+                return len(leases_c)
             ends_c = getattr(c_obj, "ends", None)
             if isinstance(ends_c, (list, tuple)):
                 return len(ends_c)
@@ -764,10 +731,9 @@ def install_batched_cachelist_admission() -> None:
             rows_m = getattr(c_obj, "rows", None)
             if isinstance(rows_m, (list, tuple)):
                 out.extend(rows_m[prev_b:])
-            if not getattr(c_obj, "_dense_fallback", False):
-                leases_m = getattr(c_obj, "leases", None)
-                if isinstance(leases_m, (list, tuple)):
-                    out.extend(leases_m[prev_b:])
+            leases_m = getattr(c_obj, "leases", None)
+            if isinstance(leases_m, (list, tuple)):
+                out.extend(leases_m[prev_b:])
 
         try:
             for ca_in, cb_in, cb_orig in zip(cache_a, src_b, cache_b):

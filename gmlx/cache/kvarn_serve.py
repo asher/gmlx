@@ -131,16 +131,21 @@ def kvarn_convert_batch_stack(caches, policy, left_padding, k_bits, v_bits,
     fp16). Returns the number of layers converted."""
     from .kv_cache import BatchKVCache
     from .kvarn_cache import BatchKVarNKVCache, ensure_registered
+    from .paged_base import copy_template_flags
 
     ensure_registered()
     n = 0
     for i, plan in enumerate(policy.per_layer):
         if plan.quantize and type(caches[i]) is BatchKVCache:
-            caches[i] = BatchKVarNKVCache(
-                left_padding,
-                k_bits=k_bits,
-                v_bits=v_bits,
-                tail_tokens=tail,
+            old_c = caches[i]
+            caches[i] = copy_template_flags(
+                BatchKVarNKVCache(
+                    left_padding,
+                    k_bits=k_bits,
+                    v_bits=v_bits,
+                    tail_tokens=tail,
+                ),
+                old_c,
             )
             n += 1
     if n and kv_pool is not None:
@@ -269,13 +274,17 @@ def ensure_ppb_kvarn(batch, kwargs, *, ckpt_active: bool) -> bool:
     _, n = quantize_stack(batch.prompt_cache, policy)
     if not n:
         return False
-    kv_pool = (
-        getattr(batch, "_kv_pool", None)
-        if _kvarn_kv_pool_eligible(batch, kwargs)
-        else None
-    )
-    if kv_pool is None and _kvarn_kv_pool_eligible(batch, kwargs):
-        kv_pool = kwargs.get("kv_pool")
+    force_dense = bool(getattr(batch, "_kq_force_dense", False))
+    if force_dense:
+        from gmlx._vendor.mlx_vlm.generate.ar import _mark_force_dense
+
+        _mark_force_dense(batch.prompt_cache)
+    kv_pool = None
+    if not force_dense and _kvarn_kv_pool_eligible(batch, kwargs):
+        if hasattr(batch, "_kv_pool"):
+            kv_pool = getattr(batch, "_kv_pool", None)
+        else:
+            kv_pool = kwargs.get("kv_pool")
     if kv_pool is not None:
         wrap = getattr(kv_pool, "wrap_prompt_cache", None)
         if callable(wrap):
@@ -408,13 +417,13 @@ def _install_ppb_fastpath(_ar):
         reason, policy = _ppb_kvarn_policy(self, kwargs)
         if reason is not None:
             return
-        kv_pool = (
-            getattr(self, "_kv_pool", None)
-            if _kvarn_kv_pool_eligible(self, kwargs)
-            else None
-        )
-        if kv_pool is None and _kvarn_kv_pool_eligible(self, kwargs):
-            kv_pool = kwargs.get("kv_pool")
+        force_dense = bool(getattr(self, "_kq_force_dense", False))
+        kv_pool = None
+        if not force_dense and _kvarn_kv_pool_eligible(self, kwargs):
+            if hasattr(self, "_kv_pool"):
+                kv_pool = getattr(self, "_kv_pool", None)
+            else:
+                kv_pool = kwargs.get("kv_pool")
         if kv_pool is not None and policy is not None:
             from gmlx.cache.page_pool import pool_for_kind
 
@@ -459,6 +468,8 @@ def _install_ppb_fastpath(_ar):
                 getattr(self, "prompt_cache", None), exclude=new_caches
             )
             self.prompt_cache = new_caches
+        if force_dense:
+            _ar._mark_force_dense(self.prompt_cache)
         stamp_fn = getattr(self, "_stamp_paged_hint", None)
         if callable(stamp_fn):
             stamp_fn(self.prompt_cache)

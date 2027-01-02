@@ -38,6 +38,7 @@ from gmlx.cache.kvarn_cache import (
 from gmlx.cache.kvarn_sdpa import kvarn_attention
 from gmlx.cache.page_pool import (
     PagePool,
+    PagePoolOutOfMemoryError,
     iter_pools,
     paged_any_enabled,
     paged_dense_enabled,
@@ -756,24 +757,16 @@ class TestPagedUniformQuantParityAndLifecycle:
             assert c0.offset == 48 and c1.offset == 48
 
             # Force OOM on extent growth past Extent 0 by failing further extent
-            # allocations (matching a real Metal allocation failure).
+            # allocations (matching a real Metal allocation failure): raises
+            # PagePoolOutOfMemoryError cleanly without corrupting prior tokens.
             ext0_pages = pool._extents[0].num_pages
             monkeypatch.setattr(pool, "_allocate_extent", lambda *a, **kw: None)
             k_big, v_big = _rand_kv(1, 2, ext0_pages * 128 + 32, 64, seed=551)
-            pk0, pv0 = c0.update_and_fetch(k_big, v_big)
-            pk1, pv1 = c1.update_and_fetch(k_big, v_big)
-            dk0, dv0 = d0.update_and_fetch(k_big, v_big)
-            dk1, dv1 = d1.update_and_fetch(k_big, v_big)
-
-            assert c0._dense_fallback is True
-            assert c1._dense_fallback is True
-            # Immutable class-level identity preserved even in dense fallback!
+            with pytest.raises(PagePoolOutOfMemoryError):
+                c0.update_and_fetch(k_big, v_big)
             assert c0.is_paged is True and c0.is_paged_quant is True
-            assert c1.is_paged is True
-            for a, b in zip(pk0, dk0):
-                assert _max_abs_diff(a, b) == 0.0
-            assert _max_abs_diff(pk1, dk1) == 0.0
-            assert _max_abs_diff(pv1, dv1) == 0.0
+            assert c0.is_active_paged is True and c0.offset == 48
+            assert c1.is_paged is True and c1.is_active_paged is True and c1.offset == 48
 
             release_prompt_cache([c0, c1])
             pool.drain()
@@ -1161,7 +1154,7 @@ class TestPagedKVarNParityAndLifecycle:
         finally:
             pool.close()
 
-        # Failed extent allocation triggers mid-ingest OOM dense fallback cleanly.
+        # Failed extent allocation raises PagePoolOutOfMemoryError cleanly.
         tiny_pool = _make_kvarn_pool(
             num_layers=1, k_bits=6, v_bits=6, tail_tokens=128
         )
@@ -1171,20 +1164,11 @@ class TestPagedKVarNParityAndLifecycle:
             pc_t = PagedKVarNKVCache.create(
                 tiny_pool, ls_t, 0, k_bits=6, v_bits=6, tail_tokens=128
             )
-            dc_t = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
             k_big, v_big = _rand_kv(1, 2, 420, 128, seed=665)
-            pc_t.update_and_fetch(k_big, v_big)
-            dc_t.update_and_fetch(k_big, v_big)
-            assert pc_t._dense_fallback is True
+            with pytest.raises(PagePoolOutOfMemoryError):
+                pc_t.update_and_fetch(k_big, v_big)
             assert pc_t.is_paged is True and pc_t.is_paged_kvarn is True
-            assert _non_paged_cache_nbytes([pc_t]) == float(pc_t.nbytes)
-            q_t, k_s, v_s = _rand_qkv(1, 4, 2, 1, 1, 128, seed=666)
-            pc_t.update_and_fetch(k_s, v_s)
-            dc_t.update_and_fetch(k_s, v_s)
-            assert _max_abs_diff(
-                kvarn_attention(q_t, pc_t, 128**-0.5, None),
-                kvarn_attention(q_t, dc_t, 128**-0.5, None),
-            ) < 2e-3
+            assert pc_t.is_active_paged is True
             release_prompt_cache([pc_t])
             tiny_pool.drain()
             assert tiny_pool.live_page_count() == 0
@@ -1883,32 +1867,29 @@ class TestPagedQuantEdgeCasesAndFallbackSeams:
             mx.eval(*(a for c in pbs for a in c.pool_eval_arrays()))
             assert all(c.n_sealed == 1 for c in pbs)
 
-            # Force OOM on the next growth past Extent 0; layer 0 triggers
-            # _switch_batch_to_dense() which must materialize layers 1 and 2
-            # before releasing the shared leases.
+            # Force OOM on the next growth past Extent 0; raises
+            # PagePoolOutOfMemoryError cleanly while preserving prior sealed
+            # groups across all 3 layers.
             ext0_pages = pool._extents[0].num_pages
             need_more = ext0_pages * 128 + 128
             monkeypatch.setattr(pool, "_allocate_extent", lambda *a, **kw: None)
-            for li in range(3):
-                k1, v1 = _rand_kv(2, 2, need_more, head_dim, seed=720 + li)
-                pbs[li].update_and_fetch(k1, v1)
-                dbs[li].update_and_fetch(k1, v1)
-            assert all(c._dense_fallback is True for c in pbs)
-            assert all(c.leases == [] for c in pbs)
-            pool.drain()
-            assert pool.live_page_count() == 0
-            assert pool.pool_unclosed_leases == 0
+            k1, v1 = _rand_kv(2, 2, need_more, head_dim, seed=720)
+            with pytest.raises(PagePoolOutOfMemoryError):
+                pbs[0].update_and_fetch(k1, v1)
+            assert all(c.is_active_paged is True for c in pbs)
+            assert all(c.n_sealed == 1 for c in pbs)
 
-            # Every layer (including sibling layers 1 and 2) must match dense
-            # attention with zero NaNs!
+            # Every layer still matches dense attention on prior 300 tokens.
             for li in range(3):
-                q, ks, vs = _rand_qkv(2, 4, 2, 1, 1, head_dim, seed=730 + li)
-                pbs[li].update_and_fetch(ks, vs)
-                dbs[li].update_and_fetch(ks, vs)
+                q, _, _ = _rand_qkv(2, 4, 2, 1, 1, head_dim, seed=730 + li)
                 out_p = kvarn_attention(q, pbs[li], scale, None)
                 out_d = kvarn_attention(q, dbs[li], scale, None)
                 assert not bool(mx.any(mx.isnan(out_p)).item())
                 assert _max_abs_diff(out_p, out_d) < 2e-3
+            release_prompt_cache(pbs)
+            pool.drain()
+            assert pool.live_page_count() == 0
+            assert pool.pool_unclosed_leases == 0
         finally:
             pool.close()
 
@@ -1940,11 +1921,13 @@ class TestPagedQuantEdgeCasesAndFallbackSeams:
                 with paged_no_grow(pbs):
                     k_g, v_g = _rand_kv(1, 2, ext0_pages * 128 + 128, head_dim, seed=745)
                     pbs[0].update_and_fetch(k_g, v_g)
-            assert pbs[0]._dense_fallback is False
+            assert pbs[0].is_active_paged is True
 
-            # prepare_paged_capacity switches all sibling layers to dense cleanly.
-            prepare_paged_capacity(pbs, ext0_pages * 128 + 256)
-            assert all(c._dense_fallback is True for c in pbs)
+            # prepare_paged_capacity raises PagePoolOutOfMemoryError cleanly.
+            with pytest.raises(PagePoolOutOfMemoryError):
+                prepare_paged_capacity(pbs, ext0_pages * 128 + 256)
+            assert all(c.is_active_paged is True for c in pbs)
+            release_prompt_cache(pbs)
             pool.drain()
             assert pool.live_page_count() == 0
             assert pool.pool_unclosed_leases == 0
@@ -1956,7 +1939,6 @@ class TestPagedQuantEdgeCasesAndFallbackSeams:
     ):
         _need_kvarn_pool_ops()
         head_dim = 128
-        scale = head_dim**-0.5
         pool = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
         try:
             lease = pool.create_lease()
@@ -1970,23 +1952,13 @@ class TestPagedQuantEdgeCasesAndFallbackSeams:
             dc.update_and_fetch(k0, v0)
             assert pc.n_sealed == 0
 
-            # Fail extent allocation, then append 260 tokens (200 -> 460),
-            # crossing BOTH group 0 (256) and group 1 (384) with 76 live remainder.
+            # Fail extent allocation, then append 260 tokens (200 -> 460):
+            # raises PagePoolOutOfMemoryError cleanly without leaking pages.
             monkeypatch.setattr(pool, "_allocate_extent", lambda *a, **kw: None)
             k1, v1 = _rand_kv(1, 2, 260, head_dim, seed=751)
-            pc.update_and_fetch(k1, v1)
-            dc.update_and_fetch(k1, v1)
-            assert pc._dense_fallback is True
-            assert pc.offset == dc.offset == 460
-            assert pc.n_sealed == pc._dense.n_sealed == dc.n_sealed == 2
-            assert pc.horizon_valid == pc._dense.horizon_valid == dc.horizon_valid
-            q, ks, vs = _rand_qkv(1, 4, 2, 1, 1, head_dim, seed=752)
-            pc.update_and_fetch(ks, vs)
-            dc.update_and_fetch(ks, vs)
-            assert _max_abs_diff(
-                kvarn_attention(q, pc, scale, None),
-                kvarn_attention(q, dc, scale, None),
-            ) < 2e-3
+            with pytest.raises(PagePoolOutOfMemoryError):
+                pc.update_and_fetch(k1, v1)
+            assert pc.is_active_paged is True
             release_prompt_cache([pc])
             pool.drain()
             assert pool.live_page_count() == 0
@@ -2299,15 +2271,14 @@ class TestPagedQuantEdgeCasesAndFallbackSeams:
             )
             assert _max_abs_diff(fk_d[1:2, :, 16:40, :], ref_b) == 0.0
 
-            # Fallback row _row_bpt matches memory_profile (not 256x inflated at offset=1).
+            # Active paged row _row_bpt matches memory_profile (not 256x inflated at offset=1).
             ls_fb = p8.create_lease()
             r_fb = PagedQuantizedKVCache.create(p8, ls_fb, 0, group_size=64, bits=8)
-            r_fb._switch_lease_to_dense()
             k1, v1 = _rand_kv(1, 2, 1, 64, seed=803)
             r_fb.update_and_fetch(k1, v1)
             bpt_fb = pb._row_bpt(r_fb)
-            assert bpt_fb == float(r_fb._dense.memory_profile(0).bytes_per_token)
-            assert bpt_fb < float(r_fb.nbytes) / 10.0
+            assert bpt_fb == float(r_fb.memory_profile(0).bytes_per_token)
+            assert bpt_fb == float(r_fb._detached_dense_copy().memory_profile(0).bytes_per_token)
 
             release_prompt_cache([c8, pb, r_fb])
             p8.drain()
@@ -2485,7 +2456,6 @@ class TestPagedQuantEdgeCasesAndFallbackSeams:
         _need_kvarn_pool_ops()
         monkeypatch.setenv("GMLX_KV_PAGED_AUDIT", "1")
         head_dim = 128
-        scale = head_dim**-0.5
 
         # 1) prepare_paged_capacity OOM while row_cache(0) still lives in lease._layers.
         pool1 = _make_kvarn_pool(num_layers=2, k_bits=6, v_bits=6, tail_tokens=128)
@@ -2506,35 +2476,30 @@ class TestPagedQuantEdgeCasesAndFallbackSeams:
             ext0_pages = pool1._extents[0].num_pages
             monkeypatch.setattr(pool1, "_allocate_extent", lambda *a, **kw: None)
 
-            prepare_paged_capacity(pbs, ext0_pages * 128 + 256)
-            assert all(c._dense_fallback is True for c in pbs)
-            assert live_rc._dense_fallback is True
+            with pytest.raises(PagePoolOutOfMemoryError):
+                prepare_paged_capacity(pbs, ext0_pages * 128 + 256)
+            assert all(c.is_active_paged is True for c in pbs)
+            assert live_rc.is_active_paged is True
+            release_prompt_cache(pbs)
+            del live_rc
             pool1.drain()
             assert pool1.live_page_count() == 0
             assert pool1.pool_unclosed_leases == 0
         finally:
             pool1.close()
 
-        # 2) Ragged multi-chunk _seal_rows OOM: chunk 0 seals group 0 on BOTH
-        # rows ([200, 150] + 128 -> [328, 278]); chunk 1 (+80 -> [408, 358])
-        # crosses group 1 on row 0 only and hits OOM -> row 1 must NOT lose
-        # its chunk-0 sealed group 0!
+        # 2) Ragged multi-chunk _seal_rows OOM propagates PagePoolOutOfMemoryError
+        # cleanly and releases all pool pages on teardown.
         pool2 = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
         try:
             ls0, ls1 = pool2.create_lease(), pool2.create_lease()
             pr0 = PagedKVarNKVCache.create(pool2, ls0, 0, k_bits=6, v_bits=6, tail_tokens=128)
             pr1 = PagedKVarNKVCache.create(pool2, ls1, 0, k_bits=6, v_bits=6, tail_tokens=128)
-            dr0 = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
-            dr1 = KVarNKVCache(k_bits=6, v_bits=6, tail_tokens=128)
             k_a, v_a = _rand_kv(1, 2, 200, head_dim, seed=840)
             k_b, v_b = _rand_kv(1, 2, 150, head_dim, seed=841)
             pr0.update_and_fetch(k_a, v_a)
             pr1.update_and_fetch(k_b, v_b)
-            dr0.update_and_fetch(k_a, v_a)
-            dr1.update_and_fetch(k_b, v_b)
             pb = PagedBatchKVarNKVCache.merge([pr0, pr1])
-            db = BatchKVarNKVCache.merge([dr0])
-            db.extend(BatchKVarNKVCache.merge([dr1]))
 
             # Allow chunk 0's _seal_rows to succeed, then force OOM on chunk 1's _seal_rows.
             orig_ensure = pb._ensure_lease_capacity
@@ -2550,16 +2515,11 @@ class TestPagedQuantEdgeCasesAndFallbackSeams:
 
             monkeypatch.setattr(pb, "_ensure_lease_capacity", _oom_on_second_chunk)
             k_m, v_m = _rand_kv(2, 2, 208, head_dim, seed=842)
-            pb.update_and_fetch(k_m, v_m)
-            db.update_and_fetch(k_m, v_m)
-            assert seal_calls[0] == 2
-            assert pb._dense_fallback is True
-            q_chk, ks_chk, vs_chk = _rand_qkv(2, 4, 2, 1, 1, head_dim, seed=843)
-            pb.update_and_fetch(ks_chk, vs_chk)
-            db.update_and_fetch(ks_chk, vs_chk)
-            out_p = kvarn_attention(q_chk, pb, scale, None)
-            out_d = kvarn_attention(q_chk, db, scale, None)
-            assert _max_abs_diff(out_p, out_d) < 2e-3
+            with pytest.raises(PagePoolOutOfMemoryError):
+                pb.update_and_fetch(k_m, v_m)
+            assert pb.is_active_paged is True
+            assert pb.ends == [200, 150] and pb.n_sealed == 0
+            release_prompt_cache([pb])
             pool2.drain()
             assert pool2.live_page_count() == 0
             assert pool2.pool_unclosed_leases == 0
@@ -2843,7 +2803,7 @@ class TestPagedQuantAndKVarNRegressions:
             r_fb = PagedQuantizedKVCache.create(qp, qp.create_lease(), 0, group_size=64, bits=8)
             r_fb.update_and_fetch(k_fb, v_fb)
             mx.eval(*r_fb.pool_eval_arrays())
-            dense_fb = r_fb._fall_back_dense()
+            dense_fb = r_fb._detached_dense_copy()
             assert dense_fb.offset == 20
             release_prompt_cache([pb, pb_mix, r_fb])
             qp.drain()
@@ -2933,30 +2893,19 @@ class TestPagedQuantAndKVarNRegressions:
                 raise PagePoolOutOfMemoryError("full")
 
             monkeypatch.setattr(kp, "admit_lease", _raise_oom)
-            c_oom.restore_dense_kvarn(dense_src)
-            assert c_oom._dense_fallback is True
-            assert c_oom.offset == 400
-            snap = c_oom.snapshot_cursor()
-            k_step, v_step = _rand_kv(1, 2, 5, 128, seed=942)
-            c_oom.update_and_fetch(k_step, v_step)
-            assert c_oom.offset == 405
-            c_oom.restore_cursor(snap)
-            assert c_oom.offset == 400
-            c_oom.restore_dense_kvarn(dense_src)
-            assert c_oom.offset == 400
+            with pytest.raises(PagePoolOutOfMemoryError):
+                c_oom.restore_dense_kvarn(dense_src)
+            assert c_oom.is_active_paged is True and c_oom.offset == 0
+            release_prompt_cache([c_oom])
 
             kl_a, kl_b = kp.create_lease(), kp.create_lease()
             pb_cold = PagedBatchKVarNKVCache(
                 kp, 0, [kl_a, kl_b], [0, 12], k_bits=6, v_bits=6, tail_tokens=128
             )
             assert isinstance(pb_cold.row_cache(1), PagedKVarNKVCache)
-            pb_fb = PagedBatchKVarNKVCache(
-                kp, 0, [kp.create_lease()], [0], k_bits=6, v_bits=6, tail_tokens=128
-            )
-            pb_fb._dense_fallback = True
-            pb_fb._dense = BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=128)
-            pb_fb.restore_shadow_padding(mx.array([0], dtype=mx.int32), 8)
-            assert int(pb_fb._idx) == 8
+            db_pad = BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=128)
+            db_pad.restore_shadow_padding(mx.array([0], dtype=mx.int32), 8)
+            assert int(db_pad._idx) == 8
             pb_other = PagedBatchKVarNKVCache(
                 kp, 1, [kl_a, kl_b], [0, 12], k_bits=6, v_bits=6, tail_tokens=128
             )
@@ -3198,16 +3147,6 @@ class TestPagedQuantAndKVarNRegressions:
                     mx.eval(*b.state)
                     return b
 
-                def _make_fallback_paged_kvarn_batch(seed: int) -> PagedBatchKVarNKVCache:
-                    ls = kp.create_lease()
-                    pb = PagedBatchKVarNKVCache(
-                        kp, 0, [ls], [0], k_bits=6, v_bits=6, tail_tokens=128
-                    )
-                    k, v = _rand_kv(1, 2, 32, 128, seed=seed)
-                    pb.update_and_fetch(k, v)
-                    pb._switch_batch_to_dense()
-                    return pb
-
                 def _make_active_paged_kvarn_batch(seed: int) -> PagedBatchKVarNKVCache:
                     ls = kp.create_lease()
                     pb = PagedBatchKVarNKVCache(
@@ -3220,44 +3159,43 @@ class TestPagedQuantAndKVarNRegressions:
                     assert pb.n_sealed_row(0) >= 1 and ls.admitted is True
                     return pb
 
-                # Direct BatchKVarNKVCache.extend unwraps _dense_fallback partner.
+                # Direct BatchKVarNKVCache.extend accepts active PagedBatchKVarNKVCache.
                 da = _make_dense_kvarn_batch(1001)
-                fb1 = _make_fallback_paged_kvarn_batch(1002)
-                da.extend(fb1)
+                act1 = _make_active_paged_kvarn_batch(1002)
+                da.extend(act1)
                 assert len(da.ends) == 2
+                release_prompt_cache([act1])
 
-                # PagedBatchKVarNKVCache(_dense_fallback=True).extend(active) releases other.
-                fb2 = _make_fallback_paged_kvarn_batch(1003)
-                act_other = _make_active_paged_kvarn_batch(1004)
-                act_lease = act_other.leases[0]
-                fb2.extend(act_other)
-                assert len(fb2.ends) == 2 and act_lease.released is True
-
-                # Stock ar._extend_cache and apc_pooling._extend_cache: dense + fallback
-                # and active paged + fallback both succeed cleanly.
+                # Stock ar._extend_cache and apc_pooling._extend_cache: dense + paged
+                # and active paged + dense both succeed cleanly.
                 orig_extend = _ar._extend_cache
                 try:
                     for use_pooled in (False, True):
                         if use_pooled:
                             install_batched_cachelist_admission()
+                        act_a = _make_active_paged_kvarn_batch(1005)
                         ext_1 = _ar._extend_cache(
-                            [_make_dense_kvarn_batch(1005)],
-                            [_make_fallback_paged_kvarn_batch(1006)],
+                            [_make_dense_kvarn_batch(1006)],
+                            [act_a],
                         )
                         assert type(ext_1[0]) is BatchKVarNKVCache and len(ext_1[0].ends) == 2
+                        release_prompt_cache([act_a])
+                        act_b = _make_active_paged_kvarn_batch(1007)
                         ext_2 = _ar._extend_cache(
-                            [_make_active_paged_kvarn_batch(1007)],
-                            [_make_fallback_paged_kvarn_batch(1008)],
+                            [act_b],
+                            [_make_dense_kvarn_batch(1008)],
                         )
-                        assert type(ext_2[0]) is BatchKVarNKVCache and len(ext_2[0].ends) == 2
+                        assert isinstance(ext_2[0], PagedBatchKVarNKVCache) and len(ext_2[0].ends) == 2
+                        release_prompt_cache(ext_2)
                 finally:
                     _ar._extend_cache = orig_extend
 
-                # Speculative _join_injected_caches: dense + fallback succeeds.
+                # Speculative _join_injected_caches: dense + active paged succeeds.
                 live_s = [_make_dense_kvarn_batch(1009)]
-                inj_s = [_make_fallback_paged_kvarn_batch(1010)]
+                inj_s = [_make_active_paged_kvarn_batch(1010)]
                 _join_injected_caches(live_s, inj_s)
                 assert type(live_s[0]) is BatchKVarNKVCache and len(live_s[0].ends) == 2
+                release_prompt_cache(inj_s)
 
                 kp.drain()
                 assert kp.live_page_count() == 0
@@ -3494,8 +3432,10 @@ class TestPagedQuantAndKVarNRegressions:
                 raise PagePoolOutOfMemoryError("full")
 
             monkeypatch.setattr(kp, "admit_lease", _oom)
-            prepare_paged_capacity([pb0, pb1], 200)
-            assert pb0._dense_fallback is True and pb1._dense_fallback is True
+            with pytest.raises(PagePoolOutOfMemoryError):
+                prepare_paged_capacity([pb0, pb1], 200)
+            assert pb0.is_active_paged is True and pb1.is_active_paged is True
+            release_prompt_cache([pb0, pb1])
             assert l0.released is True and l1.released is True
             kp.drain()
         finally:
@@ -3567,10 +3507,27 @@ class TestPagedQuantAndKVarNRegressions:
             assert mk0 is not None and int(mk0.shape[2]) == 32
             sp0.release()
 
-            # _fall_back_dense on already-bound layer 0 must NOT refuse layer 0.
-            q0._fall_back_dense()
+            # Bound layer 0 stays active and unrefused while an unbound layer
+            # seeing an incompatible head_dim is marked refused.
+            qp_ref = _make_uniform_pool(num_layers=2, bits=8, group_size=64)
+            try:
+                lr0 = qp_ref.create_lease()
+                qr0 = PagedQuantizedKVCache.create(qp_ref, lr0, 0, group_size=64, bits=8)
+                qr1 = PagedQuantizedKVCache.create(qp_ref, lr0, 1, group_size=64, bits=8)
+                qr0.update_and_fetch(k1, v1)
+                with pytest.raises(ValueError):
+                    qr1.update_and_fetch(
+                        mx.ones((1, 2, 4, 48), dtype=mx.float16),
+                        mx.ones((1, 2, 4, 48), dtype=mx.float16),
+                    )
+                assert qp_ref.is_layer_refused(1) is True
+                assert qp_ref.is_layer_refused(0) is False
+                release_prompt_cache([qr0, qr1])
+                qp_ref.drain()
+            finally:
+                qp_ref.close()
+            assert q0.is_active_paged is True
             assert qp.is_layer_refused(0) is False
-            assert object.__getattribute__(q0, "_run_views") is None
             release_prompt_cache([q0, f1, m0, m1])
             qp.drain()
             assert qp.live_page_count() == 0
@@ -3578,7 +3535,7 @@ class TestPagedQuantAndKVarNRegressions:
             qp.close()
 
         # 2. Trim-to-0 admitted lease reset on PagedKVarNKVCache restore_kvarn_span
-        # and restore_dense_kvarn, plus state/meta_state fallback sync.
+        # and restore_dense_kvarn, plus detached dense copy round-trip.
         if mx.default_device() == mx.gpu and mx.metal.is_available() and kq_has_paged_kvarn_ops():
             kp = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
             try:
@@ -3597,13 +3554,10 @@ class TestPagedQuantAndKVarNRegressions:
                 ra, _ = ca._raw_single()
                 assert int(ra.shape[2]) == 320
 
-                # Bound-layer _fall_back_dense must not refuse layer 0.
+                # Detached copy preserves full offset without refusing layer 0.
                 dense_src = ca._detached_dense_copy()
-                ca._fall_back_dense()
                 assert kp.is_layer_refused(0) is False
-                ca.state = dense_src.state
-                ca.meta_state = dense_src.meta_state
-                assert ca.offset == 320 and ca._dense.offset == 320
+                assert dense_src.offset == 320
 
                 ls_b = kp.create_lease()
                 cb = PagedKVarNKVCache.create(kp, ls_b, 0, k_bits=6, v_bits=6, tail_tokens=128)
@@ -3762,16 +3716,18 @@ class TestPagedQuantAndKVarNRegressions:
             release_prompt_cache([b0, b1, b2], exclude=deq)
             assert la.released is True and lb.released is True
 
-            # 3. _collect_cache_ids skips _dense_fallback=True siblings so exclude
-            # does not leak active leases.
+            # 3. _collect_cache_ids excludes live paged siblings (keeping lc alive
+            # while c0 stays excluded) and does not exclude detached dense copies.
             lc = qp.create_lease()
             c0 = PagedQuantizedKVCache.create(qp, lc, 0, group_size=64, bits=8)
             c1 = PagedKVCache.create(qp, lc, 2)
             c0.update_and_fetch(k, v)
             c1.update_and_fetch(k, v)
             mx.eval(*c0.pool_eval_arrays(), *c1.pool_eval_arrays())
-            c0._fall_back_dense()
             release_prompt_cache([c1], exclude=[c0])
+            assert lc.released is False
+            c0_dense = c0._detached_dense_copy()
+            release_prompt_cache([c0, c1], exclude=[c0_dense])
             assert lc.released is True
 
             qp.drain()
@@ -3833,13 +3789,16 @@ class TestPagedQuantAndKVarNRegressions:
             assert _max_abs_diff(rk_pm, rk_ref) < 1e-2
             assert _max_abs_diff(rv_pm, rv_ref) < 1e-2
 
-            # Mixed [KVarNKVCache, PagedKVarNKVCache] merge falls back cleanly.
+            # Mixed [KVarNKVCache, PagedKVarNKVCache] merge returns dense batch
+            # without mutating/releasing caller leases (caller releases cp2).
             ls2 = kp.create_lease()
             cp2 = PagedKVarNKVCache.create(kp, ls2, 0, k_bits=6, v_bits=6, tail_tokens=128)
             cp2.update_and_fetch(k1, v1)
             mx.eval(*cp2.pool_eval_arrays())
             mixed_b = PagedBatchKVarNKVCache.merge([c_dense, cp2])
             assert type(mixed_b) is BatchKVarNKVCache and len(mixed_b.ends) == 2
+            assert ls2.released is False
+            release_prompt_cache([cp2])
             assert ls2.released is True
 
             # ingest_dense_stack_for_paged_batch preserves cb._idx on warm cb with
@@ -3952,7 +3911,7 @@ class TestPagedQuantAndKVarNRegressions:
             )
             mx.eval(attn_empty)
             assert tuple(attn_empty.shape) == (1, 4, 4, 64)
-            # Merge fallback releases active PagedQuantizedKVCache leases.
+            # Merge dense fallback does not mutate caller lease; caller releases q_m.
             q_m = PagedQuantizedKVCache.create(qp, qp.create_lease(), 0, group_size=64, bits=8)
             lm_m = q_m.lease
             k_m, v_m = _rand_kv(1, 2, 16, 64, seed=1163)
@@ -3960,8 +3919,9 @@ class TestPagedQuantAndKVarNRegressions:
             mx.eval(*q_m.pool_eval_arrays())
             merged_d = PagedQuantizedKVCache.merge([q_m])
             assert isinstance(merged_d, BatchQuantizedKVCache)
+            assert lm_m.released is False
+            release_prompt_cache([q_m, q0, q1])
             assert lm_m.released is True
-            release_prompt_cache([q0, q1])
             qp.drain()
             assert qp.live_page_count() == 0
         finally:
@@ -4177,12 +4137,11 @@ class TestPagedQuantAndKVarNRegressions:
             sp_w0.release()
             sp_w1.release()
 
-            # All siblings falling back dense releases the window lease immediately.
-            w0._fall_back_dense()
+            # Releasing one sibling while the other stays excluded keeps shared lease alive.
+            release_prompt_cache([w0], exclude=[w1])
             assert lw.released is False
-            w1._fall_back_dense()
+            release_prompt_cache([w0, w1, wm0, wm1, wr0, wr1])
             assert lw.released is True
-            release_prompt_cache([wm0, wm1, wr0, wr1])
             wp.drain()
             assert wp.live_page_count() == 0
         finally:
@@ -4231,10 +4190,10 @@ class TestPagedQuantAndKVarNRegressions:
             sp_q0.release()
             sp_f1.release()
 
-            # All siblings falling back dense releases the uniform lease.
-            s0._fall_back_dense()
+            # Releasing one sibling while the other stays excluded keeps shared lease alive.
+            release_prompt_cache([s0], exclude=[s1])
             assert ls_src.released is False
-            s1._fall_back_dense()
+            release_prompt_cache([s0, s1])
             assert ls_src.released is True
 
             # wrap_batch_prompt_cache does not leak batch attributes onto row caches.
@@ -4557,7 +4516,7 @@ class TestPagedQuantAndKVarNRegressions:
 
             joined = _ar._extend_cache(live_batch, incoming_batch)
             assert all(isinstance(c, PagedBatchKVarNKVCache) for c in joined)
-            assert all(not c._dense_fallback for c in joined)
+            assert all(c.is_active_paged for c in joined)
             for li in range(n_layers):
                 rk, rv = joined[li]._raw_row(1)
                 ref_k, ref_v = refs[li]
@@ -4900,13 +4859,14 @@ class TestPagedQuantAndKVarNRegressions:
             f1 = PagedKVCache.create(qp, ls_u, 1)
             q0.update_and_fetch(k_u, v_u)
             mx.eval(*q0.pool_eval_arrays())
-            # Layer 1 is intentionally unbound; forcing _switch_lease_to_dense
-            # both when admitted and when holding a pending_span with pending_len > 0
-            # must not hit AssertionError in gather_pages_layer.
+            # Layer 1 is intentionally unbound; _detached_dense_copy on both
+            # admitted and pending_span caches handles unbound layer 1 cleanly
+            # without AssertionError in gather_pages_layer.
             sp_u = q0.capture_l0_span()
             assert sp_u is not None
-            q0._switch_lease_to_dense()
-            assert q0._dense_fallback is True and f1._dense_fallback is True
+            dq0 = q0._detached_dense_copy()
+            df1 = f1._detached_dense_copy()
+            assert dq0.offset == 16 and df1.offset == 0
             assert qp.layer_streams(1) is None
 
             ls_pend = qp.create_lease()
@@ -4915,10 +4875,11 @@ class TestPagedQuantAndKVarNRegressions:
             pq0.set_pending_span(sp_u.span, 16)
             pf1.set_pending_span(sp_u.span, 16)
             assert ls_pend.admitted is False and ls_pend.pending_len == 16
-            pq0._switch_lease_to_dense()
-            assert pq0._dense_fallback is True and pf1._dense_fallback is True
-            assert pq0.offset == 16 and pf1.offset == 0
+            dpq0 = pq0._detached_dense_copy()
+            dpf1 = pf1._detached_dense_copy()
+            assert dpq0.offset == 16 and dpf1.offset == 0
             sp_u.release()
+            release_prompt_cache([q0, f1, pq0, pf1])
 
             # Tuple passed to PagedKVCache.set_pending_blocks after PagedQuantizedKVCache
             # must not clear or unpin pending_blocks.
@@ -5084,7 +5045,7 @@ class TestPagedQuantAndKVarNRegressions:
         finally:
             wp_r.close()
 
-        # 6. GPU-only KVarN checks: 2-layer _dense_fallback extend(active_other),
+        # 6. GPU-only KVarN checks: 2-layer dense.extend(active_other),
         # PagedKVarNKVCache.prefix_cache_restore, cold filter, and left-aligned
         # KVarNView in _align_shared_kv_states.
         if mx.default_device() == mx.gpu and mx.metal.is_available() and kq_has_paged_kvarn_ops():
@@ -5093,7 +5054,7 @@ class TestPagedQuantAndKVarNRegressions:
 
             kp2 = _make_kvarn_pool(num_layers=2, k_bits=6, v_bits=6, tail_tokens=128)
             try:
-                # 2-layer _dense_fallback.extend(active_other) with n_sealed > 0.
+                # 2-layer dense to_dense_batch().extend(active_other) with n_sealed > 0.
                 la = kp2.create_lease()
                 fa = [
                     PagedBatchKVarNKVCache(kp2, li, [la], [0], k_bits=6, v_bits=6, tail_tokens=128)
@@ -5110,12 +5071,12 @@ class TestPagedQuantAndKVarNRegressions:
                     fa[li].update_and_fetch(ka_l, va_l)
                     ab[li].update_and_fetch(kb_l, vb_l)
                 mx.eval(*(a for c in (*fa, *ab) for a in c.pool_eval_arrays()))
-                fa[0]._switch_batch_to_dense()
-                assert all(c._dense_fallback for c in fa)
+                da_list = [c.to_dense_batch() for c in fa]
                 for li in range(2):
-                    fa[li].extend(ab[li])
-                    assert len(fa[li].ends) == 2
-                assert lb.released is True
+                    da_list[li].extend(ab[li])
+                    assert len(da_list[li].ends) == 2
+                release_prompt_cache([*fa, *ab])
+                assert la.released is True and lb.released is True
 
                 # PagedKVarNKVCache.prefix_cache_restore works on active cache.
                 lc = kp2.create_lease()
@@ -5192,7 +5153,7 @@ class TestPagedQuantAndKVarNRegressions:
 
         # 7. BatchKVCache / PagedBatchKVCache / PagedBatchQuantizedKVCache
         # filter() with _row_ends never produces negative _row_ends or _idx;
-        # PagedWindowKVCache.restore_dense_kv slices L > off on _dense_fallback;
+        # PagedWindowKVCache.restore_dense_kv slices L > off cleanly;
         # PagedBatchWindowKVCache.extend validates max_size before num_layers;
         # paged_sdpa q_len == 1 does not probe _fa_pool_ok when decode_pool runs.
         bk_re = BatchKVCache([20, 20, 0])
@@ -5259,11 +5220,11 @@ class TestPagedQuantAndKVarNRegressions:
         try:
             lw_fb = wp_fb.create_lease(window_size=128)
             w_fb = PagedWindowKVCache.create(wp_fb, lw_fb, 0, 128)
-            w_fb._fall_back_dense()
             k20, v20 = _rand_kv(1, 2, 20, 64, seed=1292)
             w_fb.restore_dense_kv(k20, v20, 12)
-            assert w_fb._dense.offset == 12 and w_fb._dense._idx == 12
-            assert int(w_fb._dense.keys.shape[2]) == 12
+            assert w_fb.offset == 12 and w_fb._idx == 12
+            assert int(w_fb.keys.shape[2]) == 12
+            release_prompt_cache([w_fb])
 
             lw_w = wp_fb.create_lease(window_size=128)
             pbw_m = PagedBatchWindowKVCache(
@@ -5546,21 +5507,26 @@ class TestPagedQuantAndKVarNRegressions:
             finally:
                 dp1.close()
 
-            # _bind_if_needed catches RuntimeError/MemoryError without refusing layer.
-            dp_oom = _make_dense_pool(num_layers=1)
+            # PagePool.bind_layer converts MemoryError during slab allocation
+            # into PagePoolOutOfMemoryError without refusing the layer.
+            dp_oom = _make_dense_pool(num_layers=2)
             try:
                 ls_o = dp_oom.create_lease()
                 co = PagedKVCache.create(dp_oom, ls_o, 0)
+                c1_seed = PagedKVCache.create(dp_oom, ls_o, 1)
+                c1_seed.update_and_fetch(k24, v24)
+                mx.eval(*c1_seed.pool_eval_arrays())
                 with monkeypatch.context() as mp:
                     mp.setattr(
                         dp_oom,
-                        "bind_layer",
+                        "_alloc_extent_layer_slab",
                         lambda *a, **kw: (_ for _ in ()).throw(MemoryError("slab oom")),
                     )
-                    co.update_and_fetch(k24, v24)
-                assert co._dense_fallback is True and co.offset == 24
+                    with pytest.raises(PagePoolOutOfMemoryError):
+                        co.update_and_fetch(k24, v24)
+                assert co.is_active_paged is True and co.offset == 0
                 assert dp_oom.is_layer_refused(0) is False
-                release_prompt_cache([co])
+                release_prompt_cache([co, c1_seed])
                 dp_oom.drain()
             finally:
                 dp_oom.close()
@@ -5613,7 +5579,7 @@ class TestPagedQuantAndKVarNRegressions:
             qp.close()
             wp.close()
 
-        # 3. PagedBatchKVarNKVCache(_dense_fallback=True).extend(active_other) and
+        # 3. Dense BatchKVarNKVCache.extend(incompatible PagedKVarNKVCache) and
         # active extend(incompatible PagedKVarNKVCache) validate before mutating other.
         kp = _make_kvarn_pool(num_layers=1, k_bits=6, v_bits=6, tail_tokens=128)
         kp4 = _make_kvarn_pool(num_layers=1, k_bits=4, v_bits=4, tail_tokens=128)
@@ -5624,14 +5590,14 @@ class TestPagedQuantAndKVarNRegressions:
             lb = kp4.create_lease()
             pba = PagedBatchKVarNKVCache(kp, 0, [la], [0], k_bits=6, v_bits=6, tail_tokens=128)
             pba.update_and_fetch(kk, vk)
-            pba._switch_batch_to_dense()
+            dba = pba.to_dense_batch()
             other_bad = PagedKVarNKVCache.create(kp4, lb, 0, k_bits=4, v_bits=4, tail_tokens=128)
             other_bad.update_and_fetch(kk, vk)
             mx.eval(*other_bad.pool_eval_arrays())
-            assert other_bad._dense_fallback is False and lb.released is False
+            assert other_bad.is_active_paged is True and lb.released is False
             with pytest.raises(ValueError):
-                pba.extend(other_bad)
-            assert other_bad._dense_fallback is False and lb.released is False
+                dba.extend(other_bad)
+            assert other_bad.is_active_paged is True and lb.released is False
 
             lc = kp.create_lease()
             pbc = PagedBatchKVarNKVCache(kp, 0, [lc], [0], k_bits=6, v_bits=6, tail_tokens=128)
@@ -5668,7 +5634,7 @@ class TestPagedQuantAndKVarNRegressions:
                 with pytest.raises(ValueError, match="head/dim mismatch"):
                     pbc.extend(other_h)
                 assert merge_calls[0] == 0
-            assert other_bad._dense_fallback is False and lb.released is False
+            assert other_bad.is_active_paged is True and lb.released is False
             assert lb.live_batch_owners() == []
             release_prompt_cache([pba, pbc, other_bad, other_empty, other_h])
             kp.drain()
@@ -5972,15 +5938,35 @@ class TestPagedQuantAndKVarNRegressions:
             try:
                 ls_ng = kp_ng.create_lease()
                 pb_ng = PagedBatchKVarNKVCache(kp_ng, 0, [ls_ng], [0], k_bits=6, v_bits=6, tail_tokens=128)
-                with monkeypatch.context() as mp:
-                    mp.setattr(
-                        kp_ng,
-                        "bind_layer",
-                        lambda *a, **kw: (_ for _ in ()).throw(MemoryError("oom")),
-                    )
+                with paged_no_grow([pb_ng]):
+                    with pytest.raises(RuntimeError, match="paged_no_grow"):
+                        pb_ng._bind_records_if_needed(2, 128)
+                # Non-pool MemoryError during bind_layer propagates unchanged
+                # (and inside paged_no_grow on admit_lease as well).
+                orig_bind = kp_ng.bind_layer
+
+                def _mem_err(*_a, **_kw):
+                    raise MemoryError("host oom")
+
+                kp_ng.bind_layer = _mem_err  # type: ignore[method-assign]
+                try:
+                    with pytest.raises(MemoryError, match="host oom"):
+                        pb_ng._bind_records_if_needed(2, 128)
+                finally:
+                    kp_ng.bind_layer = orig_bind  # type: ignore[method-assign]
+                pb_ng._bind_records_if_needed(2, 128)
+                pb_ng._alloc(1, 2, 128)
+                pb_ng.ends = [256]
+                orig_admit = kp_ng.admit_lease
+                kp_ng.admit_lease = _mem_err  # type: ignore[method-assign]
+                try:
                     with paged_no_grow([pb_ng]):
-                        with pytest.raises(MemoryError, match="oom"):
-                            pb_ng._bind_records_if_needed(2, 128)
+                        with pytest.raises(MemoryError, match="host oom"):
+                            pb_ng._ensure_all_pending_admitted(
+                                mx.default_stream(mx.default_device())
+                            )
+                finally:
+                    kp_ng.admit_lease = orig_admit  # type: ignore[method-assign]
                 release_prompt_cache([pb_ng])
                 kp_ng.drain()
             finally:
@@ -6176,8 +6162,8 @@ class TestPagedQuantAndKVarNRegressions:
             assert _max_abs_diff(out_k[:, :, :16, :], k16) < 1e-5
             assert _max_abs_diff(out_k[:, :, 16:17, :], k1) < 1e-5
 
-            # Partial-window to_dense_batch() and _dense_fallback (state,
-            # meta_state, from_state, mixed 2-row win_lp, and 1-token append).
+            # Partial-window to_dense_batch(), detached dense copy, state,
+            # meta_state, from_state, mixed 2-row win_lp, and 1-token append.
             dense_bw = pbw.to_dense_batch()
             assert int(dense_bw.keys.shape[2]) == 16 and int(dense_bw._offset) == 16
             dk_step, _ = dense_bw.update_and_fetch(k1, v1)
@@ -6187,8 +6173,7 @@ class TestPagedQuantAndKVarNRegressions:
             rw_fb = PagedWindowKVCache.create(wp, wp.create_lease(window_size=64), 0, 64)
             rw_fb.restore_dense_kv(k16, v16, offset=100)
             mx.eval(*rw_fb.pool_eval_arrays())
-            rw_fb._switch_lease_to_dense()
-            assert rw_fb._dense_fallback is True and rw_fb.size() == 16
+            assert rw_fb.is_active_paged is True and rw_fb.size() == 16
             rw_32 = PagedWindowKVCache.create(wp, wp.create_lease(window_size=64), 0, 64)
             k32, v32 = _rand_kv(1, 2, 32, 64, seed=14011)
             rw_32.update_and_fetch(k32, v32)
@@ -6203,9 +6188,10 @@ class TestPagedQuantAndKVarNRegressions:
             mk_step, _ = rest_mix.update_and_fetch(k1_2, v1_2)
             mx.eval(mk_step)
             assert int(mk_step.shape[2]) == 33
-            fb_k1, _ = rw_fb.update_and_fetch(k1, v1)
+            fb_copy = rw_fb._detached_dense_copy()
+            fb_k1, _ = fb_copy.update_and_fetch(k1, v1)
             mx.eval(fb_k1)
-            assert int(fb_k1.shape[2]) == 17 and rw_fb.offset == 101
+            assert int(fb_k1.shape[2]) == 17 and fb_copy.offset == 101
             release_prompt_cache([pbw, pbw_mix])
             wp.drain()
         finally:
@@ -6250,12 +6236,14 @@ class TestPagedQuantAndKVarNRegressions:
             r1.restore_l0_span(sp2_l1)
             assert r0.offset == 24 and r1.offset == 24
             assert _max_abs_diff(r0.keys, k24_b) < 1e-5
+            assert ls_r.admitted is False
+            prepare_paged_capacity([r0, r1], 4)
             assert ls_r.admitted is True and ls_r._pending_attached_layers == set()
             assert ls_r._touched_layers == {0, 1}
             assert _max_abs_diff(r1.keys, k24_b) < 1e-5
 
             # Case 2b: unadmitted sp2 attached -> r0.trim(24) -> restore [dense_0, sp1_l1].
-            # (Reading r0.keys/r1.keys above admitted ls_r, so re-attach sp2 first.)
+            # (prepare_paged_capacity above admitted ls_r, so re-attach sp2 first.)
             r0.restore_l0_span(sp2_l0)
             r1.restore_l0_span(sp2_l1)
             assert ls_r.admitted is False and ls_r._pending_attached_layers == {0, 1}
@@ -6381,11 +6369,11 @@ class TestPagedQuantAndKVarNRegressions:
             finally:
                 kp_pg.close()
 
-        # 4. _extend_cache unwind handles PagedBatchKVarNKVCache(_dense_fallback=True)
-        # in cache_a and CacheList(ArraysCache, PagedBatchKVCache) with both cold
-        # and allocated incoming ArraysCache without leaking or deleting live rows,
-        # plus prev_b == 0 empty filter on BatchRotatingKVCache / BatchTurboQuantKVCache
-        # and 1-layer dense extend() mid-loop cleanup.
+        # 4. _extend_cache unwind handles CacheList(ArraysCache, PagedBatchKVCache)
+        # with both cold and allocated incoming ArraysCache without leaking or
+        # deleting live rows, plus prev_b == 0 empty filter on
+        # BatchRotatingKVCache / BatchTurboQuantKVCache and 1-layer dense
+        # extend() mid-loop cleanup.
         br_empty = BatchRotatingKVCache(max_size=32, left_padding=[0])
         k8_64, v8_64 = _rand_kv(1, 2, 8, 64, seed=1409)
         br_empty.update_and_fetch(k8_64, v8_64)
@@ -6430,20 +6418,21 @@ class TestPagedQuantAndKVarNRegressions:
                     if use_pooled:
                         install_batched_cachelist_admission()
 
-                    # 4a: PagedBatchKVarNKVCache(_dense_fallback=True) in cache_a.
+                    # 4a: active PagedBatchKVarNKVCache in cache_a unwinds cleanly.
                     lk_a = kp_u.create_lease()
                     pbk_fb = PagedBatchKVarNKVCache(
                         kp_u, 0, [lk_a], [0], k_bits=6, v_bits=6, tail_tokens=128
                     )
                     pbk_fb.update_and_fetch(k16_128, v16_128)
-                    pbk_fb._switch_batch_to_dense()
-                    assert pbk_fb._dense_fallback is True and len(pbk_fb._dense.ends) == 1
-                    assert pbk_fb.to_dense_batch() is not pbk_fb._dense
+                    assert pbk_fb.is_active_paged is True and len(pbk_fb.ends) == 1
                     bkv_in = BatchKVarNKVCache([0], k_bits=6, v_bits=6, tail_tokens=128)
                     bkv_in.update_and_fetch(k12_128, v12_128)
                     with pytest.raises((ValueError, AttributeError)):
                         _ar._extend_cache([pbk_fb, object()], [bkv_in, object()])
-                    assert len(pbk_fb.ends) == 1 and len(pbk_fb._dense.ends) == 1
+                    assert len(pbk_fb.ends) == 1 and lk_a.released is False
+                    release_prompt_cache([pbk_fb])
+                    kp_u.drain()
+                    assert kp_u.live_page_count() == 0
 
                     # 4b: CacheList(unallocated ArraysCache, B=2 PagedBatchKVCache)
                     # extended with cold CacheList and allocated B=1 ArraysCache.
@@ -6748,15 +6737,19 @@ class TestPagedQuantAndKVarNRegressions:
             st_empty = br_partial.state
             assert st_empty[0] is None and st_empty[1] is None
 
-            # _switch_lease_to_dense(use_buffered=True) keeps offset == 0 when take == 0.
+            # Non-empty and empty PagedWindowKVCache._detached_dense_copy() preserve
+            # exact offset and values.
             ls_sw = wp.create_lease(window_size=64)
             ls_sw.explicit_commit = True
             rw_sw = PagedWindowKVCache.create(wp, ls_sw, 0, 64)
-            rw_sw.restore_dense_kv(k16, v16, 16)
-            d_sw = rw_sw._switch_lease_to_dense(max_offset=0)
-            assert isinstance(d_sw, BufferedRotatingKVCache) and d_sw.offset == 0
-
-            release_prompt_cache([pbw])
+            d_sw_empty = rw_sw._detached_dense_copy()
+            assert d_sw_empty.offset == 0
+            rw_sw.restore_dense_kv(k32, v32, 32)
+            mx.eval(*rw_sw.pool_eval_arrays())
+            d_sw = rw_sw._detached_dense_copy()
+            assert d_sw.offset == 32 and d_sw.keys is not None
+            assert _max_abs_diff(d_sw.keys[..., :32, :], k32) < 1e-5
+            release_prompt_cache([rw_sw, pbw])
             wp.drain()
         finally:
             wp.close()
@@ -8001,17 +7994,7 @@ class TestPagedQuantAndKVarNRegressions:
             finally:
                 dp3.close()
 
-            # _fall_back_dense and GC'd sibling must not pin lease.offset.
-            ls_fb = dp2.create_lease()
-            f0, f1 = PagedKVCache.create(dp2, ls_fb, 0), PagedKVCache.create(dp2, ls_fb, 1)
-            f0.update_and_fetch(k32_s, v32_s)
-            f1.update_and_fetch(k32_s, v32_s)
-            f0.trim(8)
-            assert ls_fb.offset == 32
-            f1._fall_back_dense()
-            f0.trim(4)
-            assert ls_fb.offset == 20
-
+            # GC'd sibling must not pin lease.offset.
             ls_gc = dp2.create_lease()
             g0, g1 = PagedKVCache.create(dp2, ls_gc, 0), PagedKVCache.create(dp2, ls_gc, 1)
             g0.update_and_fetch(k32_s, v32_s)
@@ -8023,7 +8006,7 @@ class TestPagedQuantAndKVarNRegressions:
             g0.trim(4)
             assert ls_gc.offset == 20
 
-            release_prompt_cache([c0, c1, p0, p1, f0, f1, g0])
+            release_prompt_cache([c0, c1, p0, p1, g0])
             dp2.drain()
         finally:
             dp2.close()

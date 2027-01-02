@@ -109,10 +109,13 @@ def _store_helpers():
 
 
 def _iter_cache_leaves(items):
-    """Yield leaf cache / span entries, unwrapping any nested CacheList."""
+    """Yield leaf cache / span entries, unwrapping any nested CacheList or tuple."""
     stack = list(reversed(items or ()))
     while stack:
         node = stack.pop()
+        if isinstance(node, (list, tuple)):
+            stack.extend(reversed(node))
+            continue
         subs = getattr(node, "caches", None)
         if isinstance(subs, (list, tuple)):
             stack.extend(reversed(subs))
@@ -137,15 +140,9 @@ def _release_exact_entry(entry) -> None:
 
 
 def _exact_entry_is_paged(entry) -> bool:
-    pc = getattr(entry, "prompt_cache", None)
-    if not pc:
-        return False
-    from .page_pool import KVarNPageSpan, LayerPageSpan
+    from .family_registry import exact_entry_is_paged
 
-    return any(
-        isinstance(item, (LayerPageSpan, KVarNPageSpan))
-        for item in _iter_cache_leaves(pc)
-    )
+    return exact_entry_is_paged(entry)
 
 
 class GmlxAPCManager(_apc.APCManager):
@@ -476,6 +473,8 @@ class GmlxAPCManager(_apc.APCManager):
 
         has_pool = getattr(self, "kv_pool", None) is not None
 
+        from .family_registry import exact_item_non_paged_bytes
+
         def entry_bytes(e):
             # _iter_cache_leaves unwraps nested CacheList layers (deepseek_v4
             # wraps local + pools per layer); walking the wrapper's vars sees
@@ -485,16 +484,18 @@ class GmlxAPCManager(_apc.APCManager):
             total = 0
             seen = set()
             for c in _iter_cache_leaves(e.prompt_cache):
-                if getattr(c, "is_kvarn_span", False):
-                    total += int(getattr(c, "side_nbytes", 0) or 0)
+                span_nb = exact_item_non_paged_bytes(c)
+                if span_nb >= 0:
+                    total += span_nb
                     if not has_pool:
-                        sp_k = getattr(c, "span", None)
-                        if sp_k is not None and not getattr(sp_k, "is_released", False):
-                            total += int(sp_k.layer_nbytes(int(c.layer_idx)))
-                    continue
-                if getattr(c, "span", None) is not None and hasattr(c, "layer_idx"):
-                    if not has_pool:
-                        total += int(getattr(c, "nbytes", 0) or 0)
+                        if getattr(c, "is_kvarn_span", False):
+                            sp_k = getattr(c, "span", None)
+                            if sp_k is not None and not getattr(
+                                sp_k, "is_released", False
+                            ):
+                                total += int(sp_k.layer_nbytes(int(c.layer_idx)))
+                        else:
+                            total += int(getattr(c, "nbytes", 0) or 0)
                     continue
                 for v in vars(c).values():
                     for a in _arrays(v):
@@ -1167,10 +1168,11 @@ class GmlxAPCManager(_apc.APCManager):
                             record_stats: bool = True):
         """Zero-copy exact-tier lookup for entries backed by LayerPageSpan
         and/or KVarNPageSpan (dense, window, kv8, kvarn, and hybrid stacks)."""
+        from .family_registry import (
+            is_exact_trimmable_span,
+            restore_exact_span_item,
+        )
         from .page_pool import KVarNPageSpan, LayerPageSpan
-        from .paged_kv import PagedKVCache, PagedWindowKVCache
-        from .paged_kvarn import PagedKVarNKVCache
-        from .paged_quant import PagedQuantizedKVCache
 
         token_tuple = tuple(int(t) for t in token_ids)
         max_len = len(token_tuple) - 1
@@ -1195,18 +1197,7 @@ class GmlxAPCManager(_apc.APCManager):
                     if entry.extra_hash != extra_hash or not _exact_entry_is_paged(entry):
                         continue
                     trimmable = all(
-                        isinstance(c, LayerPageSpan)
-                        and getattr(c, "kind", "kv")
-                        in ("", "kv", "hy_v4", "hy_v4_flash", "msa", "nemochonk")
-                        and not (
-                            c.span.window_size > 0
-                            and (
-                                len(entry.token_ids)
-                                > int(getattr(c, "max_size", 0) or c.span.window_size)
-                                or int(c.span.window_start_pos) > 0
-                                or int(c.span.layer_valid_start_pos(c.layer_idx)) > 0
-                            )
-                        )
+                        is_exact_trimmable_span(c, len(entry.token_ids))
                         for c in _iter_cache_leaves(entry.prompt_cache)
                     )
                     cand_len = _apc._checkpoint_match_len(
@@ -1265,144 +1256,23 @@ class GmlxAPCManager(_apc.APCManager):
             ok = False
             retry_stale = False
             leases_by_span: dict[Any, Any] = {}
-            from .kv_cache import CacheList
 
-            def _apply_span_meta(pc: Any, item: Any) -> Any:
-                if getattr(item, "v_dtype", None) is not None and hasattr(
-                    pc, "_v_dtype"
-                ):
-                    object.__setattr__(pc, "_v_dtype", item.v_dtype)
-                if getattr(item, "v_heads", None) is not None and hasattr(
-                    pc, "_v_heads"
-                ):
-                    object.__setattr__(pc, "_v_heads", int(item.v_heads))
-                if getattr(item, "kv_quant_unsupported", False):
-                    object.__setattr__(pc, "kv_quant_unsupported", True)
-                if getattr(item, "kv_policy_exempt", False):
-                    object.__setattr__(pc, "kv_policy_exempt", True)
-                return pc
+            def _lease_for_span(pool_obj: Any, sp_obj: Any, win_sz: int) -> Any:
+                key_ls = (id(pool_obj), id(sp_obj) if sp_obj is not None else 0)
+                ls = leases_by_span.get(key_ls)
+                if ls is None:
+                    ls = (
+                        pool_obj.create_lease(window_size=win_sz)
+                        if win_sz > 0
+                        else pool_obj.create_lease()
+                    )
+                    leases_by_span[key_ls] = ls
+                return ls
 
-            def _restore_exact_item(item: Any) -> Any:
+            def _clone_dense(item_d: Any) -> Any:
                 nonlocal retry_stale
-                if isinstance(item, CacheList):
-                    subs_out: list[Any] = []
-                    for sub in item.caches:
-                        got_sub = _restore_exact_item(sub)
-                        if got_sub is None:
-                            return None
-                        subs_out.append(got_sub)
-                    return CacheList(*subs_out)
-                if isinstance(item, LayerPageSpan):
-                    sp = item.span
-                    lease = leases_by_span.get(id(sp))
-                    if lease is None:
-                        lease = sp.pool.create_lease(window_size=sp.window_size)
-                        leases_by_span[id(sp)] = lease
-                    kind = getattr(item, "kind", "") or ""
-                    if kind == "qsa":
-                        from .paged_qsa import PagedQSAKVCache
-
-                        pc: Any = PagedQSAKVCache.create(
-                            sp.pool,
-                            lease,
-                            item.layer_idx,
-                            ratio=int(getattr(item, "ratio", 4) or 4),
-                        )
-                        _apply_span_meta(pc, item)
-                        pc.set_pending_span(
-                            sp,
-                            prefix_len,
-                            has_pos=bool(getattr(item, "has_pos", False)),
-                            n_blocks=int(getattr(item, "n_blocks", 0) or 0),
-                        )
-                        return pc
-                    if kind == "hy_v4":
-                        from .paged_latent import PagedHyV4KVCache
-
-                        pc = PagedHyV4KVCache.create(sp.pool, lease, item.layer_idx)
-                        _apply_span_meta(pc, item)
-                        pc.set_pending_span(sp, prefix_len)
-                        return pc
-                    if kind == "hy_v4_flash":
-                        from .paged_latent import PagedHyV4FlashKVCache
-
-                        pc = PagedHyV4FlashKVCache.create(
-                            sp.pool, lease, item.layer_idx
-                        )
-                        _apply_span_meta(pc, item)
-                        pc.set_pending_span(sp, prefix_len)
-                        return pc
-                    if kind == "msa":
-                        from .paged_latent import PagedMSAKVCache
-
-                        pc = PagedMSAKVCache.create(sp.pool, lease, item.layer_idx)
-                        _apply_span_meta(pc, item)
-                        pc.set_pending_span(sp, prefix_len)
-                        return pc
-                    if kind == "nemochonk":
-                        from .paged_latent import PagedNemochonkAttnCache
-
-                        pc = PagedNemochonkAttnCache.create(
-                            sp.pool, lease, item.layer_idx
-                        )
-                        _apply_span_meta(pc, item)
-                        pc.set_pending_span(sp, prefix_len)
-                        return pc
-                    if sp.window_size > 0:
-                        w_c = int(getattr(item, "max_size", 0) or sp.window_size)
-                        pc = PagedWindowKVCache.create(
-                            sp.pool, lease, item.layer_idx, w_c
-                        )
-                        _apply_span_meta(pc, item)
-                    elif int(getattr(item, "bits", 0) or 0) > 0:
-                        pc = PagedQuantizedKVCache.create(
-                            sp.pool,
-                            lease,
-                            item.layer_idx,
-                            group_size=int(getattr(item, "group_size", 64) or 64),
-                            bits=int(item.bits),
-                        )
-                        _apply_span_meta(pc, item)
-                    else:
-                        pc = PagedKVCache.create(sp.pool, lease, item.layer_idx)
-                        _apply_span_meta(pc, item)
-                    pc.set_pending_span(sp, prefix_len)
-                    return pc
-                if isinstance(item, KVarNPageSpan):
-                    kpool = (
-                        item.span.pool
-                        if item.span is not None
-                        else item.pool
-                    )
-                    if kpool is None:
-                        return item.to_dense_kvarn()
-                    k_key = (
-                        "kvarn",
-                        id(kpool),
-                        id(item.span) if item.span is not None else 0,
-                    )
-                    lease = leases_by_span.get(k_key)
-                    if lease is None:
-                        lease = kpool.create_lease()
-                        leases_by_span[k_key] = lease
-                    meta = item.meta_state
-                    k_bits = int(meta[4])
-                    v_bits = int(meta[5])
-                    sink_cap = int(meta[6])
-                    tail_cap = int(meta[7])
-                    pc_k = PagedKVarNKVCache.create(
-                        kpool,
-                        lease,
-                        item.layer_idx,
-                        k_bits=k_bits,
-                        v_bits=v_bits,
-                        tail_tokens=tail_cap,
-                        sink_tokens=sink_cap,
-                    )
-                    pc_k.restore_kvarn_span(item)
-                    return pc_k
                 cloned = _apc._clone_cache_entry_for_apc(
-                    item,
+                    item_d,
                     min_capacity_tokens=len(token_tuple),
                     eval_targets=pending_clones,
                 )
@@ -1424,7 +1294,12 @@ class GmlxAPCManager(_apc.APCManager):
 
             try:
                 for item in stored_items:
-                    restored = _restore_exact_item(item)
+                    restored = restore_exact_span_item(
+                        item,
+                        _lease_for_span,
+                        target_len=prefix_len,
+                        clone_fn=_clone_dense,
+                    )
                     if retry_stale or restored is None:
                         break
                     warm.append(restored)
@@ -1478,7 +1353,7 @@ class GmlxAPCManager(_apc.APCManager):
 
             watch_prefix_cache(self, prompt_cache)
         if materialize is None and any(
-            getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False)
+            getattr(c, "is_paged", False)
             for c in _iter_cache_leaves(prompt_cache)
         ):
             out = self._store_exact_paged(
@@ -1552,7 +1427,7 @@ class GmlxAPCManager(_apc.APCManager):
         # and refuse multiple distinct leases on the same pool.
         groups: dict[int, tuple[Any, Any, list[Any]]] = {}
         for c in _iter_cache_leaves(prompt_cache):
-            if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+            if getattr(c, "is_paged", False):
                 pid = id(c.pool)
                 grp = groups.get(pid)
                 if grp is None:
@@ -1566,9 +1441,7 @@ class GmlxAPCManager(_apc.APCManager):
         token_tuple = tuple(int(t) for t in token_ids)
         plen = len(token_tuple)
         from .kv_cache import (
-            CacheList,
             KVCache,
-            QuantizedKVCache,
             RotatingKVCache,
             is_truncatable_kv_layer,
         )
@@ -1675,104 +1548,27 @@ class GmlxAPCManager(_apc.APCManager):
                 if retire and not was_retired:
                     retire_undos.append((pool, lease))
 
-            from .kv_cache import BatchPoolingCache, PoolingCache
-            from gmlx.models.deepseek_v4.cache import (
-                DS4BatchPoolingCache,
-                DS4PoolingCache,
+            from .family_registry import (
+                capture_exact_span_item,
+                exact_offset_must_match,
+                materialize_span_to_dense,
             )
 
             def _exact_offset_ok(entry: Any) -> bool:
                 subs = getattr(entry, "caches", None)
                 if subs is not None:
                     return all(_exact_offset_ok(sub) for sub in subs)
-                # Pooled caches count pooled blocks rather than token positions.
-                if isinstance(
-                    entry,
-                    (
-                        PoolingCache,
-                        BatchPoolingCache,
-                        DS4PoolingCache,
-                        DS4BatchPoolingCache,
-                    ),
-                ):
+                if not exact_offset_must_match(entry):
                     return True
                 off_e = getattr(entry, "offset", None)
                 if isinstance(off_e, int) and not isinstance(off_e, bool):
                     return off_e == plen
                 return True
 
-            def _store_exact_item(c: Any) -> Any:
-                if isinstance(c, CacheList):
-                    sub_items: list[Any] = []
-                    for sub in c.caches:
-                        got = _store_exact_item(sub)
-                        if got is None:
-                            for prev in _iter_cache_leaves(sub_items):
-                                if isinstance(prev, (LayerPageSpan, KVarNPageSpan)):
-                                    prev.release()
-                            return None
-                        sub_items.append(got)
-                    return CacheList(*sub_items)
-                if getattr(c, "is_paged", False) and not getattr(
-                    c, "_dense_fallback", False
-                ):
-                    sp = spans_by_pool[id(c.pool)]
-                    if getattr(c, "is_paged_kvarn", False):
-                        return c.capture_kvarn_span(
-                            retire=bool(retire),
-                            shared_records_span=sp,
-                        )
-                    sp.add_holder_ref()
-                    kind = ""
-                    ratio_v = 0
-                    has_pos_v = False
-                    n_blocks_v = 0
-                    if getattr(c, "is_paged_qsa", False):
-                        kind = "qsa"
-                        ratio_v = int(getattr(c, "ratio", 4) or 4)
-                        has_pos_v = bool(getattr(c, "_has_pos", False))
-                        n_blocks_v = min(
-                            int(getattr(c, "_n_blocks", 0) or 0),
-                            plen // max(1, ratio_v),
-                        )
-                    elif getattr(c, "is_paged_hy_v4", False):
-                        kind = "hy_v4"
-                    elif getattr(c, "is_paged_hy_v4_flash", False):
-                        kind = "hy_v4_flash"
-                    elif getattr(c, "is_paged_msa", False):
-                        kind = "msa"
-                    elif getattr(c, "is_paged_nemochonk", False):
-                        kind = "nemochonk"
-                    return LayerPageSpan(
-                        sp,
-                        c.layer_idx,
-                        max_size=int(getattr(c, "max_size", 0) or 0),
-                        bits=(
-                            int(getattr(c, "bits", 0) or 0)
-                            if getattr(c, "is_paged_quant", False)
-                            else 0
-                        ),
-                        group_size=(
-                            int(getattr(c, "group_size", 64) or 64)
-                            if getattr(c, "is_paged_quant", False)
-                            else 64
-                        ),
-                        kind=kind,
-                        ratio=ratio_v,
-                        has_pos=has_pos_v,
-                        n_blocks=n_blocks_v,
-                        v_dtype=getattr(c, "_v_dtype", None),
-                        v_heads=getattr(c, "_v_heads", None),
-                        kv_quant_unsupported=bool(
-                            getattr(c, "kv_quant_unsupported", False)
-                        ),
-                        kv_policy_exempt=bool(
-                            getattr(c, "kv_policy_exempt", False)
-                        ),
-                    )
+            def _clone_and_validate_dense(c_dense: Any) -> Any:
                 miss_flag: list[bool] = []
                 cloned = _apc._clone_cache_entry_for_apc(
-                    c,
+                    c_dense,
                     min_capacity_tokens=None,
                     eval_targets=pending_clones,
                     _remote_miss=miss_flag,
@@ -1839,7 +1635,13 @@ class GmlxAPCManager(_apc.APCManager):
                 return cloned
 
             for c in prompt_cache:
-                got_item = _store_exact_item(c)
+                got_item = capture_exact_span_item(
+                    c,
+                    spans_by_pool,
+                    clone_fn=_clone_and_validate_dense,
+                    retire=bool(retire),
+                    target_len=plen,
+                )
                 if got_item is None:
                     return False
                 stored_items.append(got_item)
@@ -1900,138 +1702,14 @@ class GmlxAPCManager(_apc.APCManager):
                 try:
                     from gmlx.eval_guard import guard
 
-                    from .kv_cache import KVCache, RotatingKVCache
-
                     disk_eval: list[Any] = []
-
-                    def _apply_disk_flags(dst: Any, item: Any) -> Any:
-                        if getattr(item, "kv_quant_unsupported", False):
-                            setattr(dst, "kv_quant_unsupported", True)
-                        if getattr(item, "kv_policy_exempt", False):
-                            setattr(dst, "kv_policy_exempt", True)
-                        return dst
-
-                    def _to_disk_item(item: Any) -> Any:
-                        if isinstance(item, CacheList):
-                            return CacheList(
-                                *[_to_disk_item(sub) for sub in item.caches]
-                            )
-                        if isinstance(item, KVarNPageSpan):
-                            dkv = item.to_dense_kvarn(eval_arrays=False)
-                            disk_eval.extend(dkv.state)
-                            return _apply_disk_flags(dkv, item)
-                        if isinstance(item, LayerPageSpan):
-                            kind = getattr(item, "kind", "") or ""
-                            if kind == "qsa":
-                                from gmlx.models.qwen4_exp.model import QSAKVCache
-
-                                hp = bool(getattr(item, "has_pos", False))
-                                s_idx = (0, 1, 2, 4) if hp else (0, 1, 2)
-                                arrs, off = item.materialize_streams(
-                                    stream_indices=s_idx
-                                )
-                                qc_q = QSAKVCache(int(getattr(item, "ratio", 4) or 4))
-                                if off > 0 and len(arrs) >= 3:
-                                    k_q, v_q = arrs[0], arrs[1]
-                                    ik_q = arrs[2].reshape(1, int(off), -1)
-                                    if hp and len(arrs) >= 4:
-                                        pos_q = arrs[3][0, :, : int(off), 0][:, None, :]
-                                        disk_eval.extend((k_q, v_q, ik_q, pos_q))
-                                        qc_q.state = (k_q, v_q, ik_q, pos_q)
-                                    else:
-                                        disk_eval.extend((k_q, v_q, ik_q))
-                                        qc_q.state = (k_q, v_q, ik_q)
-                                return _apply_disk_flags(qc_q, item)
-                            if kind == "msa":
-                                from gmlx.models.minimax_m3 import MSAKVCache
-
-                                arrs, off = item.materialize_streams(
-                                    stream_indices=(0, 1, 2)
-                                )
-                                mc = MSAKVCache()
-                                if off > 0 and len(arrs) >= 3:
-                                    k_m, v_m, ik_m = arrs[0], arrs[1], arrs[2]
-                                    disk_eval.extend((k_m, v_m, ik_m))
-                                    mc.state = (k_m, v_m, ik_m)
-                                return _apply_disk_flags(mc, item)
-                            if kind == "nemochonk":
-                                from gmlx.models.nemochonk.cache import (
-                                    NemochonkAttnCache,
-                                )
-
-                                arrs, off = item.materialize_streams(
-                                    stream_indices=(0, 1, 2)
-                                )
-                                nc = NemochonkAttnCache()
-                                if off > 0 and len(arrs) >= 3:
-                                    k_n, v_n = arrs[0], arrs[1]
-                                    ik_n = arrs[2].reshape(1, int(off), -1)
-                                    disk_eval.extend((k_n, v_n, ik_n))
-                                    nc.state = (k_n, v_n, ik_n)
-                                return _apply_disk_flags(nc, item)
-                            k, v, off = item.materialize()
-                            if isinstance(k, tuple):
-                                disk_eval.extend(k)
-                                disk_eval.extend(v)
-                                qc = QuantizedKVCache(
-                                    group_size=int(
-                                        getattr(item, "group_size", 64) or 64
-                                    ),
-                                    bits=int(getattr(item, "bits", 8) or 8),
-                                )
-                                qc.keys = k
-                                qc.values = v
-                                qc.offset = off
-                                return _apply_disk_flags(qc, item)
-                            if item.span.window_size > 0:
-                                from .paged_kv import PagedWindowKVCache
-
-                                w_c = int(
-                                    getattr(item, "max_size", 0)
-                                    or item.span.window_size
-                                )
-                                rc = PagedWindowKVCache._build_dense_window_cache(
-                                    w_c, k, v, off, eval_arrays=False
-                                )
-                                if rc.keys is None and off > 0:
-                                    rc.offset = int(off)
-                                if rc.keys is not None:
-                                    disk_eval.append(rc.keys)
-                                    if (
-                                        rc.values is not None
-                                        and int(rc.values.shape[-1]) > 0
-                                    ):
-                                        disk_eval.append(rc.values)
-                                return _apply_disk_flags(rc, item)
-                            disk_eval.append(k)
-                            if int(v.shape[-1]) > 0:
-                                disk_eval.append(v)
-                            if kind == "hy_v4":
-                                from gmlx.models.hy_v4.model import HyV4KVCache
-
-                                hc = HyV4KVCache()
-                                hc.keys = k
-                                hc.values = v
-                                hc.offset = off
-                                return _apply_disk_flags(hc, item)
-                            if kind == "hy_v4_flash":
-                                from gmlx.models.hy_v4_flash.model import (
-                                    HyV4FlashKVCache,
-                                )
-
-                                hfc = HyV4FlashKVCache()
-                                hfc.keys = k
-                                hfc.values = v
-                                hfc.offset = off
-                                return _apply_disk_flags(hfc, item)
-                            kc = KVCache()
-                            kc.keys = k
-                            kc.values = v
-                            kc.offset = off
-                            return _apply_disk_flags(kc, item)
-                        return item
-
-                    disk_cache = [_to_disk_item(item) for item in stored_items]
+                    disk_cache: list[Any] = []
+                    for item in stored_items:
+                        d_item, ev_arrs = materialize_span_to_dense(
+                            item, eval_copy=False
+                        )
+                        disk_cache.append(d_item)
+                        disk_eval.extend(ev_arrs)
                     if disk_eval:
                         guard.eval(
                             *disk_eval,
@@ -2083,16 +1761,10 @@ class GmlxAPCManager(_apc.APCManager):
         h = _store_helpers()
         if h is None or not paged_caches:
             return []
+        from .family_registry import is_block_tier_eligible
+
         if any(
-            getattr(c, "is_paged_window", False)
-            or getattr(c, "is_paged_kvarn", False)
-            or getattr(c, "is_paged_qsa", False)
-            or getattr(c, "is_paged_msa", False)
-            or getattr(c, "is_paged_hy_v4", False)
-            or getattr(c, "is_paged_hy_v4_flash", False)
-            or getattr(c, "is_paged_nemochonk", False)
-            or getattr(c, "preserve_auxiliary_kv_state", False)
-            or getattr(c, "is_paged_batch", False)
+            not is_block_tier_eligible(c) or getattr(c, "is_paged_batch", False)
             for c in paged_caches
         ):
             return []

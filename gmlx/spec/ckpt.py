@@ -117,6 +117,35 @@ def tail_seed_lookup(manager, ids, extra_hash):
     return hidden
 
 
+def _maybe_detach_force_dense_warm(batch, manager, warm):
+    """Detach paged warm caches and stamp _kq_force_dense when the target batch
+    was forced dense (over-length or kv_pool=None on a pool-backed manager)."""
+    from gmlx._vendor.mlx_vlm.generate import ar as _ar_mod
+
+    batch_force_dense = bool(getattr(batch, "_kq_force_dense", False)) or (
+        getattr(batch, "_kv_pool", None) is None
+        and getattr(manager, "kv_pool", None) is not None
+        and not _ar_mod._has_paged_cache_entry(batch.prompt_cache)
+    )
+    if not batch_force_dense:
+        return warm
+    if _ar_mod._has_paged_cache_entry(warm):
+        from gmlx.cache.kv_cache import release_prompt_cache
+
+        old_warm = warm
+        try:
+            dense_warm = [
+                _ar_mod._detach_paged_cache_entry(c) for c in old_warm
+            ]
+        except BaseException:
+            release_prompt_cache(old_warm)
+            raise
+        release_prompt_cache(old_warm, exclude=dense_warm)
+        warm = dense_warm
+    _ar_mod._mark_force_dense(warm)
+    return warm
+
+
 def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
     """Consult the shared APCManager below L0 and arm the stock post-prefill
     store (mid-prefill exact checkpoints + post-prefill exact store / block
@@ -338,6 +367,7 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
             from gmlx.cache.snapshot import ckpt_note_armed
             ckpt_note_armed(manager)
         if install_warm and warm is not None:
+            warm = _maybe_detach_force_dense_warm(batch, manager, warm)
             # The formation stamp sits on the caches this restore replaces;
             # a plain batch restores before it is stamped, this one after.
             from gmlx.upstream.cascade_sdpa import stamp_restored
@@ -1386,14 +1416,23 @@ def _plain_ckpt_init(batch) -> None:
         and 0 < cp < len(ids_list)
         and view._apc_suffix_is_text_only(ids_list, cp)
     ):
-        setter = getattr(batch, "set_prompt_cache", None)
-        if callable(setter):
-            setter(warm)
-        else:
-            from gmlx.cache.kv_cache import release_prompt_cache
+        try:
+            warm = _maybe_detach_force_dense_warm(batch, manager, warm)
+            setter = getattr(batch, "set_prompt_cache", None)
+            if callable(setter):
+                setter(warm)
+            else:
+                from gmlx.cache.kv_cache import release_prompt_cache
 
-            release_prompt_cache(batch.prompt_cache, exclude=warm)
-            batch.prompt_cache = warm
+                release_prompt_cache(batch.prompt_cache, exclude=warm)
+                batch.prompt_cache = warm
+            warm = None
+        except BaseException:
+            if warm is not None:
+                from gmlx.cache.kv_cache import release_prompt_cache
+
+                release_prompt_cache(warm)
+            raise
         _trim_prompt_columns(batch, cp)
         batch._processed_prompt_columns = cp
         restored = cp
@@ -1928,12 +1967,7 @@ def _install_plain_ckpt_decode() -> None:
                                 )
                                 if getattr(c, "is_paged_batch", False) and 0 <= i < bsz:
                                     rc = c.row_cache(i)
-                                    if getattr(rc, "is_paged", False) and not getattr(
-                                        rc, "_dense_fallback", False
-                                    ):
-                                        paged_rows.append(rc)
-                                        continue
-                                    if getattr(c, "is_paged_kvarn", False) and rc is not None:
+                                    if getattr(rc, "is_paged", False):
                                         paged_rows.append(rc)
                                         continue
                                 one = _row_snapshot([c], i, lazy=True)

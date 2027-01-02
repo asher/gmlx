@@ -91,10 +91,6 @@ def release_ring(cache) -> None:
     """Drop exclusive ring-buffer ownership for ``cache``."""
     if cache is not None:
         _RING_OWN.pop(cache, None)
-        if getattr(cache, "_dense_fallback", False):
-            dense = getattr(cache, "_dense", None)
-            if dense is not None:
-                _RING_OWN.pop(dense, None)
 
 try:
     import mlx_kquant as _kq
@@ -245,9 +241,7 @@ def depends_cache(dst, src) -> None:
     materializing a split-row paged ``src`` via ``.keys`` / ``.values``."""
     if dst is None or src is None:
         return
-    if getattr(src, "is_paged", False) and not getattr(
-        src, "_dense_fallback", False
-    ):
+    if getattr(src, "is_paged", False):
         arrs = src.pool_eval_arrays()
         if arrs:
             depends_keys(dst, arrs)
@@ -266,9 +260,7 @@ def root_values(cache) -> None:
     """Rebind a zero-width value slot to an evaluated array of its shape, and
     the append handle with it, so no unread write chains behind the slot
     until the step-block eval and the keys still append in place."""
-    if getattr(cache, "is_paged", False) and not getattr(
-        cache, "_dense_fallback", False
-    ):
+    if getattr(cache, "is_paged", False):
         return
     v = cache.values
     if not isinstance(v, mx.array) or v.shape[-1] != 0:

@@ -90,7 +90,6 @@ def select(q, k, weights, topk, offset, mask):
                 and hasattr(_kq, "dsa_indexer_score_decode_pool")
                 and getattr(c, "is_paged", False)
                 and not getattr(c, "is_paged_batch", False)
-                and not getattr(c, "_dense_fallback", False)
                 and c.lease.admitted
                 and (streams_c := c.pool.layer_streams(c.layer_idx)) is not None
                 and len(streams_c) >= 1

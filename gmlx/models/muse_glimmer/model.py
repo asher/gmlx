@@ -167,8 +167,6 @@ def _cache_claims_fa_verify_pre(
         return False
     if cache is None:
         return False
-    if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
-        cache = cache._dense
     if getattr(cache, "is_paged", False):
         if getattr(cache, "is_paged_batch", False):
             return False
@@ -290,8 +288,6 @@ def _fa_verify_sdpa(
     ends = None
     win = window or 0
 
-    if getattr(cache, "_dense_fallback", False) and getattr(cache, "_dense", None) is not None:
-        cache = cache._dense
     if cache is None or is_plain_kv_cache(cache):
         pass
     elif getattr(cache, "is_paged_window", False) and not getattr(cache, "is_paged_batch", False):
@@ -672,7 +668,7 @@ class DecoderLayer(nn.Module):
 def _cache_kv_dtypes_match(c, dtype) -> bool:
     """True when cache ``c`` has no keys yet or its K/V dtypes match ``dtype``,
     reading stream metadata on paged caches without materializing slabs."""
-    if getattr(c, "is_paged", False) and not getattr(c, "_dense_fallback", False):
+    if getattr(c, "is_paged", False):
         streams = c.pool.layer_streams(c.layer_idx)
         if not streams:
             return True
@@ -794,8 +790,6 @@ class MuseGlimmerModel(nn.Module):
         shared_swa_off = None
         if not self.training and self.swa_idx is not None and _muse_kq_on() and _on_gpu():
             def _is_single_swa(c: Any) -> bool:
-                if getattr(c, "_dense_fallback", False) and getattr(c, "_dense", None) is not None:
-                    c = c._dense
                 return type(c) in (RotatingKVCache, BufferedRotatingKVCache) or (
                     getattr(c, "is_paged_window", False)
                     and not getattr(c, "is_paged_batch", False)

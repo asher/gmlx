@@ -334,10 +334,7 @@ class APCCoordinator:
                 for c in prompt_cache
                 if not (
                     getattr(c, "is_paged_batch", False)
-                    or (
-                        getattr(c, "is_paged", False)
-                        and not getattr(c, "_dense_fallback", False)
-                    )
+                    or getattr(c, "is_paged", False)
                 )
             ]
             need_bytes = _cache_nbytes(need_layers) if need_layers else 0

@@ -765,6 +765,9 @@ def _extract_row_cache(cache_entry, row: int):
         return row_cache
 
     if getattr(cache_entry, "is_paged_batch", False):
+        take = getattr(cache_entry, "take_row_cache", None)
+        if callable(take):
+            return take(row)
         return cache_entry.row_cache(row)
 
     if hasattr(cache_entry, "extract") and (
